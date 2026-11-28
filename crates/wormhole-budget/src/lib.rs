@@ -6,6 +6,7 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub mod scheduler;
+pub mod singleflight;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
