@@ -25,3 +25,7 @@ __pycache__/
 /receipts/
 /game-data/
 /cache/
+
+# Private composed engine until source publication review.
+/engine/
+/.migration-*/

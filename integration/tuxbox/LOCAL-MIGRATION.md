@@ -8,4 +8,8 @@ The nested engine directory retains the upstream Apache license. Upstream workfl
 
 The launcher patch generator now recognizes the exact launcher blob afa7ad76d117c2c6ea8d52bcf092ce701289f36a as well as the earlier reviewed blob. CI tests the actual launcher pin with synthetic inputs. The local migration helper is syntax-checked in CI, but must be run on the laptop to verify actual source composition. It never applies the optimization patch automatically.
 
-No integrated build or hardware result is asserted.
+## Local toolchain
+
+Run `bash ci/local-engine.sh --doctor` from the Wormhole root. The wrapper enters the private engine, selects the existing virtual environment, sets the Linux DXC/DXV paths and Windows SDK layout, and defaults to four Cargo build jobs without incremental compilation. Override `WORMHOLE_DXC_ROOT`, `DXC`, `DXV`, `XWIN_SDK_ROOT`, `CARGO_BUILD_JOBS` or `CARGO_INCREMENTAL` in your environment as needed. For example, `bash ci/local-engine.sh python build.py d3d12` builds only the D3D12 target. It does not install dependencies, launch a game, or require `dxv --version`.
+
+The local source qualification, patched launcher regression suite and PE provider builds were reported successful on the Arch laptop. These are build and host-test results, not integrated GPU execution or gameplay validation. Private source and receipts remain excluded from public history.
