@@ -199,3 +199,18 @@ jobs:
           python3 integration/tuxbox/prepare_recovery_lookup.py "$root" "$RUNNER_TEMP/recovery-candidate"
           bash ci/test-recovery-lookup.sh "$RUNNER_TEMP/recovery-candidate"
           python3 -m py_compile integration/tuxbox/materialize_recovery_pack.py
+      - name: Review compact texture snapshots against pinned provider
+        run: |
+          root="$RUNNER_TEMP/texture-digest-source"
+          for entry in "runtime/d3d12/src/device/placement.rs:993ade436284c78d6f181c2b1677c6644aa0fb91" "runtime/d3d12/src/device/placement/upload.rs:e1b6022ad5777ef40ead2fd9babad3489f341f7e" "runtime/d3d12/src/device/placement/writeback.rs:29fd780a5a34e806634d000dc03801e5d106ef25"; do
+            path="${entry%:*}"; hash="${entry##*:}"
+            mkdir -p "$root/$(dirname "$path")"
+            curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+              "https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/$path" -o "$root/$path"
+            test "$(git hash-object "$root/$path")" = "$hash"
+          done
+          upstream="$RUNNER_TEMP/digest-upstream"
+          git init -q "$upstream"
+          git -C "$upstream" fetch --depth=1 https://github.com/brcly/TuxBox.git cba382c4545575dc23e296e70c0e4a3de5608026
+          python3 integration/tuxbox/prepare_texture_digests.py "$root" "$RUNNER_TEMP/digest-candidate" --upstream "$upstream"
+          bash ci/test-texture-digests.sh "$RUNNER_TEMP/digest-candidate"
