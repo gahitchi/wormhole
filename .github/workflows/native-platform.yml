@@ -94,6 +94,8 @@ jobs:
       - name: Generate and test reviewed candidate
         run: |
           bash -n ci/local-engine.sh
+          bash -n ci/test-pipeline-candidate.sh
+          python3 -m py_compile integration/tuxbox/prepare_pipeline_admission.py
           python3 -m py_compile integration/tuxbox/prepare_local_runtime.py
           python3 integration/tuxbox/prepare_launcher_patch.py "$RUNNER_TEMP/tuxbox-runtime-shaders.py" "$RUNNER_TEMP/wormhole-runtime-shaders.py"
           WORMHOLE_UPSTREAM_SOURCE="$RUNNER_TEMP/tuxbox-runtime-shaders.py" python3 integration/tuxbox/test_launcher_patch.py
