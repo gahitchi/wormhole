@@ -67,6 +67,17 @@ class TelemetryTests(unittest.TestCase):
         self.assertFalse(result["capture_clean"])
         self.assertEqual(result["anomalies"]["conflicting_duplicate_event"], 1)
 
+    def test_ownership_samples_do_not_pollute_callback_capture(self):
+        sample = "TuxBox d3d12_xs: WORMHOLE_PSO pid=1 sample=2 unix_ms=3000 acquired_bytes=312 released_bytes=0 acquisitions=1"
+        callback = line(1,1,1,"event=denied admission_us=12 reason=Timeout")
+        wine = '0048:warn:debugstr:OutputDebugStringA "' + sample + '\\n"\n'
+        result = summarize([callback, sample, wine])
+        self.assertTrue(result["capture_clean"])
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(result["anomalies"], {})
+        self.assertFalse(summarize([sample])["capture_clean"])
+        self.assertEqual(summarize([callback, "WORMHOLE_PSO pid=1 id=?"])["anomalies"], {"malformed_prefix":1})
+
     def test_no_events_is_not_evidence(self):
         self.assertFalse(summarize(["other output"])["capture_clean"])
 

@@ -44,6 +44,11 @@ def summarize(lines):
     for line in lines:
         if "WORMHOLE_PSO " not in line:
             continue
+        # Phase-1 ownership samples share the prefix but are not callbacks.
+        # Ignore only fully formed numeric samples; malformed callbacks
+        # must still be counted as anomalies.
+        if re.search(r"WORMHOLE_PSO pid=\d+ sample=\d+ unix_ms=\d+ acquired_bytes=\d+ released_bytes=\d+ acquisitions=\d+(?=\s|\\n|$)", line):
+            continue
         match = PREFIX.search(line)
         if not match:
             anomalies["malformed_prefix"] += 1
