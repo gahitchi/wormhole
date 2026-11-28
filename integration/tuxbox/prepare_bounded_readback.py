@@ -53,6 +53,13 @@ def prepare(engine):
                 None,
             )?, false),
         };''')
+    w=replace(w,"        unsafe { list.Close()? };\n        Ok(Self {",
+              '''        unsafe { list.Close()? };
+        if reused {
+            static FIRST_REUSE: std::sync::Once = std::sync::Once::new();
+            crate::diagnostics::log_once(&FIRST_REUSE, || "WORMHOLE_READBACK_REUSE: completed buffer reused".into());
+        }
+        Ok(Self {''')
     w=replace(w,"            buffer,\n            size,\n            textures,",
               '''            buffer,
             spares: spares.clone(),
