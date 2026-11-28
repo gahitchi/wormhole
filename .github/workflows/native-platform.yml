@@ -134,3 +134,7 @@ jobs:
           python3 integration/tuxbox/prepare_pipeline_admission.py "$RUNNER_TEMP/provider-source" "$RUNNER_TEMP/provider-candidate"
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/provider-candidate"
           python3 integration/tuxbox/prepare_borrowed_shader.py "$RUNNER_TEMP/provider-candidate/after" "$RUNNER_TEMP/borrowed-candidate"
+          cp -a "$RUNNER_TEMP/provider-candidate/after" "$RUNNER_TEMP/sized-source"
+          cp -a "$RUNNER_TEMP/borrowed-candidate/after/." "$RUNNER_TEMP/sized-source/"
+          python3 integration/tuxbox/prepare_pipeline_bytes.py "$RUNNER_TEMP/sized-source" "$RUNNER_TEMP/sized-candidate"
+          bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/sized-candidate"
