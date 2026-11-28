@@ -32,6 +32,7 @@ pub enum Denied {
     ZeroRequest,
     JobLimit,
     ByteLimit,
+    LargeLimit,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -42,8 +43,21 @@ pub enum WaitDenied {
 }
 
 #[derive(Debug)]
+struct State {
+    snapshot: Snapshot,
+    large_jobs: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LargeLimit {
+    threshold: u64,
+    jobs: usize,
+}
+
+#[derive(Debug)]
 pub struct Budget {
-    state: Mutex<Snapshot>,
+    state: Mutex<State>,
+    large_limit: Option<LargeLimit>,
     wake: Condvar,
     waiters: AtomicUsize,
 }
@@ -74,18 +88,30 @@ pub struct OwnedLease {
 
 impl Budget {
     pub fn new(limits: Limits) -> Self {
+        Self::with_policy(limits, None)
+    }
+
+    /// A fixed additional ceiling for jobs at or above the input-size threshold.
+    /// All three charges use the same lock and the same RAII lease. A job that
+    /// cannot enter the large class holds neither a general slot nor bytes.
+    pub fn with_large_limit(limits: Limits, threshold: u64, jobs: usize) -> Self {
+        assert!(threshold > 0, "large-job threshold must be nonzero");
+        Self::with_policy(limits, Some(LargeLimit { threshold, jobs }))
+    }
+
+    fn with_policy(limits: Limits, large_limit: Option<LargeLimit>) -> Self {
         Self {
-            state: Mutex::new(Snapshot {
-                limits,
-                reserved_bytes: 0,
-                active_jobs: 0,
+            state: Mutex::new(State {
+                snapshot: Snapshot { limits, reserved_bytes: 0, active_jobs: 0 },
+                large_jobs: 0,
             }),
+            large_limit,
             wake: Condvar::new(),
             waiters: AtomicUsize::new(0),
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, Snapshot> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         // No guest callback, allocation or other fallible operation is
         // performed under this lock. The private counter updates cannot
         // overflow. Fail closed if an invariant violation poisons the lock.
@@ -93,14 +119,14 @@ impl Budget {
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        *self.lock()
+        self.lock().snapshot
     }
 
     /// Shrinking never revokes existing leases. While over either ceiling,
     /// further admissions remain denied until outstanding work drains.
     pub fn set_limits(&self, limits: Limits) {
         let mut state = self.lock();
-        state.limits = limits;
+        state.snapshot.limits = limits;
         self.notify_waiters();
     }
 
@@ -115,26 +141,38 @@ impl Budget {
     /// Keep a portion of the current ceilings free for higher-priority
     /// admissions. The same lock protects both the limit check and charge.
     fn acquire(&self, bytes: u64, keep: Limits) -> Result<(), Denied> {
-        Self::acquire_locked(&mut self.lock(), bytes, keep)
+        self.acquire_locked(&mut self.lock(), bytes, keep)
     }
 
-    fn acquire_locked(state: &mut Snapshot, bytes: u64, keep: Limits) -> Result<(), Denied> {
+    fn acquire_locked(&self, state: &mut State, bytes: u64, keep: Limits) -> Result<(), Denied> {
         if bytes == 0 {
             return Err(Denied::ZeroRequest);
         }
-        let jobs = state.limits.jobs.saturating_sub(keep.jobs);
-        if state.active_jobs >= jobs {
+        let snapshot = &mut state.snapshot;
+        let jobs = snapshot.limits.jobs.saturating_sub(keep.jobs);
+        if snapshot.active_jobs >= jobs {
             return Err(Denied::JobLimit);
         }
-        let remaining = state.limits.bytes.saturating_sub(keep.bytes)
-            .checked_sub(state.reserved_bytes)
+        let remaining = snapshot.limits.bytes.saturating_sub(keep.bytes)
+            .checked_sub(snapshot.reserved_bytes)
             .ok_or(Denied::ByteLimit)?;
         if bytes > remaining {
             return Err(Denied::ByteLimit);
         }
-        state.reserved_bytes += bytes;
-        state.active_jobs += 1;
+        if let Some(policy) = self.large_limit.filter(|p| bytes >= p.threshold) {
+            if state.large_jobs >= policy.jobs {
+                return Err(Denied::LargeLimit);
+            }
+            state.large_jobs += 1;
+        }
+        snapshot.reserved_bytes += bytes;
+        snapshot.active_jobs += 1;
         Ok(())
+    }
+
+    fn impossible(&self, state: &State, bytes: u64) -> bool {
+        bytes == 0 || state.snapshot.limits.jobs == 0 || bytes > state.snapshot.limits.bytes
+            || self.large_limit.is_some_and(|p| bytes >= p.threshold && p.jobs == 0)
     }
 
     /// Wait only for capacity, never run callbacks under the mutex.
@@ -148,10 +186,9 @@ impl Budget {
         const KEEP: Limits = Limits { bytes: 0, jobs: 0 };
         let started = Instant::now();
         let mut state = self.lock();
-        match Self::acquire_locked(&mut state, bytes, KEEP) {
+        match self.acquire_locked(&mut state, bytes, KEEP) {
             Ok(()) => return Ok(Lease { owner: self, bytes }),
-            Err(why) if timeout.is_zero() || bytes == 0 || state.limits.jobs == 0
-                || bytes > state.limits.bytes => return Err(WaitDenied::Admission(why)),
+            Err(why) if timeout.is_zero() || self.impossible(&state, bytes) => return Err(WaitDenied::Admission(why)),
             Err(_) => {}
         }
         // Registration and release notifications share the state mutex,
@@ -169,9 +206,9 @@ impl Budget {
             state = next;
             // Do not admit a request after its wait deadline has expired.
             if started.elapsed() >= timeout { return Err(WaitDenied::Timeout); }
-            match Self::acquire_locked(&mut state, bytes, KEEP) {
+            match self.acquire_locked(&mut state, bytes, KEEP) {
                 Ok(()) => return Ok(Lease { owner: self, bytes }),
-                Err(why) if state.limits.jobs == 0 || bytes > state.limits.bytes =>
+                Err(why) if self.impossible(&state, bytes) =>
                     return Err(WaitDenied::Admission(why)),
                 Err(_) => {}
             }
@@ -196,8 +233,11 @@ impl Budget {
 
     fn release(&self, bytes: u64) {
         let mut state = self.lock();
-        state.reserved_bytes -= bytes;
-        state.active_jobs -= 1;
+        state.snapshot.reserved_bytes -= bytes;
+        state.snapshot.active_jobs -= 1;
+        if self.large_limit.is_some_and(|p| bytes >= p.threshold) {
+            state.large_jobs -= 1;
+        }
         self.notify_waiters();
     }
 }
@@ -223,6 +263,61 @@ impl OwnedLease {
 impl Drop for OwnedLease {
     fn drop(&mut self) {
         self.owner.release(self.bytes);
+    }
+}
+
+#[cfg(test)]
+mod large_tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn large_rejection_does_not_consume_small_capacity() {
+        let b = Budget::with_large_limit(Limits { bytes: 1000, jobs: 2 }, 100, 1);
+        let big = b.try_reserve(100).unwrap();
+        assert!(matches!(b.try_reserve(100), Err(Denied::LargeLimit)));
+        assert_eq!(b.snapshot().reserved_bytes, 100);
+        let small = b.try_reserve(99).unwrap();
+        assert_eq!(b.snapshot().active_jobs, 2);
+        drop(big);
+        let big = b.try_reserve(100).unwrap();
+        drop(small);
+        drop(big);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn waiting_large_does_not_hold_general_slot() {
+        let b = Budget::with_large_limit(Limits { bytes: 1000, jobs: 2 }, 100, 1);
+        let big = b.try_reserve(100).unwrap();
+        thread::scope(|s| {
+            let other = s.spawn(|| b.reserve_for(100, Duration::from_secs(3), 4).map(|l| l.bytes()));
+            let start = Instant::now();
+            while b.waiting() == 0 && start.elapsed() < Duration::from_secs(1) { thread::yield_now(); }
+            let registered = b.waiting() == 1;
+            let small = b.try_reserve(99);
+            drop(big);
+            let result = other.join().unwrap();
+            assert!(registered);
+            assert!(small.is_ok());
+            assert_eq!(result.unwrap(), 100);
+        });
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().active_jobs, 0);
+    }
+
+    #[test]
+    fn disabled_class_is_impossible_and_owned_leases_release_class() {
+        let disabled = Budget::with_large_limit(Limits { bytes: 1000, jobs: 2 }, 100, 0);
+        assert!(matches!(disabled.reserve_for(100, Duration::from_secs(1), 4),
+            Err(WaitDenied::Admission(Denied::LargeLimit))));
+        assert_eq!(disabled.waiting(), 0);
+        assert!(disabled.try_reserve(99).is_ok());
+        let b = Arc::new(Budget::with_large_limit(Limits { bytes: 1000, jobs: 2 }, 100, 1));
+        let big = b.reserve_owned(100, Limits { bytes: 0, jobs: 0 }).unwrap();
+        assert!(matches!(b.try_reserve(100), Err(Denied::LargeLimit)));
+        drop(big);
+        assert!(b.try_reserve(100).is_ok());
     }
 }
 

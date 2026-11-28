@@ -20,7 +20,7 @@ NUMERIC_FIELDS = {
     "spawn_failed": (),
 }
 DENIAL_REASONS = {"Admission(ZeroRequest)", "Admission(JobLimit)",
-                  "Admission(ByteLimit)", "WaiterLimit", "Timeout"}
+                  "Admission(ByteLimit)", "Admission(LargeLimit)", "WaiterLimit", "Timeout"}
 
 def distribution(values):
     values = sorted(values)

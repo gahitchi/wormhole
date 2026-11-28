@@ -146,3 +146,5 @@ jobs:
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/wait-candidate"
           python3 integration/tuxbox/prepare_pipeline_telemetry.py "$RUNNER_TEMP/wait-candidate/after" "$RUNNER_TEMP/trace-candidate"
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/trace-candidate"
+          python3 integration/tuxbox/prepare_pipeline_classes.py "$RUNNER_TEMP/trace-candidate/after" "$RUNNER_TEMP/class-candidate"
+          bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/class-candidate"
