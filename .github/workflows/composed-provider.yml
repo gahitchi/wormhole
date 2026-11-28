@@ -39,3 +39,11 @@ jobs:
           RUSTUP_TOOLCHAIN=1.95.0 bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/composition/pipeline_classes"
       - name: Run exact generic descriptor gathering tests on host
         run: RUSTUP_TOOLCHAIN=1.95.0 bash ci/test-descriptor-gather.sh "$RUNNER_TEMP/composition/phase1_memory"
+      - name: Test bounded readback reuse and ownership accounting
+        run: |
+          scratch="$RUNNER_TEMP/readback-host"
+          mkdir -p "$scratch"
+          cp "$RUNNER_TEMP/composition/bounded_readback/after/runtime/d3d12/src/device/placement/spares.rs" "$scratch/spares.rs"
+          printf '#![allow(dead_code)]\nmod spares;\n' > "$scratch/harness.rs"
+          rustc +1.95.0 --edition=2024 --test -O "$scratch/harness.rs" -o "$scratch/test"
+          "$scratch/test"
