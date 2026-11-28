@@ -1,0 +1,97 @@
+name: Native platform CI
+on:
+  push:
+    branches: [main, develop, 'platform/**', 'native/**', 'import/**']
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-platform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    name: Linux / ${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Build and test C++20
+        env:
+          CXX: ${{ matrix.compiler }}
+        run: bash ci/test-pressure.sh
+  sanitizers:
+    name: Linux / ASan + UBSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Sanitized native tests
+        env:
+          CXX: clang++
+          SANITIZE: '1'
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: bash ci/test-pressure.sh
+  arch:
+    name: Arch Linux userspace
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch and identify Arch container
+        run: |
+          docker pull archlinux:base-devel
+          docker image inspect archlinux:base-devel --format '{{index .RepoDigests 0}}'
+      - name: Build and test with Arch userspace
+        run: |
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
+            -e CXX=g++ archlinux:base-devel bash ci/test-pressure.sh
+
+  rust-budget:
+    name: Rust / resource budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Native optimized Rust tests
+        run: |
+          rustc +1.85.1 --version
+          cargo +1.85.1 test --locked --offline --release --manifest-path crates/wormhole-budget/Cargo.toml
+
+  tuxbox-integration:
+    name: TuxBox / pinned launcher integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch exact public source reference
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/project_tuxbox/runtime_shaders.py \
+            -o "$RUNNER_TEMP/tuxbox-runtime-shaders.py"
+          test "$(git hash-object "$RUNNER_TEMP/tuxbox-runtime-shaders.py")" = 3d927de8028f031018c8a7a59b060928b225ae37
+      - name: Generate and test reviewed candidate
+        run: |
+          python3 integration/tuxbox/prepare_launcher_patch.py "$RUNNER_TEMP/tuxbox-runtime-shaders.py" "$RUNNER_TEMP/wormhole-runtime-shaders.py"
+          WORMHOLE_UPSTREAM_SOURCE="$RUNNER_TEMP/tuxbox-runtime-shaders.py" python3 integration/tuxbox/test_launcher_patch.py
