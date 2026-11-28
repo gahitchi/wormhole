@@ -50,3 +50,11 @@ jobs:
           printf '#![allow(dead_code)]\nmod spares;\n' > "$scratch/harness.rs"
           rustc +1.95.0 --edition=2024 --test -O "$scratch/harness.rs" -o "$scratch/test"
           "$scratch/test"
+      - name: Test lossless saved-page storage
+        run: |
+          scratch="$RUNNER_TEMP/saved-page-host"
+          mkdir -p "$scratch"
+          cp "$RUNNER_TEMP/composition/saved_pages/after/runtime/xmem/src/physical_pages/saved_page.rs" "$scratch/saved_page.rs"
+          printf '#![allow(dead_code)]\nmod saved_page;\n' > "$scratch/harness.rs"
+          rustc +1.95.0 --edition=2024 --test -O "$scratch/harness.rs" -o "$scratch/test"
+          "$scratch/test"

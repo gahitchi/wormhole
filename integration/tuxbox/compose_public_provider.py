@@ -25,6 +25,7 @@ STEPS = [
     ("phase1_memory", "8aa4339b24d3d8cef641acfb80a72cb93183e71f"),
     ("xmem_accounting", None),
     ("bounded_readback", None),
+    ("saved_pages", None),
 ]
 
 def git(root,*args):
