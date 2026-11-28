@@ -171,3 +171,5 @@ jobs:
           python3 integration/tuxbox/prepare_render_heap_publication.py "$RUNNER_TEMP/memory-candidate/after" "$RUNNER_TEMP/heap-candidate"
           bash ci/test-memory-observation.sh "$RUNNER_TEMP/heap-candidate"
           bash ci/test-render-heap-publication.sh "$RUNNER_TEMP/heap-candidate"
+      - name: Test failure-ledger worklist ranking
+        run: python3 integration/tuxbox/test_runtime_refusals.py
