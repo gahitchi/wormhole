@@ -63,7 +63,7 @@ def prepare(engine):
         raise ValueError("unexpected private-view reset count")
     v=v.replace("page.saved = Vec::new();","page.saved = SavedPage::default();")
     b=replace(old[B],"use super::{PAGE, Pool, shared_pages};","use super::{PAGE, Pool, SavedPage, shared_pages};")
-    b=replace(b,"ptr::copy_nonoverlapping(page.saved.as_ptr(), dst, PAGE);","page.saved.restore(dst);")
+    b=replace(b,"unsafe { ptr::copy_nonoverlapping(page.saved.as_ptr(), dst, PAGE) };","unsafe { page.saved.restore(dst) };")
     b=replace(b,"page.saved = Vec::new();","page.saved = SavedPage::default();")
     if "page.saved.len()" not in b or "page.saved.capacity()" not in b:
         raise ValueError("apply XMem accounting first")
