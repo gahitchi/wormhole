@@ -19,11 +19,12 @@ jobs:
         run: |
           upstream="$RUNNER_TEMP/tuxbox-public"
           git init -q "$upstream"
-          git -C "$upstream" fetch --depth=1 https://github.com/brcly/TuxBox.git 4907e11072230a2b6256c969dbd00b6180289df6
-          git -C "$upstream" checkout --detach FETCH_HEAD
-          for pin in 8fce45f0e7bfd96af7639f82e18322195e9f2903 cba382c4545575dc23e296e70c0e4a3de5608026 8aa4339b24d3d8cef641acfb80a72cb93183e71f; do
-            git -C "$upstream" fetch --depth=1 https://github.com/brcly/TuxBox.git "$pin"
-          done
+          git -C "$upstream" -c maintenance.auto=false -c gc.auto=0 fetch --no-auto-maintenance --depth=1 https://github.com/brcly/TuxBox.git \
+            4907e11072230a2b6256c969dbd00b6180289df6 \
+            8fce45f0e7bfd96af7639f82e18322195e9f2903 \
+            cba382c4545575dc23e296e70c0e4a3de5608026 \
+            8aa4339b24d3d8cef641acfb80a72cb93183e71f
+          git -C "$upstream" checkout --detach 4907e11072230a2b6256c969dbd00b6180289df6
           python3 integration/tuxbox/compose_public_provider.py "$upstream" "$RUNNER_TEMP/composition"
       - name: Install pinned compiler and Windows target
         run: rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
