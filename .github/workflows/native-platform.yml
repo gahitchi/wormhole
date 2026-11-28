@@ -95,6 +95,7 @@ jobs:
         run: |
           bash -n ci/local-engine.sh
           python3 -m py_compile integration/tuxbox/qualify_pipeline_gpu.py
+          python3 integration/tuxbox/test_pipeline_telemetry_summary.py
           bash -n ci/test-pipeline-candidate.sh
           python3 -m py_compile integration/tuxbox/prepare_pipeline_admission.py
           python3 -m py_compile integration/tuxbox/prepare_local_runtime.py
