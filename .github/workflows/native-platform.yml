@@ -148,3 +148,23 @@ jobs:
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/trace-candidate"
           python3 integration/tuxbox/prepare_pipeline_classes.py "$RUNNER_TEMP/trace-candidate/after" "$RUNNER_TEMP/class-candidate"
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/class-candidate"
+      - name: Review memory candidate against pinned source and test numeric counters
+        run: |
+          root="$RUNNER_TEMP/memory-source"
+          while read -r hash path; do
+            mkdir -p "$root/$(dirname "$path")"
+            curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+              "https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/$path" -o "$root/$path"
+            test "$(git hash-object "$root/$path")" = "$hash"
+          done <<'EOF'
+          55a76e8910a2a86d3718b91780ea5f8eaba387c3 runtime/d3d12/src/diagnostics.rs
+          5ccb7aa08bb8545a3ac2cf31d0a08d426727bfdc runtime/d3d12/src/device/frame_events.rs
+          47b579d8057ec8f09ceb51bf2359b39bac015e0e runtime/d3d12/src/device/views/mirrors.rs
+          b77efa9747aec8eda398918c7342eef96c265ee8 runtime/d3d12/src/commands/list_memory.rs
+          48af10ce88c466f9dfa26e98fac43dc24f83b2f5 runtime/d3d12/src/device/heap/shadow.rs
+          c40d6760e8c9792dc34f2878e4f993a039e16e96 runtime/d3d12/src/device/heap.rs
+          34e84a92ed7c0e5433387124d35b01f1a73f6e27 runtime/d3d12/src/tests/commands/list_memory.rs
+          52bdf4487987d049c2b078d349901df78b9f296b runtime/d3d12/src/tests/device/heap_shadow.rs
+          EOF
+          python3 integration/tuxbox/prepare_memory_observation.py "$root" "$RUNNER_TEMP/memory-candidate"
+          bash ci/test-memory-observation.sh "$RUNNER_TEMP/memory-candidate"
