@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! A nonblocking, process-local admission ledger for expensive operations.
+//! A process-local admission ledger with nonblocking and opt-in bounded waiting.
 //! The caller supplies conservative byte and concurrency ceilings; this is
 //! not a physical allocation, OS reservation or GPU residency guarantee.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 pub mod scheduler;
 pub mod singleflight;
@@ -32,9 +34,23 @@ pub enum Denied {
     ByteLimit,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WaitDenied {
+    Admission(Denied),
+    WaiterLimit,
+    Timeout,
+}
+
 #[derive(Debug)]
 pub struct Budget {
     state: Mutex<Snapshot>,
+    wake: Condvar,
+    waiters: AtomicUsize,
+}
+
+struct Waiter<'a>(&'a AtomicUsize);
+impl Drop for Waiter<'_> {
+    fn drop(&mut self) { self.0.fetch_sub(1, Ordering::Relaxed); }
 }
 
 /// A reservation owns both its requested bytes and one active job slot.
@@ -64,6 +80,8 @@ impl Budget {
                 reserved_bytes: 0,
                 active_jobs: 0,
             }),
+            wake: Condvar::new(),
+            waiters: AtomicUsize::new(0),
         }
     }
 
@@ -81,7 +99,9 @@ impl Budget {
     /// Shrinking never revokes existing leases. While over either ceiling,
     /// further admissions remain denied until outstanding work drains.
     pub fn set_limits(&self, limits: Limits) {
-        self.lock().limits = limits;
+        let mut state = self.lock();
+        state.limits = limits;
+        self.notify_waiters();
     }
 
     /// Admission is atomic across both dimensions. There are no waits for
@@ -95,10 +115,13 @@ impl Budget {
     /// Keep a portion of the current ceilings free for higher-priority
     /// admissions. The same lock protects both the limit check and charge.
     fn acquire(&self, bytes: u64, keep: Limits) -> Result<(), Denied> {
+        Self::acquire_locked(&mut self.lock(), bytes, keep)
+    }
+
+    fn acquire_locked(state: &mut Snapshot, bytes: u64, keep: Limits) -> Result<(), Denied> {
         if bytes == 0 {
             return Err(Denied::ZeroRequest);
         }
-        let mut state = self.lock();
         let jobs = state.limits.jobs.saturating_sub(keep.jobs);
         if state.active_jobs >= jobs {
             return Err(Denied::JobLimit);
@@ -114,6 +137,58 @@ impl Budget {
         Ok(())
     }
 
+    /// Wait only for capacity, never run callbacks under the mutex.
+    /// Callers must establish that blocking is legal in their own lock graph.
+    /// The caller retains its inputs; the ledger never queues jobs or closures.
+    /// No FIFO guarantee. A request exceeding the current total ceiling is
+    /// rejected immediately. Shrinkage may also make a waiting request impossible.
+    pub fn reserve_for(&self, bytes: u64, timeout: Duration, max_waiters: usize)
+        -> Result<Lease<'_>, WaitDenied>
+    {
+        const KEEP: Limits = Limits { bytes: 0, jobs: 0 };
+        let started = Instant::now();
+        let mut state = self.lock();
+        match Self::acquire_locked(&mut state, bytes, KEEP) {
+            Ok(()) => return Ok(Lease { owner: self, bytes }),
+            Err(why) if timeout.is_zero() || bytes == 0 || state.limits.jobs == 0
+                || bytes > state.limits.bytes => return Err(WaitDenied::Admission(why)),
+            Err(_) => {}
+        }
+        // Registration and release notifications share the state mutex,
+        // preventing a lost wake between checking capacity and sleeping.
+        if self.waiters.load(Ordering::Relaxed) >= max_waiters {
+            return Err(WaitDenied::WaiterLimit);
+        }
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        let _registration = Waiter(&self.waiters);
+        loop {
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() { return Err(WaitDenied::Timeout); }
+            let (next, _) = self.wake.wait_timeout(state, remaining)
+                .expect("budget state poisoned while waiting");
+            state = next;
+            // Do not admit a request after its wait deadline has expired.
+            if started.elapsed() >= timeout { return Err(WaitDenied::Timeout); }
+            match Self::acquire_locked(&mut state, bytes, KEEP) {
+                Ok(()) => return Ok(Lease { owner: self, bytes }),
+                Err(why) if state.limits.jobs == 0 || bytes > state.limits.bytes =>
+                    return Err(WaitDenied::Admission(why)),
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Approximate observation; useful for diagnostics, not admission.
+    pub fn waiting(&self) -> usize {
+        self.waiters.load(Ordering::Relaxed)
+    }
+
+    // Called while holding the state mutex. Nonwaiting users avoid the
+    // condition-variable wake entirely.
+    fn notify_waiters(&self) {
+        if self.waiters.load(Ordering::Relaxed) != 0 { self.wake.notify_all(); }
+    }
+
     fn reserve_owned(self: &Arc<Self>, bytes: u64, keep: Limits) -> Result<OwnedLease, Denied> {
         self.acquire(bytes, keep)?;
         Ok(OwnedLease { owner: Arc::clone(self), bytes })
@@ -123,6 +198,7 @@ impl Budget {
         let mut state = self.lock();
         state.reserved_bytes -= bytes;
         state.active_jobs -= 1;
+        self.notify_waiters();
     }
 }
 
@@ -147,6 +223,94 @@ impl OwnedLease {
 impl Drop for OwnedLease {
     fn drop(&mut self) {
         self.owner.release(self.bytes);
+    }
+}
+
+#[cfg(test)]
+mod waiting_tests {
+    use super::*;
+    use std::thread;
+
+    fn ready(b: &Budget, count: usize) {
+        let start = Instant::now();
+        while b.waiting() != count {
+            assert!(start.elapsed() < Duration::from_secs(2), "waiter registration timeout");
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn wake_after_release_and_enforce_waiter_limit() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 1 });
+        let held = b.try_reserve(100).unwrap();
+        thread::scope(|s| {
+            let waiter = s.spawn(|| b.reserve_for(60, Duration::from_secs(5), 1).unwrap().bytes());
+            ready(&b, 1);
+            let denied = b.reserve_for(1, Duration::from_secs(1), 1);
+            drop(held);
+            assert!(matches!(denied, Err(WaitDenied::WaiterLimit)));
+            assert_eq!(waiter.join().unwrap(), 60);
+        });
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().active_jobs, 0);
+    }
+
+    #[test]
+    fn timeout_and_impossible_request_leave_no_registration() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 1 });
+        let held = b.try_reserve(100).unwrap();
+        assert!(matches!(b.reserve_for(101, Duration::from_secs(1), 1),
+            Err(WaitDenied::Admission(_))));
+        assert!(matches!(b.reserve_for(1, Duration::ZERO, 1),
+            Err(WaitDenied::Admission(Denied::JobLimit))));
+        assert!(matches!(b.reserve_for(1, Duration::from_millis(20), 1),
+            Err(WaitDenied::Timeout)));
+        assert_eq!(b.waiting(), 0);
+        drop(held);
+        assert!(b.reserve_for(100, Duration::ZERO, 0).is_ok());
+    }
+
+    #[test]
+    fn limits_changes_wake_waiters_and_never_revoke() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 2 });
+        let held = b.try_reserve(80).unwrap();
+        thread::scope(|s| {
+            let waiter = s.spawn(|| b.reserve_for(30, Duration::from_secs(5), 1).unwrap().bytes());
+            ready(&b, 1);
+            b.set_limits(Limits { bytes: 110, jobs: 2 });
+            assert_eq!(waiter.join().unwrap(), 30);
+        });
+        thread::scope(|s| {
+            let waiter = s.spawn(|| b.reserve_for(100, Duration::from_secs(5), 1));
+            ready(&b, 1);
+            b.set_limits(Limits { bytes: 40, jobs: 1 });
+            assert!(matches!(waiter.join().unwrap(), Err(WaitDenied::Admission(_))));
+        });
+        assert_eq!(b.snapshot().reserved_bytes, 80);
+        drop(held);
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_waiters_never_exceed_capacity() {
+        let b = Budget::new(Limits { bytes: 30, jobs: 3 });
+        thread::scope(|s| {
+            for _ in 0..8 {
+                let b = &b;
+                s.spawn(move || {
+                    for _ in 0..100 {
+                        let lease = b.reserve_for(10, Duration::from_secs(5), 8).unwrap();
+                        let snapshot = b.snapshot();
+                        assert!(snapshot.active_jobs <= 3 && snapshot.reserved_bytes <= 30);
+                        thread::yield_now();
+                        drop(lease);
+                    }
+                });
+            }
+        });
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().active_jobs, 0);
     }
 }
 

@@ -138,3 +138,5 @@ jobs:
           cp -a "$RUNNER_TEMP/borrowed-candidate/after/." "$RUNNER_TEMP/sized-source/"
           python3 integration/tuxbox/prepare_pipeline_bytes.py "$RUNNER_TEMP/sized-source" "$RUNNER_TEMP/sized-candidate"
           bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/sized-candidate"
+          python3 integration/tuxbox/prepare_pipeline_wait.py "$RUNNER_TEMP/sized-candidate/after" "$RUNNER_TEMP/wait-candidate"
+          bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/wait-candidate"
