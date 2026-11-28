@@ -9,6 +9,8 @@ pub mod scheduler;
 pub mod singleflight;
 #[cfg(target_os = "linux")]
 pub mod disk_cache;
+#[cfg(target_os = "linux")]
+pub mod compiler;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
