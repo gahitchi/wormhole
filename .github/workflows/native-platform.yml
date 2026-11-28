@@ -76,3 +76,22 @@ jobs:
         run: |
           rustc +1.85.1 --version
           cargo +1.85.1 test --locked --offline --release --manifest-path crates/wormhole-budget/Cargo.toml
+
+  tuxbox-integration:
+    name: TuxBox / pinned launcher integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch exact public source reference
+        run: |
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/project_tuxbox/runtime_shaders.py \
+            -o "$RUNNER_TEMP/tuxbox-runtime-shaders.py"
+          test "$(git hash-object "$RUNNER_TEMP/tuxbox-runtime-shaders.py")" = 3d927de8028f031018c8a7a59b060928b225ae37
+      - name: Generate and test reviewed candidate
+        run: |
+          python3 integration/tuxbox/prepare_launcher_patch.py "$RUNNER_TEMP/tuxbox-runtime-shaders.py" "$RUNNER_TEMP/wormhole-runtime-shaders.py"
+          WORMHOLE_UPSTREAM_SOURCE="$RUNNER_TEMP/tuxbox-runtime-shaders.py" python3 integration/tuxbox/test_launcher_patch.py
