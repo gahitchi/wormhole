@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
+from collections import Counter
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,42 @@ def sha(path):
 def require(ok, message):
     if not ok:
         raise ValueError(message)
+
+LINK_INPUTS = {"producer.dxbc", "pixel.dxbc", "pixel.cso"}
+
+def request_kind(path):
+    """Match the pinned launcher's archive representation without reading shader bytes."""
+    try:
+        info = path.lstat()
+        if stat.S_ISLNK(info.st_mode):
+            return "invalid_symlink"
+        if path.suffix == ".link":
+            if not stat.S_ISDIR(info.st_mode):
+                return "invalid_link_not_directory"
+            children = {child.name: child for child in path.iterdir()}
+            if children.keys() != LINK_INPUTS:
+                return "invalid_link_members"
+            for child in children.values():
+                metadata = child.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_size == 0:
+                    return "invalid_link_input"
+            return "linked_directory"
+        if not stat.S_ISREG(info.st_mode):
+            return "invalid_ordinary_type"
+        if info.st_size == 0:
+            return "invalid_empty_input"
+        return "ordinary_file"
+    except OSError:
+        return "invalid_unreadable"
+
+def archive_inventory(archive, patterns):
+    requests = []
+    kinds = Counter()
+    for path in archive.iterdir():
+        if path.suffix in patterns and re.fullmatch(patterns[path.suffix], path.stem):
+            requests.append(path.stem)
+            kinds[request_kind(path)] += 1
+    return requests, dict(sorted(kinds.items()))
 
 def cache_counts(cache, requests):
     if not cache.is_dir() or cache.is_symlink():
@@ -106,14 +143,16 @@ def main():
         cache_root = prefix / SOURCE_CACHE.parent
         archive = scarlett_requests(a.executable.resolve(), cache_root)
         require(archive is not None and archive.is_dir(), "prepared request archive unavailable")
-        requests = []
-        for path in archive.iterdir():
-            if path.suffix in REQUEST_PATTERNS and re.fullmatch(REQUEST_PATTERNS[path.suffix], path.stem):
-                require(path.is_file() and not path.is_symlink(), "invalid archive entry")
-                requests.append(path.stem)
-        require(len(requests) == len(set(requests)) and len(requests) >= a.minimum_total,
-                "request archive count or uniqueness mismatch")
+        requests, kinds = archive_inventory(archive, REQUEST_PATTERNS)
         report["archived_requests"] = len(requests)
+        report["archive_entry_kinds"] = kinds
+        archive_ok = (len(requests) == len(set(requests)) and len(requests) >= a.minimum_total
+                      and not any(k.startswith("invalid_") for k in kinds))
+        report["archive_structure_valid"] = archive_ok
+        if not archive_ok:
+            report["errors"].append("request archive structure, count or uniqueness mismatch")
+        # Still probe compiler identities and cache metadata for diagnosis.
+        # An invalid archive can never authorize launch.
         compilers = {
             "wormhole": engine / "build/shader-compiler/x86_64-unknown-linux-gnu/release/xshader",
             "reference": a.reference_compiler,
@@ -150,13 +189,12 @@ def main():
                 os.environ.pop("TUXBOX_XSHADER", None)
             else:
                 os.environ["TUXBOX_XSHADER"] = original
-        preferred = report["compilers"]["wormhole"]
-        reference = report["compilers"]["reference"]
         report["eligible_compilers"] = [
             name for name, row in report["compilers"].items()
-            if row.get("coverage_floor_met") and row.get("matches_prior_fingerprint")
+            if archive_ok and row.get("coverage_floor_met") and row.get("matches_prior_fingerprint")
         ]
         report["next_action"] = (
+            "stop_invalid_archive_structure" if not archive_ok else
             "wormhole_compiler_matches_prepared_cache" if "wormhole" in report["eligible_compilers"] else
             "reference_compiler_only_explicit_control" if "reference" in report["eligible_compilers"] else
             "stop_no_verified_warm_compiler_namespace"
