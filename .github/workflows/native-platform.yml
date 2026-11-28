@@ -99,3 +99,37 @@ jobs:
           python3 -m py_compile integration/tuxbox/prepare_local_runtime.py
           python3 integration/tuxbox/prepare_launcher_patch.py "$RUNNER_TEMP/tuxbox-runtime-shaders.py" "$RUNNER_TEMP/wormhole-runtime-shaders.py"
           WORMHOLE_UPSTREAM_SOURCE="$RUNNER_TEMP/tuxbox-runtime-shaders.py" python3 integration/tuxbox/test_launcher_patch.py
+
+  provider-admission:
+    name: TuxBox / bounded provider candidate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch and verify exact reviewed upstream provider files
+        run: |
+          root="$RUNNER_TEMP/provider-source"
+          while read -r hash path; do
+            mkdir -p "$root/$(dirname "$path")"
+            curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+              "https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/$path" \
+              -o "$root/$path"
+            test "$(git hash-object "$root/$path")" = "$hash"
+          done <<'EOF'
+          03b1bee2c75bbedafa6dd99f821f374f593f5c34 runtime/d3d12/src/big_stack.rs
+          6d238984960e22135d085d068ace719c8bbf7c53 runtime/d3d12/src/tests/big_stack.rs
+          f269082a421b5b8569c3aa51bc7a660a96b9e80b runtime/d3d12/src/device/graphics.rs
+          3c5877fd70f71f407f6e57de7d4ee3377d630b48 runtime/d3d12/src/device/compute.rs
+          700ede7dc0f3e0d679268d424c243794e40f6a0f runtime/d3d12/src/device/stream.rs
+          37812b9e2bcdc4de5347e50740a5a19d98eaa484 runtime/d3d12/src/device/fallback.rs
+          47870396255f1f30229ee613848822746bde5e8b runtime/d3d12/Cargo.toml
+          864de060be0f6ab75438d835874bc1613d0be747 Cargo.lock
+          EOF
+      - name: Compile and exercise transformed scheduler on host
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.85.1
+          python3 integration/tuxbox/prepare_pipeline_admission.py "$RUNNER_TEMP/provider-source" "$RUNNER_TEMP/provider-candidate"
+          bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/provider-candidate"
