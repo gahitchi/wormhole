@@ -85,7 +85,8 @@ def main():
     out.mkdir(parents=True, mode=0o700)
     summary = {"scope": "synthetic GPU controls only; no title execution",
                "provider_sha256": fingerprint, "adapter": args.adapter.lower(),
-               "bounded_settings": OPTIONS, "runs": {}, "passed": False}
+               "bounded_settings": OPTIONS, "dxvk_identity_policy": "disable vendor hiding for synthetic controls",
+               "runs": {}, "passed": False}
     errors = []
     previous = None
     for mode in ("default", "bounded"):
@@ -93,6 +94,10 @@ def main():
         for key in OPTIONS:
             env.pop(key, None)
         env["TUXBOX_CHECK_JOBS"] = "1"
+        # Physical adapter identity is required by these synthetic fixtures.
+        # Do not inherit a user DXVK config that spoofs the adapter.
+        env["DXVK_CONFIG_FILE"] = "/dev/null"
+        env["DXVK_CONFIG"] = "dxgi.hideNvidiaGpu = False; dxgi.hideNvkGpu = False; dxgi.hideAmdGpu = False; dxgi.hideIntelGpu = False"
         if mode == "bounded":
             env.update(OPTIONS)
         work = out / (mode + "-work")
