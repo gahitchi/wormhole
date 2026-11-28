@@ -185,6 +185,12 @@ impl DiskCache {
     /// Indexed miss performs no filesystem access. Hits read one file;
     /// never hold the metadata mutex while reading the payload.
     pub fn load(&self, key: &Key) -> io::Result<Option<Vec<u8>>> {
+        self.load_bounded(key, self.limits.max_payload as u64)
+    }
+
+    /// Reject an oversized record before allocating its payload. The
+    /// caller's temporary reservation must cover this bound and overhead.
+    pub fn load_bounded(&self, key: &Key, max_payload: u64) -> io::Result<Option<Vec<u8>>> {
         if !self.index.lock().expect("cache index poisoned").records.contains_key(key) {
             return Ok(None);
         }
@@ -201,10 +207,11 @@ impl DiskCache {
         if !read_full(&mut file, &mut header)? { return Ok(None); }
         if &header[..8] != MAGIC || &header[8..40] != key { return Ok(None); }
         let length = u64::from_le_bytes(header[40..48].try_into().expect("fixed header"));
-        if length != size - HEADER as u64 { return Ok(None); }
+        if length != size - HEADER as u64 || length > max_payload { return Ok(None); }
         let expected = u32::from_le_bytes(header[48..52].try_into().expect("fixed header"));
         let mut payload = Vec::new();
         payload.try_reserve_exact(length as usize).map_err(io::Error::other)?;
+        if payload.capacity() as u64 > max_payload { return Ok(None); }
         payload.resize(length as usize, 0);
         if !read_full(&mut file, &mut payload)? || checksum(&payload) != expected {
             return Ok(None);
