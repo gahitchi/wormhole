@@ -57,7 +57,7 @@ def prepare(engine):
             unsafe { ptr::copy_nonoverlapping(src, saved.as_mut_ptr().add(within), chunk) };''')
     v=replace(old[V],"use super::{PAGE, POOL, Pool, PrivateSpan, shared_pages};",
               "use super::{PAGE, POOL, Pool, PrivateSpan, SavedPage, shared_pages};")
-    v=replace(v,"ptr::copy_nonoverlapping(page.saved.as_ptr(), dst, PAGE);","page.saved.restore(dst);")
+    v=replace(v,"unsafe { ptr::copy_nonoverlapping(page.saved.as_ptr(), dst, PAGE) };","unsafe { page.saved.restore(dst) };")
     v=replace(v,"page.saved = saved;","page.saved = SavedPage::from_dense(saved);")
     if v.count("page.saved = Vec::new();")!=4:
         raise ValueError("unexpected private-view reset count")
