@@ -24,7 +24,7 @@ class TelemetryTests(unittest.TestCase):
         result = summarize([start,start])
         self.assertFalse(result["capture_clean"])
         self.assertEqual(result["incomplete"],1)
-        self.assertEqual(result["anomalies"]["duplicate_event"],1)
+        self.assertEqual(result["identical_debug_echoes"],1)
     def test_process_identity_and_spawn_failure(self):
         rows = [line(p,1,1,"event=admitted admission_us=1 reserved_bytes=1 reserved_jobs=1 waiters=0")
                 for p in (1,2)]
@@ -32,6 +32,41 @@ class TelemetryTests(unittest.TestCase):
         result = summarize(rows)
         self.assertTrue(result["capture_clean"])
         self.assertEqual(result["processes"],2)
+    def test_wine_escaped_newlines_and_echoes(self):
+        rows = [
+            line(1,1,524288,"event=admitted admission_us=2 reserved_bytes=524288 reserved_jobs=1 waiters=0"),
+            line(1,1,524288,"event=begin active=1 large=1 peak=1 peak_large=1"),
+            line(1,2,2,"event=denied admission_us=50 reason=Admission(JobLimit)"),
+            line(1,1,524288,"event=end driver_us=123 status=80070057 active=0 large=0 peak=1 peak_large=1"),
+        ]
+        wine = ['0048:warn:debugstr:OutputDebugStringA "' + row.rstrip("\n") + '\\n"\n' for row in rows]
+        result = summarize(wine + [wine[0]])
+        self.assertTrue(result["capture_clean"])
+        self.assertEqual(result["statuses"], {"80070057": 1})
+        self.assertEqual(result["denial_reasons"], {"Admission(JobLimit)": 1})
+        self.assertEqual(result["large_callback_us"]["max"],123)
+        self.assertEqual(result["identical_debug_echoes"],1)
+
+    def test_truncation_does_not_discard_valid_independent_fields(self):
+        rows = [
+            line(1,1,524288,"event=admitted admission_us=2 reserved_bytes=524288 reserved_jobs=1 waiters=0"),
+            line(1,1,524288,"event=begin active=1 large=1 peak=1 peak_large=1"),
+            line(1,1,524288,"event=end driver_us=123 status=80070057 active=0 large=0 peak=1 peak_large=..."),
+        ]
+        result = summarize(rows)
+        self.assertFalse(result["capture_clean"])
+        self.assertEqual(result["statuses"], {"80070057": 1})
+        self.assertEqual(result["callback_us"]["max"],123)
+        self.assertEqual(result["invalid_fields"], {"end.peak_large": 1})
+
+    def test_conflicting_echo_is_not_silently_accepted(self):
+        result = summarize([
+            line(1,1,1,"event=denied admission_us=12 reason=Timeout"),
+            line(1,1,1,"event=denied admission_us=15 reason=Timeout"),
+        ])
+        self.assertFalse(result["capture_clean"])
+        self.assertEqual(result["anomalies"]["conflicting_duplicate_event"], 1)
+
     def test_no_events_is_not_evidence(self):
         self.assertFalse(summarize(["other output"])["capture_clean"])
 

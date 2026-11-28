@@ -10,6 +10,17 @@ import re
 PREFIX = re.compile(r"WORMHOLE_PSO pid=(\d+) id=(\d+) input_bytes=(\d+) event=(\w+)(?:\s|$)")
 FIELDS = re.compile(r"\b([a-z_]+)=([^\s]+)")
 LARGE = 512 << 10
+# Wine quotes debug strings, including the escaped trailing newline.
+WINE_END = re.compile(r'(?:\\r)?\\n(?:\\0)?"\s*$')
+NUMERIC_FIELDS = {
+    "admitted": ("admission_us", "reserved_bytes", "reserved_jobs", "waiters"),
+    "denied": ("admission_us",),
+    "begin": ("active", "large", "peak", "peak_large"),
+    "end": ("driver_us", "active", "large", "peak", "peak_large"),
+    "spawn_failed": (),
+}
+DENIAL_REASONS = {"Admission(ZeroRequest)", "Admission(JobLimit)",
+                  "Admission(ByteLimit)", "WaiterLimit", "Timeout"}
 
 def distribution(values):
     values = sorted(values)
@@ -24,6 +35,10 @@ def summarize(lines):
     counts = Counter()
     statuses = Counter()
     anomalies = Counter()
+    echoes = 0
+    missing_fields = Counter()
+    invalid_fields = Counter()
+    denial_reasons = Counter()
     admission, durations, large_durations = [], [], []
     peak = peak_large = reserved = reserved_jobs = waiters = 0
     for line in lines:
@@ -35,44 +50,71 @@ def summarize(lines):
             continue
         pid, ident, size = map(int, match.groups()[:3])
         event = match.group(4)
-        fields = dict(FIELDS.findall(line[match.end():]))
+        payload = WINE_END.sub("", line[match.end():]).strip()
+        fields = dict(FIELDS.findall(payload))
         key = (pid, ident)
         if key not in attempts:
-            attempts[key] = (size, [])
-        original, events = attempts[key]
+            attempts[key] = (size, {})
+        original, records = attempts[key]
         if original != size:
             anomalies["inconsistent_input"] += 1
-        if event in events:
-            anomalies["duplicate_event"] += 1
             continue
-        if event not in {"admitted", "denied", "begin", "end", "spawn_failed"}:
+        if event not in NUMERIC_FIELDS:
             anomalies["unknown_event"] += 1
             continue
-        events.append(event)
+        if event in records:
+            if records[event] == fields:
+                echoes += 1
+            else:
+                anomalies["conflicting_duplicate_event"] += 1
+            continue
+        records[event] = fields
         counts[event] += 1
-        try:
-            if event in ("admitted", "denied"):
-                admission.append(int(fields["admission_us"]))
-            if event == "admitted":
-                reserved = max(reserved, int(fields["reserved_bytes"]))
-                reserved_jobs = max(reserved_jobs, int(fields["reserved_jobs"]))
-                waiters = max(waiters, int(fields["waiters"]))
-            if event in ("begin", "end"):
-                peak = max(peak, int(fields["peak"]))
-                peak_large = max(peak_large, int(fields["peak_large"]))
-            if event == "end":
-                elapsed = int(fields["driver_us"])
+        numbers = {}
+        valid = True
+        for field in NUMERIC_FIELDS[event]:
+            value = fields.get(field)
+            if value is None:
+                missing_fields[f"{event}.{field}"] += 1
+                valid = False
+            elif not re.fullmatch(r"[0-9]+", value):
+                invalid_fields[f"{event}.{field}"] += 1
+                valid = False
+            else:
+                numbers[field] = int(value)
+        if event in ("admitted", "denied") and "admission_us" in numbers:
+            admission.append(numbers["admission_us"])
+        if event == "denied":
+            reason = fields.get("reason")
+            if reason in DENIAL_REASONS:
+                denial_reasons[reason] += 1
+            else:
+                valid = False
+                (missing_fields if reason is None else invalid_fields)["denied.reason"] += 1
+        if event == "admitted":
+            reserved = max(reserved, numbers.get("reserved_bytes", 0))
+            reserved_jobs = max(reserved_jobs, numbers.get("reserved_jobs", 0))
+            waiters = max(waiters, numbers.get("waiters", 0))
+        if event in ("begin", "end"):
+            peak = max(peak, numbers.get("peak", 0))
+            peak_large = max(peak_large, numbers.get("peak_large", 0))
+        if event == "end":
+            if "driver_us" in numbers:
+                elapsed = numbers["driver_us"]
                 durations.append(elapsed)
                 if size >= LARGE:
                     large_durations.append(elapsed)
-                status = fields["status"]
-                if not re.fullmatch(r"[0-9a-f]{8}|unwind", status):
-                    raise ValueError("invalid status")
+            status = fields.get("status")
+            if status is not None and re.fullmatch(r"[0-9a-f]{8}|unwind", status):
                 statuses[status] += 1
-        except (ValueError, KeyError):
+            else:
+                valid = False
+                (missing_fields if status is None else invalid_fields)["end.status"] += 1
+        if not valid:
             anomalies["malformed_fields"] += 1
     complete = incomplete = 0
-    for _, events in attempts.values():
+    for _, records in attempts.values():
+        events = list(records)
         if events in (["admitted", "begin", "end"], ["denied"], ["admitted", "spawn_failed"]):
             complete += 1
         elif events in (["admitted"], ["admitted", "begin"]):
@@ -84,6 +126,8 @@ def summarize(lines):
         "attempts": len(attempts), "complete": complete, "incomplete": incomplete,
         "processes": len({pid for pid, _ in attempts}),
         "events": dict(counts), "statuses": dict(statuses), "anomalies": dict(anomalies),
+        "identical_debug_echoes": echoes, "denial_reasons": dict(denial_reasons),
+        "missing_fields": dict(missing_fields), "invalid_fields": dict(invalid_fields),
         "admission_us": distribution(admission), "callback_us": distribution(durations),
         "large_callback_us": distribution(large_durations),
         "observed_peak_active": peak, "observed_peak_large": peak_large,
