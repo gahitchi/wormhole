@@ -173,3 +173,18 @@ jobs:
           bash ci/test-render-heap-publication.sh "$RUNNER_TEMP/heap-candidate"
       - name: Test failure-ledger worklist ranking
         run: python3 integration/tuxbox/test_runtime_refusals.py
+      - name: Prepare lazy texture candidate against pinned placement sources
+        run: |
+          root="$RUNNER_TEMP/lazy-source"
+          while read -r hash path; do
+            mkdir -p "$root/$(dirname "$path")"
+            curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+              "https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/$path" -o "$root/$path"
+            test "$(git hash-object "$root/$path")" = "$hash"
+          done <<'EOF'
+          993ade436284c78d6f181c2b1677c6644aa0fb91 runtime/d3d12/src/device/placement.rs
+          e1b6022ad5777ef40ead2fd9babad3489f341f7e runtime/d3d12/src/device/placement/upload.rs
+          EOF
+          git init -q "$RUNNER_TEMP/lazy-upstream"
+          git -C "$RUNNER_TEMP/lazy-upstream" fetch --depth=1 https://github.com/brcly/TuxBox.git 8fce45f0e7bfd96af7639f82e18322195e9f2903
+          python3 integration/tuxbox/prepare_lazy_textures.py "$root" "$RUNNER_TEMP/lazy-candidate" --upstream "$RUNNER_TEMP/lazy-upstream"
