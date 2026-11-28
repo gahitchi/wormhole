@@ -88,10 +88,11 @@ jobs:
       - name: Fetch exact public source reference
         run: |
           curl --fail --silent --show-error --location --retry 2 --max-time 60 \
-            https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/project_tuxbox/runtime_shaders.py \
+            https://raw.githubusercontent.com/brcly/TuxBox/d35d3bb374fa0d225eb057c69a221a376574c2bb/project_tuxbox/runtime_shaders.py \
             -o "$RUNNER_TEMP/tuxbox-runtime-shaders.py"
-          test "$(git hash-object "$RUNNER_TEMP/tuxbox-runtime-shaders.py")" = 3d927de8028f031018c8a7a59b060928b225ae37
+          test "$(git hash-object "$RUNNER_TEMP/tuxbox-runtime-shaders.py")" = afa7ad76d117c2c6ea8d52bcf092ce701289f36a
       - name: Generate and test reviewed candidate
         run: |
+          python3 -m py_compile integration/tuxbox/prepare_local_runtime.py
           python3 integration/tuxbox/prepare_launcher_patch.py "$RUNNER_TEMP/tuxbox-runtime-shaders.py" "$RUNNER_TEMP/wormhole-runtime-shaders.py"
           WORMHOLE_UPSTREAM_SOURCE="$RUNNER_TEMP/tuxbox-runtime-shaders.py" python3 integration/tuxbox/test_launcher_patch.py

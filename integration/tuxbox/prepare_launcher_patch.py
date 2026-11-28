@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Produce a review candidate for one exact Apache-2.0 TuxBox source blob."""
+"""Produce a review candidate for reviewed exact Apache-2.0 TuxBox source blobs."""
 import argparse
 import hashlib
 from pathlib import Path
 
-BASE_BLOB = "3d927de8028f031018c8a7a59b060928b225ae37"
+BASE_BLOBS = {
+    "3d927de8028f031018c8a7a59b060928b225ae37",
+    "afa7ad76d117c2c6ea8d52bcf092ce701289f36a",
+}
 EDITS = [
   [
     "def compile_lock(cache, key, timeout=90):",
@@ -43,7 +46,7 @@ EDITS = [
 
 def prepare(raw):
     blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
-    if blob != BASE_BLOB:
+    if blob not in BASE_BLOBS:
         raise ValueError("unreviewed source blob: " + blob)
     source = raw.decode("utf-8")
     for before, after in EDITS:
