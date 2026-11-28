@@ -3,7 +3,9 @@
 //! The caller supplies conservative byte and concurrency ceilings; this is
 //! not a physical allocation, OS reservation or GPU residency guarantee.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+pub mod scheduler;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
@@ -40,6 +42,15 @@ pub struct Lease<'a> {
     bytes: u64,
 }
 
+/// An owned reservation can move to a long-lived worker or bounded queue.
+/// Cloning the budget does not clone its reservation.
+#[derive(Debug)]
+#[must_use = "retain the lease until the accounted work is finished"]
+pub struct OwnedLease {
+    owner: Arc<Budget>,
+    bytes: u64,
+}
+
 impl Budget {
     pub fn new(limits: Limits) -> Self {
         Self {
@@ -72,16 +83,22 @@ impl Budget {
     /// capacity, filesystem accesses, allocations or worker spawns here.
     /// The small mutex only serializes the accounting transaction.
     pub fn try_reserve(&self, bytes: u64) -> Result<Lease<'_>, Denied> {
+        self.acquire(bytes, Limits { bytes: 0, jobs: 0 })?;
+        Ok(Lease { owner: self, bytes })
+    }
+
+    /// Keep a portion of the current ceilings free for higher-priority
+    /// admissions. The same lock protects both the limit check and charge.
+    fn acquire(&self, bytes: u64, keep: Limits) -> Result<(), Denied> {
         if bytes == 0 {
             return Err(Denied::ZeroRequest);
         }
         let mut state = self.lock();
-        if state.active_jobs >= state.limits.jobs {
+        let jobs = state.limits.jobs.saturating_sub(keep.jobs);
+        if state.active_jobs >= jobs {
             return Err(Denied::JobLimit);
         }
-        let remaining = state
-            .limits
-            .bytes
+        let remaining = state.limits.bytes.saturating_sub(keep.bytes)
             .checked_sub(state.reserved_bytes)
             .ok_or(Denied::ByteLimit)?;
         if bytes > remaining {
@@ -89,7 +106,18 @@ impl Budget {
         }
         state.reserved_bytes += bytes;
         state.active_jobs += 1;
-        Ok(Lease { owner: self, bytes })
+        Ok(())
+    }
+
+    fn reserve_owned(self: &Arc<Self>, bytes: u64, keep: Limits) -> Result<OwnedLease, Denied> {
+        self.acquire(bytes, keep)?;
+        Ok(OwnedLease { owner: Arc::clone(self), bytes })
+    }
+
+    fn release(&self, bytes: u64) {
+        let mut state = self.lock();
+        state.reserved_bytes -= bytes;
+        state.active_jobs -= 1;
     }
 }
 
@@ -101,9 +129,19 @@ impl Lease<'_> {
 
 impl Drop for Lease<'_> {
     fn drop(&mut self) {
-        let mut state = self.owner.lock();
-        state.reserved_bytes -= self.bytes;
-        state.active_jobs -= 1;
+        self.owner.release(self.bytes);
+    }
+}
+
+impl OwnedLease {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for OwnedLease {
+    fn drop(&mut self) {
+        self.owner.release(self.bytes);
     }
 }
 

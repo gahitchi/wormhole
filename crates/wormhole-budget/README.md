@@ -13,3 +13,11 @@ cargo +1.85.1 test --locked --offline --release --manifest-path crates/wormhole-
 ```
 
 Tests exercise exact boundaries, overflow, dynamic limits, unwind, simultaneous admission and repeated concurrent reuse. CI verifies the implementation on the pinned Rust compiler.
+
+## Adaptive compilation admission
+
+The scheduler module shares the same ledger for foreground and background compilation. Background jobs leave configurable byte and job headroom for foreground work. Unknown pressure samples close admission; decreases apply immediately; increases require a configured number of consecutive valid samples and use the minimum observed ceiling. The monitor must provide total outstanding-reservation ceilings, enforce freshness and serialize observations in chronological order.
+
+Owned permits transfer to an existing worker and automatically release when dropped. Acquire before cloning shader inputs or queueing expensive work. The scheduler has no internal queue, no thread creation, no callback under lock and no polling. It does not implement a worker pool, request coalescing, GPU completion tracking or automatic pressure sampling. Existing work is not preempted by a budget decrease. Priority reserves cannot guarantee an admission for jobs larger than the reserve.
+
+The new native tests cover pressure transitions, mixed ceilings, priority headroom, worker ownership and concurrent admission. No integration into TuxBox or measured latency claim yet.
