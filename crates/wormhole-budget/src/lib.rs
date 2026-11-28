@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! A nonblocking, process-local admission ledger for expensive operations.
+//! The caller supplies conservative byte and concurrency ceilings; this is
+//! not a physical allocation, OS reservation or GPU residency guarantee.
+
+use std::sync::{Mutex, MutexGuard};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Limits {
+    pub bytes: u64,
+    pub jobs: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Snapshot {
+    pub limits: Limits,
+    pub reserved_bytes: u64,
+    pub active_jobs: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Denied {
+    ZeroRequest,
+    JobLimit,
+    ByteLimit,
+}
+
+#[derive(Debug)]
+pub struct Budget {
+    state: Mutex<Snapshot>,
+}
+
+/// A reservation owns both its requested bytes and one active job slot.
+/// Keep it alive for the entire lifetime of the accounted workload.
+/// It cannot be cloned. Dropping it releases both counters together.
+#[derive(Debug)]
+#[must_use = "retain the lease until the accounted work is finished"]
+pub struct Lease<'a> {
+    owner: &'a Budget,
+    bytes: u64,
+}
+
+impl Budget {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            state: Mutex::new(Snapshot {
+                limits,
+                reserved_bytes: 0,
+                active_jobs: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Snapshot> {
+        // No guest callback, allocation or other fallible operation is
+        // performed under this lock. The private counter updates cannot
+        // overflow. Fail closed if an invariant violation poisons the lock.
+        self.state.lock().expect("budget state poisoned")
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        *self.lock()
+    }
+
+    /// Shrinking never revokes existing leases. While over either ceiling,
+    /// further admissions remain denied until outstanding work drains.
+    pub fn set_limits(&self, limits: Limits) {
+        self.lock().limits = limits;
+    }
+
+    /// Admission is atomic across both dimensions. There are no waits for
+    /// capacity, filesystem accesses, allocations or worker spawns here.
+    /// The small mutex only serializes the accounting transaction.
+    pub fn try_reserve(&self, bytes: u64) -> Result<Lease<'_>, Denied> {
+        if bytes == 0 {
+            return Err(Denied::ZeroRequest);
+        }
+        let mut state = self.lock();
+        if state.active_jobs >= state.limits.jobs {
+            return Err(Denied::JobLimit);
+        }
+        let remaining = state
+            .limits
+            .bytes
+            .checked_sub(state.reserved_bytes)
+            .ok_or(Denied::ByteLimit)?;
+        if bytes > remaining {
+            return Err(Denied::ByteLimit);
+        }
+        state.reserved_bytes += bytes;
+        state.active_jobs += 1;
+        Ok(Lease { owner: self, bytes })
+    }
+}
+
+impl Lease<'_> {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        let mut state = self.owner.lock();
+        state.reserved_bytes -= self.bytes;
+        state.active_jobs -= 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn budget(bytes: u64, jobs: usize) -> Budget {
+        Budget::new(Limits { bytes, jobs })
+    }
+
+    #[test]
+    fn exact_boundary_and_release() {
+        let b = budget(100, 2);
+        let a = b.try_reserve(60).unwrap();
+        let c = b.try_reserve(40).unwrap();
+        assert_eq!(a.bytes(), 60);
+        assert_eq!(b.snapshot().reserved_bytes, 100);
+        assert!(matches!(b.try_reserve(1), Err(Denied::JobLimit)));
+        drop(a);
+        assert!(matches!(b.try_reserve(61), Err(Denied::ByteLimit)));
+        let d = b.try_reserve(60).unwrap();
+        drop(c);
+        drop(d);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+        assert_eq!(b.snapshot().active_jobs, 0);
+    }
+
+    #[test]
+    fn zero_limits_and_overflow() {
+        let b = budget(u64::MAX, usize::MAX);
+        assert!(matches!(b.try_reserve(0), Err(Denied::ZeroRequest)));
+        let a = b.try_reserve(u64::MAX).unwrap();
+        assert!(matches!(b.try_reserve(1), Err(Denied::ByteLimit)));
+        drop(a);
+        b.set_limits(Limits { bytes: 0, jobs: 1 });
+        assert!(matches!(b.try_reserve(1), Err(Denied::ByteLimit)));
+        b.set_limits(Limits { bytes: u64::MAX, jobs: 0 });
+        assert!(matches!(b.try_reserve(1), Err(Denied::JobLimit)));
+    }
+
+    #[test]
+    fn shrink_and_grow_preserve_ownership() {
+        let b = budget(100, 4);
+        let a = b.try_reserve(70).unwrap();
+        b.set_limits(Limits { bytes: 50, jobs: 3 });
+        assert!(matches!(b.try_reserve(1), Err(Denied::ByteLimit)));
+        assert_eq!(b.snapshot().reserved_bytes, 70);
+        b.set_limits(Limits { bytes: 100, jobs: 1 });
+        assert!(matches!(b.try_reserve(1), Err(Denied::JobLimit)));
+        drop(a);
+        let _a = b.try_reserve(100).unwrap();
+    }
+
+    #[test]
+    fn unwinding_releases_lease() {
+        let b = budget(12, 1);
+        let result = std::panic::catch_unwind(|| {
+            let _lease = b.try_reserve(12).unwrap();
+            panic!("synthetic worker failure");
+        });
+        assert!(result.is_err());
+        assert_eq!(b.snapshot().active_jobs, 0);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+        let _lease = b.try_reserve(12).unwrap();
+    }
+
+    #[test]
+    fn concurrent_admissions_do_not_overcommit() {
+        let b = budget(40, 6);
+        let acquired = Barrier::new(9);
+        let release = Barrier::new(9);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let lease = b.try_reserve(10);
+                    acquired.wait();
+                    release.wait();
+                    drop(lease);
+                });
+            }
+            acquired.wait();
+            let sample = b.snapshot();
+            // Always release the workers before asserting, even on failure.
+            release.wait();
+            assert_eq!(sample.active_jobs, 4);
+            assert_eq!(sample.reserved_bytes, 40);
+        });
+        assert_eq!(b.snapshot().active_jobs, 0);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn concurrent_reuse() {
+        let b = budget(128, 3);
+        std::thread::scope(|scope| {
+            let b = &b;
+            for worker in 0..8u64 {
+                scope.spawn(move || {
+                    for i in 0..2000u64 {
+                        let amount = 1 + (i + worker) % 100;
+                        if let Ok(lease) = b.try_reserve(amount) {
+                            let s = b.snapshot();
+                            assert!(s.reserved_bytes <= 128);
+                            assert!(s.active_jobs <= 3);
+                            assert!(s.reserved_bytes >= lease.bytes());
+                            std::hint::black_box(lease.bytes());
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(b.snapshot().active_jobs, 0);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+}

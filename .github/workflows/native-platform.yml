@@ -59,3 +59,20 @@ jobs:
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" -v "$GITHUB_WORKSPACE:/src:ro" -w /src \
             -e CXX=g++ archlinux:base-devel bash ci/test-pressure.sh
+
+  rust-budget:
+    name: Rust / resource budget
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Native optimized Rust tests
+        run: |
+          rustc +1.85.1 --version
+          cargo +1.85.1 test --locked --offline --release --manifest-path crates/wormhole-budget/Cargo.toml
