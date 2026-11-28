@@ -168,3 +168,6 @@ jobs:
           EOF
           python3 integration/tuxbox/prepare_memory_observation.py "$root" "$RUNNER_TEMP/memory-candidate"
           bash ci/test-memory-observation.sh "$RUNNER_TEMP/memory-candidate"
+          python3 integration/tuxbox/prepare_render_heap_publication.py "$RUNNER_TEMP/memory-candidate/after" "$RUNNER_TEMP/heap-candidate"
+          bash ci/test-memory-observation.sh "$RUNNER_TEMP/heap-candidate"
+          bash ci/test-render-heap-publication.sh "$RUNNER_TEMP/heap-candidate"
