@@ -23,8 +23,10 @@ jobs:
             4907e11072230a2b6256c969dbd00b6180289df6 \
             8fce45f0e7bfd96af7639f82e18322195e9f2903 \
             cba382c4545575dc23e296e70c0e4a3de5608026 \
-            8aa4339b24d3d8cef641acfb80a72cb93183e71f
+            8aa4339b24d3d8cef641acfb80a72cb93183e71f \
+            f14905bf440137b1ff5ea5f26f01d25314a54cb0
           git -C "$upstream" checkout --detach 4907e11072230a2b6256c969dbd00b6180289df6
+          python3 ci/test-phase1-section-variants.py "$upstream"
           python3 integration/tuxbox/compose_public_provider.py "$upstream" "$RUNNER_TEMP/composition"
       - name: Install pinned compiler and Windows target
         run: rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
