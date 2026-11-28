@@ -188,3 +188,14 @@ jobs:
           git init -q "$RUNNER_TEMP/lazy-upstream"
           git -C "$RUNNER_TEMP/lazy-upstream" fetch --depth=1 https://github.com/brcly/TuxBox.git 8fce45f0e7bfd96af7639f82e18322195e9f2903
           python3 integration/tuxbox/prepare_lazy_textures.py "$root" "$RUNNER_TEMP/lazy-candidate" --upstream "$RUNNER_TEMP/lazy-upstream"
+      - name: Review recovery cache lookup against pinned provider
+        run: |
+          root="$RUNNER_TEMP/recovery-source"
+          path=runtime/d3d12/src/device/shader_cache/compile.rs
+          mkdir -p "$root/$(dirname "$path")"
+          curl --fail --silent --show-error --location --retry 2 --max-time 60 \
+            "https://raw.githubusercontent.com/brcly/TuxBox/4907e11072230a2b6256c969dbd00b6180289df6/$path" -o "$root/$path"
+          test "$(git hash-object "$root/$path")" = 3bd3c2b0483ddee8682552f1aac98e159bec6b6b
+          python3 integration/tuxbox/prepare_recovery_lookup.py "$root" "$RUNNER_TEMP/recovery-candidate"
+          bash ci/test-recovery-lookup.sh "$RUNNER_TEMP/recovery-candidate"
+          python3 -m py_compile integration/tuxbox/materialize_recovery_pack.py
