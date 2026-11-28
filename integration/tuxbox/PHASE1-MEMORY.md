@@ -17,3 +17,7 @@ First batch:
 | physical RAM | anonymous private pages and swap dominate | collect aggregate smaps categories and allocator ownership, not proprietary data |
 
 Validation policy: source composition and CPU controls on GitHub; one local combined compile, focused XMem page/alias and buffer-import/placement controls when affected; one guarded title run. No repeated broad qualification for unchanged components. No new runtime or performance claim until measured.
+
+## Aggregate XMem attribution
+The existing TUXBOX_TRACE_XMEM_BACKING=1 sampler runs on hold changes at most every five seconds. Extend that same scan with saved page length and capacity, backing-kind page counts, deduplicated logical section capacity, initialized capacity, and whole-commit capacity. No additional polling thread; no guest addresses or content. If section-set allocation fails, section_complete=0 and those section totals are partial. These counters overlap and are not physical RSS, VRAM or commit charges; the sampler can miss intervals without hold changes. Keep the existing line for compatibility. Default-off.
+The descriptor host control runs the exact generic upstream map tests, excluding only the Windows COM heap constructor, plus 512 pointwise range-union/subtraction comparisons. It does not substitute for GPU resource/fence correctness.

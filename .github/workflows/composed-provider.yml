@@ -2,7 +2,7 @@ name: Composed provider CI
 on:
   push:
     branches: ['import/**']
-    paths: ['integration/tuxbox/**', 'crates/wormhole-budget/**', '.github/workflows/composed-provider.yml']
+    paths: ['integration/tuxbox/**', 'crates/wormhole-budget/**', 'ci/test-descriptor-gather.sh', '.github/workflows/composed-provider.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -37,3 +37,5 @@ jobs:
         run: |
           RUSTUP_TOOLCHAIN=1.95.0 bash ci/test-texture-digests.sh "$RUNNER_TEMP/composition/texture_digests"
           RUSTUP_TOOLCHAIN=1.95.0 bash ci/test-pipeline-candidate.sh "$RUNNER_TEMP/composition/pipeline_classes"
+      - name: Run exact generic descriptor gathering tests on host
+        run: RUSTUP_TOOLCHAIN=1.95.0 bash ci/test-descriptor-gather.sh "$RUNNER_TEMP/composition/phase1_memory"

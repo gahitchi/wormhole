@@ -23,6 +23,7 @@ STEPS = [
     ("recovery_lookup", None),
     ("texture_digests", "cba382c4545575dc23e296e70c0e4a3de5608026"),
     ("phase1_memory", "8aa4339b24d3d8cef641acfb80a72cb93183e71f"),
+    ("xmem_accounting", None),
 ]
 
 def git(root,*args):
