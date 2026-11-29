@@ -1,0 +1,9 @@
+# 0016 — Tile heap pooling feasibility and measurement
+
+The production reserved-resource path creates a separate native heap for every first mapping or growth. Before suballocating, measure whether sharing heaps helps the actual RTX 4050 driver, not just a synthetic allocator.
+
+Test-only change: 64 independent 256x256 RGBA8 reserved images, mapped to either 64 dedicated heaps or four exact-sized heaps containing 16 disjoint ranges each. Both modes use the existing production native heap constructor, the same actual queried tile counts, the same mapping calls and equal total requested bytes. Test both card and custom system memory, three paired runs per segment, alternate order. Record allocation and mapping/fence timings separately and signed DXGI budget usage deltas. Every image is uploaded and verified byte for byte after dropping the independent heap handles (resource-private COM references still hold the heaps). No title launch.
+
+The expected allocation count reduction is 64 to four, not a measured driver performance or VRAM reduction. No timing threshold; report samples and variability. Scope: fresh whole-image mappings only. Production source and installed provider unchanged. CI only typechecks the ignored strict hardware experiment. Do not claim hardware qualification until it executes successfully with six result lines and final marker. Hardware test requires TUXBOX_LAZY_TEXTURES=1.
+
+Production integration requires safe per-device/per-memory-class suballocation with exact accounting, failure rollback, native resource ownership, growth, retirement and fence-safe reuse; sharing can otherwise retain a whole pool for one survivor. Avoid preallocating unused slabs under pressure. No production pooling until evidence and lifecycle design warrant it. 0013A and 0015 opt-in guards remain unchanged.
