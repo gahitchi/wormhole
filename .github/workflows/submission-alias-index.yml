@@ -1,0 +1,61 @@
+name: Submission alias index CI
+on:
+  push:
+    branches: ['perf/submission-alias-index']
+    paths:
+      - 'ci/residency/**'
+      - '.github/workflows/submission-alias-index.yml'
+      - 'integration/tuxbox/candidates/backing-attribution/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  alias-index:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Reconstruct exact candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          patches="$GITHUB_WORKSPACE/integration/tuxbox/candidates/backing-attribution"
+          (cd "$patches"; printf '%s\n' \
+            'f38cf7a22124ef3640cde44e5a662e692325408610471f2ea5ae2b27f481dcc2  base.patch' \
+            'e837c721eb303d815f774182ca5d2dd9f8d4431d1d3e1e379df0110e10c6038d  0010-backing-attribution.patch' | sha256sum -c -)
+          git init -q engine
+          git -C engine -c maintenance.auto=false fetch --depth=1 https://github.com/brcly/TuxBox.git 6e2c5dab406139014ed3f710151de023519c4265
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 6e2c5dab406139014ed3f710151de023519c4265
+          test "$(git -C engine rev-parse HEAD^{tree})" = 2973743849ba6563dbd3772cbcd8ddc889ada884
+          for patch in "$patches/base.patch" "$patches/0010-backing-attribution.patch"; do
+            git -C engine apply --check "$patch"
+            git -C engine apply "$patch"
+          done
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Run production CPU helpers and synthetic residency scenarios
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTUP_TOOLCHAIN=1.100.0 python3 ci/residency/run.py engine | tee residency.log
+          grep -E '^RESIDENCY_MODEL |^MODEL_INPUTS |^SOURCE_SHA256 ' residency.log >> "$GITHUB_STEP_SUMMARY"
+          echo 'Synthetic accounting only. No physical memory, GPU, game, or correctness claim for deferred flush.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Apply 0012 alias diagnostic optimization
+        run: |
+          python3 ci/residency/prepare-alias-index.py engine
+          git -C engine diff --check
+      - name: Differential tests and paired benchmark of actual optimized helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUSTUP_TOOLCHAIN=1.100.0 python3 ci/residency/test-alias-index.py engine | tee alias.log
+          grep '^ALIAS_BENCH ' alias.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Typecheck modified Windows providers and tests
+        working-directory: engine
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+        run: cargo +1.100.0 check --locked --tests --target x86_64-pc-windows-msvc -p tuxbox-d3d12 -p tuxbox-xmem
