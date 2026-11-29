@@ -1,0 +1,9 @@
+# 0013B — First texture snapshot
+
+The latest baseline checks mapped XMem bytes with an in-place digest, copies the changed mip into an owned buffer, and hashes that buffer again. When previous[level] is None the result cannot match: the first digest is unnecessary. The same guard lets first-time fallback reads use the owned upload snapshot directly instead of copying a scratch buffer. The digest is still computed from exactly the uploaded bytes; all fault, unreadable-page, mapped-hole and existing-digest paths are retained. The change does not alter descriptor range coverage, mip selection, synchronization, uploads or graphics fidelity. There is no new GPU wait or memory guard relaxation.
+
+The optimization targets avoidable CPU memory traffic and transient scratch storage, not the multi-GiB permanent texture backing shortage. It is not a solution to full-heap bindless residency. Current direct-indexed shaders can access arbitrary descriptors; narrowing without verified compiler metadata is not acceptable. Do not equate modeled operation counts with title performance.
+
+CI typechecks the exact integrated candidate and both new ignored GPU fixtures. On the laptop, run wormhole_deferred_backing_rtx4050 and wormhole_first_snapshot_rtx4050 individually with strict markers and external timeouts. First-snapshot fixture uses existing fake XMem split-run and fallback path and asserts exact byte equality, one digest and read per fresh mip, no new scratch capacity and no changed upload on the next stable check. It requires the actual RTX 4050, but the snapshot test itself does not execute a GPU copy. 0013A's separate native pixel check remains pending, as does a late-descriptor mutation fixture. No title launch.
+
+Next, prioritize hardware evidence for deferred backing and memory ownership; do not enable deferred backing for the title until synchronization controls pass. Preserve the existing compiler/cache identity and installed provider.
