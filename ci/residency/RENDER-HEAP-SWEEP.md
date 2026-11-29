@@ -1,0 +1,9 @@
+# 0015 — Early render-heap registry reclamation (opt-in)
+
+The baseline prunes render heap registry entries only during the next render-heap acquisition. A texture-heavy submission can instead need adapter budget first. This candidate adds a throttled, nonblocking-lock sweep before submission, at most once per five seconds per device, disabled unless WORMHOLE_RECLAIM_FREE_RENDER_HEAPS=1.
+
+Removal is intentionally narrower than the existing allocation-time prune: the registry must be the sole Arc owner AND VirtualQuery must positively identify the entire guest interval as MEM_FREE. Committed, reserved, uncertain or pinned ranges are retained. The existing allocation-time algorithm is unchanged. No forced native eviction, waiting on the GPU, mutation of resources, or loss of committed guest contents. Native COM references may continue to own a heap after its registry entry disappears; released_registry_bytes is not measured VRAM savings.
+
+Host tests exercise actual helper code, malformed/unknown regions, pinned ownership and a 577-entry synthetic registry. The strict ignored native RTX 4050 fixture creates four native heaps, exercises pinned/committed/reserved/free controls and verifies registry/native identities for retained entries. It does not submit actual render draws or prove native heap destruction. The periodic hook is typechecked, not timed on real hardware. Local 0014 and 0015 fixtures must pass before integrating this candidate, and the 0013A late-descriptor gate remains open.
+
+The earlier title run showed no heap releases, so actual reclaimable bytes may be zero. Do not remove committed ranges simply to achieve lower counters. The sweep's bounded log separates pinned, retained, and released-registry bytes, so later title measurements can inform a safe ownership strategy. Main and installed provider unchanged.
