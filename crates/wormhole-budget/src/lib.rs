@@ -3,6 +3,7 @@
 //! The caller supplies conservative byte and concurrency ceilings; this is
 //! not a physical allocation, OS reservation or GPU residency guarantee.
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -46,6 +47,8 @@ pub enum WaitDenied {
 struct State {
     snapshot: Snapshot,
     large_jobs: usize,
+    fair_queue: VecDeque<(u64, u64)>,
+    next_ticket: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,6 +107,8 @@ impl Budget {
             state: Mutex::new(State {
                 snapshot: Snapshot { limits, reserved_bytes: 0, active_jobs: 0 },
                 large_jobs: 0,
+                fair_queue: VecDeque::with_capacity(32),
+                next_ticket: 0,
             }),
             large_limit,
             wake: Condvar::new(),
@@ -144,11 +149,11 @@ impl Budget {
         self.acquire_locked(&mut self.lock(), bytes, keep)
     }
 
-    fn acquire_locked(&self, state: &mut State, bytes: u64, keep: Limits) -> Result<(), Denied> {
+    fn check_capacity(&self, state: &State, bytes: u64, keep: Limits) -> Result<(), Denied> {
         if bytes == 0 {
             return Err(Denied::ZeroRequest);
         }
-        let snapshot = &mut state.snapshot;
+        let snapshot = &state.snapshot;
         let jobs = snapshot.limits.jobs.saturating_sub(keep.jobs);
         if snapshot.active_jobs >= jobs {
             return Err(Denied::JobLimit);
@@ -163,10 +168,17 @@ impl Budget {
             if state.large_jobs >= policy.jobs {
                 return Err(Denied::LargeLimit);
             }
+        }
+        Ok(())
+    }
+
+    fn acquire_locked(&self, state: &mut State, bytes: u64, keep: Limits) -> Result<(), Denied> {
+        self.check_capacity(state, bytes, keep)?;
+        if self.large_limit.is_some_and(|p| bytes >= p.threshold) {
             state.large_jobs += 1;
         }
-        snapshot.reserved_bytes += bytes;
-        snapshot.active_jobs += 1;
+        state.snapshot.reserved_bytes += bytes;
+        state.snapshot.active_jobs += 1;
         Ok(())
     }
 
@@ -213,6 +225,63 @@ impl Budget {
                 Err(_) => {}
             }
         }
+    }
+
+    /// Opt-in oldest-eligible ordering among fair callers. Nonblocking and
+    /// legacy callers retain their existing policy (including nested helpers).
+    /// A blocked large request cannot strand an available small-job slot.
+    /// The queue owns only ticket/byte metadata, never guest inputs or jobs.
+    pub fn reserve_fair_for(&self, bytes: u64, timeout: Duration, max_waiters: usize)
+        -> Result<Lease<'_>, WaitDenied>
+    {
+        const KEEP: Limits = Limits { bytes: 0, jobs: 0 };
+        let started = Instant::now();
+        let mut state = self.lock();
+        let capacity = self.check_capacity(&state, bytes, KEEP);
+        if timeout.is_zero() || self.impossible(&state, bytes) {
+            self.acquire_locked(&mut state, bytes, KEEP).map_err(WaitDenied::Admission)?;
+            return Ok(Lease { owner: self, bytes });
+        }
+        let older_eligible = state.fair_queue.iter().any(|&(_, n)|
+            self.check_capacity(&state, n, KEEP).is_ok());
+        if capacity.is_ok() && !older_eligible {
+            self.acquire_locked(&mut state, bytes, KEEP).map_err(WaitDenied::Admission)?;
+            return Ok(Lease { owner: self, bytes });
+        }
+        // Bounded preallocated queue; no allocation under the state mutex.
+        if self.waiters.load(Ordering::Relaxed) >= max_waiters.min(32) {
+            return Err(WaitDenied::WaiterLimit);
+        }
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.checked_add(1).expect("fair ticket overflow");
+        state.fair_queue.push_back((ticket, bytes));
+        self.waiters.fetch_add(1, Ordering::Relaxed);
+        let registration = Waiter(&self.waiters);
+        let result = loop {
+            if started.elapsed() >= timeout { break Err(WaitDenied::Timeout); }
+            if self.impossible(&state, bytes) {
+                let why = self.check_capacity(&state, bytes, KEEP).expect_err("impossible request fits");
+                break Err(WaitDenied::Admission(why));
+            }
+            let first = state.fair_queue.iter().find(|&&(_, n)|
+                self.check_capacity(&state, n, KEEP).is_ok()).map(|&(id, _)| id);
+            if first == Some(ticket) {
+                self.acquire_locked(&mut state, bytes, KEEP).expect("eligible request fits");
+                break Ok(Lease { owner: self, bytes });
+            }
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() { break Err(WaitDenied::Timeout); }
+            let (next, _) = self.wake.wait_timeout(state, remaining)
+                .expect("budget state poisoned while waiting");
+            state = next;
+        };
+        let index = state.fair_queue.iter().position(|&(id, _)| id == ticket)
+            .expect("registered fair ticket missing");
+        state.fair_queue.remove(index);
+        drop(registration);
+        // Another eligible waiter may now fit, including after a timeout.
+        self.notify_waiters();
+        result
     }
 
     /// Approximate observation; useful for diagnostics, not admission.
@@ -521,5 +590,86 @@ mod tests {
         });
         assert_eq!(b.snapshot().active_jobs, 0);
         assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod fair_admission_tests {
+    use super::*;
+    use std::{sync::mpsc, thread};
+
+    fn ready(b: &Budget, count: usize) {
+        let start = Instant::now();
+        while b.waiting() != count {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn oldest_eligible_waiter_wins() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 1 });
+        let held = b.try_reserve(100).unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::scope(|s| {
+            for id in 0..3 {
+                let tx = tx.clone();
+                let b = &b;
+                s.spawn(move || {
+                    let _lease = b.reserve_fair_for(10, Duration::from_secs(5), 4).unwrap();
+                    tx.send(id).unwrap();
+                });
+                ready(&b, id+1);
+            }
+            drop(held);
+            for id in 0..3 { assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), id); }
+        });
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().active_jobs, 0);
+    }
+
+    #[test]
+    fn blocked_large_does_not_block_small() {
+        let b = Budget::with_large_limit(Limits { bytes: 1000, jobs: 2 }, 100, 1);
+        let held = b.try_reserve(100).unwrap();
+        thread::scope(|s| {
+            let big = s.spawn(|| b.reserve_fair_for(100, Duration::from_secs(5), 4).unwrap().bytes());
+            ready(&b, 1);
+            let small = b.reserve_fair_for(10, Duration::from_secs(1), 4).unwrap();
+            assert_eq!(b.snapshot().active_jobs, 2);
+            drop(held);
+            assert_eq!(big.join().unwrap(), 100);
+            drop(small);
+        });
+        assert_eq!(b.waiting(), 0);
+        assert_eq!(b.snapshot().reserved_bytes, 0);
+    }
+
+    #[test]
+    fn timeout_waiter_limit_and_impossible_cleanup() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 1 });
+        let held = b.try_reserve(100).unwrap();
+        assert!(matches!(b.reserve_fair_for(101, Duration::from_secs(1), 4), Err(WaitDenied::Admission(_))));
+        assert!(matches!(b.reserve_fair_for(1, Duration::from_secs(1), 0), Err(WaitDenied::WaiterLimit)));
+        assert!(matches!(b.reserve_fair_for(1, Duration::from_millis(20), 4), Err(WaitDenied::Timeout)));
+        assert_eq!(b.waiting(), 0);
+        assert!(b.lock().fair_queue.is_empty());
+        drop(held);
+        assert!(b.reserve_fair_for(100, Duration::from_secs(1), 4).is_ok());
+    }
+
+    #[test]
+    fn limits_shrink_wakes_fair_waiter() {
+        let b = Budget::new(Limits { bytes: 100, jobs: 1 });
+        let held = b.try_reserve(100).unwrap();
+        thread::scope(|s| {
+            let waiting = s.spawn(|| b.reserve_fair_for(80, Duration::from_secs(5), 4));
+            ready(&b, 1);
+            b.set_limits(Limits { bytes: 50, jobs: 1 });
+            assert!(matches!(waiting.join().unwrap(), Err(WaitDenied::Admission(_))));
+        });
+        assert_eq!(b.snapshot().reserved_bytes, 100);
+        assert_eq!(b.waiting(), 0);
+        drop(held);
     }
 }
