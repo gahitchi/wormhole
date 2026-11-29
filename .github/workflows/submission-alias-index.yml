@@ -52,7 +52,7 @@ jobs:
         run: |
           set -euo pipefail
           RUSTUP_TOOLCHAIN=1.100.0 python3 ci/residency/test-alias-index.py engine | tee alias.log
-          grep '^ALIAS_BENCH ' alias.log >> "$GITHUB_STEP_SUMMARY"
+          grep -o 'ALIAS_BENCH textures=.*' alias.log >> "$GITHUB_STEP_SUMMARY"
       - name: Typecheck modified Windows providers and tests
         working-directory: engine
         env:
