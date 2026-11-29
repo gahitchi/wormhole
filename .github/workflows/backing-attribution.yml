@@ -1,0 +1,48 @@
+name: Backing attribution candidate CI
+on:
+  push:
+    branches: ['import/backing-attribution']
+    paths:
+      - 'integration/tuxbox/candidates/backing-attribution/**'
+      - 'crates/wormhole-budget/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  typecheck:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Reconstruct reviewed candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          patches="$GITHUB_WORKSPACE/integration/tuxbox/candidates/backing-attribution"
+          test -s "$patches/base.patch"
+          test -s "$patches/0010-backing-attribution.patch"
+          git init -q engine
+          git -C engine -c maintenance.auto=false fetch --depth=1 https://github.com/brcly/TuxBox.git 6e2c5dab406139014ed3f710151de023519c4265
+          git -C engine checkout --detach FETCH_HEAD
+          test "$(git -C engine rev-parse HEAD)" = 6e2c5dab406139014ed3f710151de023519c4265
+          test "$(git -C engine rev-parse HEAD^{tree})" = 2973743849ba6563dbd3772cbcd8ddc889ada884
+          for patch in "$patches/base.patch" "$patches/0010-backing-attribution.patch"; do
+            sha256sum "$patch"
+            git -C engine apply --check "$patch"
+            git -C engine apply "$patch"
+          done
+          git -C engine diff --check
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-msvc
+      - name: Check D3D12 and XMem providers
+        working-directory: engine
+        env:
+          CARGO_INCREMENTAL: '0'
+          CARGO_BUILD_JOBS: '2'
+        run: cargo +1.100.0 check --locked --tests --target x86_64-pc-windows-msvc -p tuxbox-d3d12 -p tuxbox-xmem
+      - name: Test host-side admission crate
+        run: cargo +1.100.0 test --locked --manifest-path crates/wormhole-budget/Cargo.toml
+      - name: Record qualification scope
+        run: echo 'Source reconstruction, Windows typecheck and host admission tests only. No RTX 4050, game execution, or native DLL qualification.' >> "$GITHUB_STEP_SUMMARY"
