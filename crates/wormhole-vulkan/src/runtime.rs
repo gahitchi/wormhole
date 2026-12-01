@@ -484,7 +484,16 @@ impl Backend for Reference {
     }
 }
 pub fn compare(expected:&Receipt,actual:&Receipt)->Result<()> {
-    if expected.outputs!=actual.outputs { return Err("backend readback mismatch".into()); }
+    if expected.outputs!=actual.outputs {
+        for (i,(e,a)) in expected.outputs.iter().zip(&actual.outputs).enumerate(){
+            if e!=a{
+                let diffs:Vec<_>=e.iter().zip(a).enumerate().filter(|(_, (x,y))|x!=y)
+                    .take(32).map(|(off,(x,y))|(off,*x,*y)).collect();
+                return Err(format!("backend readback mismatch output={i} expected_len={} actual_len={} first_byte_diffs={diffs:?}",e.len(),a.len()).into());
+            }
+        }
+        return Err(format!("backend readback mismatch output_count expected={} actual={}",expected.outputs.len(),actual.outputs.len()).into());
+    }
     if expected.commands!=actual.commands || expected.logical_resident_bytes!=actual.logical_resident_bytes {
         return Err("backend accounting mismatch".into());
     }
