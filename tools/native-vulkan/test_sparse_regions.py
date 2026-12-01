@@ -87,6 +87,20 @@ def main():
                 verify(view,0,0x55667788)
                 assert call(28,struct.pack("<Q",view))==b""
                 assert call(50,struct.pack("<Q",pool))==b""
+                # Exercise virtual and physical tile indices beyond the old
+                # 64-page fixture ceiling, without allocating virtual holes.
+                reserved=new_id(45,68*page)
+                pool=new_id(48,reserved,66*page)
+                regions((64*page,pool,64,2))
+                fill(0x1234abcd);copy(staging,0,reserved,64*page)
+                fill(0xfedc5678);copy(staging,0,reserved,65*page)
+                regions((64*page,0,0,2))
+                copy(reserved,64*page,staging,0,-1)
+                regions((66*page,pool,64,2))
+                verify(reserved,66*page,0x1234abcd)
+                verify(reserved,67*page,0xfedc5678)
+                assert call(47,struct.pack("<Q",reserved))==b""
+                assert call(50,struct.pack("<Q",pool))==b""
                 assert call(15,struct.pack("<Q",staging))==b""
                 assert call(2) == b""
             assert proc.wait(timeout=15) == 0
@@ -102,8 +116,10 @@ def main():
     assert "V02L SPARSE_BUFFERS enabled=true" in host
     assert host.count("V02L TILE_REGIONS ")==3
     assert host.count("V02L TILE_VIEW_CREATE ")==1
-    assert host.count("V02L TILE_POOL_FREE ")==1
-    (a.out / "receipt.txt").write_text("V02L REGIONS HOST PASS batches=3 bytes=384 preflight_rejected=3 overlap_rejected=1 retained=1\n")
+    assert host.count("V02L TILE_POOL_FREE ")==2
+    assert host.count("V02L TILE_BATCH ")==3
+    assert "bytes=4456448" in host and "bytes=4325376" in host
+    (a.out / "receipt.txt").write_text("V02L REGIONS HOST PASS batches=3 bytes=384 preflight_rejected=3 overlap_rejected=1 retained=1\nV02L LARGE SPARSE HOST PASS virtual_tiles=68 pool_tiles=66 remap_bytes=128 hole_rejected=1\n")
     print((a.out / "receipt.txt").read_text(), end="")
 
 if __name__ == "__main__":
