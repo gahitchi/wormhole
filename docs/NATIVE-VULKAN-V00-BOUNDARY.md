@@ -104,3 +104,20 @@ proof of missing exports. XMem and XHTTP were absent at the assumed candidate
 paths. Repeat only the provider metadata inventory using a checked PE parser
 and independent known build-directory selection. V00 provider reconciliation
 remains open; do not promote V02 based on this partial receipt.
+
+## Corrected PE inventory — D3D12 accepted, XMem pending
+
+The second maintainer-supplied inventory was truncated at its beginning.
+Three complete x86-64 PE32+ D3D12 records were independently parsed from
+its intact suffix. Each contains 55 named exports, no ordinal-only exports,
+no required device/debug exports missing, and identical name/ordinal/forwarder
+maps across three distinct binary identities. Xbox create-device is ordinal
+13, get-process-debug-flags ordinal 15, set-process-debug-flags ordinal 16.
+The earlier empty export result is superseded. These are reference candidate
+metadata, not a selection of a qualified production binary. The complete
+reference surface includes other memory, cache, presentation and GUID exports;
+track their implementation/selection requirements in the appropriate V02–V06
+milestones rather than assuming the three native smoke exports are sufficient.
+The actual XMem export inventory was not present in the intact suffix. Only
+that missing evidence needs to be collected; do not repeat compiler, license
+or D3D12 inventory. No executable loaded and no title authorization.
