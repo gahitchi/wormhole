@@ -1,6 +1,6 @@
 # Native Vulkan V00–V06 evidence audit — 2026-12-01
 
-Branch: experimental/native-vulkan. Reviewed code checkpoint e7d800a1532ecbbf45f3bbf506c6e82b5acacc14. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
+Branch: experimental/native-vulkan. Reviewed code checkpoint d7008379dac87a3a618813e6ec80008484cf5f1b. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
 
 | Milestone | Established evidence | Still open |
 |---|---|---|
@@ -13,12 +13,18 @@ Branch: experimental/native-vulkan. Reviewed code checkpoint e7d800a1532ecbbf45f
 | V06 A–F | Hosted native provider/session/buffer ABI, Wine PE transport, Xbox copy COM interface, batched GPU transfers; both runs at 61e9f33 passed | Hardware qualification and production runtime integration |
 | V06 G–H | Native persistent RGBA8 images, RTV heaps, direct lists, clear and pitched copy through actual Xbox slots; foundation run 46659570780 passed both jobs | Hardware receipt, other image/descriptor profiles |
 | V06 I | Persistent pipeline objects, trusted exact root+shader identity lookup, Xbox root/PSO/draw slots; compiler run 46661354006 passed two draws, 64 pixels, unknown shader rejection, exactly one native pipeline creation | Strict hardware; general shader/root/descriptor ABI |
-| V06 J | Device-local DEFAULT buffer heap and placed view creation through Xbox slots 28/29; copy resolution at physical offsets; deferred heap destruction | Hosted and physical qualification pending; XMem and general placement remain open |
+| V06 J | Device-local DEFAULT buffer heap and placed view creation through Xbox slots 28/29; copy resolution at physical offsets; deferred heap destruction | Foundation 46665165466 and compiler 46665165425 passed; physical qualification and general placement remain open |
+| V06 K | DEFAULT committed buffers and Xbox allocation query, 196608-byte aggregate query, actual 64-byte readback; foundation 46665420946 and compiler 46665420852 passed | Physical qualification, general resource descriptions and UAV |
+| V06 L | PE XMem export lookup, contiguous/scattered backing holds and exact run projection; independent fake-export Wine fixture | Hosted qualification pending; not connected to native GPU allocation or actual XMem |
 | V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
 
 ## Latest V06I hosted receipt
 
 Compiler workflow 46661354006 at e7d800a1 passed. Actual logs report `V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1`, `V06I PIPELINE_CREATE id=1 live=1` (exactly one), and `V06E HOST PASS requests=12`. Device type CPU (Lavapipe), not RTX 4050. Synchronization validation enabled; the runner rejected any validation error. Foundation 46661354119 passed both jobs.
+
+## V06J/K hosted receipts
+
+Foundation 46665165466: native and Wine jobs passed, log confirms one 131072-byte allocation, two views, three GPU copies in one submission, deferred destruction and stale-handle rejection. Foundation 46665420946: committed-buffer and allocation-query guest markers passed. Both compiler regressions passed. Physical GPU qualification pending.
 
 ## Receipt index
 
@@ -27,11 +33,11 @@ Compiler workflow 46661354006 at e7d800a1 passed. Actual logs report `V06I XBOX 
 - [V02A pool](NATIVE-VULKAN-V02-RECEIPT.md), [B placement](NATIVE-VULKAN-V02B-RECEIPT.md), [C addresses](NATIVE-VULKAN-V02C-RECEIPT.md), [D recycling](NATIVE-VULKAN-V02D-RECEIPT.md), [E corrected recycling/staging](NATIVE-VULKAN-V02E-RECEIPT.md), [F heaps](NATIVE-VULKAN-V02F-RECEIPT.md).
 - [V03A compiler](NATIVE-VULKAN-V03A-RECEIPT.md), [B execution](NATIVE-VULKAN-V03B-RECEIPT.md), [C image](NATIVE-VULKAN-V03C-RECEIPT.md), [combined V03D/E, V04, V05A hardware](NATIVE-VULKAN-V03-V05-HARDWARE.md).
 - [V05 hardware queue](NATIVE-VULKAN-V05-HARDWARE-QUEUE.md), [B](NATIVE-VULKAN-V05B-RECEIPT.md), [C](NATIVE-VULKAN-V05C-RECEIPT.md), [D1](NATIVE-VULKAN-V05D1-RECEIPT.md), [D2](NATIVE-VULKAN-V05D2-RECEIPT.md), [D3](NATIVE-VULKAN-V05D3-RECEIPT.md).
-- [V06A](NATIVE-VULKAN-V06A-PROVIDER.md), [B](NATIVE-VULKAN-V06B-SESSION.md), [C](NATIVE-VULKAN-V06C-BUFFERS.md), [D](NATIVE-VULKAN-V06D-XBOX-ABI.md), [E](NATIVE-VULKAN-V06E-TRANSPORT.md), [F](NATIVE-VULKAN-V06F-INTEGRATION.md), [G](NATIVE-VULKAN-V06G-IMAGES.md), [H](NATIVE-VULKAN-V06H-RTV.md), [I](NATIVE-VULKAN-V06I-PSO.md).
+- [V06A](NATIVE-VULKAN-V06A-PROVIDER.md), [B](NATIVE-VULKAN-V06B-SESSION.md), [C](NATIVE-VULKAN-V06C-BUFFERS.md), [D](NATIVE-VULKAN-V06D-XBOX-ABI.md), [E](NATIVE-VULKAN-V06E-TRANSPORT.md), [F](NATIVE-VULKAN-V06F-INTEGRATION.md), [G](NATIVE-VULKAN-V06G-IMAGES.md), [H](NATIVE-VULKAN-V06H-RTV.md), [I](NATIVE-VULKAN-V06I-PSO.md), [J](NATIVE-VULKAN-V06J-HEAPS.md), [K](NATIVE-VULKAN-V06K-COMMITTED.md), [L](NATIVE-VULKAN-V06L-XMEM.md).
 
 ## Qualification queue
 
-Reuse accepted evidence. Run V05 nine pending hardware gates using the existing script. V06 base runtime qualification covers A–H and the separate strict PSO script covers I, using the strict V05E1 compiler output (never the software profile). Commands, from a clean pinned checkout:
+Reuse accepted evidence. Run V05 nine pending hardware gates using the existing script. V06 base runtime qualification covers A–H and J–K and the separate strict PSO script covers I, using the strict V05E1 compiler output (never the software profile). Commands, from a clean pinned checkout:
 
 ```sh
 bash tools/native-vulkan/qualify_v05_graphics.sh PINNED_LEONIDA_GIT_REPO PREVIOUS_QUALIFIED_SHADER_DIR
@@ -44,7 +50,7 @@ These scripts preserve failure receipts and remove only their own build/prefix o
 ## V06 remaining production exit work, in dependency order
 
 1. Reconcile exact private launcher and provider ABI inventory with pinned sources. Keep backend selection opt-in and separate; no reference provider overwrite.
-2. Connect real heap and placed resources, XMem contiguous/scattered backing, page holds/invalidation and guest VA to persistent native lifetime objects. Existing fixture heap lowering is not equivalent to actual guest COM integration.
+2. Extend the V06J/K bounded actual Xbox heap/placed/committed path to general heap types and placement. Connect the V06L PE XMem acquisition helper to real shared backing transport, mapping generation, invalidation and guest VA. A separate Linux process cannot import Wine process pointers directly.
 3. Derive and implement the real title shader-container / root-signature and PSO identity contract; route general validated RDNA2 code to SPIR-V, including shader-visible descriptors and stage-dependent root data. The V06I registry is a deliberately bounded prepared-fixture path, not arbitrary title shader support.
 4. Connect remaining command slots, inline packet recording, state transitions and real asynchronous fence/queue semantics; current synchronous copy/direct submission is correct only within its documented profile.
 5. Connect native presentation and actual launcher selection. Require truthful feature negotiation and fail visibly on unimplemented slots. No silent D3D12 fallback.
