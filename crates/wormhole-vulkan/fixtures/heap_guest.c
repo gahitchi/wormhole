@@ -43,5 +43,8 @@ int main(int argc,char **argv){
     uint32_t header[]={0x57484252u,1,4,5};
     FILE *f=fopen(argv[1],"wb");if(!f)return 3;
     int ok=fwrite(header,sizeof(header),1,f)==1 && fwrite(events,sizeof(events),1,f)==1 && fwrite(cmd,sizeof(cmd),1,f)==1;
-    if(fclose(f)!=0)ok=0;return ok?0:4;
+    if (fclose(f) != 0) {
+        ok = 0;
+    }
+    return ok ? 0 : 4;
 }
