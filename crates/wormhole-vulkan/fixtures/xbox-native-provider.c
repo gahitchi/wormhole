@@ -1,0 +1,262 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Experimental Xbox base-interface transfer subset, independently implemented.
+ * Slot/signature facts reviewed against pinned TuxBox; see V06D document.
+ * No host D3D12 object or Windows graphics library is used.
+ */
+#include "rpc-client.h"
+#include <initguid.h>
+#include <d3d12.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+typedef void (WINAPI *Slot)(void);
+typedef struct Device Device;
+typedef struct { Slot *vt; volatile LONG refs; unsigned kind; Device *parent; } Obj;
+enum {DEV,RES,ALLOC,LIST,QUEUE,FENCE};
+enum {FRESH,OPEN,CLOSED};
+struct Device { Obj obj; WhRpc rpc; };
+typedef struct { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; uint8_t *mapped; } Resource;
+typedef struct { Obj obj; uint64_t generation; int recording; } Allocator;
+typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
+typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; } List;
+typedef struct { Obj obj; volatile LONG64 value; } Fence;
+static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16];
+static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
+static volatile LONG debug_flags;
+static int equal(const GUID *a,const GUID *b){return a&&b&&memcmp(a,b,sizeof(*a))==0;}
+static void fatal(const char *msg){
+    fprintf(stderr,"Wormhole native experimental ABI: %s\n",msg);fflush(stderr);
+    TerminateProcess(GetCurrentProcess(),0xe001);abort();
+}
+static void WINAPI unsupported(void){fatal("unsupported Xbox vtable slot");}
+static HRESULT status(int32_t s){return s==0?S_OK:s==-1?E_INVALIDARG:s==-2?E_OUTOFMEMORY:s==-5?E_NOTIMPL:E_FAIL;}
+static ULONG WINAPI addref(Obj *o){LONG n=InterlockedIncrement(&o->refs);if(n<=1)fatal("invalid reference count");return (ULONG)n;}
+static ULONG WINAPI release(Obj *o);
+static void clear_list(List *l){
+    for(unsigned i=0;i<l->count;i++){release(&l->copies[i].src->obj);release(&l->copies[i].dst->obj);}
+    l->count=0;
+}
+static void init_obj(Obj *o,Slot *vt,unsigned kind,Device *parent){
+    o->vt=vt;o->refs=1;o->kind=kind;o->parent=parent;
+    if(parent)addref(&parent->obj);
+}
+static ULONG WINAPI release(Obj *o){
+    LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
+    Device *parent=o->parent;
+    switch(o->kind){
+    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);break;}
+    case RES:{Resource *r=(Resource *)o;if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,15,b,8,NULL,0))fatal("resource destruction failed");break;}
+    case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);release(&l->allocator->obj);break;}
+    default:break;
+    }
+    free(o);if(parent)release(&parent->obj);return 0;
+}
+static int supports(Obj *o,const GUID *iid){
+    if(equal(iid,&IID_IUnknown)||equal(iid,&IID_ID3D12Object))return 1;
+    if(o->kind!=DEV&&equal(iid,&IID_ID3D12DeviceChild))return 1;
+    if(o->kind!=DEV&&o->kind!=LIST&&equal(iid,&IID_ID3D12Pageable))return 1;
+    switch(o->kind){
+    case DEV:return equal(iid,&IID_ID3D12Device);
+    case RES:return equal(iid,&IID_ID3D12Resource);
+    case ALLOC:return equal(iid,&IID_ID3D12CommandAllocator);
+    case LIST:return equal(iid,&IID_ID3D12GraphicsCommandList)||equal(iid,&IID_ID3D12CommandList);
+    case QUEUE:return equal(iid,&IID_ID3D12CommandQueue);
+    case FENCE:return equal(iid,&IID_ID3D12Fence);
+    default:return 0;
+    }
+}
+static HRESULT WINAPI query(Obj *o,const GUID *iid,void **out){
+    if(!out)return E_POINTER;
+    *out=NULL;
+    if(!iid)return E_POINTER;
+    if(!supports(o,iid))return E_NOINTERFACE;
+    addref(o);*out=o;return S_OK;
+}
+static HRESULT WINAPI get_private(Obj *o,const GUID *g,UINT *n,void *data){(void)o;(void)g;(void)n;(void)data;return E_NOTIMPL;}
+static HRESULT WINAPI set_private(Obj *o,const GUID *g,UINT n,const void *data){(void)o;(void)g;(void)n;(void)data;return E_NOTIMPL;}
+static HRESULT WINAPI set_interface(Obj *o,const GUID *g,const void *p){(void)o;(void)g;(void)p;return E_NOTIMPL;}
+static HRESULT WINAPI set_name(Obj *o,const WCHAR *s){(void)o;(void)s;return E_NOTIMPL;}
+static HRESULT WINAPI get_device(Obj *o,const GUID *iid,void **out){return query(&o->parent->obj,iid,out);}
+static HRESULT check_output(const GUID *iid,const GUID *expected,void **out){
+    if(!out)return E_POINTER;
+    *out=NULL;if(!iid)return E_POINTER;
+    return equal(iid,expected)?S_OK:E_NOINTERFACE;
+}
+static int range(const Resource *r,uint64_t offset,uint64_t n){return n>0&&offset<=r->desc.Width&&n<=r->desc.Width-offset;}
+static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *heap,D3D12_HEAP_FLAGS flags,
+    const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
+    if(!heap||!desc)return E_INVALIDARG;
+    if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
+       heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
+       desc->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||desc->Alignment!=0||desc->Width==0||desc->Width%4||
+       desc->Width>16u*1024u*1024u||desc->Height!=1||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
+       desc->Format!=DXGI_FORMAT_UNKNOWN||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality!=0||
+       desc->Layout!=D3D12_TEXTURE_LAYOUT_ROW_MAJOR||desc->Flags!=D3D12_RESOURCE_FLAG_NONE)return E_NOTIMPL;
+    if(!((heap->Type==D3D12_HEAP_TYPE_UPLOAD&&state==D3D12_RESOURCE_STATE_GENERIC_READ)||
+         (heap->Type==D3D12_HEAP_TYPE_READBACK&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
+    Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+    uint8_t b[8],result[8];wh_put64(b,desc->Width);
+    hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;*out=r;return S_OK;
+}
+static HRESULT WINAPI map(Resource *r,UINT sub,const D3D12_RANGE *read,void **out){
+    if(!out)return E_POINTER;
+    *out=NULL;
+    if(sub!=0||r->mapped)return E_INVALIDARG;
+    SIZE_T begin=read?read->Begin:0,end=read?read->End:(SIZE_T)r->desc.Width;
+    if(begin>end||end>r->desc.Width)return E_INVALIDARG;
+    uint8_t *bytes=calloc(1,(size_t)r->desc.Width);if(!bytes)return E_OUTOFMEMORY;
+    if(end>begin){
+        uint8_t b[20];wh_put64(b,r->id);wh_put64(b+8,begin);wh_put32(b+16,(uint32_t)(end-begin));
+        HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,12,b,20,bytes+begin,end-begin));
+        if(FAILED(hr)){free(bytes);return hr;}
+    }
+    r->mapped=bytes;*out=bytes;return S_OK;
+}
+static void WINAPI unmap(Resource *r,UINT sub,const D3D12_RANGE *written){
+    SIZE_T begin=written?written->Begin:0,end=written?written->End:(SIZE_T)r->desc.Width;
+    if(sub||!r->mapped||begin>end||end>r->desc.Width)fatal("invalid Unmap");
+    if(end>begin){
+        if(r->heap.Type!=D3D12_HEAP_TYPE_UPLOAD)fatal("write to readback resource");
+        size_t n=end-begin;uint8_t *b=malloc(16+n);if(!b)fatal("Unmap allocation");
+        wh_put64(b,r->id);wh_put64(b+8,begin);memcpy(b+16,r->mapped+begin,n);
+        int32_t rc=wh_rpc_call(&r->obj.parent->rpc,11,b,16+n,NULL,0);free(b);if(rc)fatal("native upload failed");
+    }
+    free(r->mapped);r->mapped=NULL;
+}
+static D3D12_RESOURCE_DESC * WINAPI resource_desc(Resource *r,D3D12_RESOURCE_DESC *out){
+    if(!out)fatal("null resource description");
+    *out=r->desc;return out;
+}
+static HRESULT WINAPI heap_props(Resource *r,D3D12_HEAP_PROPERTIES *out,D3D12_HEAP_FLAGS *flags){
+    if(out)*out=r->heap;
+    if(flags)*flags=D3D12_HEAP_FLAG_NONE;
+    return S_OK;
+}
+static HRESULT WINAPI create_queue(Device *d,const D3D12_COMMAND_QUEUE_DESC *desc,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12CommandQueue,out);if(FAILED(hr))return hr;
+    if(!desc)return E_INVALIDARG;
+    if(desc->Type!=D3D12_COMMAND_LIST_TYPE_COPY||desc->Priority!=0||desc->Flags!=D3D12_COMMAND_QUEUE_FLAG_NONE||desc->NodeMask>1)return E_NOTIMPL;
+    Obj *q=calloc(1,sizeof(*q));if(!q)return E_OUTOFMEMORY;
+    init_obj(q,queue_vt,QUEUE,d);*out=q;return S_OK;
+}
+static HRESULT WINAPI create_allocator(Device *d,D3D12_COMMAND_LIST_TYPE type,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12CommandAllocator,out);if(FAILED(hr))return hr;
+    if(type!=D3D12_COMMAND_LIST_TYPE_COPY)return E_NOTIMPL;
+    Allocator *a=calloc(1,sizeof(*a));if(!a)return E_OUTOFMEMORY;
+    init_obj(&a->obj,alloc_vt,ALLOC,d);a->generation=1;*out=a;return S_OK;
+}
+static HRESULT WINAPI reset_allocator(Allocator *a){
+    if(a->recording||a->generation==UINT64_MAX)return E_FAIL;
+    a->generation++;return S_OK;
+}
+static int child(const Obj *o,const Device *d,unsigned kind){return o&&o->kind==kind&&o->parent==d;}
+static HRESULT WINAPI create_list(Device *d,const uint32_t *desc,Allocator *a,void *initial,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12GraphicsCommandList,out);if(FAILED(hr))return hr;
+    if(!desc||!child(a?&a->obj:NULL,d,ALLOC))return E_INVALIDARG;
+    if(desc[0]!=D3D12_COMMAND_LIST_TYPE_COPY||desc[1]!=0||desc[2]!=1||desc[3]!=0||initial)return E_NOTIMPL;
+    List *l=calloc(1,sizeof(*l));if(!l)return E_OUTOFMEMORY;
+    init_obj(&l->obj,list_vt,LIST,d);addref(&a->obj);l->allocator=a;l->generation=a->generation;l->phase=FRESH;*out=l;return S_OK;
+}
+static D3D12_COMMAND_LIST_TYPE WINAPI list_type(List *l){(void)l;return D3D12_COMMAND_LIST_TYPE_COPY;}
+static HRESULT WINAPI reset_list(List *l,Allocator *a,void *initial){
+    if(initial)return E_NOTIMPL;
+    if(!child(a?&a->obj:NULL,l->obj.parent,ALLOC)||a->recording||l->phase==OPEN)return E_INVALIDARG;
+    addref(&a->obj);clear_list(l);release(&l->allocator->obj);
+    l->allocator=a;l->generation=a->generation;l->phase=OPEN;l->error=S_OK;a->recording=1;return S_OK;
+}
+static HRESULT WINAPI close_list(List *l){
+    if(l->phase==CLOSED)return E_FAIL;
+    if(l->phase==OPEN)l->allocator->recording=0;
+    l->phase=CLOSED;return l->error;
+}
+static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src,uint64_t so,uint64_t n){
+    if(l->phase==FRESH){
+        if(l->allocator->recording||l->generation!=l->allocator->generation){l->error=E_FAIL;return;}
+        l->phase=OPEN;l->allocator->recording=1;
+    }
+    if(l->phase!=OPEN||FAILED(l->error)){l->error=E_FAIL;return;}
+    if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||!child(src?&src->obj:NULL,l->obj.parent,RES)||
+       dst->heap.Type!=D3D12_HEAP_TYPE_READBACK||src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD||
+       !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
+    addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
+}
+static void WINAPI execute(Obj *q,UINT count,List *const *lists){
+    if(count==0)return;
+    if(count>64||!lists)fatal("invalid queue submission");
+    for(UINT i=0;i<count;i++){
+        List *l=lists[i];
+        if(!child(l?&l->obj:NULL,q->parent,LIST)||l->phase!=CLOSED||FAILED(l->error)||
+           l->generation!=l->allocator->generation)fatal("unclosed, invalid or stale list");
+        for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->mapped||l->copies[j].dst->mapped)fatal("mapped resource in queue submission");
+    }
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+        Copy *c=&lists[i]->copies[j];uint8_t b[40];
+        wh_put64(b,c->src->id);wh_put64(b+8,c->so);wh_put64(b+16,c->dst->id);wh_put64(b+24,c->doff);wh_put64(b+32,c->n);
+        if(wh_rpc_call(&q->parent->rpc,14,b,40,NULL,0))fatal("native GPU copy failed");
+    }
+}
+static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12Fence,out);if(FAILED(hr))return hr;
+    if(flags!=D3D12_FENCE_FLAG_NONE)return E_NOTIMPL;
+    Fence *f=calloc(1,sizeof(*f));if(!f)return E_OUTOFMEMORY;
+    init_obj(&f->obj,fence_vt,FENCE,d);f->value=(LONG64)initial;*out=f;return S_OK;
+}
+static uint64_t WINAPI completed(Fence *f){return (uint64_t)InterlockedCompareExchange64(&f->value,0,0);}
+static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){InterlockedExchange64(&f->value,(LONG64)n);return S_OK;}
+static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
+    if(completed(f)<n)return E_NOTIMPL;
+    return !event||SetEvent(event)?S_OK:E_FAIL;
+}
+static HRESULT WINAPI queue_signal(Obj *q,Fence *f,uint64_t n){
+    if(!child(f?&f->obj:NULL,q->parent,FENCE))return E_INVALIDARG;
+    /* Execute is synchronous and returns only after actual GPU completion. */
+    return signal_fence(f,n);
+}
+static HRESULT WINAPI queue_wait(Obj *q,Fence *f,uint64_t n){
+    if(!child(f?&f->obj:NULL,q->parent,FENCE))return E_INVALIDARG;
+    return completed(f)>=n?S_OK:E_NOTIMPL;
+}
+#define SLOT(table,i,fn) (table)[i]=(Slot)(fn)
+static void common(Slot *t,unsigned n,int child_object){
+    for(unsigned i=0;i<n;i++)t[i]=unsupported;
+    SLOT(t,0,query);SLOT(t,1,addref);SLOT(t,2,release);SLOT(t,3,get_private);SLOT(t,4,set_private);
+    SLOT(t,5,set_interface);SLOT(t,6,set_name);if(child_object)SLOT(t,7,get_device);
+}
+static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
+    (void)once;(void)param;(void)context;
+    common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);
+    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);
+    SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,14,heap_props);
+    SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);
+    SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);
+    SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
+    return TRUE;
+}
+static int supported_profile(const uint32_t *params){
+    /* Exact reviewed default parameter records; extended retail options excluded. */
+    static const uint32_t p2[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+    static const uint32_t p4[18]={0x20004,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+    if(!params)return 0;
+    if(params[0]==0x20002)return memcmp(params,p2,sizeof(p2))==0;
+    if(params[0]==0x20004){uint32_t v[18];memcpy(v,params,sizeof(v));if(v[9]>1)return 0;v[9]=0;return memcmp(v,p4,sizeof(v))==0;}
+    return 0;
+}
+__declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const void *params,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12Device,out);if(FAILED(hr))return hr;
+    if(!params)return E_INVALIDARG;
+    if(adapter||!supported_profile(params))return E_NOTIMPL;
+    if(!InitOnceExecuteOnce(&tables_once,init_tables,NULL,NULL))return E_FAIL;
+    Device *d=calloc(1,sizeof(*d));if(!d)return E_OUTOFMEMORY;
+    if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
+    uint8_t features[4]={0};hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
+    if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
+    init_obj(&d->obj,dev_vt,DEV,NULL);*out=d;return S_OK;
+}
+__declspec(dllexport) HRESULT WINAPI D3D12XboxSetProcessDebugFlags(uint32_t flags){
+    InterlockedExchange(&debug_flags,(LONG)(flags&0x83f00001u));return S_OK;
+}
+__declspec(dllexport) uint32_t WINAPI D3D12XboxGetProcessDebugFlags(void){
+    return (uint32_t)InterlockedCompareExchange(&debug_flags,0,0);
+}
