@@ -248,6 +248,15 @@ mod tests {
         assert_eq!(&data[32..48],&1u32.to_le_bytes().repeat(4));
         assert_eq!(&data[48..64],&[0;16]);
     }
+    #[test] fn raster_guard_oracle(){
+        let p=decode(&encode(&[[1,1,40,0,0,0,0,0],[10,1,0,40,0xdeadbeef,0,0,0],
+            [21,1,4,4,2,0,0,0],[20,1,0,40,0,0,0,0]])).unwrap();
+        let data=Reference.execute(&p).unwrap().outputs.remove(0);
+        let row=[0,255,255,255,0,255,255,255,0,0,255,255,0,0,255,255];
+        assert_eq!(&data[4..36],&row.repeat(2));
+        assert_eq!(&data[..4],&0xdeadbeefu32.to_le_bytes());assert_eq!(&data[36..],&0xdeadbeefu32.to_le_bytes());
+        assert!(decode(&encode(&[[1,1,40,0,0,0,0,0],[21,1,0,3,2,0,0,0],[20,1,0,40,0,0,0,0]])).is_err());
+    }
     #[test] fn submissions_and_translated_oracle(){
         let records=[[1,1,512,0,0,0,0,0],[10,1,0,512,7,0,0,0],[17,0,0,0,0,0,0,0],
             [18,0,0,0,0,0,0,0],[16,1,0,512,0,0,0,0],[19,1,128,64,0,0,0,0],

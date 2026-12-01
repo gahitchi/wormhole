@@ -41,13 +41,16 @@ python3 tools/native-vulkan/test_translated_gpu.py --binary "$BIN" --compiler "$
 echo "=== V04 MIXED COMMAND REPLAY ==="
 SHADERS="$OUT/shaders"
 "$BIN" --emit-spirv "$SHADERS"
-for f in fullscreen.vert solid.frag address-add.comp; do
+for f in fullscreen.vert solid.frag address-add.comp indexed.vert; do
     glslangValidator -V --target-env vulkan1.3 "crates/wormhole-vulkan/fixtures/$f" -o "$SHADERS/$f.spv"
     spirv-val --target-env vulkan1.3 "$SHADERS/$f.spv"
 done
 cp "$OUT/binary-compiler/full/cs_wave32.spv" "$OUT/binary-compiler/full/cs_wave64.spv" "$SHADERS/"
 python3 tools/native-vulkan/test_command_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --compiler "$OUT/binary-compiler" --out "$OUT/command-test" --mode device
+echo "=== V04 GROUPED LISTS / V05 RASTER ==="
+python3 tools/native-vulkan/test_raster_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/raster-test" --mode device
 sha256sum "$BIN" > "$OUT/binary.sha256"
 rm -rf -- "$OUT/target"
 echo "V03 V04 HARDWARE PASS sampler=1 binary_tail=2 translated_replay=2 batches=2"
+echo "V05 INITIAL HARDWARE PASS indexed=1 indirect=2 depth=1 blend=1 scissor=1"
 echo "Receipts: $OUT"
