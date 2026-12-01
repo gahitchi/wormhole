@@ -5,6 +5,7 @@ import argparse
 import json
 import pathlib
 import sys
+import struct
 from binary_input import assemble_fixture,decode_binary
 from qualify_leonida_compiler import PIN,TREE,export,require,run,sha
 
@@ -65,6 +66,18 @@ def smooth_sources():
     wrong=[x.replace("attr0.x","attr0.y") for x in ps]
     return {"vs_fixture":vs,"ps_fixture":ps,"ps_wrong":wrong}
 
+def fetch_sources():
+    # A synthetic driver fetch call, exactly the pinned compiler's ISG1
+    # mapping: input register 0 -> v4..v7. No private container data.
+    vs=["s_swappc_b64 s[0:1], s[2:3]","exp pos0 v4, v5, v6, v7 done","s_endpgm"]
+    return {"vs_fixture":vs,"ps_fixture":SOURCES["ps_fixture"],"ps_wrong":SOURCES["ps_wrong"]}
+
+def fetch_container():
+    entry=struct.pack("<6I",0,40,0,0,3,0)+bytes([15,15])+bytes(6)
+    payload=struct.pack("<2I",1,8)+entry+b"POSITION\0"
+    chunk=b"ISG1"+struct.pack("<I",len(payload))+payload
+    return b"DXBC"+bytes(16)+struct.pack("<4I",1,36+len(chunk),1,36)+chunk
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
@@ -72,9 +85,11 @@ def main():
     p.add_argument("--software",action="store_true")
     p.add_argument("--linked",action="store_true")
     p.add_argument("--smooth",action="store_true")
+    p.add_argument("--fetch",action="store_true")
     a=p.parse_args();source,out=a.source.resolve(),a.out.resolve()
+    if a.fetch and (a.linked or a.smooth):p.error("--fetch is a separate profile")
     if a.smooth:a.linked=True
-    sources=smooth_sources() if a.smooth else linked_sources() if a.linked else SOURCES
+    sources=fetch_sources() if a.fetch else smooth_sources() if a.smooth else linked_sources() if a.linked else SOURCES
     require(source!=out and source not in out.parents,"output inside source")
     out.mkdir(parents=True,exist_ok=False)
     upstream=out/"upstream";export(source,upstream)
@@ -82,7 +97,7 @@ def main():
     for name,lines in sources.items():
         code=root/(name+".bin");assemble_fixture(lines,32,code)
         decode_binary(upstream,code,32,listings/(name+".s"))
-        (root/(name+".dxbc")).write_bytes(b"DXBC"+bytes(28))
+        (root/(name+".dxbc")).write_bytes(fetch_container() if a.fetch and name=="vs_fixture" else b"DXBC"+bytes(28))
         (root/"fspx"/(name+".json")).write_text(json.dumps({"wave32":True}))
     dest=out/"modules"
     args=[sys.executable,"-I",upstream/"tools/rdna2spirv.py",listings,"--out",dest,
@@ -99,7 +114,8 @@ def main():
         allowed={"Shader","DrawParameters","DenormPreserve","SignedZeroInfNanPreserve"}
         require(set(meta["capabilities"])<=allowed,"unexpected graphics capability")
         require(meta.get("inputs",[])==([0] if a.linked and stage=="ps" else [])
-                and not meta.get("vertex_inputs") and not meta.get("writes_depth"),"unexpected stage interface")
+                and meta.get("vertex_inputs",[])==([{"location":0,"type":"float"}] if a.fetch and stage=="vs" else [])
+                and not meta.get("writes_depth"),"unexpected stage interface")
         require(meta.get("outputs",[])==([0] if stage=="ps" or a.linked else []),"unexpected output locations")
         require(set(meta.get("float_controls",[]))==(set() if a.software else
             {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}),"incorrect float mode")
@@ -113,8 +129,8 @@ def main():
             require(flat != a.smooth,"wrong interpolation decoration")
         if a.linked and stage=="vs":
             require("Location 0" in dis,"vertex varying missing")
-        records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),"metadata":meta})
+        records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),"container_sha256":sha(root/(name+".dxbc")),"metadata":meta})
     (out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_graphics","upstream_commit":PIN,"upstream_tree":TREE,
-        "software":a.software,"linked":a.linked,"smooth":a.smooth,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
-    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower()+" linked="+str(a.linked).lower()+" smooth="+str(a.smooth).lower())
+        "software":a.software,"linked":a.linked,"smooth":a.smooth,"fetch":a.fetch,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
+    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower()+" linked="+str(a.linked).lower()+" smooth="+str(a.smooth).lower()+" fetch="+str(a.fetch).lower())
 if __name__=="__main__":main()

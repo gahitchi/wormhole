@@ -20,6 +20,7 @@ pub enum Command {
     ImageDraw { sub:Subresource, rgba:u32, left:bool },
     ImageStateDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, state:u32 },
     ImageTranslatedDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, smooth:bool },
+    ImageVertexDraw { sub:Subresource, vertices:Span, rgba:u32 },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -259,6 +260,14 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 }
                 commands.push(Command::ImageTranslatedDraw{sub,rgba:d,rect,smooth:g==1});
             },
+            31 if reads.is_empty() && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};images.read(sub,State::Color)?;
+                let vertices=span(d,e,48)?;
+                if vertices.offset%4!=0{return Err("vertex buffer offset alignment".into());}
+                if f.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
+                commands.push(Command::ImageVertexDraw{sub,vertices,rgba:f});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -351,6 +360,10 @@ impl Backend for Reference {
                         let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
                     }}
+                },
+                Command::ImageVertexDraw{sub,vertices,rgba}=>{
+                    let (w,h)=plan.images[&sub.id].extent(sub.mip)?;
+                    crate::texture::raster_triangle(read(&storage,vertices),pixels.get_mut(&sub).unwrap(),w,h,rgba)?;
                 },
                 Command::ImageTranslatedDraw{sub,rgba,rect,smooth}=>{
                     let (width,height)=plan.images[&sub.id].extent(sub.mip)?;

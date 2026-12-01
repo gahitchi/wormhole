@@ -97,7 +97,7 @@ impl<'a> Resources<'a> {
         let mut planner=PoolPlan::default();
         let mut pending=BTreeMap::new();
         for (id,size) in backings {
-            let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER;
+            let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::VERTEX_BUFFER;
             if bda {usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;}
             let info=vk::BufferCreateInfo::default().size(size).usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -262,15 +262,18 @@ fn make_graphics_fragment(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Pa
 fn make_graphics_state(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,fragment:&str,state:u32)->Result<vk::Pipeline> {
     let vs=read_words(&dir.join("fullscreen.vert.spv"))?;
     let fs=read_words(&dir.join(fragment))?;
-    make_graphics_modules(r,layout,&vs,&fs,state)
+    make_graphics_modules(r,layout,&vs,&fs,state,false)
 }
-fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32)->Result<vk::Pipeline>{
+fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool)->Result<vk::Pipeline>{
     let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
     ];
-    let vertex=vk::PipelineVertexInputStateCreateInfo::default();
+    let bindings=[vk::VertexInputBindingDescription::default().binding(0).stride(16).input_rate(vk::VertexInputRate::VERTEX)];
+    let attributes=[vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32B32A32_SFLOAT).offset(0)];
+    let vertex=if fetch{vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes)}
+        else{vk::PipelineVertexInputStateCreateInfo::default()};
     let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
@@ -442,10 +445,19 @@ impl Native<'_> {
                 let (v,p)=if smooth{("vs_smooth.spv","ps_smooth.spv")}else{("vs_fixture.spv","ps_fixture.spv")};
                 let vs=read_words(&self.shader_dir.join(v))?;
                 let fs=read_words(&self.shader_dir.join(p))?;
-                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth)?;
-                translated_graphics.insert(smooth,(make_graphics_modules(&mut r,layout,&vs,&fs,15)?,layout));
+                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth,false)?;
+                translated_graphics.insert(smooth,(make_graphics_modules(&mut r,layout,&vs,&fs,15,false)?,layout));
             }
         }
+        let vertex_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageVertexDraw{..})){
+            let vs=read_words(&self.shader_dir.join("vs_fetch.spv"))?;
+            let fs=read_words(&self.shader_dir.join("ps_fetch.spv"))?;
+            check_graphics_fixture(self.instance,self.physical,&vs,&fs,false,true)?;
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+            let layout=r.layout(&[],&push)?;
+            Some((make_graphics_modules(&mut r,layout,&vs,&fs,15,true)?,layout))
+        }else{None};
+        let mut vertex_draws=0usize;
         let mut translated_views=BTreeMap::new();let mut translated_draws=0usize;
         let states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageStateDraw{state,..}=>Some(*state),_=>None}).collect();
         let mut configured=BTreeMap::new();let mut configured_views=BTreeMap::new();let mut configured_draws=0usize;
@@ -607,6 +619,20 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
+                Command::ImageVertexDraw{sub,vertices,rgba}=>{
+                    let (pipeline,layout)=vertex_graphics.ok_or("vertex graphics pipeline missing")?;
+                    let view=if let Some(&v)=translated_views.get(&sub){v}else{
+                        let v=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
+                        translated_views.insert(sub,v);v
+                    };
+                    let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
+                    let mut push=[0u8;128];
+                    for (i,c) in rgba.to_le_bytes().into_iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());}
+                    draw_push_view(d,cb,view,pipeline,layout,width,height,DrawRect{x:0,y:0,width,height},
+                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,
+                        Some((buffers[&vertices.backing].handle,vertices.offset)));
+                    vertex_draws+=1;
+                },
                 Command::ImageTranslatedDraw{sub,rgba,rect,smooth}=>{
                     let &(pipeline,layout)=translated_graphics.get(&smooth).ok_or("translated graphics pipeline missing")?;
                     let view=if let Some(&v)=translated_views.get(&sub){v}else{
@@ -619,7 +645,7 @@ impl Native<'_> {
                         push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());
                     }
                     draw_push_view(d,cb,view,pipeline,layout,width,height,rect,
-                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push);
+                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None);
                     translated_draws+=1;
                 },
                 Command::ImageStateDraw{sub,rgba,rect,state}=>{
@@ -718,6 +744,7 @@ impl Native<'_> {
             println!("V05_SAMPLING draws={sample_draws} source_views={} target_views={} descriptor_sets={} sampler_count=1",
                 s.sets.len(),s.targets.len(),s.sets.len());
         }
+        if vertex_draws>0{println!("V05_VERTEX_FETCH draws={vertex_draws} stride=16 vertices_per_draw=3");}
         if translated_draws>0{
             println!("V05_TRANSLATED_GRAPHICS draws={translated_draws} pipeline_variants={} target_views={} pc_bytes=128",translated_graphics.len(),translated_views.len());
         }
@@ -1269,10 +1296,10 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
 fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,clip:DrawRect){
     let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
-    draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color);
+    draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color,None);
 }
 fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
-    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8]){
+    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>){
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
     let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
         extent:vk::Extent2D{width:clip.width,height:clip.height}};
@@ -1283,6 +1310,7 @@ fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk:
     unsafe{
         d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
         d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
+        if let Some((buffer,offset))=vertex{d.cmd_bind_vertex_buffers(cb,0,&[buffer],&[offset]);}
         d.cmd_push_constants(cb,layout,stages,0,push);d.cmd_draw(cb,3,1,0,0);
         d.cmd_end_rendering(cb);
     }
@@ -1353,7 +1381,7 @@ impl Sampling{
 
 // Strictly bounded fixture shader capabilities; reject subgroup operations,
 // storage, arbitrary descriptors and other unnegotiated SPIR-V features.
-fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool)->Result<()>{
+fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool,fetch:bool)->Result<()>{
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
     let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);
         unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
@@ -1382,7 +1410,7 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
     }
     let (vin,vout,_)=graphics_locations(vs)?;
     let (fin,fout,flat)=graphics_locations(fs)?;
-    if !vin.is_empty() || vout!=fin || !matches!(vout.len(),0|1) ||
+    if (if fetch{vin!=BTreeSet::from([0])}else{!vin.is_empty()}) || vout!=fin || !matches!(vout.len(),0|1) ||
         vout.iter().any(|&v|v!=0) || fout!=BTreeSet::from([0]) ||
         (if smooth{fin!=BTreeSet::from([0]) || !flat.is_empty()}else{flat!=fin}){
         return Err("translated graphics location mismatch".into());

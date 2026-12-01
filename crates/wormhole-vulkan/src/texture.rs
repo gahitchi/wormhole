@@ -208,3 +208,37 @@ mod draw_state_tests{
         assert!(DrawRect::parse(1,4|(1<<16),4,4).is_err());
     }
 }
+
+// Independent bounded triangle oracle: integer clip-space XY, z=0,w=1.
+// Edge ties reject rather than guessing Vulkan's subpixel edge rules.
+pub fn raster_triangle(vertices:&[u8],image:&mut [u8],w:u32,h:u32,rgba:u32)->Result<()>{
+    if vertices.len()!=48 || image.len()!=w as usize*h as usize*4{return Err("vertex fixture size mismatch".into());}
+    let mut xy=[(0i64,0i64);3];
+    for (i,v) in vertices.chunks_exact(16).enumerate(){
+        let f=|j:usize|f32::from_le_bytes(v[j*4..j*4+4].try_into().unwrap());
+        let (x,y)=(f(0),f(1));
+        if !(-4.0..=4.0).contains(&x)||!(-4.0..=4.0).contains(&y)||x.fract()!=0.0||y.fract()!=0.0||f(2)!=0.0||f(3)!=1.0{
+            return Err("unsupported vertex oracle geometry".into());
+        }
+        xy[i]=(x as i64*w as i64,y as i64*h as i64);
+    }
+    let edge=|a:(i64,i64),b:(i64,i64),p:(i64,i64)|(b.0-a.0)*(p.1-a.1)-(b.1-a.1)*(p.0-a.0);
+    let area=edge(xy[0],xy[1],xy[2]);if area==0{return Err("degenerate vertex fixture".into());}
+    for y in 0..h{for x in 0..w{
+        let p=(2*x as i64+1-w as i64,2*y as i64+1-h as i64);
+        let es=[edge(xy[0],xy[1],p),edge(xy[1],xy[2],p),edge(xy[2],xy[0],p)];
+        if es.iter().all(|e|e*area.signum()>=0){
+            if es.contains(&0){return Err("vertex oracle edge tie".into());}
+            let i=((y*w+x)*4) as usize;image[i..i+4].copy_from_slice(&rgba.to_le_bytes());
+        }
+    }}Ok(())
+}
+#[cfg(test)]
+mod vertex_oracle_tests{
+    use super::*;
+    #[test]fn right_half(){
+        let v:Vec<u8>=[0f32,-1.,0.,1.,4.,-1.,0.,1.,0.,3.,0.,1.].into_iter().flat_map(f32::to_le_bytes).collect();
+        let mut p=vec![0;64];raster_triangle(&v,&mut p,4,4,0xff00ff00).unwrap();
+        assert_eq!(p,[0,0,0,0,0,0,0,0,0,255,0,255,0,255,0,255].repeat(4));
+    }
+}

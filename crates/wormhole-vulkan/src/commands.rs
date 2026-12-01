@@ -12,9 +12,10 @@ pub const COMMON:u32=0;
 pub const RTV:u32=4;
 pub const UAV:u32=8;
 pub const SRV:u32=64;
+pub const VERTEX:u32=1;
 pub const COPY_DST:u32=1024;
 pub const COPY_SRC:u32=2048;
-fn state_ok(s:u32)->bool{matches!(s,COMMON|RTV|UAV|SRV|COPY_DST|COPY_SRC)}
+fn state_ok(s:u32)->bool{matches!(s,COMMON|RTV|UAV|SRV|VERTEX|COPY_DST|COPY_SRC)}
 type Words=[u32;8];
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -22,7 +23,7 @@ struct Resource{backing:u32,offset:u32,size:u32,state:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct View{resource:u32,offset:u32,size:u32,width:u32,height:u32}
 #[derive(Clone,Copy,Debug)]
-enum Pipeline{Scalar(u32,u32),Translated(u32),Solid,Raster,Sampled,StateDraw(u32),TranslatedGraphics(bool)}
+enum Pipeline{Scalar(u32,u32),Translated(u32),Solid,Raster,Sampled,StateDraw(u32),TranslatedGraphics(bool),VertexGraphics}
 #[derive(Debug)]
 struct Heap{kind:u32,count:u32,views:BTreeMap<u32,View>}
 #[derive(Debug,Default)]
@@ -232,7 +233,7 @@ impl Stream{
                         self.work([19,v.resource,v.offset,wave,0,0,0,0])?;
                         self.stats.translated+=1;
                     },
-                    Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)=>return Err("graphics pipeline used for dispatch".into()),
+                    Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics=>return Err("graphics pipeline used for dispatch".into()),
                 }
                 self.descriptor_uses.insert((heap,slot),self.submitted+1);
                 self.stats.gpu_resolves+=1;
@@ -252,6 +253,7 @@ impl Stream{
                     self.access(r[4],0,plane.size as u32,COPY_SRC)?;
                     self.access(r[5],0,desc.bytes(r[2])?,COPY_DST)?;
                 }
+                if r[0]==31{self.access(r[4],r[5],48,VERTEX)?;}
                 self.work(r)?;
             },
             Record::Raster{view}=>{
@@ -328,6 +330,7 @@ impl Stream{
                     6 if c==0 && d==0=>Pipeline::Sampled,
                     7 if d==0=>{crate::texture::validate_draw_state(c)?;Pipeline::StateDraw(c)},
                     8 if c<=1 && d==0=>Pipeline::TranslatedGraphics(c==1),
+                    9 if c==0 && d==0=>Pipeline::VertexGraphics,
                     _=>return Err("unsupported pipeline definition".into()),
                 };
                 self.pipelines.insert(a,p);
@@ -393,7 +396,7 @@ impl Stream{
                 let l=self.list(a)?;
                 if l.root!=1{return Err("compute root signature required".into());}
                 let p=l.pipeline.ok_or("compute pipeline not bound")?;
-                if matches!(p,Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)){return Err("graphics pipeline used for dispatch".into());}
+                if matches!(p,Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics){return Err("graphics pipeline used for dispatch".into());}
                 let heap=l.heap.ok_or("descriptor heap not bound")?;let slot=l.table.ok_or("root table not bound")?;
                 self.record(a,Record::Dispatch{pipeline:p,heap,slot,groups:b})?;
             },
@@ -470,6 +473,11 @@ impl Stream{
                 if l.root!=2{return Err("translated graphics pipeline/root required".into());}
                 let smooth=match l.pipeline{Some(Pipeline::TranslatedGraphics(s))=>s,_=>return Err("translated graphics pipeline/root required".into())};
                 self.record(a,Record::Image([30,b,c,d,e,f,g,smooth as u32]))?;
+            },
+            51=>{
+                let l=self.list(a)?;
+                if l.root!=2 || !matches!(l.pipeline,Some(Pipeline::VertexGraphics)){return Err("vertex graphics pipeline/root required".into());}
+                self.record(a,Record::Image([31,b,c,d,e,f,g,0]))?;
             },
             40 if zero(4)=>{
                 if self.submitted==0{return Err("readback before submission".into());}
