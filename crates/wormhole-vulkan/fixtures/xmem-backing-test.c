@@ -29,5 +29,14 @@ int main(void){
     configure(5);CHECK(wh_backing_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&released()==5);
     CHECK(wh_backing_acquire(base+1,WH_PAGE,&b)==E_INVALIDARG&&wh_backing_acquire(base,WH_PAGE*257,&b)==E_INVALIDARG);
     CHECK(acquired()==released()&&released()==5);
-    FreeLibrary(m);puts("V06L XMEM HOLD PASS contiguous=1 scattered=10 retry=1 holds_released=5");return 0;
+    puts("V06L XMEM HOLD PASS contiguous=1 scattered=10 retry=1 holds_released=5");
+    Counter accesses=(Counter)(Slot)GetProcAddress(m,"fixture_access_attempts");CHECK(accesses&&accesses()==0);
+    configure(1);
+    CHECK(!wh_access_acquire(base,WH_PAGE*10,&b)&&b.count==10&&attempts()==1&&accesses()==1);
+    n=16;CHECK(!wh_backing_project(&b,base+WH_PAGE-4,8,pieces,&n)&&n==2&&pieces[0].bytes==4&&pieces[1].bytes==4);
+    wh_backing_release(&b);CHECK(acquired()==released()&&released()==6);
+    configure(8);CHECK(wh_access_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&accesses()==2&&released()==7);
+    configure(2);CHECK(wh_access_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&released()==8);
+    CHECK(acquired()==released());
+    FreeLibrary(m);puts("V02G XMEM ACCESS PASS dense=10 hole_rejected=1 malformed_rejected=1 holds_released=3");return 0;
 }

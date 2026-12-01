@@ -8,7 +8,7 @@ Accepted native runtime source baseline: 045f5905027a4ef105ea88e9799b06094c7be54
 foundation 46713105464 and compiler 46713105517 both passed. The multi-table
 extension is not included in this checkpoint.
 
-## V00 — architecture and source provenance (active)
+## V00 — architecture and source provenance (accepted, scoped)
 - Confirm the exact source identities and licenses of reused components.
 - Record the private launcher/provider interface inventory without exporting
   private inputs, and identify the boundary contracts that V02–V06 must meet.
@@ -42,15 +42,19 @@ are not all locked to exact binary versions.
 
 This is an inventory, not a completed license clearance. Verify registry
 license texts, full exported Leonida dependency closure and redistribution
-notices before public binary distribution. Actual private launcher/provider
-inventory requires the maintainer's local source/receipt access. No title
-data or execution authorized.
+notices before public binary distribution. Local launcher identities and both provider export inventories have now been
+collected and reconciled with the reviewed source contracts. See
+[NATIVE-VULKAN-V00-BOUNDARY.md](NATIVE-VULKAN-V00-BOUNDARY.md).
+V00 exit accepted within architecture/inventory scope. Exact production
+binary selection and full release compliance remain V06 requirements;
+behavioral compatibility remains V02–V06 qualification. No title data or
+execution authorized.
 
 ## V01 — foundation (accepted)
 Existing physical RTX 4050 receipt plus hosted CI. Reopen only on concrete
 regression or changed foundation contract.
 
-## V02 — memory engine (next implementation milestone)
+## V02 — memory engine (active)
 - Physical heap and resource allocation with checked requirements, correct
   memory types, suballocation, alignment, and resource lifetime.
 - Actual guest virtual address and alias/page mapping contract, backing

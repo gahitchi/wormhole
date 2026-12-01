@@ -51,6 +51,31 @@ HRESULT wh_backing_acquire(uint64_t base,uint64_t bytes,WhBacking *out){
     if(total!=bytes){wh_backing_release(&b);return E_INVALIDARG;}
     *out=b;return S_OK;
 }
+HRESULT wh_access_acquire(uint64_t base,uint64_t bytes,WhBacking *out){
+    if(!out)return E_POINTER;
+    if(out->module||!base||base%WH_PAGE||!bytes||bytes%WH_PAGE||bytes/WH_PAGE>WH_MAX_RUNS||bytes>UINT64_MAX-base)return E_INVALIDARG;
+    WhBacking b={0};b.base=base;b.bytes=bytes;
+    if(!GetModuleHandleExW(0,L"xmem.dll",&b.module))return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    AcquireRuns access=(AcquireRuns)(Slot)GetProcAddress(b.module,"TuxBoxAcquirePhysicalAccess");
+    b.release=(WhReleaseBacking)(Slot)GetProcAddress(b.module,"TuxBoxReleasePhysicalBacking");
+    if(!access||!b.release){FreeLibrary(b.module);return E_NOTIMPL;}
+    // One entry per page bounds the maximum number of dense or hole runs.
+    // Avoid a size-discovery call: the output is already statically bounded.
+    uint32_t capacity=(uint32_t)(bytes/WH_PAGE);b.count=capacity;
+    SetLastError(ERROR_SUCCESS);
+    if(!access(base,bytes,b.runs,&b.count,&b.cookie)){
+        DWORD e=GetLastError();FreeLibrary(b.module);return failed(e);
+    }
+    if(!b.cookie||!b.count||b.count>capacity){wh_backing_release(&b);return E_INVALIDARG;}
+    uint64_t total=0;
+    for(uint32_t i=0;i<b.count;i++){
+        WhBackingRun r=b.runs[i];
+        if(!valid_run(r)||r.bytes>bytes-total){wh_backing_release(&b);return E_INVALIDARG;}
+        total+=r.bytes;
+    }
+    if(total!=bytes){wh_backing_release(&b);return E_INVALIDARG;}
+    *out=b;return S_OK;
+}
 HRESULT wh_backing_project(const WhBacking *b,uint64_t address,uint64_t bytes,WhBackingRun *out,uint32_t *count){
     if(!count)return E_POINTER;
     if(!b||!b->module||!bytes||address<b->base||bytes>b->bytes||address-b->base>b->bytes-bytes)return E_INVALIDARG;

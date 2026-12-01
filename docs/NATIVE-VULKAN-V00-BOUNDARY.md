@@ -121,3 +121,23 @@ milestones rather than assuming the three native smoke exports are sufficient.
 The actual XMem export inventory was not present in the intact suffix. Only
 that missing evidence needs to be collected; do not repeat compiler, license
 or D3D12 inventory. No executable loaded and no title authorization.
+
+## Final XMem inventory and V00 disposition
+
+Three complete x86-64 PE32+ XMem records from the maintainer's third inventory
+have distinct binary identities and identical named export maps: 53 named
+exports (36 XMem exports and 17 TuxBox extensions), no ordinal-only exports,
+no required names missing. AcquirePhysicalAccess=37, AcquirePhysicalBacking=38,
+AcquirePhysicalBackingRuns=39, NotePhysicalWrite=43, ReleasePhysicalBacking=46,
+ScanPhysicalWrites=47, SetBackingInvalidationCallback=48,
+ValidatePinnedPageMappings=50, WatchHeldPages=51. The prefix of the pasted
+inventory is truncated; the three complete records are sufficient for this
+interface inventory, not for identifying every local build. The provider
+shared across several known reference candidates also contains these exports.
+
+V00 architecture and source-inventory gate is accepted. V01 prior physical
+acceptance is retained. Proceed to V02; actual XMem behavior and exact
+production launcher selection remain explicit later gates, as does full
+redistribution review. Do not equate exports with ABI execution. V02 first
+changes the registration probe to a dense temporary access lease, retaining
+old persistent-import resource behavior until its separate integration step.

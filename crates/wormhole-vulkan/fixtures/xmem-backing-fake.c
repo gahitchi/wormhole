@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Independent synthetic XMem export fixture. Never install with a title. */
 #include "xmem-backing.h"
-static unsigned mode,acquired,released,attempts;
+static unsigned mode,acquired,released,attempts,access_attempts;
 static uint8_t *real_pages;
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 static Invalidate callback;
@@ -38,6 +38,13 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t addr
     if(mode==2)runs[needed-1].bytes=WH_PAGE-4;
     if(mode==5)*count=needed+1;
     return hold(cookie);
+}
+__declspec(dllexport) unsigned WINAPI fixture_access_attempts(void){return access_attempts;}
+__declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalAccess(uint64_t address,uint64_t bytes,WhBackingRun *runs,uint32_t *count,uint64_t *cookie){
+    access_attempts++;
+    BOOL ok=TuxBoxAcquirePhysicalBackingRuns(address,bytes,runs,count,cookie);
+    if(ok&&mode==8)runs[0].address=0; // legal upstream hole; dense-only consumer must reject
+    return ok;
 }
 __declspec(dllexport) void WINAPI TuxBoxReleasePhysicalBacking(uint64_t cookie){
     if(cookie==live_cookie&&cookie){released++;live_cookie=0;return;}

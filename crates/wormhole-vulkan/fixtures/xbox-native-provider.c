@@ -374,7 +374,7 @@ static HRESULT WINAPI register_pages(Device *d,uint64_t base,UINT count,SIZE_T *
         d->set_invalidation(invalidate_backing);
     }
     WhBacking probe={0};uint64_t epoch=epoch_now();
-    HRESULT hr=wh_backing_acquire(base,bytes,&probe);if(FAILED(hr))return hr;
+    HRESULT hr=wh_access_acquire(base,bytes,&probe);if(FAILED(hr))return hr;
     wh_backing_release(&probe);if(epoch!=epoch_now())return E_FAIL;
     uint64_t token=++d->next_pool;
     d->pools[free_slot]=(PagePool){base,bytes,token};*out=(SIZE_T)token;return S_OK;

@@ -18,6 +18,10 @@ typedef struct {
  * A successful acquisition owns exactly one XMem hold and DLL reference.
  * No pointer is valid in the separate Linux host address space. */
 HRESULT wh_backing_acquire(uint64_t base,uint64_t bytes,WhBacking *out);
+/* Short-lived CPU access preserving XMem write-watch tracking. Dense-only
+ * profile: reject holes rather than treating address zero as a pointer.
+ * Release with wh_backing_release before returning to long-lived work. */
+HRESULT wh_access_acquire(uint64_t base,uint64_t bytes,WhBacking *out);
 void wh_backing_release(WhBacking *backing);
 /* Map a guest interval to host pieces in guest order. Transactional:
  * required count is returned on insufficient capacity, no pieces written. */
