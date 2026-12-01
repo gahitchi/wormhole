@@ -42,28 +42,39 @@ echo "=== BUILD NATIVE RUNTIME ==="
 cargo build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml
 BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
 sha256sum "$BIN" "$SHADERS/fullscreen.vert.spv" "$SHADERS/solid.frag.spv" > "$OUT/binary-and-shaders.sha256"
+failures=0
+run_gate(){
+    local name="$1"; shift
+    if "$@"; then printf "%s\tPASS\n" "$name" | tee -a "$OUT/gates.tsv";
+    else local rc=$?; printf "%s\tFAIL\t%s\n" "$name" "$rc" | tee -a "$OUT/gates.tsv"; failures=$((failures+1)); fi
+}
 echo "=== V05D4 CONFIGURED GRAPHICS STATE ==="
-python3 tools/native-vulkan/test_graphics_state_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/state-test" --mode device
+run_gate D4 python3 tools/native-vulkan/test_graphics_state_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/state-test" --mode device
 echo "=== V05D5 PERSISTENT DEPTH ==="
 mkdir "$OUT/depth-shaders"
 cp "$SHADERS/solid.frag.spv" "$OUT/depth-shaders/"
 glslangValidator -V --target-env vulkan1.3 crates/wormhole-vulkan/fixtures/depth.vert -o "$OUT/depth-shaders/depth.vert.spv"
 spirv-val --target-env vulkan1.3 "$OUT/depth-shaders/depth.vert.spv"
-python3 tools/native-vulkan/test_depth_state_gpu.py --binary "$BIN" --shader-dir "$OUT/depth-shaders" --out "$OUT/depth-state-test" --mode device
+run_gate D5 python3 tools/native-vulkan/test_depth_state_gpu.py --binary "$BIN" --shader-dir "$OUT/depth-shaders" --out "$OUT/depth-state-test" --mode device
 echo "=== V05D6 MULTISAMPLE STENCIL ==="
-python3 tools/native-vulkan/test_msaa_stencil_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/msaa-stencil-test" --mode device
+run_gate D6 python3 tools/native-vulkan/test_msaa_stencil_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/msaa-stencil-test" --mode device
 echo "=== V05E1 TRANSLATED GRAPHICS ==="
-python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
+run_gate E1 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
 echo "=== V05E2 LINKED GRAPHICS ==="
-python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-linked" --out "$OUT/linked-test" --mode device --linked --unlinked-compiler "$OUT/compiler"
+run_gate E2 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-linked" --out "$OUT/linked-test" --mode device --linked --unlinked-compiler "$OUT/compiler"
 echo "=== V05E3 SMOOTH GRAPHICS ==="
-python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-smooth" --out "$OUT/smooth-test" --mode device --smooth --unlinked-compiler "$OUT/compiler"
+run_gate E3 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-smooth" --out "$OUT/smooth-test" --mode device --smooth --unlinked-compiler "$OUT/compiler"
 echo "=== V05E4 VERTEX FETCH ==="
-python3 tools/native-vulkan/test_vertex_fetch.py --binary "$BIN" --compiler "$OUT/compiler-fetch" --out "$OUT/fetch-test" --mode device
+run_gate E4 python3 tools/native-vulkan/test_vertex_fetch.py --binary "$BIN" --compiler "$OUT/compiler-fetch" --out "$OUT/fetch-test" --mode device
 echo "=== V05E5 BINDLESS GRAPHICS ==="
-python3 tools/native-vulkan/test_bindless_graphics.py --binary "$BIN" --compiler "$OUT/compiler-bindless" --out "$OUT/bindless-test" --mode device
+run_gate E5 python3 tools/native-vulkan/test_bindless_graphics.py --binary "$BIN" --compiler "$OUT/compiler-bindless" --out "$OUT/bindless-test" --mode device
 echo "=== V05E6 MESH GRAPHICS ==="
-python3 tools/native-vulkan/test_mesh_graphics.py --binary "$BIN" --compiler "$OUT/compiler-mesh" --out "$OUT/mesh-test" --mode device
+run_gate E6 python3 tools/native-vulkan/test_mesh_graphics.py --binary "$BIN" --compiler "$OUT/compiler-mesh" --out "$OUT/mesh-test" --mode device
+if (( failures != 0 )); then
+    echo "V05 GRAPHICS HARDWARE INCOMPLETE failures=$failures; see $OUT/gates.tsv"
+    echo "Receipts: $OUT"
+    exit 1
+fi
 rm -rf -- "$OUT/target"
 echo "V05 GRAPHICS HARDWARE PASS configured_state=1 persistent_depth=1 msaa_stencil=1 binary_graphics=1 flat_link=1 smooth_link=1 vertex_fetch=1 bindless_graphics=1 mesh_graphics=1"
 echo "Receipts: $OUT"
