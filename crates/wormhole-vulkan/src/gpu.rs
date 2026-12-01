@@ -1521,8 +1521,8 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
             let n=(words[i]>>16) as usize;let op=words[i]&65535;
             if op==17{
                 if n!=2 || !(matches!(words[i+1],1|4427|4464|4466) ||
-                    (bindless && model==4 && matches!(words[i+1],29|5302)) || (mesh && model==5365 && words[i+1]==5283)){
-                    return Err("unsupported translated graphics capability".into());
+                    (bindless && model==4 && matches!(words[i+1],29|50|5302)) || (mesh && model==5365 && words[i+1]==5283)){
+                    return Err(format!("unsupported translated graphics capability model={model} operand={:?}",words.get(i+1)).into());
                 }
             }
             if op==15{
