@@ -96,6 +96,17 @@ int main(void){
         p.RTVFormats[0]=old;
         puts("V06I XBOX PSO FORMAT LIFETIME PASS");
     }
+    const char *mask_test=getenv("WORMHOLE_NATIVE_TEST_PSO_MASK");
+    int masked=mask_test&&strcmp(mask_test,"1")==0;
+    void *masked_pso=NULL;
+    if(masked){
+        p.BlendState.RenderTarget[0].RenderTargetWriteMask=0x80;
+        bad=(void *)1;
+        CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_NOTIMPL&&!bad);
+        p.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_BLUE;
+        CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&masked_pso)&&masked_pso&&masked_pso!=pso);
+        p.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
+    }
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=format;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     void *image=NULL,*buffer=NULL,*dh=NULL,*q=NULL,*a=NULL,*l=NULL;
@@ -110,10 +121,12 @@ int main(void){
     CHECK(!AT(d,9,CreateAlloc)(d,0,&IID_ID3D12CommandAllocator,&a));
     CHECK(!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
     float black[4]={0,0,0,1},red[4]={1,0,0,1},blue[4]={0,0,1,1};
+    if(masked)black[1]=1; /* preserve green in the blue-only draw */
     AT(l,52,ClearRtv)(l,h,black,0,NULL);record_draw(l,root,pso,h,(RECT){0,0,4,8},red);
     CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
     CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
-    record_draw(l,root,pso,h,(RECT){4,0,8,8},blue);
+    record_draw(l,root,masked?masked_pso:pso,h,(RECT){4,0,8,8},blue);
+    if(masked)AT(masked_pso,2,Release)(masked_pso);
     AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(dh,2,Release)(dh);
     D3D12_RESOURCE_BARRIER barrier={0};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barrier.Transition.pResource=(ID3D12Resource *)image;barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     AT(l,26,Barrier)(l,1,&barrier);
@@ -122,13 +135,15 @@ int main(void){
     D3D12_RANGE full={0,2048},empty={0,0};uint8_t *mapped=NULL;CHECK(!AT(buffer,8,Map)(buffer,0,&full,(void **)&mapped)&&mapped);
     const uint8_t r[]={255,0,0,255},bl[]={0,0,255,255};
     const uint8_t hr[]={0,0x3c,0,0,0,0,0,0x3c},hb[]={0,0,0,0,0,0x3c,0,0x3c};
+    const uint8_t cyan[]={0,255,255,255},cyan_bgra[]={255,255,0,255},cyan_half[]={0,0,0,0x3c,0,0x3c,0,0x3c};
     unsigned bytes=fp16?8:4;
     for(unsigned y=0;y<8;y++){
-        for(unsigned x=0;x<8;x++){const uint8_t *want=fp16?(x<4?hr:hb):((x<4)^bgra?r:bl);CHECK(!memcmp(mapped+y*256+x*bytes,want,bytes));}
+        for(unsigned x=0;x<8;x++){const uint8_t *want=fp16?(x<4?hr:hb):((x<4)^bgra?r:bl);if(masked&&x>=4)want=fp16?cyan_half:bgra?cyan_bgra:cyan;CHECK(!memcmp(mapped+y*256+x*bytes,want,bytes));}
         for(unsigned x=8*bytes;x<256;x++)CHECK(!mapped[y*256+x]);
     }
     AT(buffer,9,Unmap)(buffer,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(image,2,Release)(image);AT(buffer,2,Release)(buffer);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
     if(f)printf("V06 RTV FORMAT PASS format=%s pixels=64\n",f);
+    if(masked)puts("V06I XBOX COLOR MASK PASS preserved_channels=3 pixels=64 invalid_mask_rejected=1");
     puts("V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1");
     puts("V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1");return 0;
 }
