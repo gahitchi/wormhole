@@ -182,7 +182,7 @@ def main():
             # compile_rdna2 imports its sibling modules; isolated mode requires
             # inserting the trusted script directory explicitly.
             script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
-            command = [sys.executable, "-I", "-c",
+            command = [sys.executable, "-I", "-B", "-c",
                        "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
                        str(script)] + command[3:]
             if a.software_integer:
