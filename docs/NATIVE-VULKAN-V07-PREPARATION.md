@@ -164,3 +164,37 @@ service is unavailable, stop and use an authorized implementation.
 This observation does not qualify the full Gaming Runtime contract or
 prove application initialization, and still requires explicit local
 authorization. The new combined invocation is untested on hardware.
+
+
+## V07G diagnostic acceptance and V07H service boundary
+
+Portable CI 46759376477 passed at f85276fd623d5a5406aa43125e9ce68b901e155e.
+Actual scratch-drive attachment has not been physically verified.
+The preceding observation established native Gaming Runtime initialization
+and subsequent networking/user interface rejections before a breakpoint,
+not an exact causal chain or a graphics failure.
+
+runtime_network_status.py is a standalone host-side Linux observation
+utility. It inspects interface flags in its caller's network namespace
+without external traffic. It distinguishes absence of an active
+non-loopback link, presence of such a link, and inspection failure.
+Interface flags do not establish routes, DNS, endpoint reachability,
+Xbox connectivity or authorization. No network or identity service is
+enabled in the application launcher by this change.
+
+Run independently with:
+
+    python3 tools/native-vulkan/runtime_network_status.py
+
+Public GDK contracts:
+- https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/networking/xnetworking/functions/xnetworkinggetconnectivityhint
+- https://learn.microsoft.com/en-us/gaming/gdk/docs/features/common/user/player-identity-xuser
+- https://learn.microsoft.com/en-us/gaming/gdk/docs/reference/system/xuser/functions/xuseraddresult
+
+An XUser success must correspond to an actual authorized user.
+Do not invent a signed-in identity, grant privileges, or substitute
+entitlement checks. An isolated network is not proof of internet access.
+Use the official SDK and an independently authorized application for
+future service interoperability tests. No unsupported private interface
+ABI is inferred from this host-side observation. The graphics backend and
+accepted receipts are unchanged; title initialization remains blocked.
