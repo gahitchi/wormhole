@@ -24,6 +24,7 @@ const PLACEMENT_ALIGN:u64=65536;
 struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,texel:u64,allocated:u64,initialized:bool,heap:usize}
 #[derive(Clone,Copy)]
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
+    Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32);
@@ -331,7 +332,7 @@ impl Store{
             _=>return Err(Error::Invalid),
         };
         let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
-        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC){
+        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST){
             return Err(Error::Invalid);
         }
         Ok((format,texel))
@@ -347,7 +348,7 @@ impl Store{
         let d=&self.device;
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
             .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         let handle=unsafe{d.create_image(&info,None)?};
         let mut memory=vk::DeviceMemory::null();
@@ -499,8 +500,27 @@ impl Store{
                 2=>{
                     if e!=0||(!img.initialized&&!initialized.contains(&id))||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
                     let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
-                    let buf=self.range(a,b,n)?;
-                    native.push(ImageCommand::Read(img.handle,buf.handle,b,(c/img.texel) as u32,img.width,img.height));
+                    let (buf,offset)=self.transfer_range(a,b,n)?;
+                    if offset%img.texel!=0{return Err(Error::Invalid);}
+                    native.push(ImageCommand::Read(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height));
+                },
+                4=>{
+                    if e!=0||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
+                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
+                    let (buf,offset)=self.transfer_range(a,b,n)?;
+                    if offset%img.texel!=0{return Err(Error::Invalid);}
+                    let old=img.initialized||initialized.contains(&id);
+                    native.push(ImageCommand::Upload(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height,old));
+                    initialized.insert(id);
+                },
+                5=>{
+                    if id==a||b!=0||c!=0||e!=0{return Err(Error::Invalid);}
+                    let src=self.images.get(&a).ok_or(Error::Invalid)?;
+                    if src.format!=img.format||src.width!=img.width||src.height!=img.height||
+                        (!src.initialized&&!initialized.contains(&a)){return Err(Error::Invalid);}
+                    let old=img.initialized||initialized.contains(&id);
+                    native.push(ImageCommand::Copy(src.handle,img.handle,img.width,img.height,old));
+                    initialized.insert(id);
                 },
                 3=>{
                     if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
@@ -548,6 +568,23 @@ impl Store{
                             .image_extent(vk::Extent3D{width,height,depth:1})];
                         d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffer,&copy);
                         transition(d,cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::Upload(image,buffer,offset,row,width,height,old)=>{
+                        transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        let copy=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).buffer_image_height(height)
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                            .image_extent(vk::Extent3D{width,height,depth:1})];
+                        d.cmd_copy_buffer_to_image(cb,buffer,image,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&copy);
+                        transition(d,cb,image,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::Copy(source,dest,width,height,old)=>{
+                        transition(d,cb,source,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        transition(d,cb,dest,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        let sub=vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                        let region=[vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D{width,height,depth:1})];
+                        d.cmd_copy_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region);
+                        transition(d,cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
+                        transition(d,cb,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
                     ImageCommand::Draw(image,view,width,height,pipeline,layout,push,rect)=>{
                         transition(d,cb,image,vk::ImageLayout::GENERAL,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);

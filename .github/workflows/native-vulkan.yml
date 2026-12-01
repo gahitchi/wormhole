@@ -296,6 +296,7 @@ jobs:
           x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" | tee "$RUNNER_TEMP/xbox-native-imports.log"
           ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/xbox-native-imports.log"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-native-test" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --host-marker "V06C COPY_BATCH count=2 submissions=1" --guest-marker "V06G XBOX RTV PASS pixels=6 persistent_submissions=2"
+          grep -F 'V06 TEXTURE TRANSFER PASS pixels=6 upload=1 image_copy=1 readback=1 padding_preserved=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
           grep -F 'V06J XBOX HEAP PASS placed=2 bytes=64 overlap_rejected=1 retained=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
           grep -F 'V06K XBOX COMMITTED PASS bytes=64 allocation_info=196608 invalid_rejected=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/runtime-pe-capacity" --marker "V06 RUNTIME PE CAPACITY PASS bytes=20971520 upload_chunks=2 readback_chunks=2" --host-marker "V06C COPY_BATCH count=1 submissions=1"

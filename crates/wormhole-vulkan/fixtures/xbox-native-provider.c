@@ -214,13 +214,15 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!heap||!desc)return E_INVALIDARG;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D){
-        if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||
+        int target=desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if(clear&&(!target||clear->Format!=desc->Format))return E_INVALIDARG;
+        if(flags!=D3D12_HEAP_FLAG_NONE||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||
            heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||
            heap->CreationNodeMask>1||heap->VisibleNodeMask>1||desc->Alignment||!desc->Width||desc->Width>16384||
            !desc->Height||desc->Height>16384||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
            !color_texel(desc->Format)||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality||
-           desc->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||
-           state!=D3D12_RESOURCE_STATE_RENDER_TARGET)return E_NOTIMPL;
+           desc->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||(!target&&desc->Flags!=D3D12_RESOURCE_FLAG_NONE)||
+           !((target&&state==D3D12_RESOURCE_STATE_RENDER_TARGET)||state==D3D12_RESOURCE_STATE_COPY_DEST||state==D3D12_RESOURCE_STATE_COPY_SOURCE))return E_NOTIMPL;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[12],result[8];wh_put32(b,(uint32_t)desc->Width);wh_put32(b+4,desc->Height);wh_put32(b+8,(uint32_t)desc->Format);
         hr=status(wh_rpc_call(&d->rpc,20,b,12,result,8));if(FAILED(hr)){free(r);return hr;}
@@ -528,7 +530,7 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
        (dst->backing&&(!l->obj.parent->xmem_writeback||dst->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(dst)))||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
     if(mixed&&(src->backing||dst->backing)){l->error=E_NOTIMPL;return;}
-    if(mixed){if(l->ordered_count>=192){l->error=E_INVALIDARG;return;}l->ordered[l->ordered_count++]=(uint8_t)l->count;}
+    if(l->ordered_count>=192){l->error=E_INVALIDARG;return;}l->ordered[l->ordered_count++]=(uint8_t)l->count;
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
 }
 static HRESULT WINAPI create_heap(Device *d,const D3D12_DESCRIPTOR_HEAP_DESC *desc,const GUID *iid,void **out){
@@ -551,7 +553,7 @@ static Resource **rtv_slot(Device *d,uint64_t handle){
 }
 static void WINAPI create_rtv(Device *d,Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Resource **slot=rtv_slot(d,handle.ptr);
-    if(!slot||!child(r?&r->obj:NULL,d,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||desc)fatal("unsupported RTV descriptor");
+    if(!slot||!child(r?&r->obj:NULL,d,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc)fatal("unsupported RTV descriptor");
     addref(&r->obj);if(*slot)release(&(*slot)->obj);*slot=r;
 }
 static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t *words,D3D12_RESOURCE_STATES before,D3D12_RESOURCE_STATES after){
@@ -559,7 +561,9 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         if(l->allocator->recording||l->generation!=l->allocator->generation){l->error=E_FAIL;return 0;}
         l->phase=OPEN;l->allocator->recording=1;
     }
-    if(l->phase!=OPEN||FAILED(l->error)||l->allocator->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
+    int direct=l->allocator->type==D3D12_COMMAND_LIST_TYPE_DIRECT;
+    int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3;
+    if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
     l->ordered[l->ordered_count++]=(uint8_t)(128+l->image_count);
     ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;memcpy(op->words,words,48);op->before=before;op->after=after;
     addref(&image->obj);if(buffer)addref(&buffer->obj);return 1;
@@ -661,22 +665,45 @@ static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *b
         D3D12_RESOURCE_STATES before=b->Transition.StateBefore,after=b->Transition.StateAfter;
         if(!child(r?&r->obj:NULL,l->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
            (b->Transition.Subresource!=0&&b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)||
-           !((before==D3D12_RESOURCE_STATE_RENDER_TARGET&&after==D3D12_RESOURCE_STATE_COPY_SOURCE)||(before==D3D12_RESOURCE_STATE_COPY_SOURCE&&after==D3D12_RESOURCE_STATE_RENDER_TARGET))){l->error=E_NOTIMPL;return;}
+           before==after||
+           (before!=D3D12_RESOURCE_STATE_COPY_DEST&&before!=D3D12_RESOURCE_STATE_COPY_SOURCE&&before!=D3D12_RESOURCE_STATE_RENDER_TARGET)||
+           (after!=D3D12_RESOURCE_STATE_COPY_DEST&&after!=D3D12_RESOURCE_STATE_COPY_SOURCE&&after!=D3D12_RESOURCE_STATE_RENDER_TARGET)||
+           ((before==D3D12_RESOURCE_STATE_RENDER_TARGET||after==D3D12_RESOURCE_STATE_RENDER_TARGET)&&
+            (l->allocator->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))){l->error=E_NOTIMPL;return;}
         uint64_t words[6]={0};if(!image_record(l,r,NULL,words,before,after))return;
     }
 }
+static int texture_footprint(const Resource *image,const Resource *buffer,const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p){
+    unsigned bytes=color_texel(image->desc.Format);
+    return bytes&&buffer->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&!buffer->backing&&
+        p->Footprint.Format==image->desc.Format&&p->Footprint.Width==image->desc.Width&&p->Footprint.Height==image->desc.Height&&
+        p->Footprint.Depth==1&&p->Offset%512==0&&p->Footprint.RowPitch%256==0&&p->Footprint.RowPitch>=image->desc.Width*bytes&&
+        range(buffer,p->Offset,(uint64_t)p->Footprint.RowPitch*(image->desc.Height-1)+image->desc.Width*bytes);
+}
 static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *region){
-    if(!src||!dst||x||y||z||region||src->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||src->SubresourceIndex||
-       dst->Type!=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT){l->error=E_NOTIMPL;return;}
+    if(!src||!dst||x||y||z||region){l->error=E_NOTIMPL;return;}
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
-    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&dst->PlacedFootprint;
-    if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||
-       a->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||b->heap.Type!=D3D12_HEAP_TYPE_READBACK||
-       p->Footprint.Format!=a->desc.Format||p->Footprint.Width!=a->desc.Width||p->Footprint.Height!=a->desc.Height||
-       p->Footprint.Depth!=1||p->Offset%512||p->Footprint.RowPitch%256||p->Footprint.RowPitch<a->desc.Width*color_texel(a->desc.Format)||
-       !range(b,p->Offset,(uint64_t)p->Footprint.RowPitch*(a->desc.Height-1)+a->desc.Width*color_texel(a->desc.Format))){l->error=E_INVALIDARG;return;}
-    uint64_t words[6]={2,a->id,b->id,p->Offset,p->Footprint.RowPitch,0};
-    image_record(l,a,b,words,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
+    if(src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->SubresourceIndex==0&&a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D){
+        if(dst->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT){
+            const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&dst->PlacedFootprint;
+            if((b->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!b->placed)||!texture_footprint(a,b,p)){l->error=E_INVALIDARG;return;}
+            uint64_t words[6]={2,a->id,b->id,p->Offset,p->Footprint.RowPitch,0};
+            image_record(l,a,b,words,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);return;
+        }
+        if(dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&dst->SubresourceIndex==0&&b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+           a->desc.Format==b->desc.Format&&a->desc.Width==b->desc.Width&&a->desc.Height==b->desc.Height){
+            uint64_t words[6]={5,b->id,a->id,0,0,0};
+            image_record(l,b,a,words,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_DEST);return;
+        }
+    }
+    if(src->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&dst->SubresourceIndex==0&&b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D){
+        const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&src->PlacedFootprint;
+        if((a->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!a->placed)||!texture_footprint(b,a,p)){l->error=E_INVALIDARG;return;}
+        uint64_t words[6]={4,b->id,a->id,p->Offset,p->Footprint.RowPitch,0};
+        image_record(l,b,a,words,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_DEST);return;
+    }
+    l->error=E_NOTIMPL;
 }
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
@@ -685,6 +712,11 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
         if(states[k]!=op->before||(op->buffer&&op->buffer->mapped))fatal("image state or mapping mismatch");
+        if(op->words[0]==5){
+            Resource *src=op->buffer;size_t s=0;while(s<used&&resources[s]!=src)s++;
+            if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
+            if(states[s]!=D3D12_RESOURCE_STATE_COPY_SOURCE)fatal("source image state mismatch");
+        }
         states[k]=op->after;if(op->words[0]&&++n>256)fatal("image batch limit");
     }
     return used;
@@ -768,6 +800,7 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->mapped||l->copies[j].dst->mapped)fatal("mapped resource in queue submission");
     }
     if(queue->type!=D3D12_COMMAND_LIST_TYPE_COPY){execute_ordered(queue,count,lists);return;}
+    for(UINT i=0;i<count;i++)if(lists[i]->image_count){execute_ordered(queue,count,lists);return;}
     uint64_t epoch=epoch_now();int virtual_used=0,writeback=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];

@@ -121,6 +121,41 @@ int main(void){
     AT(rb,9,Unmap)(rb,0,&empty);
     AT(dl,2,Release)(dl);AT(da,2,Release)(da);AT(direct,2,Release)(direct);AT(image,2,Release)(image);AT(rb,2,Release)(rb);
     puts("V06G XBOX RTV PASS pixels=6 persistent_submissions=2");
+    /* Upload from a pitched buffer, image-to-image copy and readback on the
+       actual Xbox COPY queue. Padding must never be treated as pixels. */
+    void *upload=NULL,*first=NULL,*second=NULL,*texture_rb=NULL;
+    D3D12_RESOURCE_DESC tex=im;tex.Flags=D3D12_RESOURCE_FLAG_NONE;
+    heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+    if(AT(dev,27,CreateRes)(dev,&heap,0,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&first)||
+       AT(dev,27,CreateRes)(dev,&heap,0,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&second))return 81;
+    heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+    if(AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&upload))return 82;
+    heap.Type=D3D12_HEAP_TYPE_READBACK;
+    if(AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&texture_rb))return 83;
+    if(AT(upload,8,Map)(upload,0,&empty,(void **)&mapped)||!mapped)return 84;
+    memset(mapped,0xa5,512);for(unsigned yy=0;yy<2;yy++)for(unsigned xx=0;xx<12;xx++)mapped[yy*256+xx]=(uint8_t)(yy*17+xx);
+    AT(upload,9,Unmap)(upload,0,&readback);
+    if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 85;
+    D3D12_TEXTURE_COPY_LOCATION u={0},t1={0},t2={0},tr={0};
+    u.pResource=(ID3D12Resource *)upload;u.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    u.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,3,2,1,256};
+    t1.pResource=(ID3D12Resource *)first;t1.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    t2.pResource=(ID3D12Resource *)second;t2.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    tr=u;tr.pResource=(ID3D12Resource *)texture_rb;
+    AT(list,16,TextureCopy)(list,&t1,0,0,0,&u,NULL);
+    barrier.Transition.pResource=(ID3D12Resource *)first;barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+    AT(list,26,Barrier)(list,1,&barrier);
+    AT(list,16,TextureCopy)(list,&t2,0,0,0,&t1,NULL);
+    barrier.Transition.pResource=(ID3D12Resource *)second;AT(list,26,Barrier)(list,1,&barrier);
+    AT(list,16,TextureCopy)(list,&tr,0,0,0,&t2,NULL);
+    if(AT(list,9,NoArg)(list))return 86;
+    AT(queue,10,Execute)(queue,1,lists);
+    if(AT(texture_rb,8,Map)(texture_rb,0,&readback,(void **)&mapped)||!mapped)return 87;
+    for(unsigned yy=0;yy<2;yy++){for(unsigned xx=0;xx<12;xx++)if(mapped[yy*256+xx]!=(uint8_t)(yy*17+xx))return 88;for(unsigned xx=12;xx<256;xx++)if(mapped[yy*256+xx])return 89;}
+    AT(texture_rb,9,Unmap)(texture_rb,0,&empty);
+    if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL)||AT(list,9,NoArg)(list))return 90;
+    AT(upload,2,Release)(upload);AT(first,2,Release)(first);AT(second,2,Release)(second);AT(texture_rb,2,Release)(texture_rb);
+    puts("V06 TEXTURE TRANSFER PASS pixels=6 upload=1 image_copy=1 readback=1 padding_preserved=1");
     /* Two views in one native device-local buffer allocation. Copy queue
        COMMON promotion/decay, nonzero backing offsets, retention after heap release. */
     D3D12_HEAP_DESC mh={0},got_heap={0};mh.SizeInBytes=131072;mh.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;

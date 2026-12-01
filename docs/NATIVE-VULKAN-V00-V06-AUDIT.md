@@ -308,3 +308,17 @@ one Vulkan command buffer and signals one timeline submission. Mixed CI
 requires a single native submission with the existing compute/copy/image
 output oracles. Mixed XMem writes, multi-queue ownership and asynchronous
 mixed submission remain unresolved; current completion is synchronous.
+
+## Persistent texture transfers
+
+The existing Xbox CopyTextureRegion path supports whole-subresource pitched
+buffer-to-image, image-to-image and image-to-buffer transfers, including on
+COPY queues. Native images support transfer destination usage and track
+initialization across a submission. The host resolves placed buffer offsets
+and validates format, pitch and source initialization before recording.
+Guest image state checks track both copy source and destination; RTVs require
+render-target flags. Compatible optimized-clear hints are accepted without
+pretending they initialize memory. The CI path uploads a pitched pattern,
+copies it to a second texture, then checks every pixel and untouched padding.
+This enables real texture ingress but not sampled descriptors, partial
+regions, arrays, mips, depth/compressed formats or placed texture backing.
