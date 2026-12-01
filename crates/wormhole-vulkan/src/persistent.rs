@@ -71,7 +71,7 @@ enum OrderedGroup{
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
@@ -122,7 +122,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1066,20 +1066,35 @@ impl Store{
         let (format,_)=self.color_format(dxgi)?;
         if !self.graphics{return Err(Error::Invalid);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
-        if self.pipelines.len()>=128{return Err(Error::Limit);}
+        if self.graphics_handles.len()>=128{return Err(Error::Limit);}
         if self.library.is_none(){
             self.library=Some(crate::programs::Library::load(dir).map_err(|e|{eprintln!("V06I library: {e}");Error::Backend})?);
         }
-        let package=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
+        let (index,package)=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
+        // Fixed graphics state is validated by the PE boundary; format is
+        // the one variable native pipeline state in this bounded profile.
+        let identity=(index,dxgi);
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
-        let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
-            .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
-        self.pipelines.insert(id,pipeline);self.next=next;
-        println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
+        if let Some((_,refs))=self.pipelines.get_mut(&identity){
+            *refs=refs.checked_add(1).ok_or(Error::Limit)?;
+            println!("V06I PIPELINE_REUSE id={id} refs={refs}");
+        }else{
+            let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
+                .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
+            self.pipelines.insert(identity,(pipeline,1));
+            println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
+        }
+        self.graphics_handles.insert(id,identity);self.next=next;
         Ok(id)
     }
     pub(crate) fn graphics_destroy(&mut self,id:u64)->Result<()>{
-        self.pipelines.remove(&id).ok_or(Error::Invalid)?;Ok(())
+        let identity=*self.graphics_handles.get(&id).ok_or(Error::Invalid)?;
+        let (_,refs)=self.pipelines.get_mut(&identity).ok_or(Error::Backend)?;
+        *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
+        let last=*refs==0;
+        self.graphics_handles.remove(&id);
+        if last{self.pipelines.remove(&identity);}
+        Ok(())
     }
     fn image_range()->vk::ImageSubresourceRange{
         vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
@@ -1128,7 +1143,8 @@ impl Store{
                 },
                 3=>{
                     if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
-                    let pipeline=self.pipelines.get(&a).filter(|p|p.format==img.format).ok_or(Error::Invalid)?;
+                    let identity=self.graphics_handles.get(&a).ok_or(Error::Invalid)?;
+                    let pipeline=self.pipelines.get(identity).map(|(p,_)|p).filter(|p|p.format==img.format).ok_or(Error::Invalid)?;
                     let color=[b as u32,(b>>32) as u32,c as u32,(c>>32) as u32];
                     if !color.iter().all(|&v|matches!(v,0|0x3f800000)){return Err(Error::Invalid);}
                     let rect=[e as u16 as u32,(e>>16) as u16 as u32,(e>>32) as u16 as u32,(e>>48) as u16 as u32];
@@ -1426,7 +1442,7 @@ impl Drop for Store{
             let _=self.device.device_wait_idle();
             self.presenter.take();
             self.device.destroy_command_pool(self.pool,None);
-            self.compute_handles.clear();self.compute.clear();self.pipelines.clear();
+            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
