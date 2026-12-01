@@ -129,9 +129,13 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
     ]{
         if get(name).as_deref()!=Some(value){return Err(format!("MVP missing or invalid {name}").into());}
     }
+    let xmem=match get("WORMHOLE_NATIVE_MVP_XMEM").as_deref(){None=>false,Some("1")=>true,_=>return Err("MVP invalid XMem profile".into())};
+    for name in ["WORMHOLE_NATIVE_XMEM_ACCESS","WORMHOLE_NATIVE_XMEM_WRITEBACK"]{
+        let value=get(name);
+        if (xmem&&value.as_deref()!=Some("1"))||(!xmem&&value.is_some()){return Err(format!("MVP invalid {name}").into());}
+    }
     for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE",
-        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XMEM_WRITEBACK",
-        "WORMHOLE_NATIVE_XMEM_ACCESS","WORMHOLE_NATIVE_XDAT_HELPER"]{
+        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XDAT_HELPER"]{
         if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
     }
     for name in ["WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT","WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE",
@@ -166,6 +170,17 @@ mod mvp_profile_tests{
         env.insert("WORMHOLE_NATIVE_XBOX_SPARSE","1");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
         env.remove("WORMHOLE_NATIVE_XBOX_SPARSE");
+        env.insert("WORMHOLE_NATIVE_XMEM_ACCESS","1");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_MVP_XMEM","1");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_XMEM_WRITEBACK","1");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
+        env.insert("WORMHOLE_NATIVE_MVP_XMEM","0");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.remove("WORMHOLE_NATIVE_MVP_XMEM");
+        env.remove("WORMHOLE_NATIVE_XMEM_ACCESS");
+        env.remove("WORMHOLE_NATIVE_XMEM_WRITEBACK");
         env.insert("WORMHOLE_REQUIRE_DEVICE_ID","10de:28e1");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
         env.remove("WORMHOLE_REQUIRE_CPU");
@@ -397,6 +412,7 @@ impl Context {
     pub(crate) fn session(mask:u32)->Result<Self>{
         if validate_mvp_profile(mask,|key|std::env::var(key).ok())?{
             println!("MVP PROFILE accepted mask={mask} backend=native-vulkan");
+            if std::env::var("WORMHOLE_NATIVE_MVP_XMEM").as_deref()==Ok("1"){println!("MVP XMEM PROFILE accepted staged_copy_only=1");}
         }
         Self::new(Requirements::from_mask(mask)?,true)
     }
