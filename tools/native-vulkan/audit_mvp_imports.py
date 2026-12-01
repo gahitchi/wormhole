@@ -12,7 +12,7 @@ import pathlib
 import struct
 from check_mvp_exports import verify
 
-TARGETS = {"d3d12_xs.dll", "d3d12_xs_native.dll", "xmem.dll", "xhttp.dll"}
+TARGETS = {"d3d12_xs.dll", "d3d12_xs_native.dll", "xmem.dll", "xhttp.dll", "tuxbox_xhttp.dll"}
 MAX_SYMBOLS = 65536
 
 def imports(data):
