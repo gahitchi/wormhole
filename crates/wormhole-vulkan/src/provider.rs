@@ -218,3 +218,22 @@ pub unsafe extern "C" fn wh_native_graphics_create_v2(id:u64,input:*const u8,len
 pub extern "C" fn wh_native_graphics_destroy_v2(id:u64,pipeline:u64)->i32{
     status(||buffer_call(id,|s|s.graphics_destroy(pipeline)))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_heap_create_v2(id:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.heap_create(size))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_heap_destroy_v2(id:u64,heap:u64)->i32{
+    status(||buffer_call(id,|s|s.heap_destroy(heap)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_placed_create_v2(id:u64,heap:u64,offset:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let r=buffer_call(id,|s|s.placed_create(heap,offset,size))?;unsafe{out.write_unaligned(r)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_placed_destroy_v2(id:u64,resource:u64)->i32{
+    status(||buffer_call(id,|s|s.placed_destroy(resource)))
+}

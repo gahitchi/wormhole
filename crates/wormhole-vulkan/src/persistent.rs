@@ -10,6 +10,9 @@ pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
 impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");Self::Backend}}
 struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64}
+struct Heap{open:bool,views:usize}
+struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
+const PLACEMENT_ALIGN:u64=65536;
 struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,allocated:u64,initialized:bool}
 #[derive(Clone,Copy)]
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
@@ -18,7 +21,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,
-    live:BTreeMap<u64,Buffer>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool)->Result<Self>{
@@ -28,9 +31,10 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,live:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
-    pub(crate) fn create(&mut self,size:u64)->Result<u64>{
+    pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
+    fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
         if size>MAX_BYTES||self.logical.checked_add(size).ok_or(Error::Limit)?>MAX_BYTES||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
@@ -45,17 +49,19 @@ impl Store{
                 out.memory_requirements
             };
             if self.allocated.checked_add(req.size).ok_or(Error::Limit)?>MAX_ALLOCATED{return Err(Error::Limit);}
-            let flags=vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT;
-            let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(flags)).ok_or(Error::Backend)?;
+            let flags=if local{vk::MemoryPropertyFlags::DEVICE_LOCAL}else{vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT};
+            let compatible=|i:u32|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(flags);
+            let ty=if local{(0..self.props.memory_type_count).find(|&i|compatible(i)&&!self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))}else{None}
+                .or_else(||(0..self.props.memory_type_count).find(|&i|compatible(i))).ok_or(Error::Backend)?;
             let mut dedicated_info=vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
             let mut alloc=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
             if dedicated.requires_dedicated_allocation==vk::TRUE{alloc=alloc.push_next(&mut dedicated_info);}
             memory=unsafe{d.allocate_memory(&alloc,None)?};
             unsafe{
                 d.bind_buffer_memory(handle,memory,0)?;
-                let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
+                if !local{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
                 std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
-                d.unmap_memory(memory);
+                d.unmap_memory(memory);}
             }
             Ok(req.size)
         })();
@@ -63,7 +69,58 @@ impl Store{
         self.live.insert(id,Buffer{handle,memory,size,allocated});
         self.next=next;self.logical+=size;self.allocated+=allocated;Ok(id)
     }
+    pub(crate) fn heap_create(&mut self,size:u64)->Result<u64>{
+        if size==0||size%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
+        let id=self.allocate(size,true)?;
+        self.heaps.insert(id,Heap{open:true,views:0});
+        println!("V06J HEAP_CREATE id={id} bytes={size} allocations=1");
+        Ok(id)
+    }
+    pub(crate) fn placed_create(&mut self,heap:u64,offset:u64,size:u64)->Result<u64>{
+        if size==0||size%4!=0||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
+        if self.placed.len()>=4096{return Err(Error::Limit);}
+        let h=self.heaps.get(&heap).filter(|h|h.open).ok_or(Error::Invalid)?;
+        let reserved=size.checked_add(PLACEMENT_ALIGN-1).ok_or(Error::Invalid)?/PLACEMENT_ALIGN*PLACEMENT_ALIGN;
+        let end=offset.checked_add(reserved).ok_or(Error::Invalid)?;
+        if end>self.live.get(&heap).ok_or(Error::Backend)?.size{return Err(Error::Invalid);}
+        if self.placed.values().any(|p|p.heap==heap&&offset<p.offset+p.reserved&&p.offset<end){return Err(Error::Invalid);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let count=h.views.checked_add(1).ok_or(Error::Limit)?;
+        self.placed.insert(id,Placed{heap,offset,size,reserved});self.next=next;
+        self.heaps.get_mut(&heap).ok_or(Error::Backend)?.views=count;
+        println!("V06J PLACED_CREATE heap={heap} id={id} offset={offset} bytes={size}");
+        Ok(id)
+    }
+    fn release_heap_if_unused(&mut self,id:u64)->Result<()>{
+        let h=self.heaps.get(&id).ok_or(Error::Invalid)?;
+        if !h.open&&h.views==0{
+            self.heaps.remove(&id);self.destroy(id)?;
+            println!("V06J HEAP_FREE id={id}");
+        }
+        Ok(())
+    }
+    pub(crate) fn heap_destroy(&mut self,id:u64)->Result<()>{
+        let h=self.heaps.get_mut(&id).filter(|h|h.open).ok_or(Error::Invalid)?;
+        h.open=false;
+        println!("V06J HEAP_CLOSE id={id} retained_views={}",h.views);
+        self.release_heap_if_unused(id)
+    }
+    pub(crate) fn placed_destroy(&mut self,id:u64)->Result<()>{
+        let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
+        let h=self.heaps.get_mut(&p.heap).ok_or(Error::Backend)?;
+        h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
+        self.release_heap_if_unused(p.heap)
+    }
+    // Copy resolution uses physical backing offsets, not just guest handles.
+    fn transfer_range(&self,id:u64,offset:u64,size:u64)->Result<(vk::Buffer,u64)>{
+        if let Some(p)=self.placed.get(&id){
+            if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
+            return Ok((self.live.get(&p.heap).ok_or(Error::Backend)?.handle,p.offset+offset));
+        }
+        Ok((self.range(id,offset,size)?.handle,offset))
+    }
     fn range(&self,id:u64,offset:u64,size:u64)->Result<&Buffer>{
+        if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         let b=self.live.get(&id).ok_or(Error::Invalid)?;
         if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>b.size{return Err(Error::Invalid);}
         Ok(b)
@@ -131,8 +188,8 @@ impl Store{
         let mut native=Vec::with_capacity(items.len());
         for &[src,so,dst,doff,size] in items{
             if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
-            let a=self.range(src,so,size)?.handle;let b=self.range(dst,doff,size)?.handle;
-            if src==dst&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
+            let (a,so)=self.transfer_range(src,so,size)?;let (b,doff)=self.transfer_range(dst,doff,size)?;
+            if a==b&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
             native.push((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)));
         }
         // Only overlapping ranges with at least one write need a dependency.
@@ -308,6 +365,7 @@ impl Store{
         self.logical-=u64::from(img.width)*u64::from(img.height)*4;self.allocated-=img.allocated;Ok(())
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
         unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
         self.logical-=b.size;self.allocated-=b.allocated;Ok(())

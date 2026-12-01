@@ -10,6 +10,9 @@ typedef void (WINAPI *Slot)(void);
 typedef HRESULT (WINAPI *Factory)(void *,const void *,const GUID *,void **);
 typedef HRESULT (WINAPI *Query)(void *,const GUID *,void **);
 typedef ULONG (WINAPI *Release)(void *);
+typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,uint64_t,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef D3D12_HEAP_DESC *(WINAPI *HeapDesc)(void *,D3D12_HEAP_DESC *);
 typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_HEAP_FLAGS,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateQueue)(void *,const D3D12_COMMAND_QUEUE_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
@@ -116,6 +119,37 @@ int main(void){
     AT(rb,9,Unmap)(rb,0,&empty);
     AT(dl,2,Release)(dl);AT(da,2,Release)(da);AT(direct,2,Release)(direct);AT(image,2,Release)(image);AT(rb,2,Release)(rb);
     puts("V06G XBOX RTV PASS pixels=6 persistent_submissions=2");
+    /* Two views in one native device-local buffer allocation. Copy queue
+       COMMON promotion/decay, nonzero backing offsets, retention after heap release. */
+    D3D12_HEAP_DESC mh={0},got_heap={0};mh.SizeInBytes=131072;mh.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;
+    mh.Properties.CreationNodeMask=mh.Properties.VisibleNodeMask=1;mh.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    void *memory=NULL,*pa=NULL,*pb=NULL,*bad=(void *)1;
+    desc.Width=64;
+    if(AT(dev,28,CreateMemoryHeap)(dev,&mh,&IID_ID3D12Heap,&memory)||!memory)return 50;
+    if(AT(memory,8,HeapDesc)(memory,&got_heap)!=&got_heap||got_heap.SizeInBytes!=131072)return 51;
+    if(AT(dev,29,CreatePlaced)(dev,memory,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&pa))return 52;
+    if(AT(dev,29,CreatePlaced)(dev,memory,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&pb))return 53;
+    if(AT(dev,29,CreatePlaced)(dev,memory,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&bad)!=E_INVALIDARG||bad)return 54;
+    if(AT(dev,29,CreatePlaced)(dev,memory,4,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&bad)!=E_INVALIDARG||bad)return 55;
+    if(AT(dev,29,CreatePlaced)(dev,memory,131072,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&bad)!=E_INVALIDARG||bad)return 56;
+    if(AT(pa,8,Map)(pa,0,&empty,(void **)&mapped)!=E_INVALIDARG||mapped)return 57;
+    AT(memory,2,Release)(memory);
+    if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 58;
+    AT(list,15,Copy)(list,pa,0,src,0,64);
+    AT(list,15,Copy)(list,pb,0,pa,0,64);
+    AT(list,15,Copy)(list,dst,0,pb,0,64);
+    if(AT(list,9,NoArg)(list))return 59;
+    AT(pa,2,Release)(pa);AT(pb,2,Release)(pb);
+    /* Change readback oracle from the old identical contents by changing source. */
+    if(AT(src,8,Map)(src,0,&empty,(void **)&mapped)||!mapped)return 60;
+    for(unsigned i=0;i<64;i++)mapped[i]=(uint8_t)(i^0x42);
+    AT(src,9,Unmap)(src,0,&full);
+    AT(queue,10,Execute)(queue,1,lists);
+    if(AT(dst,8,Map)(dst,0,&full,(void **)&mapped)||!mapped)return 61;
+    for(unsigned i=0;i<64;i++)if(mapped[i]!=(uint8_t)(i^0x42))return 62;
+    AT(dst,9,Unmap)(dst,0,&empty);
+    if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL)||AT(list,9,NoArg)(list))return 63;
+    puts("V06J XBOX HEAP PASS placed=2 bytes=64 overlap_rejected=1 retained=1");
     /* Children retain the device, and a recorded list retains resources. */
     if(AT(dev,2,Release)(dev)!=6)return 25;
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);
