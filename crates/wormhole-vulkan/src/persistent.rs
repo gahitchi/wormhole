@@ -16,7 +16,7 @@ fn runtime_budget()->Result<Option<u64>>{
 #[derive(Debug)]
 pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
-impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");Self::Backend}}
+impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");match e{vk::Result::ERROR_OUT_OF_DEVICE_MEMORY|vk::Result::ERROR_OUT_OF_HOST_MEMORY|vk::Result::ERROR_TOO_MANY_OBJECTS=>Self::Limit,_=>Self::Backend}}}
 struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64,heap:usize}
 struct Heap{open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}

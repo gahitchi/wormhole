@@ -184,3 +184,9 @@ copies data beyond the previous 16 MiB boundary, releases and reallocates,
 and crosses 4096 authenticated requests. Physical qualification, full PE
 large-map acceptance, suballocation and multi-device/global accounting remain
 open. No retail title data or execution claimed.
+
+The Wine gate additionally creates two 20 MiB guest buffers, fills the full
+upload mapping, copies via Vulkan and checks every byte of the readback,
+requiring the two chunk sizes in the native log. Vulkan allocation exhaustion
+maps to the existing resource-limit status rather than fatal transport loss.
+The default smoke allocation-query cap is retained. CI pending.

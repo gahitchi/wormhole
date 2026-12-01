@@ -178,7 +178,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
     for(UINT i=0;i<count;i++){
         if(!default_buffer_desc(&descs[i]))return out;
         uint64_t reserved=(descs[i].Width+65535)&~UINT64_C(65535);
-        if(reserved>UINT64_MAX-total)return out;
+        if(reserved>UINT64_MAX-total||(!getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")&&reserved>16u*1024u*1024u-total))return out;
         total+=reserved;
     }
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,65536};return out;

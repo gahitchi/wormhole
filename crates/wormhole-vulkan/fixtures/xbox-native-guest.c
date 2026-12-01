@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 typedef void (WINAPI *Slot)(void);
 #define AT(o,n,T) ((T)((*(Slot **)(o))[n]))
 typedef HRESULT (WINAPI *Factory)(void *,const void *,const GUID *,void **);
@@ -172,6 +173,29 @@ int main(void){
     AT(dst,9,Unmap)(dst,0,&empty);
     if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL)||AT(list,9,NoArg)(list))return 72;
     puts("V06K XBOX COMMITTED PASS bytes=64 allocation_info=196608 invalid_rejected=1");
+    if(getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")){
+        // Exercise the real PE map/unmap and GPU copy over two wire chunks.
+        const SIZE_T n=20u*1024u*1024u;
+        void *large_src=NULL,*large_dst=NULL;
+        desc.Width=n;heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+        if(AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&large_src))return 73;
+        heap.Type=D3D12_HEAP_TYPE_READBACK;
+        if(AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&large_dst))return 74;
+        D3D12_RANGE large={0,n};
+        if(AT(large_src,8,Map)(large_src,0,&empty,(void **)&mapped)||!mapped)return 75;
+        for(SIZE_T i=0;i<n;i++)mapped[i]=(uint8_t)(i^(i>>12)^(i>>20));
+        AT(large_src,9,Unmap)(large_src,0,&large);
+        if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 76;
+        AT(list,15,Copy)(list,large_dst,0,large_src,0,n);
+        if(AT(list,9,NoArg)(list))return 77;
+        AT(queue,10,Execute)(queue,1,lists);
+        if(AT(large_dst,8,Map)(large_dst,0,&large,(void **)&mapped)||!mapped)return 78;
+        for(SIZE_T i=0;i<n;i++)if(mapped[i]!=(uint8_t)(i^(i>>12)^(i>>20)))return 79;
+        AT(large_dst,9,Unmap)(large_dst,0,&empty);
+        if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL)||AT(list,9,NoArg)(list))return 80;
+        AT(large_src,2,Release)(large_src);AT(large_dst,2,Release)(large_dst);
+        puts("V06 RUNTIME PE CAPACITY PASS bytes=20971520 upload_chunks=2 readback_chunks=2");
+    }
     /* Children retain the device, and a recorded list retains resources. */
     if(AT(dev,2,Release)(dev)!=6)return 25;
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);

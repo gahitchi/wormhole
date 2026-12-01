@@ -298,6 +298,11 @@ jobs:
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-native-test" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --host-marker "V06C COPY_BATCH count=2 submissions=1" --guest-marker "V06G XBOX RTV PASS pixels=6 persistent_submissions=2"
           grep -F 'V06J XBOX HEAP PASS placed=2 bytes=64 overlap_rejected=1 retained=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
           grep -F 'V06K XBOX COMMITTED PASS bytes=64 allocation_info=196608 invalid_rejected=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/runtime-pe-capacity" --marker "V06 RUNTIME PE CAPACITY PASS bytes=20971520 upload_chunks=2 readback_chunks=2" --host-marker "V06C COPY_BATCH count=1 submissions=1"
+          grep -F 'V06M ARENA UPLOAD bytes=16777216' "$RUNNER_TEMP/runtime-pe-capacity/host.log"
+          grep -F 'V06M ARENA UPLOAD bytes=4194304' "$RUNNER_TEMP/runtime-pe-capacity/host.log"
+          grep -F 'V06M ARENA READBACK bytes=16777216' "$RUNNER_TEMP/runtime-pe-capacity/host.log"
+          grep -F 'V06M ARENA READBACK bytes=4194304' "$RUNNER_TEMP/runtime-pe-capacity/host.log"
           grep -F 'V06J HEAP_CLOSE' "$RUNNER_TEMP/xbox-native-test/host.log" | grep -F 'retained_views=2'
           grep -F 'V06J HEAP_FREE' "$RUNNER_TEMP/xbox-native-test/host.log"
       - name: V06N/O registered guest VA and staged XMem source under Wine
@@ -370,6 +375,7 @@ jobs:
           name: native-pe-rpc-receipts
           path: |
             ${{ runner.temp }}/rpc-test/
+            ${{ runner.temp }}/runtime-pe-capacity/
             ${{ runner.temp }}/arena-test/
             ${{ runner.temp }}/xbox-native-test/
             ${{ runner.temp }}/xbox-native-imports.log
