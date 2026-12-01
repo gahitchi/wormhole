@@ -15,7 +15,7 @@ from check_mvp_exports import verify
 TARGETS = {"d3d12_xs.dll", "d3d12_xs_native.dll", "xmem.dll", "xhttp.dll", "tuxbox_xhttp.dll"}
 MAX_SYMBOLS = 65536
 
-def imports(data):
+def imports(data, *, targets=TARGETS):
     def unpack(fmt, offset):
         size = struct.calcsize(fmt)
         if offset < 0 or offset + size > len(data):
@@ -105,7 +105,7 @@ def imports(data):
                         raise ValueError("invalid import name RVA")
                     loc(value, 3)
                     symbol = {"name": string(value+2)}
-                if dll in TARGETS:
+                if targets is None or dll in targets:
                     records.append({"dll": dll, "delay": delay, **symbol})
             if not thunk_ended:
                 raise ValueError("unterminated import thunk array")
