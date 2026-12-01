@@ -183,8 +183,12 @@ pub unsafe extern "C" fn wh_native_buffer_copy_many_v2(id:u64,input:*const u8,le
 
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_create_v2(id:u64,width:u32,height:u32,out:*mut u64)->i32{
+    unsafe{wh_native_image_create_format_v2(id,width,height,28,out)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_create_format_v2(id:u64,width:u32,height:u32,dxgi:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
-    status(||{let image=buffer_call(id,|s|s.image_create(width,height))?;unsafe{out.write_unaligned(image)};Ok(())})
+    status(||{let image=buffer_call(id,|s|s.image_create(width,height,dxgi))?;unsafe{out.write_unaligned(image)};Ok(())})
 }
 #[no_mangle]
 pub extern "C" fn wh_native_image_destroy_v2(id:u64,image:u64)->i32{
@@ -204,12 +208,16 @@ pub unsafe extern "C" fn wh_native_image_batch_v2(id:u64,input:*const u8,len:usi
 
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_graphics_create_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
+    unsafe{wh_native_graphics_create_format_v2(id,input,len,28,out)}
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const u8,len:usize,dxgi:u32,out:*mut u64)->i32{
     if input.is_null()||out.is_null()||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
     status(||{
         let data=unsafe{slice::from_raw_parts(input,len)};
         let mut registry=sessions().lock().map_err(|_|PANIC)?;
         let session=registry.live.get_mut(&id).ok_or(INVALID)?;
-        let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data))
+        let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data,dxgi))
             .map_err(|e|match e{crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
         unsafe{out.write_unaligned(handle)};Ok(())
     })

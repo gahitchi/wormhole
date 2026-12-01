@@ -21,7 +21,7 @@ struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,a
 struct Heap{open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
-struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,allocated:u64,initialized:bool,heap:usize}
+struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,texel:u64,allocated:u64,initialized:bool,heap:usize}
 #[derive(Clone,Copy)]
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
@@ -308,13 +308,32 @@ impl Store{
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
     }
-    pub(crate) fn image_create(&mut self,width:u32,height:u32)->Result<u64>{
-        if width==0||height==0||width>2048||height>2048{return Err(Error::Invalid);}
-        let logical=u64::from(width)*u64::from(height)*4;
+    fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
+        let (format,texel)=match dxgi{
+            10=>(vk::Format::R16G16B16A16_SFLOAT,8),
+            24=>(vk::Format::A2B10G10R10_UNORM_PACK32,4),
+            28=>(vk::Format::R8G8B8A8_UNORM,4),
+            29=>(vk::Format::R8G8B8A8_SRGB,4),
+            87=>(vk::Format::B8G8R8A8_UNORM,4),
+            91=>(vk::Format::B8G8R8A8_SRGB,4),
+            _=>return Err(Error::Invalid),
+        };
+        let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
+        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC){
+            return Err(Error::Invalid);
+        }
+        Ok((format,texel))
+    }
+    pub(crate) fn image_create(&mut self,width:u32,height:u32,dxgi:u32)->Result<u64>{
+        let limit=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits.max_image_dimension2_d
+            .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
+        if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
+        let (format,texel)=self.color_format(dxgi)?;
+        let logical=u64::from(width)*u64::from(height)*texel;
         if self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=&self.device;
-        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
             .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
@@ -335,11 +354,11 @@ impl Store{
             memory=unsafe{d.allocate_memory(&alloc,None)?};
             unsafe{d.bind_image_memory(handle,memory,0)?;}
             let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(vk::ImageViewType::TYPE_2D)
-                .format(vk::Format::R8G8B8A8_UNORM).subresource_range(Self::image_range()),None)?};
+                .format(format).subresource_range(Self::image_range()),None)?};
             Ok((view,req.size,heap))
         })();
         let (view,allocated,heap)=match result{Ok(v)=>v,Err(e)=>{unsafe{d.destroy_image(handle,None);if memory!=vk::DeviceMemory::null(){d.free_memory(memory,None);}}return Err(e);}};
-        self.images.insert(id,Image{handle,view,memory,width,height,allocated,initialized:false,heap});
+        self.images.insert(id,Image{handle,view,memory,width,height,format,texel,allocated,initialized:false,heap});
         self.next=next;self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;Ok(id)
     }
     pub(crate) fn compute_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
@@ -414,7 +433,8 @@ impl Store{
         for &[_,_,offset] in items{println!("V06Q DISPATCH words=64 offset={offset}");}
         println!("V06 COMPUTE_BATCH dispatches={} submissions=1",items.len());Ok(())
     }
-    pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
+    pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8],dxgi:u32)->Result<u64>{
+        let (format,_)=self.color_format(dxgi)?;
         if !self.graphics{return Err(Error::Invalid);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         if self.pipelines.len()>=128{return Err(Error::Limit);}
@@ -423,7 +443,7 @@ impl Store{
         }
         let package=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
-        let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps)
+        let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
             .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
         self.pipelines.insert(id,pipeline);self.next=next;
         println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
@@ -454,14 +474,14 @@ impl Store{
                     initialized.insert(id);
                 },
                 2=>{
-                    if e!=0||(!img.initialized&&!initialized.contains(&id))||b%4!=0||c%4!=0||c<u64::from(img.width)*4||c>u64::from(u32::MAX){return Err(Error::Invalid);}
-                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*4)).ok_or(Error::Invalid)?;
+                    if e!=0||(!img.initialized&&!initialized.contains(&id))||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
+                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
                     let buf=self.range(a,b,n)?;
-                    native.push(ImageCommand::Read(img.handle,buf.handle,b,(c/4) as u32,img.width,img.height));
+                    native.push(ImageCommand::Read(img.handle,buf.handle,b,(c/img.texel) as u32,img.width,img.height));
                 },
                 3=>{
                     if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
-                    let pipeline=self.pipelines.get(&a).ok_or(Error::Invalid)?;
+                    let pipeline=self.pipelines.get(&a).filter(|p|p.format==img.format).ok_or(Error::Invalid)?;
                     let color=[b as u32,(b>>32) as u32,c as u32,(c>>32) as u32];
                     if !color.iter().all(|&v|matches!(v,0|0x3f800000)){return Err(Error::Invalid);}
                     let rect=[e as u16 as u32,(e>>16) as u16 as u32,(e>>32) as u16 as u32,(e>>48) as u16 as u32];
@@ -523,7 +543,7 @@ impl Store{
         Ok(())
     }
     pub(crate) fn present(&mut self,id:u64,token:u64)->Result<()>{
-        let image=self.images.get(&id).filter(|i|i.initialized).ok_or(Error::Invalid)?;
+        let image=self.images.get(&id).filter(|i|i.initialized&&i.format==vk::Format::R8G8B8A8_UNORM).ok_or(Error::Invalid)?;
         let (source,width,height)=(image.handle,image.width,image.height);
         let loaders=self.present_loaders.clone().ok_or(Error::Invalid)?;
         let mut presenter=match self.presenter.take(){
@@ -561,7 +581,7 @@ impl Store{
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
         let img=self.images.remove(&id).ok_or(Error::Invalid)?;
         unsafe{self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);self.device.free_memory(img.memory,None);}
-        self.logical-=u64::from(img.width)*u64::from(img.height)*4;self.allocated-=img.allocated;self.heap_usage[img.heap]-=img.allocated;Ok(())
+        self.logical-=u64::from(img.width)*u64::from(img.height)*img.texel;self.allocated-=img.allocated;self.heap_usage[img.heap]-=img.allocated;Ok(())
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}

@@ -273,6 +273,9 @@ fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32]
     make_graphics_options(r,layout,vs,fs,state,fetch,mesh,depth,None)
 }
 fn make_graphics_options(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool,depth:Option<u32>,msaa:Option<(u32,bool)>)->Result<vk::Pipeline>{
+    make_graphics_format(r,layout,vs,fs,state,fetch,mesh,depth,msaa,FORMAT)
+}
+fn make_graphics_format(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool,depth:Option<u32>,msaa:Option<(u32,bool)>,format:vk::Format)->Result<vk::Pipeline>{
     let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(if mesh{vk::ShaderStageFlags::MESH_EXT}else{vk::ShaderStageFlags::VERTEX}).module(vs).name(c"main"),
@@ -295,7 +298,7 @@ fn make_graphics_options(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32
     let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
     let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
     let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
-    let formats=[FORMAT];
+    let formats=[format];
     let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
     let stencil=vk::StencilOpState::default().fail_op(vk::StencilOp::KEEP).depth_fail_op(vk::StencilOp::KEEP)
         .pass_op(if msaa.is_some_and(|x|x.1){vk::StencilOp::REPLACE}else{vk::StencilOp::KEEP})
@@ -1838,21 +1841,21 @@ fn draw_msaa_stencil(r:&mut Resources<'_>,instance:&Instance,physical:vk::Physic
 // V06I persistent graphics object. Temporary modules and the construction
 // scope are destroyed immediately; pipeline/layout survive across batches.
 pub(crate) struct PersistentGraphics{
-    device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
+    device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,pub(crate) format:vk::Format,
 }
 impl PersistentGraphics{
-    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32])->Result<Self>{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],format:vk::Format)->Result<Self>{
         check_graphics_fixture(instance,physical,vs,ps,false,false,false,false)?;
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let mut r=Resources::new(d,props,HeapLimits::new(vec![]),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
         let layout=r.layout(&[],&push)?;
-        let pipeline=make_graphics_modules(&mut r,layout,vs,ps,15,false)?;
+        let pipeline=make_graphics_format(&mut r,layout,vs,ps,15,false,false,None,None,format)?;
         debug_assert_eq!(r.pipelines.last().copied(),Some(pipeline));
         debug_assert_eq!(r.layouts.last().copied(),Some(layout));
         r.pipelines.pop();r.layouts.pop();
-        Ok(Self{device:d.clone(),pipeline,layout})
+        Ok(Self{device:d.clone(),pipeline,layout,format})
     }
 }
 impl Drop for PersistentGraphics{

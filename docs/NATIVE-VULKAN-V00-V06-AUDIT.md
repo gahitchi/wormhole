@@ -280,3 +280,17 @@ separate host processes and requires an initial miss and subsequent hit.
 This caches shader modules, not driver-native pipeline binaries; eviction,
 byte quotas and full production shader coverage remain open. No private
 cache contents are included in GitHub CI artifacts.
+
+## Persistent render-target format integration
+
+The existing Xbox texture and PSO path now carries DXGI format through to
+native dynamic rendering. RGBA8/BGRA8 linear and sRGB, RGB10A2 and RGBA16F
+are mapped explicitly, checked for Vulkan color attachment and transfer
+support, and accounted by actual texel width. Readback pitch uses that
+width; mismatched pipeline/image formats reject. Runtime dimensions are
+bounded by the selected Vulkan device and resource budget rather than the
+2048 smoke dimension. Legacy in-process/wire RGBA8 entry points remain.
+CI adds BGRA8 and RGBA16F actual translated draws and byte-exact pitched
+readback. Presentation still accepts RGBA8 UNORM only; texture upload,
+arrays, mips, depth, sampled/storage images and arbitrary PSO state remain
+open on the persistent Xbox path. Hosted acceptance pending.

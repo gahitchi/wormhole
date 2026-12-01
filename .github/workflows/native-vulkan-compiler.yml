@@ -156,6 +156,9 @@ jobs:
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/pso-test" --out "$RUNNER_TEMP/pso-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --host-marker "V06I PIPELINE_CREATE"
           test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/pso-execution/host.log")" -eq 1
           grep -F 'V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1' "$RUNNER_TEMP/pso-execution/guest.log"
+          for format in bgra8 rgba16f; do
+            WORMHOLE_NATIVE_TEST_RTV_FORMAT="$format" python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/pso-test" --out "$RUNNER_TEMP/pso-format-$format" --marker "V06 RTV FORMAT PASS format=$format pixels=64" --host-marker "V06I PIPELINE_CREATE"
+          done
       - name: Execute Xbox compute root UAV through native BDA and Vulkan UBO binding
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compute-binary-integer" --software-integer --binary
@@ -355,6 +358,8 @@ jobs:
             ${{ runner.temp }}/graphics-mesh-test/
             ${{ runner.temp }}/pso-test/receipt.json
             ${{ runner.temp }}/pso-execution/
+            ${{ runner.temp }}/pso-format-bgra8/
+            ${{ runner.temp }}/pso-format-rgba16f/
             ${{ runner.temp }}/compute-binary-integer/compiler-receipt.tar.gz
             ${{ runner.temp }}/compute-test/receipt.json
             ${{ runner.temp }}/compute-execution/

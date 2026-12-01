@@ -53,6 +53,9 @@ static void record_draw(void *l,void *root,void *pso,D3D12_CPU_DESCRIPTOR_HANDLE
     AT(l,12,Draw)(l,3,1,0,0);
 }
 int main(void){
+    const char *f=getenv("WORMHOLE_NATIVE_TEST_RTV_FORMAT");
+    int bgra=f&&strcmp(f,"bgra8")==0,fp16=f&&strcmp(f,"rgba16f")==0;CHECK(!f||bgra||fp16);
+    DXGI_FORMAT format=bgra?DXGI_FORMAT_B8G8R8A8_UNORM:fp16?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM;
     static uint8_t rb[128],vs[1048577],ps[1048577];
     size_t nr=read_file("root.guest",rb,sizeof(rb)),nv=read_file("vs.guest",vs,sizeof(vs)),np=read_file("ps.guest",ps,sizeof(ps));
     CHECK(nr==92&&nv&&np);
@@ -65,7 +68,7 @@ int main(void){
     D3D12_GRAPHICS_PIPELINE_STATE_DESC p={0};
     p.pRootSignature=(ID3D12RootSignature *)root;p.VS=(D3D12_SHADER_BYTECODE){vs,nv};p.PS=(D3D12_SHADER_BYTECODE){ps,np};
     p.SampleMask=UINT32_MAX;p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;p.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;p.RasterizerState.DepthClipEnable=TRUE;
-    p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;p.NumRenderTargets=1;p.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;p.SampleDesc.Count=1;p.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
+    p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;p.NumRenderTargets=1;p.RTVFormats[0]=format;p.SampleDesc.Count=1;p.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
     CHECK(nv>=48&&np>=48&&!memcmp(vs,"DXBC",4)&&!memcmp(ps,"DXBC",4));
     /* Valid directory, different digest: exact metadata identity rejects. */
     ps[4]^=1;CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[4]^=1;
@@ -74,7 +77,7 @@ int main(void){
     CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[32]=offset;
     CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso)&&pso);
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
-    D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=DXGI_FORMAT_R8G8B8A8_UNORM;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=format;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     void *image=NULL,*buffer=NULL,*dh=NULL,*q=NULL,*a=NULL,*l=NULL;
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image));
     heap.Type=D3D12_HEAP_TYPE_READBACK;D3D12_RESOURCE_DESC b={0};b.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;b.Width=2048;b.Height=1;b.DepthOrArraySize=b.MipLevels=1;b.SampleDesc.Count=1;b.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
@@ -94,11 +97,17 @@ int main(void){
     AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(dh,2,Release)(dh);
     D3D12_RESOURCE_BARRIER barrier={0};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barrier.Transition.pResource=(ID3D12Resource *)image;barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     AT(l,26,Barrier)(l,1,&barrier);
-    D3D12_TEXTURE_COPY_LOCATION src={0},dst={0};src.pResource=(ID3D12Resource *)image;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;dst.pResource=(ID3D12Resource *)buffer;dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,8,8,1,256};
+    D3D12_TEXTURE_COPY_LOCATION src={0},dst={0};src.pResource=(ID3D12Resource *)image;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;dst.pResource=(ID3D12Resource *)buffer;dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dst.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){format,8,8,1,256};
     AT(l,16,TextureCopy)(l,&dst,0,0,0,&src,NULL);CHECK(!AT(l,9,NoArg)(l));AT(q,10,Execute)(q,1,lists);
     D3D12_RANGE full={0,2048},empty={0,0};uint8_t *mapped=NULL;CHECK(!AT(buffer,8,Map)(buffer,0,&full,(void **)&mapped)&&mapped);
     const uint8_t r[]={255,0,0,255},bl[]={0,0,255,255};
-    for(unsigned y=0;y<8;y++){for(unsigned x=0;x<8;x++)CHECK(!memcmp(mapped+y*256+x*4,x<4?r:bl,4));for(unsigned x=32;x<256;x++)CHECK(!mapped[y*256+x]);}
+    const uint8_t hr[]={0,0x3c,0,0,0,0,0,0x3c},hb[]={0,0,0,0,0,0x3c,0,0x3c};
+    unsigned bytes=fp16?8:4;
+    for(unsigned y=0;y<8;y++){
+        for(unsigned x=0;x<8;x++){const uint8_t *want=fp16?(x<4?hr:hb):((x<4)^bgra?r:bl);CHECK(!memcmp(mapped+y*256+x*bytes,want,bytes));}
+        for(unsigned x=8*bytes;x<256;x++)CHECK(!mapped[y*256+x]);
+    }
     AT(buffer,9,Unmap)(buffer,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(image,2,Release)(image);AT(buffer,2,Release)(buffer);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+    if(f)printf("V06 RTV FORMAT PASS format=%s pixels=64\n",f);
     puts("V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1");return 0;
 }
