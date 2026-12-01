@@ -1364,10 +1364,34 @@ static int supported_profile(const uint32_t *params){
     if(params[0]==0x20004){uint32_t v[18];memcpy(v,params,sizeof(v));if(v[9]>1)return 0;v[9]=0;return memcmp(v,p4,sizeof(v))==0;}
     return 0;
 }
+static int mvp_profile_ok(void){
+    const char *mvp=getenv("WORMHOLE_NATIVE_MVP");if(!mvp)return 1;
+    if(strcmp(mvp,"1"))return 0;
+    static const char *const required[][2]={
+        {"WORMHOLE_NATIVE_GRAPHICS","1"},{"WORMHOLE_NATIVE_COMPUTE","1"},
+        {"WORMHOLE_NATIVE_PRESENT","1"},{"WORMHOLE_NATIVE_INLINE_ROOTS","1"},
+        {"WORMHOLE_NATIVE_DESCRIPTOR_HEAPS","1"},{"WORMHOLE_NATIVE_BUFFER_TABLES","1"},
+        {"WORMHOLE_NATIVE_TEXTURE_HEAPS","1"},{"WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","128"},
+        {"WORMHOLE_NATIVE_GPU_ARENA_MIB","32"}
+    };
+    static const char *const incompatible[]={
+        "WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE","WORMHOLE_NATIVE_RESIDENCY",
+        "WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XMEM_WRITEBACK","WORMHOLE_NATIVE_XMEM_ACCESS",
+        "WORMHOLE_NATIVE_XDAT_HELPER"
+    };
+    for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++){
+        const char *value=getenv(required[i][0]);
+        if(!value||strcmp(value,required[i][1])){fprintf(stderr,"MVP missing or invalid %s\n",required[i][0]);return 0;}
+    }
+    for(size_t i=0;i<sizeof(incompatible)/sizeof(incompatible[0]);i++){
+        if(getenv(incompatible[i])){fprintf(stderr,"MVP incompatible %s\n",incompatible[i]);return 0;}
+    }
+    return 1;
+}
 __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const void *params,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Device,out);if(FAILED(hr))return hr;
     if(!params)return E_INVALIDARG;
-    if(adapter||!supported_profile(params))return E_NOTIMPL;
+    if(adapter||!supported_profile(params)||!mvp_profile_ok())return E_NOTIMPL;
     if(!InitOnceExecuteOnce(&tables_once,init_tables,NULL,NULL))return E_FAIL;
     Device *d=calloc(1,sizeof(*d));if(!d)return E_OUTOFMEMORY;
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
