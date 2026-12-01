@@ -171,6 +171,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 let sub=Subresource{id:a,mip:b,layer:c};
                 let (_,pitch,size)=images.desc(sub)?.transfer(sub.mip,f)?;
                 let src=span(d,e,size)?;
+                if src.offset%images.desc(sub)?.format.block().1 as u64!=0{return Err("image block offset alignment".into());}
                 images.write(sub,State::TransferDst)?;
                 commands.push(Command::ImageUpload{sub,src,pitch});
             },
@@ -187,6 +188,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 images.read(sub,State::TransferSrc)?;
                 let (_,pitch,size)=images.desc(sub)?.transfer(sub.mip,f)?;
                 let dst=span(d,e,size)?;
+                if dst.offset%images.desc(sub)?.format.block().1 as u64!=0{return Err("image block offset alignment".into());}
                 commands.push(Command::ImageRead{sub,dst,pitch});
             },
             26 if reads.is_empty() && g==0=>{
@@ -296,10 +298,8 @@ impl Backend for Reference {
                     let source=pixels[&src].clone();
                     let dest=pixels.get_mut(&dst).unwrap();
                     for y in 0..dh{for x in 0..dw{
-                        let si=((y*sh/dh)*sw+x*sw/dw) as usize*4;
                         let di=(y*dw+x) as usize*4;
-                        let mut pixel:[u8;4]=source[si..si+4].try_into().unwrap();
-                        if plan.images[&src.id].format==Format::Bgra8{pixel.swap(0,2);}
+                        let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
                     }}
                 },

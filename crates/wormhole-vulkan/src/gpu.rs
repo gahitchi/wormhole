@@ -1176,10 +1176,12 @@ fn transition_subresource(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subres
         .image(im).subresource_range(sub_range(sub))];
     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
 }
-fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM}}
+fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM,Format::Bc1=>vk::Format::BC1_RGBA_UNORM_BLOCK,Format::Bc3=>vk::Format::BC3_UNORM_BLOCK}}
 fn image_region(desc:ImageDesc,sub:Subresource,offset:u64,pitch:u32)->Result<vk::BufferImageCopy>{
     let (width,height)=desc.extent(sub.mip)?;
-    Ok(vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(if pitch==width*4{0}else{pitch/4}).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
+    let (block,bytes)=desc.format.block();
+    let (row,_,_)=desc.transfer(sub.mip,pitch)?;
+    Ok(vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(if pitch==row{0}else{pitch/bytes*block}).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
 }
 fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub:Subresource,
     pipeline:vk::Pipeline,layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,left:bool)->Result<()>{

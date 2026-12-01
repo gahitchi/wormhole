@@ -7,8 +7,12 @@ pub struct Subresource{pub id:u32,pub mip:u32,pub layer:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ImageDesc{pub width:u32,pub height:u32,pub mips:u32,pub layers:u32,pub format:Format}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Format{Rgba8,Bgra8}
-impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),_=>Err("unsupported image format".into())}}}
+pub enum Format{Rgba8,Bgra8,Bc1,Bc3}
+impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),2=>Ok(Self::Bc1),3=>Ok(Self::Bc3),_=>Err("unsupported image format".into())}}}
+impl Format{
+    pub fn block(self)->(u32,u32){match self{Self::Rgba8|Self::Bgra8=>(1,4),Self::Bc1=>(4,8),Self::Bc3=>(4,16)}}
+    pub fn compressed(self)->bool{matches!(self,Self::Bc1|Self::Bc3)}
+}
 impl ImageDesc{
     pub fn new(width:u32,height:u32,mips:u32,layers:u32)->Result<Self>{Self::with_format(width,height,mips,layers,Format::Rgba8)}
     pub fn with_format(width:u32,height:u32,mips:u32,layers:u32,format:Format)->Result<Self>{
@@ -22,17 +26,18 @@ impl ImageDesc{
         Ok(((self.width>>mip).max(1),(self.height>>mip).max(1)))
     }
     pub fn bytes(self,mip:u32)->Result<u32>{
-        let (w,h)=self.extent(mip)?;
-        w.checked_mul(h).and_then(|n|n.checked_mul(4)).ok_or_else(||"image byte size overflow".into())
+        let (w,h)=self.extent(mip)?;let (block,bytes)=self.format.block();
+        w.div_ceil(block).checked_mul(h.div_ceil(block)).and_then(|n|n.checked_mul(bytes)).ok_or_else(||"image byte size overflow".into())
     }
     // Pitch zero means tightly packed. The final row needs only its pixels,
     // not trailing padding. All sizes remain bounded by the wire budget.
     pub fn transfer(self,mip:u32,pitch:u32)->Result<(u32,u32,u32)>{
         let (w,h)=self.extent(mip)?;
-        let row=w.checked_mul(4).ok_or("row byte overflow")?;
+        let (block,bytes)=self.format.block();
+        let row=w.div_ceil(block).checked_mul(bytes).ok_or("row byte overflow")?;
         let pitch=if pitch==0{row}else{pitch};
-        if pitch<row || pitch%4!=0{return Err("invalid image row pitch".into());}
-        let size=pitch.checked_mul(h-1).and_then(|n|n.checked_add(row)).ok_or("image transfer size overflow")?;
+        if pitch<row || pitch%bytes!=0{return Err("invalid image row pitch".into());}
+        let size=pitch.checked_mul(h.div_ceil(block)-1).and_then(|n|n.checked_add(row)).ok_or("image transfer size overflow")?;
         if size as u64>BUDGET{return Err("image transfer budget exceeded".into());}
         Ok((row,pitch,size))
     }
@@ -111,5 +116,59 @@ mod tests{
         assert!(ImageDesc::new(4,4,4,1).is_err());
         assert!(ImageDesc::new(2048,2048,2,1).is_err());
         assert!(ImageDesc::new(0,4,1,1).is_err());
+    }
+}
+
+// BC reference decoder for the byte-exact synthetic oracle. Intermediate
+// interpolation rounding may differ by implementation; qualification uses
+// exact endpoints. This is not a GPU decompression path.
+fn rgb565(c:u16)->[u8;4]{
+    let r=((c>>11)&31) as u8;let g=((c>>5)&63) as u8;let b=(c&31) as u8;
+    [(r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2),255]
+}
+pub fn sample_pixel(format:Format,data:&[u8],width:u32,x:u32,y:u32)->[u8;4]{
+    if !format.compressed(){
+        let i=((y*width+x)*4) as usize;let mut p:[u8;4]=data[i..i+4].try_into().unwrap();
+        if format==Format::Bgra8{p.swap(0,2);}return p;
+    }
+    let (_,bytes)=format.block();
+    let i=((y/4*width.div_ceil(4)+x/4)*bytes) as usize;
+    let block=&data[i..i+bytes as usize];let pos=(y%4)*4+x%4;
+    let c=if format==Format::Bc3{&block[8..]}else{block};
+    let c0=u16::from_le_bytes(c[..2].try_into().unwrap());let c1=u16::from_le_bytes(c[2..4].try_into().unwrap());
+    let a=rgb565(c0);let b=rgb565(c1);
+    let selector=(u32::from_le_bytes(c[4..8].try_into().unwrap())>>(2*pos))&3;
+    let four=c0>c1 || format==Format::Bc3;
+    let mut p=match selector{
+        0=>a,1=>b,2|3 if four=>{
+            let mut q=[255;4];let k=selector-1;
+            for j in 0..3{q[j]=(((3-k)*a[j] as u32+k*b[j] as u32)/3) as u8;}q
+        },
+        2=>{let mut q=[255;4];for j in 0..3{q[j]=((a[j] as u16+b[j] as u16)/2) as u8;}q},
+        _=>[0;4],
+    };
+    if format==Format::Bc3{
+        let mut bits=0u64;for j in 0..6{bits|=(block[2+j] as u64)<<(8*j);}
+        let s=((bits>>(3*pos))&7) as u32;let a=block[0] as u32;let b=block[1] as u32;
+        p[3]=match s{0=>a,1=>b,2..=7 if a>b=>((8-s)*a+(s-1)*b)/7,2..=5=>((6-s)*a+(s-1)*b)/5,6=>0,_=>255} as u8;
+    }p
+}
+#[cfg(test)]
+mod bc_tests{
+    use super::*;
+    #[test]fn block_geometry(){
+        let d=ImageDesc::with_format(7,5,3,1,Format::Bc1).unwrap();
+        assert_eq!(d.bytes(0).unwrap(),32);assert_eq!(d.bytes(1).unwrap(),8);assert_eq!(d.transfer(0,24).unwrap(),(16,24,40));
+        assert!(d.transfer(0,20).is_err());
+    }
+    #[test]fn endpoints(){
+        let b=[0,0xf8,0x1f,0,0x44,0x44,0x44,0x44];
+        assert_eq!(sample_pixel(Format::Bc1,&b,4,0,0),[255,0,0,255]);
+        assert_eq!(sample_pixel(Format::Bc1,&b,4,1,0),[0,0,255,255]);
+        let transparent=[0,0,0xff,0xff,0xff,0xff,0xff,0xff];
+        assert_eq!(sample_pixel(Format::Bc1,&transparent,4,0,0),[0,0,0,0]);
+        let mut bc3=[0u8;16];bc3[0]=255;bc3[2]=8;bc3[8..].copy_from_slice(&b);
+        assert_eq!(sample_pixel(Format::Bc3,&bc3,4,0,0),[255,0,0,255]);
+        assert_eq!(sample_pixel(Format::Bc3,&bc3,4,1,0),[0,0,255,0]);
     }
 }

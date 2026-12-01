@@ -98,6 +98,7 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
 
 fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
     let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0);
     let needs_translated=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
     let needs_bda=needs_translated || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
@@ -171,6 +172,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
+        if needs_bc && core.texture_compression_bc!=vk::TRUE {continue;}
         if needs_translated && core.shader_int64!=vk::TRUE {continue;}
         if needs_images && (f12.runtime_descriptor_array!=vk::TRUE || f12.descriptor_indexing!=vk::TRUE ||
             core.shader_sampled_image_array_dynamic_indexing!=vk::TRUE){continue;}
@@ -233,7 +235,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true).dynamic_rendering(true);
     let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
-        .shader_sampled_image_array_dynamic_indexing(needs_images);
+        .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
     let create = vk::DeviceCreateInfo::default().enabled_features(&core)
         .queue_create_infos(&queues)
         .push_next(&mut f12)
