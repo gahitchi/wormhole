@@ -74,6 +74,8 @@ int32_t wh_native_wait_ticket_v2(uint64_t id,uint64_t ticket);
 int32_t wh_native_compute_create_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *out);
 int32_t wh_native_compute_destroy_v2(uint64_t id,uint64_t pipeline);
 int32_t wh_native_compute_dispatch_v2(uint64_t id,uint64_t pipeline,uint64_t buffer,uint64_t offset);
+/* 1..64 records, each little-endian pipeline, buffer, offset (three u64). */
+int32_t wh_native_compute_batch_v2(uint64_t id,const uint8_t *input,size_t len);
 /* V06S: opt-in fixed-extent single-plane native X11 presentation. */
 int32_t wh_native_present_v2(uint64_t id,uint64_t image,uint64_t token);
 #ifdef __cplusplus

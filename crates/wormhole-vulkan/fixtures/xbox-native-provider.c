@@ -30,7 +30,8 @@ typedef struct { Obj obj; uint8_t bytes[92]; size_t len; int compute; } Root;
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; } Pipeline;
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
-typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; int dispatched; } List;
+typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; } ComputeDispatch;
+typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; unsigned dispatch_count; ComputeDispatch dispatches[64]; } List;
 typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
@@ -60,7 +61,9 @@ static void clear_list(List *l){
     for(unsigned i=0;i<l->image_count;i++){release(&l->images[i].image->obj);if(l->images[i].buffer)release(&l->images[i].buffer->obj);if(l->images[i].pipeline)release(&l->images[i].pipeline->obj);}
     l->image_count=0;
     if(l->root)release(&l->root->obj);if(l->pipeline)release(&l->pipeline->obj);if(l->target)release(&l->target->obj);
-    if(l->uav)release(&l->uav->obj);l->uav=NULL;l->dispatched=0;
+    if(l->uav)release(&l->uav->obj);l->uav=NULL;
+    for(unsigned i=0;i<l->dispatch_count;i++){release(&l->dispatches[i].pipeline->obj);release(&l->dispatches[i].uav->obj);}
+    l->dispatch_count=0;
     l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
 }
 static void init_obj(Obj *o,Slot *vt,unsigned kind,Device *parent){
@@ -491,7 +494,7 @@ static int state_recording(List *l,int compute){
         if(l->allocator->recording||l->generation!=l->allocator->generation){l->error=E_FAIL;return 0;}
         l->phase=OPEN;l->allocator->recording=1;
     }
-    if(l->phase!=OPEN||FAILED(l->error)||l->allocator->type!=(compute?D3D12_COMMAND_LIST_TYPE_COMPUTE:D3D12_COMMAND_LIST_TYPE_DIRECT)||l->dispatched){l->error=E_NOTIMPL;return 0;}
+    if(l->phase!=OPEN||FAILED(l->error)||l->allocator->type!=(compute?D3D12_COMMAND_LIST_TYPE_COMPUTE:D3D12_COMMAND_LIST_TYPE_DIRECT)){l->error=E_NOTIMPL;return 0;}
     return 1;
 }
 static int graphics_recording(List *l){return state_recording(l,0);}
@@ -521,7 +524,9 @@ static void WINAPI bind_uav(List *l,UINT index,uint64_t address){
 static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
     if(!state_recording(l,1))return;
     if(x!=1||y!=1||z!=1||!l->root||!l->pipeline||l->pipeline->root!=l->root||!l->uav){l->error=E_NOTIMPL;return;}
-    l->dispatched=1;
+    if(l->dispatch_count==64){l->error=E_INVALIDARG;return;}
+    addref(&l->pipeline->obj);addref(&l->uav->obj);
+    l->dispatches[l->dispatch_count++]=(ComputeDispatch){l->pipeline,l->uav,l->uav_offset};
 }
 static void WINAPI constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!graphics_recording(l))return;
@@ -623,8 +628,14 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     }
     if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT){execute_images(queue,count,lists);return;}
     if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
-        if(count!=1||!lists[0]->dispatched)fatal("unsupported compute batch");List *l=lists[0];uint8_t b[24];wh_put64(b,l->pipeline->id);wh_put64(b+8,l->uav->id);wh_put64(b+16,l->uav_offset);
-        if(wh_rpc_call(&q->parent->rpc,36,b,24,NULL,0))fatal("native compute dispatch failed");return;
+        uint8_t b[64*24];size_t n=0;
+        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->dispatch_count;j++){
+            ComputeDispatch *op=&lists[i]->dispatches[j];
+            if(n==64||op->uav->mapped)fatal("invalid compute batch");
+            wh_put64(b+n*24,op->pipeline->id);wh_put64(b+n*24+8,op->uav->id);wh_put64(b+n*24+16,op->offset);n++;
+        }
+        if(n&&wh_rpc_call(&q->parent->rpc,38,b,n*24,NULL,0))fatal("native compute batch failed");
+        queue->ticket=0;return;
     }
     uint64_t epoch=epoch_now();int virtual_used=0,writeback=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){

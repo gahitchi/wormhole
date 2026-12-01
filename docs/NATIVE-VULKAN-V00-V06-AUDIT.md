@@ -119,3 +119,20 @@ ISA and PC-relative data. No automatic variant selection, no translation
 of PC-relative data yet. CI independently constructs synthetic XBCH zlib
 records, branch and data separation, two variants and four invalid inputs.
 No title data, actual title execution or general shader binding claim.
+
+## Indexed compute library and command batching
+
+Generalize exact local compute package lookup to legacy plus 1024 bounded
+library entries (64 MiB total), keyed hash with full byte equality and
+collision-safe duplicate rejection. Reuse trusted prevalidated packages;
+no on-demand arbitrary ABI or shader execution claim. Each recorded compute
+dispatch retains its pipeline and output buffer. One native submission
+contains up to 64 recorded dispatches, including rebinds and multiple lists.
+Separate aligned dynamic UBO slices prevent root address overwrite before
+execution. Synchronize shader memory between dispatches. Native single-call
+ABI remains compatible. New CI path builds independently assembled second
+shader as synthetic XDAT/XBCH/FSSM, validates extracted code and translates
+via pinned Leonida. FSPX and XDAT compute pipelines produce different exact
+64-word patterns in one native submission; reject digest mutation, retain
+pipeline lifetime after external release. CI pending. Both still use the
+bounded wave64 one-root-UAV profile, not arbitrary descriptor layouts.

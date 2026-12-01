@@ -11,6 +11,7 @@ on:
       - 'tools/native-vulkan/test_xdat_helper.py'
       - 'tools/native-vulkan/xdat-helper/**'
       - 'tools/native-vulkan/prepare_compute_library.py'
+      - 'tools/native-vulkan/prepare_xdat_compute.py'
       - 'tools/native-vulkan/test_translated_gpu.py'
       - 'tools/native-vulkan/qualify_leonida_image.py'
       - 'tools/native-vulkan/test_translated_image.py'
@@ -54,11 +55,30 @@ jobs:
             ${{ runner.temp }}/xdat-helper/build-receipt.json
             ${{ runner.temp }}/xdat-test/
           if-no-files-found: warn
+      - name: Publish checked decoder executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-xdat-decoder-binary
+          path: |
+            ${{ runner.temp }}/xdat-helper/target/release/native-xdat-inspect
+            ${{ runner.temp }}/xdat-helper/build-receipt.json
+          if-no-files-found: error
   compiler:
+    needs: xdat-decoder
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-xdat-decoder-binary
+          path: ${{ runner.temp }}/xdat-decoder-download
+      - name: Verify and stage decoder binary
+        run: |
+          mkdir "$RUNNER_TEMP/xdat-decoder"
+          cp "$RUNNER_TEMP/xdat-decoder-download/build-receipt.json" "$RUNNER_TEMP/xdat-decoder/"
+          install -m 755 "$RUNNER_TEMP/xdat-decoder-download/target/release/native-xdat-inspect" "$RUNNER_TEMP/xdat-decoder/native-xdat-inspect"
+          python3 -c 'import hashlib,json,pathlib,sys;p=pathlib.Path(sys.argv[1]);assert hashlib.sha256((p/"native-xdat-inspect").read_bytes()).hexdigest()==json.loads((p/"build-receipt.json").read_text())["binary_sha256"]' "$RUNNER_TEMP/xdat-decoder"
       - name: Install independent SPIR-V validation
         run: |
           sudo apt-get update
@@ -148,6 +168,16 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-execution" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06Q DISPATCH words=64 offset=256"
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-execution/host.log")" -eq 1
+      - name: Execute FSPX and XDAT pipelines in a single native compute submission
+        run: |
+          python3 tools/native-vulkan/prepare_xdat_compute.py --source "$RUNNER_TEMP/leonida" --helper "$RUNNER_TEMP/xdat-decoder" --out "$RUNNER_TEMP/compute-test" --software
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_COMPUTE_MULTI=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-multi-execution" --marker "V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2" --host-marker "V06 COMPUTE_BATCH dispatches=2 submissions=1"
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-multi-execution/host.log")" -eq 2
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -256,4 +286,6 @@ jobs:
             ${{ runner.temp }}/compute-binary-integer/compiler-receipt.tar.gz
             ${{ runner.temp }}/compute-test/receipt.json
             ${{ runner.temp }}/compute-execution/
+            ${{ runner.temp }}/compute-test/xdat-receipt.json
+            ${{ runner.temp }}/compute-multi-execution/
           if-no-files-found: warn

@@ -289,3 +289,15 @@ pub extern "C" fn wh_native_compute_destroy_v2(id:u64,pipeline:u64)->i32{
 pub extern "C" fn wh_native_compute_dispatch_v2(id:u64,pipeline:u64,buffer:u64,offset:u64)->i32{
     status(||buffer_call(id,|s|s.compute_dispatch(pipeline,buffer,offset)))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_compute_batch_v2(id:u64,input:*const u8,len:usize)->i32{
+    if input.is_null()||len==0||len%24!=0||len>64*24{return INVALID;}
+    status(||{
+        let input=unsafe{slice::from_raw_parts(input,len)};
+        let items:Vec<[u64;3]>=input.chunks_exact(24).map(|p|{
+            std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))
+        }).collect();
+        buffer_call(id,|s|s.compute_batch(&items))
+    })
+}

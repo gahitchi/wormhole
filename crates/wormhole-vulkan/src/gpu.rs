@@ -1863,7 +1863,7 @@ impl Drop for PersistentGraphics{
 // a checked virtual buffer range, never a Vulkan physical address.
 pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
-    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,
+    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,ubo_bytes:u64,
 }
 impl PersistentCompute{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32])->Result<Self>{
@@ -1878,14 +1878,17 @@ impl PersistentCompute{
         let mut r=Resources::new(d,mp,HeapLimits::new(caps),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
-        let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};r.set_layouts.push(set_layout);
-        let ubo=r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
-        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1)];
+        let stride=u32::try_from(props.limits.min_uniform_buffer_offset_alignment.max(16)).map_err(|_|"compute UBO alignment")?;
+        let ubo_bytes=u64::from(stride)*64;
+        if ubo_bytes>1024*1024{return Err("compute batch UBO budget".into());}
+        let ubo=r.staging_usage(ubo_bytes,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1)];
         r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
         let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&[set_layout]))?}[0];
         let info=[vk::DescriptorBufferInfo::default().buffer(ubo.handle).offset(0).range(16)];
-        unsafe{d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)],&[]);}
+        unsafe{d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).buffer_info(&info)],&[]);}
         let ranges=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(128)];
         let layout=r.layout(&[empty,set_layout],&ranges)?;
         let module=r.shader(words)?;
@@ -1894,13 +1897,15 @@ impl PersistentCompute{
         let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
         let sets=std::mem::take(&mut r.set_layouts);
         r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
-        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory})
+        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,ubo_bytes})
     }
-    pub(crate) fn bind_address(&self,address:u64)->Result<()>{
+    pub(crate) fn bind_address(&self,slot:u32,address:u64)->Result<u32>{
+        if slot>=64{return Err("compute batch slot".into());}
+        let offset=self.stride.checked_mul(slot).ok_or("compute dynamic offset overflow")?;
         let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
-        unsafe{let ptr=self.device.map_memory(self.memory,0,16,vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>(),16);self.device.unmap_memory(self.memory);}
-        Ok(())
+        unsafe{let ptr=self.device.map_memory(self.memory,0,self.ubo_bytes,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>().add(offset as usize),16);self.device.unmap_memory(self.memory);}
+        Ok(offset)
     }
 }
 impl Drop for PersistentCompute{fn drop(&mut self){unsafe{

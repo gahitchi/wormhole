@@ -20,7 +20,7 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputePackage>,compute:BTreeMap<u64,crate::gpu::PersistentCompute>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<u64,crate::gpu::PersistentCompute>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
@@ -320,29 +320,53 @@ impl Store{
     pub(crate) fn compute_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
         if !self.translated||!self.bda{return Err(Error::Invalid);}
         if self.compute.len()>=8{return Err(Error::Limit);}
-        if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputePackage::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
-        let package=self.compute_library.as_ref().ok_or(Error::Backend)?;
-        if !package.matches(data).map_err(|_|Error::Invalid)?{return Err(Error::Invalid);}
+        if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
+        let package=self.compute_library.as_ref().ok_or(Error::Backend)?.lookup(data).map_err(|_|Error::Invalid)?.ok_or(Error::Invalid)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
         self.compute.insert(id,pipeline);self.next=next;println!("V06Q COMPUTE_CREATE id={id}");Ok(id)
     }
     pub(crate) fn compute_destroy(&mut self,id:u64)->Result<()>{self.compute.remove(&id).ok_or(Error::Invalid)?;Ok(())}
-    pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{
-        if offset%4!=0{return Err(Error::Invalid);}
-        let p=self.placed.get(&buffer).ok_or(Error::Invalid)?;
-        if offset.checked_add(256).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
-        let address=self.live.get(&p.heap).ok_or(Error::Backend)?.address.checked_add(p.offset).and_then(|a|a.checked_add(offset)).filter(|&a|a!=0&&a%4==0).ok_or(Error::Invalid)?;
-        let compute=self.compute.get(&pipeline).ok_or(Error::Invalid)?;
-        compute.bind_address(address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
-        let (pipe,layout,set)=(compute.pipeline,compute.layout,compute.set);
+    pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{self.compute_batch(&[[pipeline,buffer,offset]])}
+    pub(crate) fn compute_batch(&mut self,items:&[[u64;3]])->Result<()>{
+        if items.is_empty()||items.len()>64{return Err(Error::Invalid);}
+        let mut addresses=Vec::with_capacity(items.len());
+        // Validate every record before updating UBOs or submitting work.
+        for &[pipeline,buffer,offset] in items{
+            if offset%4!=0||!self.compute.contains_key(&pipeline){return Err(Error::Invalid);}
+            let p=self.placed.get(&buffer).ok_or(Error::Invalid)?;
+            if offset.checked_add(256).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
+            let address=self.live.get(&p.heap).ok_or(Error::Backend)?.address.checked_add(p.offset)
+                .and_then(|a|a.checked_add(offset)).filter(|&a|a!=0&&a%4==0).ok_or(Error::Invalid)?;
+            addresses.push(address);
+        }
+        self.drain()?;
+        let mut commands=Vec::with_capacity(items.len());
+        for (i,(&[pipeline,_,_],address)) in items.iter().zip(addresses).enumerate(){
+            let compute=self.compute.get(&pipeline).ok_or(Error::Invalid)?;
+            let dynamic=compute.bind_address(i as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
+            commands.push((compute.pipeline,compute.layout,compute.set,dynamic));
+        }
         self.submit(|d,cb|unsafe{
-            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
-            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[]);
-            d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&[0u8;128]);
-            d.cmd_dispatch(cb,1,1,1);
+            let mut previous=vk::Pipeline::null();
+            for (i,&(pipe,layout,set,dynamic)) in commands.iter().enumerate(){
+                if i!=0{
+                    let barriers=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ|vk::AccessFlags2::SHADER_STORAGE_WRITE)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
+                }
+                if previous!=pipe{
+                    d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
+                    d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&[0u8;128]);previous=pipe;
+                }
+                d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[dynamic]);
+                d.cmd_dispatch(cb,1,1,1);
+            }
         })?;
-        println!("V06Q DISPATCH words=64 offset={offset}");Ok(())
+        for &[_,_,offset] in items{println!("V06Q DISPATCH words=64 offset={offset}");}
+        println!("V06 COMPUTE_BATCH dispatches={} submissions=1",items.len());Ok(())
     }
     pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
         if !self.graphics{return Err(Error::Invalid);}

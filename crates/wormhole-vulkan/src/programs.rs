@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Trusted, prevalidated local native shader library. Exact guest bytecode and
 //! root bytes select the module pair; no shader-name or approximate fallback.
-use std::{fs,io::{Read,Cursor},path::Path};
+use std::{fs,io::{Read,Cursor},path::Path,collections::HashMap,hash::{BuildHasher,RandomState}};
 use crate::containers;
 const MAX_BLOB:usize=1024*1024;
 const MAX_PACKAGE:usize=5*MAX_BLOB+28;
@@ -68,19 +68,80 @@ mod tests{
 }
 
 pub(crate) struct ComputePackage{root:Vec<u8>,code:Vec<u8>,pub words:Vec<u32>}
+const MAX_COMPUTE_PACKAGE:usize=3*MAX_BLOB+20;
 impl ComputePackage{
-    pub(crate) fn load(dir:&Path)->Result<Self,String>{
-        let path=dir.join("compute.whcso");let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
-        if !meta.file_type().is_file(){return Err("invalid compute package".into());}
-        let mut data=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((3*MAX_BLOB+21) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
-        if !data.starts_with(b"WHCPSO1\0"){return Err("invalid compute package magic".into());}
+    fn parse(data:&[u8])->Result<Self,String>{
+        if data.len()>MAX_COMPUTE_PACKAGE||!data.starts_with(b"WHCPSO1\0"){return Err("invalid compute package magic/size".into());}
         let p=split(&data[8..],3,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
         Ok(Self{root:p[0].to_vec(),code:p[1].to_vec(),words:ash::util::read_spv(&mut Cursor::new(p[2])).map_err(|e|e.to_string())?})
     }
-    pub(crate) fn matches(&self,data:&[u8])->Result<bool,String>{
+}
+/// Trusted prevalidated modules, indexed by a process-local keyed hash.
+/// Exact full guest bytes are always compared, including on hash collision.
+pub(crate) struct ComputeLibrary{
+    hasher:RandomState,entries:HashMap<u64,Vec<ComputePackage>>,
+}
+impl ComputeLibrary{
+    fn key(&self,root:&[u8],code:&[u8])->u64{self.hasher.hash_one((root,code))}
+    fn insert(&mut self,package:ComputePackage)->Result<(),String>{
+        let key=self.key(&package.root,&package.code);
+        let bucket=self.entries.entry(key).or_default();
+        if bucket.iter().any(|p|p.root==package.root&&p.code==package.code){return Err("duplicate compute pipeline identity".into());}
+        bucket.push(package);Ok(())
+    }
+    pub(crate) fn load(dir:&Path)->Result<Self,String>{
+        let mut files=Vec::new();
+        let legacy=dir.join("compute.whcso");
+        match fs::symlink_metadata(&legacy){
+            Ok(m) if m.file_type().is_file()=>files.push(legacy),
+            Ok(_)=>return Err("invalid legacy compute package".into()),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.to_string()),
+        }
+        let library=dir.join("compute-library");
+        match fs::symlink_metadata(&library){
+            Ok(m) if m.file_type().is_dir()=>{
+                for entry in fs::read_dir(library).map_err(|e|e.to_string())?{
+                    let entry=entry.map_err(|e|e.to_string())?;
+                    if entry.path().extension().and_then(|v|v.to_str())!=Some("whcso"){continue;}
+                    if files.len()>=1024||!entry.file_type().map_err(|e|e.to_string())?.is_file(){return Err("compute library entry/count".into());}
+                    files.push(entry.path());
+                }
+            },
+            Ok(_)=>return Err("invalid compute library directory".into()),
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.to_string()),
+        }
+        files.sort_unstable();
+        let mut result=Self{hasher:RandomState::new(),entries:HashMap::new()};
+        let mut total=0usize;
+        for path in files{
+            let mut data=Vec::new();
+            fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_COMPUTE_PACKAGE+1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
+            total=total.checked_add(data.len()).filter(|&n|n<=MAX_LIBRARY).ok_or("compute library byte budget")?;
+            result.insert(ComputePackage::parse(&data)?)?;
+        }
+        Ok(result)
+    }
+    pub(crate) fn lookup(&self,data:&[u8])->Result<Option<&ComputePackage>,String>{
         let p=split(data,2,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
-        Ok(self.root==p[0]&&self.code==p[1])
+        Ok(self.entries.get(&self.key(p[0],p[1])).and_then(|bucket|bucket.iter().find(|e|e.root==p[0]&&e.code==p[1])))
+    }
+}
+#[cfg(test)]
+mod compute_library_tests{
+    use super::*;
+    fn packet(root:&[u8],code:&[u8])->Vec<u8>{
+        let mut p=Vec::new();p.extend((root.len() as u32).to_le_bytes());p.extend((code.len() as u32).to_le_bytes());p.extend(root);p.extend(code);p
+    }
+    #[test]fn indexed_exact_identity(){
+        let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new()};
+        for i in 0..1024u32{l.insert(ComputePackage{root:vec![1],code:i.to_le_bytes().to_vec(),words:vec![i]}).unwrap();}
+        for i in 0..1024u32{assert_eq!(l.lookup(&packet(&[1],&i.to_le_bytes())).unwrap().unwrap().words,[i]);}
+        assert!(l.lookup(&packet(&[2],&3u32.to_le_bytes())).unwrap().is_none());
+        assert!(l.lookup(&packet(&[1],&1024u32.to_le_bytes())).unwrap().is_none());
+        assert!(l.insert(ComputePackage{root:vec![1],code:3u32.to_le_bytes().to_vec(),words:vec![999]}).is_err());
     }
 }
