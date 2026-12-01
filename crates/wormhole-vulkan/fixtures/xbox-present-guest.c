@@ -82,7 +82,10 @@ int main(void){
                 D3D12_RESOURCE_BARRIER reverse=b;reverse.Transition.StateBefore=b.Transition.StateAfter;reverse.Transition.StateAfter=b.Transition.StateBefore;AT(l,26,Barrier)(l,1,&reverse);
             }
         }
-        FLOAT color[4]={(FLOAT)i,1.0f-(FLOAT)i,0,1};AT(l,52,ClearRtv)(l,h,color,0,NULL);AT(l,26,Barrier)(l,1,&b);
+        /* Keep all four synthetic frame colors inside the provider's UNORM contract. */
+        FLOAT red=(FLOAT)i/3.0f;
+        if(!dynamic)red=(FLOAT)i;
+        FLOAT color[4]={red,1.0f-red,0,1};AT(l,52,ClearRtv)(l,h,color,0,NULL);AT(l,26,Barrier)(l,1,&b);
         CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
         if(control&&i==2)CHECK(handshake("wsi-resize-ready","wsi-resize-ack"));
         plane.token=11+i;CHECK(!AT(q,30,Present)(q,1,&plane,NULL));
