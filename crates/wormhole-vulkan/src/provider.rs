@@ -338,3 +338,19 @@ pub unsafe extern "C" fn wh_native_table_snapshot_v2(id:u64,backing:u64,offset:u
     if out.is_null(){return INVALID;}
     status(||{let table=buffer_call(id,|s|s.table_snapshot(backing,offset,size))?;unsafe{out.write_unaligned(table)};Ok(())})
 }
+
+// Explicit host-side reserved-buffer profile. No Xbox slot mapping yet.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_sparse_create_v2(id:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.sparse_create(size))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_sparse_set_v2(id:u64,buffer:u64,offset:u64,resident:u32)->i32{
+    if resident>1{return INVALID;}
+    status(||buffer_call(id,|s|s.sparse_set(buffer,offset,resident==1)))
+}
+#[no_mangle]
+pub extern "C" fn wh_native_sparse_destroy_v2(id:u64,buffer:u64)->i32{
+    status(||buffer_call(id,|s|s.sparse_destroy(buffer)))
+}

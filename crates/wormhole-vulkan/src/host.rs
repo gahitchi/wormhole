@@ -149,6 +149,7 @@ impl Context {
         vk::api_version_minor(validation.spec_version),vk::api_version_patch(validation.spec_version),validation.implementation_version);
     let layer_names = [layer.as_ptr()];
     let present=persistent_cache&&std::env::var("WORMHOLE_NATIVE_PRESENT").as_deref()==Ok("1");
+    let sparse=persistent_cache&&std::env::var("WORMHOLE_NATIVE_SPARSE_BUFFERS").as_deref()==Ok("1");
     let mut extensions=vec![ash::ext::debug_utils::NAME.as_ptr()];
     if present{extensions.extend([ash::khr::surface::NAME.as_ptr(),ash::khr::xlib_surface::NAME.as_ptr()]);}
     let app = vk::ApplicationInfo::default()
@@ -208,6 +209,7 @@ impl Context {
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
+        if sparse&&(core.sparse_binding!=vk::TRUE||core.sparse_residency_buffer!=vk::TRUE){continue;}
         if needs_mesh{
             let ext=unsafe{instance.enumerate_device_extension_properties(physical)?};
             if !ext.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::mesh_shader::NAME){continue;}
@@ -228,7 +230,8 @@ impl Context {
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         if let Some(family) = families.iter().position(|q| q.queue_count > 0
-            && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) {
+            && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+            && (!sparse||q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))) {
             let priority = match props.device_type {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 0,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
@@ -271,6 +274,7 @@ impl Context {
     for (i,ty) in memory.memory_types[..memory.memory_type_count as usize].iter().enumerate() {
         println!("memory_type index={i} heap={} flags={:?}",ty.heap_index,ty.property_flags);
     }
+    println!("V02L SPARSE_BUFFERS enabled={sparse}");
     let priorities = [1.0];
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
@@ -281,7 +285,8 @@ impl Context {
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true).dynamic_rendering(true);
     let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
-        .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
+        .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
+        .sparse_binding(sparse).sparse_residency_buffer(sparse);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
     if present{extension_names.push(ash::khr::swapchain::NAME.as_ptr());}
     let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
@@ -322,7 +327,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}
