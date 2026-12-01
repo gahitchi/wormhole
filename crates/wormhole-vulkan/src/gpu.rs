@@ -491,6 +491,16 @@ impl Native<'_> {
         let msaa_masks:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageMsaaResolve{mask,..}=>Some(*mask),_=>None}).collect();
         let mut msaa_pipelines=BTreeMap::new();let mut msaa_views=BTreeMap::new();let mut msaa_draws=0usize;
         let msaa_layout=if msaa_masks.is_empty(){None}else{
+            if !limits.framebuffer_color_sample_counts.contains(vk::SampleCountFlags::TYPE_4) ||
+                !limits.framebuffer_stencil_sample_counts.contains(vk::SampleCountFlags::TYPE_4){
+                return Err("four-sample framebuffer unsupported".into());
+            }
+            for (format,usage) in [(FORMAT,vk::ImageUsageFlags::COLOR_ATTACHMENT),
+                (vk::Format::D32_SFLOAT_S8_UINT,vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)]{
+                let caps=unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,vk::ImageType::TYPE_2D,
+                    vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
+                if !caps.sample_counts.contains(vk::SampleCountFlags::TYPE_4){return Err("four-sample format unsupported".into());}
+            }
             let vs=read_words(&self.shader_dir.join("fullscreen.vert.spv"))?;
             let fs=read_words(&self.shader_dir.join("solid.frag.spv"))?;
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
@@ -1510,6 +1520,16 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
         unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
     if props.limits.max_push_constants_size<128{return Err("graphics push constant limit".into());}
     let software=props.device_type==vk::PhysicalDeviceType::CPU;
+    if bindless{
+        let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
+        let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p);}
+        let operations=vk::SubgroupFeatureFlags::BASIC|vk::SubgroupFeatureFlags::BALLOT|vk::SubgroupFeatureFlags::SHUFFLE;
+        if !subgroup.supported_stages.contains(vk::ShaderStageFlags::FRAGMENT) || !subgroup.supported_operations.contains(operations) ||
+            (!software && subgroup.subgroup_size!=32){return Err("bindless fragment subgroup contract unsupported".into());}
+        // Software uses subgroup-uniform descriptor operands in this fixture only.
+        println!("V05_BINDLESS_SUBGROUP size={} software={software}",subgroup.subgroup_size);
+    }
     for (words,model) in [(vs,if mesh{5365u32}else{0u32}),(fs,4u32)]{
         let modes=translated_float_modes(words)?;
         if software{
@@ -1521,7 +1541,7 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
             let n=(words[i]>>16) as usize;let op=words[i]&65535;
             if op==17{
                 if n!=2 || !(matches!(words[i+1],1|4427|4464|4466) ||
-                    (bindless && model==4 && matches!(words[i+1],29|50|5302)) || (mesh && model==5365 && words[i+1]==5283)){
+                    (bindless && model==4 && matches!(words[i+1],29|61|64|65|5302)) || (mesh && model==5365 && words[i+1]==5283)){
                     return Err(format!("unsupported translated graphics capability model={model} operand={:?}",words.get(i+1)).into());
                 }
             }

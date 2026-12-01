@@ -39,6 +39,9 @@ def main():
         meta=index[name];mod=dest/(name+".spv");stage=name[:2]
         require("error" not in meta and meta.get("stage")==stage and meta.get("wave64") is False,"wrong stage")
         print(f"V05 BINDLESS MODULE {name} capabilities={meta.get('capabilities')}")
+        caps={"Shader","DrawParameters"} if stage=="vs" else {"Shader","GroupNonUniform","GroupNonUniformBallot","GroupNonUniformShuffle","RuntimeDescriptorArray","SampledImageArrayDynamicIndexing"}
+        if not a.software:caps.update(("DenormPreserve","SignedZeroInfNanPreserve"))
+        require(set(meta.get("capabilities",[]))==caps,"unexpected SPIR-V capability contract")
         require(meta.get("push_constant_bytes")==128 and not meta.get("pc_tail"),"wrong graphics ABI")
         require(meta.get("bindings")==([0,1,2] if stage=="ps" else []),"wrong descriptor ABI")
         require(set(meta.get("features",[]))==({"shaderDrawParameters"} if stage=="vs" else
