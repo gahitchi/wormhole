@@ -76,6 +76,11 @@ int main(void){
     uint8_t offset=ps[32];ps[32]=0;bad=(void *)1;
     CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[32]=offset;
     CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso)&&pso);
+    /* Distinct guest handles must retain the shared native pipeline. */
+    void *duplicate=NULL;
+    CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&duplicate)&&duplicate&&duplicate!=pso);
+    CHECK(AT(pso,2,Release)(pso)==0);
+    pso=duplicate;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=format;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     void *image=NULL,*buffer=NULL,*dh=NULL,*q=NULL,*a=NULL,*l=NULL;
@@ -109,5 +114,6 @@ int main(void){
     }
     AT(buffer,9,Unmap)(buffer,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(image,2,Release)(image);AT(buffer,2,Release)(buffer);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
     if(f)printf("V06 RTV FORMAT PASS format=%s pixels=64\n",f);
+    puts("V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1");
     puts("V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1");return 0;
 }
