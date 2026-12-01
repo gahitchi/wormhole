@@ -30,6 +30,9 @@ SOURCES={
         "exp mrt0 v0, v1, v2, v3 done vm","s_endpgm",
     ],
 }
+SOURCES['ps_wrong']=list(SOURCES['ps_fixture'])
+SOURCES['ps_wrong'][0]='v_mov_b32 v0, s2'
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
@@ -70,5 +73,5 @@ def main():
         records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),"metadata":meta})
     (out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_graphics","upstream_commit":PIN,"upstream_tree":TREE,
         "software":a.software,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
-    print("V05 GRAPHICS COMPILER PASS binary_modules=2 abi=128 software="+str(a.software).lower())
+    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower())
 if __name__=="__main__":main()
