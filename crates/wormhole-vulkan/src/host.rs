@@ -115,6 +115,41 @@ impl Requirements {
     }
     fn mask(self)->u32{u32::from(self.mesh)|u32::from(self.graphics)<<1|u32::from(self.bc)<<2|u32::from(self.images)<<3|u32::from(self.translated)<<4|u32::from(self.bda)<<5}
 }
+// Capacity is opt-in. The original qualification profile must not drift.
+// Bounds preserve the existing 32-bit inline-root aperture and reserve
+// physical space for staging/images outside the contiguous buffer arena.
+fn validate_mvp_capacity(get:&impl Fn(&str)->Option<String>,cpu:bool)->Result<bool>{
+    let capacity=get("WORMHOLE_NATIVE_MVP_CAPACITY");
+    let keys=["WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","WORMHOLE_NATIVE_GPU_ARENA_MIB",
+              "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB","WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB"];
+    if capacity.is_none(){
+        if get(keys[0]).as_deref()!=Some("128")||get(keys[1]).as_deref()!=Some("32")||
+           get(keys[2]).is_some()||get(keys[3]).is_some(){
+            return Err("MVP fixed capacity profile mismatch".into());
+        }
+        return Ok(false);
+    }
+    if capacity.as_deref()!=Some("1"){return Err("MVP invalid capacity opt-in".into());}
+    let number=|key:&str|->Result<u64>{
+        let value=get(key).ok_or_else(||format!("MVP missing {key}"))?;
+        if value.is_empty()||value.len()>4||!value.bytes().all(|b|b.is_ascii_digit())||
+           (value.len()>1&&value.starts_with('0')){return Err(format!("MVP invalid {key}").into());}
+        Ok(value.parse::<u64>()?)
+    };
+    let logical=number(keys[0])?;
+    let arena=number(keys[1])?;
+    let physical=number(keys[2])?;
+    if !(128..=8192).contains(&logical)||!(32..=4095).contains(&arena)||
+       physical>logical||arena+64>physical{
+        return Err("MVP invalid logical/physical/arena capacity relationship".into());
+    }
+    if cpu{
+        if get(keys[3]).is_some(){return Err("MVP software capacity must not demand live-budget extension".into());}
+    }else if !(64..=1024).contains(&number(keys[3])?){
+        return Err("MVP hardware capacity requires 64..1024 MiB live reserve".into());
+    }
+    Ok(true)
+}
 // The consolidated synthetic profile is explicit and fail-closed.
 // Production title features are negotiated separately; do not infer them.
 fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool>{
@@ -124,8 +159,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
         ("WORMHOLE_NATIVE_GRAPHICS","1"),("WORMHOLE_NATIVE_COMPUTE","1"),
         ("WORMHOLE_NATIVE_PRESENT","1"),("WORMHOLE_NATIVE_INLINE_ROOTS","1"),
         ("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS","1"),("WORMHOLE_NATIVE_BUFFER_TABLES","1"),
-        ("WORMHOLE_NATIVE_TEXTURE_HEAPS","1"),("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","128"),
-        ("WORMHOLE_NATIVE_GPU_ARENA_MIB","32"),
+        ("WORMHOLE_NATIVE_TEXTURE_HEAPS","1"),
     ]{
         if get(name).as_deref()!=Some(value){return Err(format!("MVP missing or invalid {name}").into());}
     }
@@ -149,6 +183,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
     if cpu==device.is_some()||device.as_deref().is_some_and(|s|parse_device_id(s).is_err()){
         return Err("MVP requires exactly one explicit GPU selector".into());
     }
+    validate_mvp_capacity(&get,cpu)?;
     Ok(true)
 }
 #[cfg(test)]
@@ -181,9 +216,25 @@ mod mvp_profile_tests{
         env.remove("WORMHOLE_NATIVE_MVP_XMEM");
         env.remove("WORMHOLE_NATIVE_XMEM_ACCESS");
         env.remove("WORMHOLE_NATIVE_XMEM_WRITEBACK");
+        env.insert("WORMHOLE_NATIVE_MVP_CAPACITY","1");
+        env.insert("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","256");
+        env.insert("WORMHOLE_NATIVE_GPU_ARENA_MIB","96");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB","192");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
+        env.insert("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB","159");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB","0192");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB","192");
+        env.remove("WORMHOLE_NATIVE_MVP_CAPACITY");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_MVP_CAPACITY","1");
         env.insert("WORMHOLE_REQUIRE_DEVICE_ID","10de:28e1");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
         env.remove("WORMHOLE_REQUIRE_CPU");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB","512");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
         env.remove("WORMHOLE_NATIVE_PRESENT");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
