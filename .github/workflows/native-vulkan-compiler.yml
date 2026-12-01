@@ -55,6 +55,8 @@ jobs:
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-software" --software
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-linked-strict" --linked
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-linked-software" --linked --software
+          python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-smooth-strict" --smooth
+          python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-smooth-software" --smooth --software
       - name: Execute translated wave64 split ABI on software Vulkan
         run: |
           rustup toolchain install 1.85.1 --profile minimal
@@ -72,6 +74,7 @@ jobs:
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-software" --out "$RUNNER_TEMP/graphics-test" --mode staged --software
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-linked-software" --out "$RUNNER_TEMP/graphics-linked-test" --mode staged --software --linked --unlinked-compiler "$RUNNER_TEMP/graphics-software"
+          python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-smooth-software" --out "$RUNNER_TEMP/graphics-smooth-test" --mode staged --software --smooth --unlinked-compiler "$RUNNER_TEMP/graphics-software"
       - name: Preserve compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -111,4 +114,11 @@ jobs:
             ${{ runner.temp }}/graphics-linked-software/inputs/
             ${{ runner.temp }}/graphics-linked-software/modules/
             ${{ runner.temp }}/graphics-linked-test/
+            ${{ runner.temp }}/graphics-smooth-strict/receipt.json
+            ${{ runner.temp }}/graphics-smooth-strict/modules/
+            ${{ runner.temp }}/graphics-smooth-strict/inputs/
+            ${{ runner.temp }}/graphics-smooth-software/receipt.json
+            ${{ runner.temp }}/graphics-smooth-software/modules/
+            ${{ runner.temp }}/graphics-smooth-software/inputs/
+            ${{ runner.temp }}/graphics-smooth-test/
           if-no-files-found: warn

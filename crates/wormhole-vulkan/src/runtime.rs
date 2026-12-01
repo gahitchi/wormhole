@@ -19,7 +19,7 @@ pub enum Command {
     ImageUpload { sub:Subresource, src:Span, pitch:u32 },
     ImageDraw { sub:Subresource, rgba:u32, left:bool },
     ImageStateDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, state:u32 },
-    ImageTranslatedDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect },
+    ImageTranslatedDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, smooth:bool },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -247,14 +247,17 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 crate::texture::validate_draw_state(g)?;
                 commands.push(Command::ImageStateDraw{sub,rgba:d,rect,state:g});
             },
-            30 if reads.is_empty() && g==0=>{
+            30 if reads.is_empty() && g<=1=>{
                 frozen=true;
                 let sub=Subresource{id:a,mip:b,layer:c};images.read(sub,State::Color)?;
                 let (w,h)=images.desc(sub)?.extent(sub.mip)?;
                 let rect=crate::texture::DrawRect::parse(e,f,w,h)?;
                 // Exact finite bit patterns for both strict and software profiles.
                 if d.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
-                commands.push(Command::ImageTranslatedDraw{sub,rgba:d,rect});
+                if g==1 && (!w.is_power_of_two() || !h.is_power_of_two() || w>64 || h>64){
+                    return Err("smooth fixture requires power-of-two extent <=64".into());
+                }
+                commands.push(Command::ImageTranslatedDraw{sub,rgba:d,rect,smooth:g==1});
             },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
@@ -349,11 +352,17 @@ impl Backend for Reference {
                         dest[di..di+4].copy_from_slice(&pixel);
                     }}
                 },
-                Command::ImageTranslatedDraw{sub,rgba,rect}=>{
-                    let (width,_)=plan.images[&sub.id].extent(sub.mip)?;
+                Command::ImageTranslatedDraw{sub,rgba,rect,smooth}=>{
+                    let (width,height)=plan.images[&sub.id].extent(sub.mip)?;
                     let image=pixels.get_mut(&sub).unwrap();
                     for y in rect.y..rect.y+rect.height{for x in rect.x..rect.x+rect.width{
-                        let i=((y*width+x)*4) as usize;image[i..i+4].copy_from_slice(&rgba.to_le_bytes());
+                        let i=((y*width+x)*4) as usize;
+                        let mut p=rgba.to_le_bytes();
+                        if smooth{
+                            p[0]=((255*(2*x+1)+2*width)/(4*width)) as u8;
+                            p[1]=((255*(2*y+1)+2*height)/(4*height)) as u8;
+                        }
+                        image[i..i+4].copy_from_slice(&p);
                     }}
                 },
                 Command::ImageStateDraw{sub,rgba,rect,state}=>{

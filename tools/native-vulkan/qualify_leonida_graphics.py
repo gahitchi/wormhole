@@ -55,14 +55,26 @@ def linked_sources():
     wrong=list(ps);wrong[0]="v_interp_mov_f32 v0, p0, attr0.z"
     return {"vs_fixture":vs,"ps_fixture":ps,"ps_wrong":wrong}
 
+def smooth_sources():
+    # Pixel-center gradients from a fullscreen triangle (w=1).
+    vs=[x for x in linked_sources()["vs_fixture"] if not x.startswith(("v_xor_b32 v5,","v_xor_b32 v6,"))]
+    ps=[]
+    for i,c in enumerate("xy",2):
+        ps += [f"v_interp_p1_f32 v{i}, v0, attr0.{c}",f"v_interp_p2_f32 v{i}, v1, attr0.{c}"]
+    ps+=["v_mov_b32 v4, s2","v_mov_b32 v5, s3","exp mrt0 v2, v3, v4, v5 done vm","s_endpgm"]
+    wrong=[x.replace("attr0.x","attr0.y") for x in ps]
+    return {"vs_fixture":vs,"ps_fixture":ps,"ps_wrong":wrong}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--software",action="store_true")
     p.add_argument("--linked",action="store_true")
+    p.add_argument("--smooth",action="store_true")
     a=p.parse_args();source,out=a.source.resolve(),a.out.resolve()
-    sources=linked_sources() if a.linked else SOURCES
+    if a.smooth:a.linked=True
+    sources=smooth_sources() if a.smooth else linked_sources() if a.linked else SOURCES
     require(source!=out and source not in out.parents,"output inside source")
     out.mkdir(parents=True,exist_ok=False)
     upstream=out/"upstream";export(source,upstream)
@@ -97,11 +109,12 @@ def main():
         dis=(dest/(name+".dis")).read_text()
         require(("BuiltIn Position" if stage=="vs" else "Location 0") in dis,"export missing")
         if a.linked and stage=="ps":
-            require("OpDecorate %in_attr0 Flat" in dis or any(" Flat" in line and "OpDecorate" in line for line in dis.splitlines()),"flat interpolation missing")
+            flat=any(" Flat" in line and "OpDecorate" in line for line in dis.splitlines())
+            require(flat != a.smooth,"wrong interpolation decoration")
         if a.linked and stage=="vs":
             require("Location 0" in dis,"vertex varying missing")
         records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),"metadata":meta})
     (out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_graphics","upstream_commit":PIN,"upstream_tree":TREE,
-        "software":a.software,"linked":a.linked,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
-    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower()+" linked="+str(a.linked).lower())
+        "software":a.software,"linked":a.linked,"smooth":a.smooth,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
+    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower()+" linked="+str(a.linked).lower()+" smooth="+str(a.smooth).lower())
 if __name__=="__main__":main()

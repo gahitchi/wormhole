@@ -433,14 +433,19 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
         }else{None};
-        let translated_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageTranslatedDraw{..})){
-            let vs=read_words(&self.shader_dir.join("vs_fixture.spv"))?;
-            let fs=read_words(&self.shader_dir.join("ps_fixture.spv"))?;
-            check_graphics_fixture(self.instance,self.physical,&vs,&fs)?;
+        let graphics_profiles:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageTranslatedDraw{smooth,..}=>Some(*smooth),_=>None}).collect();
+        let mut translated_graphics=BTreeMap::new();
+        if !graphics_profiles.is_empty(){
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
             let layout=r.layout(&[],&push)?;
-            Some((make_graphics_modules(&mut r,layout,&vs,&fs,15)?,layout))
-        }else{None};
+            for smooth in graphics_profiles{
+                let (v,p)=if smooth{("vs_smooth.spv","ps_smooth.spv")}else{("vs_fixture.spv","ps_fixture.spv")};
+                let vs=read_words(&self.shader_dir.join(v))?;
+                let fs=read_words(&self.shader_dir.join(p))?;
+                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth)?;
+                translated_graphics.insert(smooth,(make_graphics_modules(&mut r,layout,&vs,&fs,15)?,layout));
+            }
+        }
         let mut translated_views=BTreeMap::new();let mut translated_draws=0usize;
         let states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageStateDraw{state,..}=>Some(*state),_=>None}).collect();
         let mut configured=BTreeMap::new();let mut configured_views=BTreeMap::new();let mut configured_draws=0usize;
@@ -602,8 +607,8 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
-                Command::ImageTranslatedDraw{sub,rgba,rect}=>{
-                    let (pipeline,layout)=translated_graphics.ok_or("translated graphics pipeline missing")?;
+                Command::ImageTranslatedDraw{sub,rgba,rect,smooth}=>{
+                    let &(pipeline,layout)=translated_graphics.get(&smooth).ok_or("translated graphics pipeline missing")?;
                     let view=if let Some(&v)=translated_views.get(&sub){v}else{
                         let v=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
                         translated_views.insert(sub,v);v
@@ -714,7 +719,7 @@ impl Native<'_> {
                 s.sets.len(),s.targets.len(),s.sets.len());
         }
         if translated_draws>0{
-            println!("V05_TRANSLATED_GRAPHICS draws={translated_draws} pipeline_variants=1 target_views={} pc_bytes=128",translated_views.len());
+            println!("V05_TRANSLATED_GRAPHICS draws={translated_draws} pipeline_variants={} target_views={} pc_bytes=128",translated_graphics.len(),translated_views.len());
         }
         if configured_draws>0{
             println!("V05_GRAPHICS_STATE draws={configured_draws} pipeline_variants={} target_views={}",configured.len(),configured_views.len());
@@ -1348,7 +1353,7 @@ impl Sampling{
 
 // Strictly bounded fixture shader capabilities; reject subgroup operations,
 // storage, arbitrary descriptors and other unnegotiated SPIR-V features.
-fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32])->Result<()>{
+fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool)->Result<()>{
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
     let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);
         unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
@@ -1378,7 +1383,8 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
     let (vin,vout,_)=graphics_locations(vs)?;
     let (fin,fout,flat)=graphics_locations(fs)?;
     if !vin.is_empty() || vout!=fin || !matches!(vout.len(),0|1) ||
-        vout.iter().any(|&v|v!=0) || fout!=BTreeSet::from([0]) || flat!=fin{
+        vout.iter().any(|&v|v!=0) || fout!=BTreeSet::from([0]) ||
+        (if smooth{fin!=BTreeSet::from([0]) || !flat.is_empty()}else{flat!=fin}){
         return Err("translated graphics location mismatch".into());
     }
     println!("V05_GRAPHICS_LINK locations={} flat={}",fin.len(),flat.len());
