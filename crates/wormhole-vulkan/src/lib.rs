@@ -7,7 +7,7 @@ pub mod host;
 pub mod provider;
 mod persistent;
 mod programs;
-mod containers;
+pub mod containers;
 pub mod rootsig;
 mod presentation;
 pub mod memory;

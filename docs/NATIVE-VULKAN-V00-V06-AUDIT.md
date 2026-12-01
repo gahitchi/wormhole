@@ -80,3 +80,16 @@ it does not allocate descriptors or infer stage user-data packing.
 Format reviewed against pinned TuxBox runtime/dxbc/src/rootsig.rs and its
 linked serialized DXC/LLVM documentation. No upstream implementation copied.
 General runtime translation and descriptor execution remain open.
+
+## Native compute extraction and compilation
+
+The checked DXBC/FSPX decoder returns borrowed native code and raw configuration.
+PSV0 supplies compute stage, nonzero bounded workgroup dimensions and wave bounds.
+A local extractor feeds the existing pinned raw RDNA2 compiler, with explicit
+reviewed wave and USER_SGPR metadata. Source identity, extracted code identity,
+compiler profile and module hash are recorded; strict and software integer
+profiles are distinct. The Wine compute gate now builds a synthetic FSPX/PSV0
+container around independently assembled code, compiles through that container,
+rejects a conflicting wave, and executes the resulting exact guest PSO identity.
+No title-derived data, automatic FSSM/XDAT decode or general runtime descriptor
+binding is claimed. CI pending.

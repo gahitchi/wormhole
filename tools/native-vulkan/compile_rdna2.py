@@ -26,6 +26,7 @@ def main():
     p.add_argument("--user-sgprs",type=int,required=True)
     p.add_argument("--abi",choices=("full","tail"),required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
+    p.add_argument("--software-integer",action="store_true",help="Explicit software-only integer profile; never accepted as strict")
     a=p.parse_args()
     source,code,out=a.source.resolve(),a.code.resolve(),a.out.resolve()
     require(source!=out and source not in out.parents,"output inside source")
@@ -36,7 +37,7 @@ def main():
     for tool in ("git","spirv-val","spirv-dis"):require(shutil.which(tool),f"missing {tool}")
     key={"schema":1,"pin":PIN,"tree":TREE,"code_sha256":sha(code),"wave":a.wave,
          "threads":a.threads,"user_sgprs":a.user_sgprs,"abi":a.abi,
-         "profile":"strict-compute-gfx1030","python":sys.version.split()[0],
+         "profile":"software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030","python":sys.version.split()[0],
          "validator":subprocess.check_output(["spirv-val","--version"],text=True)}
     identity=hashlib.sha256(json.dumps(key,sort_keys=True,separators=(",",":")).encode()).hexdigest()
     if out.exists():
@@ -62,6 +63,7 @@ def main():
         cmd=[sys.executable,"-I",upstream/"tools/rdna2spirv.py",listings,"--out",dest,
              "--wave64-emulate","--wave64-graphics","error","--assembler","python"]
         if a.abi=="tail":cmd.append("--pc-tail-ubo")
+        if a.software_integer:cmd.append("--no-float-controls")
         run(cmd,t/"compile.log")
         index=json.loads((dest/"index.json").read_text());require(set(index)=={"cs_shader"},"unexpected index")
         meta=index["cs_shader"];module=dest/"cs_shader.spv"
@@ -69,6 +71,7 @@ def main():
                 and meta.get("local_size")==a.threads and meta.get("user_sgprs")==a.user_sgprs
                 and meta.get("src_sha256")==sha(listing),"compiler metadata mismatch")
         require(meta.get("push_constant_bytes")== (128 if a.abi=="tail" else 144),"ABI mismatch")
+        require(set(meta.get("float_controls",[]))==(set() if a.software_integer else {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}),"float profile mismatch")
         require(20<=module.stat().st_size<=16*1024*1024,"invalid SPIR-V size")
         package=t/"package";package.mkdir()
         run(["spirv-val","--target-env","vulkan1.3",module],package/"validate.log")
