@@ -124,3 +124,41 @@ summary; only a newly created Wine prefix may be removed after successful
 execution and confirmed server exit. Existing prefixes and caches remain
 untouched. No game launch. Hardware qualification and the full hosted
 integrated gate remain open until actual receipts arrive.
+
+
+## Physical integrated release acceptance — 2026-12-01
+
+Maintainer-provided terminal receipt for exact revision
+1d30e5a42ce783df089f3ab53709f6fa888ad588:
+- Pinned compiler identity PASS; strict graphics compiler PASS (2 binary
+  modules plus 1 mutation module, all 3 validated).
+- Release host build and PE bundle PASS; stages graphics 0.5s, build 13.1s,
+  launch 16.4s. These are one synthetic run's elapsed stage times, not
+  gameplay performance.
+- Selected physical NVIDIA device 10de:28e1, driver raw 2601664768,
+  validation layer 1.4.363. Timeline, synchronization2, dynamic rendering,
+  BDA and descriptor indexing present. No validation errors reported;
+  warning for deprecated VK_LAYER_ENABLES only.
+- 128 MiB bounded runtime budget, 32 MiB native arena, placed image
+  retained after heap close, placed buffer at nonzero heap offset.
+- Cold compute disk-cache miss, one JIT package, two 32-byte descriptor
+  snapshots uploaded in the mixed command buffer, zero extra submissions.
+- One device, one direct list, two dispatches, two translated draws,
+  128 exact compute DWORDs, 64 exact RGBA pixels, one verified source-image
+  presentation (frame 1/token 11). Native groups=5 dispatches=2 copies=1
+  image_ops=4 submissions=1. Both image heap and arena heap retired;
+  HOST PASS requests=28.
+- Local summary passed=true, software=false, device=10de:28e1,
+  receipt SHA-256
+  08fbc81dbdc5c4d58cbc57bcba8f9990155ee07246b3f41c46b9fd599f9e83f6.
+  The hash is reported by the maintainer's runner, not independently
+  recomputed from an uploaded receipt.
+
+Hosted Fast 46739996217 and Foundation 46739996275 also passed at this
+candidate. Full hosted consolidation 46739996182 still in progress at
+recording; do not claim a hosted integrated pass. The earlier failed
+compiler acquisition is separately documented. Physical integrated
+acceptance is satisfied for this bounded profile. Do not rerun it solely
+for this documentation change. Advance essential interface development
+without waiting on unrelated experiments, preserving the candidate and
+the open hosted requirement. No title execution or gameplay claim.
