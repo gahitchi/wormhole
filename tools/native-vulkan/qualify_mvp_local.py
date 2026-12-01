@@ -14,6 +14,8 @@ import sys
 import time
 
 from mvp_runtime import ROOT, compiler_identity, check_revision, capacity_profile
+from launch_supervisor import atomic_json
+from production_launch import verify_plan
 
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -26,6 +28,8 @@ def main():
     p.add_argument("--graphics", type=pathlib.Path, help="Reuse a matching strict/software compiler receipt")
     p.add_argument("--wine", default="wine")
     p.add_argument("--keep-prefix", action="store_true")
+    p.add_argument("--production-xmem", type=pathlib.Path, help="Previously accepted actual XMem binary, local only")
+    p.add_argument("--module", type=pathlib.Path, action="append", default=[], help="Private module, metadata only; never executed")
     p.add_argument("--dynamic-present", action="store_true")
     p.add_argument("--xmem-fixture", action="store_true", help="Qualify synthetic cross-queue XMem dataflow")
     for key in ("logical","physical","arena","reserve"):
@@ -36,6 +40,10 @@ def main():
     a = p.parse_args()
     requested=(a.logical_mib,a.physical_mib,a.arena_mib,a.reserve_mib)
     capacity=capacity_profile(*requested,a.software) if any(n is not None for n in requested) else None
+    if bool(a.production_xmem)!=bool(a.module):
+        p.error("--production-xmem and --module must be supplied together")
+    if a.production_xmem and (not a.xmem_fixture or not a.dynamic_present or capacity is None or a.wine!="wine"):
+        p.error("Combined production probe requires --xmem-fixture, --dynamic-present, explicit capacity and system Wine")
     check_revision(a.revision)
     source = a.source.resolve(strict=True)
     compiler_identity(source)
@@ -95,27 +103,67 @@ def main():
     stage("launch", python + [tools / "mvp_runtime.py", "launch", "--revision", a.revision,
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)
-    receipt = json.loads((out / "execution/receipt.json").read_text())
-    if receipt.get("passed") is not True or receipt.get("revision") != a.revision or receipt.get("capacity_profile") != capacity or receipt.get("dynamic_present") is not a.dynamic_present:
+    receipt_path=out/"execution/receipt.json"
+    receipt=json.loads(receipt_path.read_text())
+    supervision_path=out/"execution/execution/supervision.json"
+    supervision=json.loads(supervision_path.read_text())
+    if (receipt.get("passed") is not True or receipt.get("revision")!=a.revision
+            or receipt.get("capacity_profile")!=capacity or receipt.get("dynamic_present") is not a.dynamic_present
+            or bool(receipt.get("synthetic_xmem_sha256"))!=a.xmem_fixture
+            or receipt.get("supervision_sha256")!=digest(supervision_path)
+            or supervision.get("passed") is not True or supervision.get("phase")!="complete"
+            or receipt.get("title_execution_authorized") is not False
+            or receipt.get("title_execution_verified") is not False):
         raise RuntimeError("Missing or mismatched integrated receipt")
-    # Keep receipts and exact bundle. Remove only the new Wine prefix,
-    # after its own server has exited; no global wineserver kill.
-    prefix = out / "execution/wine-prefix"
-    if not a.keep_prefix and prefix.is_dir() and a.wine == "wine" and shutil.which("wineserver"):
-        try:
-            subprocess.run(["wineserver", "-w"], env=dict(os.environ, WINEPREFIX=str(prefix)),
-                           check=True, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            shutil.rmtree(prefix)
-        except (subprocess.SubprocessError, OSError):
-            print("Wine prefix retained: could not safely confirm server exit", flush=True)
-    summary = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local",
-               "revision": a.revision, "software": a.software, "device": a.device,
-               "capacity_profile": capacity,
-               "dynamic_present": a.dynamic_present,
-               "title_execution_verified": False, "title_execution_authorized": False,
-               "receipt_sha256": digest(out / "execution/receipt.json")}
-    (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(json.dumps(summary, indent=2), flush=True)
+    def retire_prefix(prefix):
+        # Remove only a successfully supervised newly created prefix.
+        # Failures retain their prefix and diagnostic receipts.
+        if not a.keep_prefix and prefix.is_dir() and a.wine=="wine" and shutil.which("wineserver"):
+            try:
+                subprocess.run(["wineserver","-w"],env=dict(os.environ,WINEPREFIX=str(prefix)),
+                               check=True,timeout=30,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                shutil.rmtree(prefix)
+            except (subprocess.SubprocessError,OSError):
+                print("Wine prefix retained: could not safely confirm server exit",flush=True)
+    retire_prefix(out/"execution/execution/wine-prefix")
+    production_receipt=None
+    if a.production_xmem:
+        plan=out/"production-plan"
+        prepare=python+[tools/"production_launch.py","prepare","--bundle",out/"bundle",
+                        "--source",source,"--revision",a.revision,"--xmem",a.production_xmem.resolve(strict=True),
+                        "--out",plan]+(["--software"] if a.software else ["--device",a.device])
+        for module in a.module:
+            prepare.extend(["--module",module.resolve(strict=True)])
+        for key in ("logical","physical","arena","reserve"):
+            value=getattr(a,key+"_mib")
+            if value is not None:prepare.extend(["--"+key+"-mib",str(value)])
+        stage("production-plan",prepare)
+        stage("production-probe",python+[tools/"production_launch.py","qualify","--plan",plan,"--out",out/"production-probe"])
+        probe=out/"production-probe/receipt.json"
+        pr=json.loads(probe.read_text())
+        verify_plan(plan)
+        if (pr.get("passed") is not True or pr.get("revision")!=a.revision
+                or pr.get("plan_sha256")!=digest(plan/"plan.json")
+                or pr.get("supervision_sha256")!=digest(out/"production-probe/execution/supervision.json")
+                or pr.get("actual_xmem_loaded") is not True
+                or pr.get("actual_xmem_transfer_verified") is not False
+                or pr.get("title_execution_authorized") is not False
+                or pr.get("title_execution_verified") is not False):
+            raise RuntimeError("Missing or mismatched production probe receipt")
+        production_receipt=digest(probe)
+        retire_prefix(out/"production-probe/execution/wine-prefix")
+    summary={"passed":True,
+             "scope":"consolidated_launch_qualification" if production_receipt else
+                     ("synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local"),
+             "revision":a.revision,"software":a.software,"device":a.device,
+             "capacity_profile":capacity,"dynamic_present":a.dynamic_present,
+             "title_execution_verified":False,"title_execution_authorized":False,
+             "receipt_sha256":digest(receipt_path),
+             "supervision_sha256":digest(supervision_path),
+             "production_probe_sha256":production_receipt,
+             "actual_xmem_transfer_verified":False}
+    atomic_json(out/"summary.json",summary)
+    print(json.dumps(summary,indent=2),flush=True)
 
 if __name__ == "__main__":
     main()
