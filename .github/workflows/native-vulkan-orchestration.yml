@@ -1,0 +1,73 @@
+name: Native Vulkan Launch Orchestration
+on:
+  pull_request:
+    branches: [mvp/production-presentation, experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-orchestration.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-orchestration-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
+          python3 -m compileall -q tools/native-vulkan
+  supervised-loader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install bounded loader test dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools gcc-mingw-w64-x86-64 wine wine64 xvfb xauth libx11-6
+          for attempt in 1 2 3; do
+            if rustup run 1.85.1 rustc --version || rustup toolchain install 1.85.1 --profile minimal; then break; fi
+            test "$attempt" -lt 3 || exit 1
+            sleep "$((attempt * 3))"
+          done
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
+      - name: Build exact native host and ordinal provider
+        run: |
+          cargo +1.85.1 build --locked --release --bin native-host
+          mkdir "$RUNNER_TEMP/orchestration-shaders"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$RUNNER_TEMP/orchestration-shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/orchestration-shaders/solid.frag.spv"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
+          python3 ../../tools/native-vulkan/check_mvp_exports.py "$RUNNER_TEMP/d3d12_xs_native.dll"
+      - name: Real isolated loader success and failure supervision
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}"
+          xvfb-run -a python3 ../../tools/native-vulkan/qualify_launch_supervisor.py --host target/release/native-host --provider "$RUNNER_TEMP/d3d12_xs_native.dll" --shaders "$RUNNER_TEMP/orchestration-shaders" --out "$RUNNER_TEMP/orchestration"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-launch-supervision-receipts
+          path: |
+            ${{ runner.temp }}/orchestration/positive/*.log
+            ${{ runner.temp }}/orchestration/positive/supervision.json
+            ${{ runner.temp }}/orchestration/invalid-capacity/*.log
+            ${{ runner.temp }}/orchestration/invalid-capacity/supervision.json
+          if-no-files-found: warn
