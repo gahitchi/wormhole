@@ -51,13 +51,24 @@ impl Library{
         }
         Ok(Self(packages))
     }
-    pub(crate) fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<&Package>{
-        self.0.iter().find(|p|p.root==root&&p.vs_code==vs&&p.ps_code==ps)
+    // The immutable library index is a session-local exact identity.
+    // Hash-only matches cannot select a native graphics pipeline.
+    pub(crate) fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
+        self.0.iter().enumerate().find(|(_,p)|p.root==root&&p.vs_code==vs&&p.ps_code==ps)
     }
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn graphics_identity_exact_all_three_parts(){
+        let make=|root:u8,vs:u8,ps:u8|Package{root:vec![root],vs_code:vec![vs],ps_code:vec![ps],vs:vec![],ps:vec![]};
+        let lib=Library(vec![make(1,2,3),make(1,2,4),make(1,5,3),make(6,2,3)]);
+        for (i,(r,v,p)) in [(1,2,3),(1,2,4),(1,5,3),(6,2,3)].into_iter().enumerate(){
+            assert_eq!(lib.lookup(&[r],&[v],&[p]).map(|(index,_)|index),Some(i));
+        }
+        assert!(lib.lookup(&[1],&[5],&[4]).is_none());
+        assert!(lib.lookup(&[1,0],&[2],&[3]).is_none());
+    }
     #[test]fn exact_request_boundaries(){
         let mut packet=Vec::new();
         for n in [2u32,1,3]{packet.extend(n.to_le_bytes());}
