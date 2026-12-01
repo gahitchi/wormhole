@@ -62,3 +62,48 @@ provider rejection with mock files. Actual XMem bytes never enter CI.
 
 This branch is stacked on the accepted Step 2 branch. No merge or
 title execution has occurred.
+
+
+## Combined XMem and native graphics/compute profile
+
+The separately accepted short-access/writeback path and graphics/compute
+profile have now been composed as an explicit opt-in synthetic profile.
+Both guest and host enforce WORMHOLE_NATIVE_MVP_XMEM=1 together with
+WORMHOLE_NATIVE_XMEM_ACCESS=1 and WORMHOLE_NATIVE_XMEM_WRITEBACK=1.
+The original MVP profile continues to reject those flags unless the new
+opt-in is present. Sparse mapping, residency, asynchronous copy and XDAT
+remain excluded. The bounded budget/arena are unchanged for this gate.
+
+The existing provider uses explicit copy-queue staging with per-use
+backing leases and ordered completion/publication. Preserve its refusal
+of XMem-backed resources in mixed direct/compute lists. Do not invent
+persistent Vulkan aliases, concurrent CPU/GPU mapping guarantees or
+arbitrary writable shader addresses.
+
+The fast workflow tests the existing scattered backing, alias publication,
+guard bytes, balanced leases and invalidation under the combined feature
+mask on lavapipe, with a synthetic XMem DLL. It does not execute translated
+shaders. Full qualification extends the existing consolidated guest:
+after two dispatches, two draws, readback and presentation, a copy queue
+on the same device publishes 64 bytes of actual compute output across
+two scattered pages, then reads them through an aliased source into
+native readback. Verify all 16 DWORDs, CPU bytes, both guards, exact
+tracking notes and balanced leases. This is separate synchronous
+copy-queue work, not one mixed submission including XMem.
+
+Use qualify_mvp_local.py --xmem-fixture for the full gate with the pinned
+local compiler, optionally reusing the accepted graphics compiler receipt.
+The runner creates a private copy of the exact bundle and compiles only
+the repository-owned fake XMem fixture into it. Never install that DLL
+into the production overlay. Record its hash and verify the original
+bundle remains unchanged. The full hosted gate also runs this variant
+when compiler acquisition succeeds. Prior physical acceptance is not
+invalidated; a new combined receipt is necessary for the new capability.
+
+Run 46745839725 failed during the pinned Rust toolchain download
+(connection timeout), before the production-name loader test; portable
+tests, PE build, serializer and VM metadata stages passed. Bounded
+toolchain acquisition retries have been added without changing the pin.
+Neither the new combined transfer test nor the full combined dataflow
+has a passing receipt yet. Actual XMem integration in the combined
+profile, production memory sizing and title window lifecycle remain open.
