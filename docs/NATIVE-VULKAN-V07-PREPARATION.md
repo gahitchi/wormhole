@@ -60,3 +60,32 @@ before building the first supervised title execution path. A separate
 explicit authorization is required before actual title execution.
 No title execution, actual XMem transfer qualification, or arbitrary
 retail shader compatibility is claimed by this preparation.
+
+
+## V07A local acceptance and V07B support reconciliation
+
+Maintainer local output confirms revision 3eff1c9008ea227838e7f6f6024168bbb65871ff
+passed with phase complete, 46 staged entries, available RAM 10975 MiB,
+free storage 29858 MiB, free VRAM 5161 MiB and required VRAM 3840 MiB.
+Hosted portable run 46754186377 passed. The ten reachable local modules
+were inventoried. Six external support DLLs were found in the existing
+TuxBox build: AcpHal (9 required imports), CHAD (5), GameInput (1),
+XAPU (5), XCRDAPI (1), XG (2). All 23 required direct exports are present.
+These are maintainer-reported metadata results, not runtime qualification.
+
+The new prepare_v07_support.py selects the exact six candidate binaries
+by relative location and accepted SHA-256 from the explicit TuxBox build
+root. It verifies the prior preparation and accepted native bundle,
+adds only these six support mounts, extends the reachable dependency
+walk to check their exports, and verifies the expanded read-only layout.
+No game or provider is executed; no native rebuild or repeated GPU test.
+New external imports must be reviewed before launch rather than assumed
+missing. Export forwarders and dynamic loading remain runtime concerns.
+The previous local preparation remains accepted; this gate only adds
+the changed support composition. The resulting local support.json
+contains private paths and must not be committed.
+
+Once this changed boundary passes, proceed to the supervised initialization
+launcher and explicit maintainer authorization, rather than expanding
+synthetic graphics coverage. Do not select competing graphics DLLs,
+invent missing runtime functions or claim gameplay readiness.
