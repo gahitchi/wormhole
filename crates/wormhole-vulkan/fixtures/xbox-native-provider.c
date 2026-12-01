@@ -23,7 +23,7 @@ typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
 struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; Resource *va_resources; uint64_t next_va; };
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap *tile_refs[64]; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
@@ -137,7 +137,7 @@ static ULONG WINAPI release(Obj *o){
     Device *parent=o->parent;
     switch(o->kind){
     case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
-    case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved)for(unsigned i=0;i<64;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);if(r->placed_pool)release(&r->placed_pool->obj);break;}
+    case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
@@ -428,10 +428,12 @@ static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,cons
  * not general placed-resource heaps. */
 static HRESULT WINAPI create_reserved(Device *d,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
-    if(!d->sparse_guest||clear||!default_buffer_desc(desc)||desc->Width%WH_PAGE||desc->Width>64*WH_PAGE||state!=D3D12_RESOURCE_STATE_COMMON)return E_NOTIMPL;
+    if(!d->sparse_guest||clear||!default_buffer_desc(desc)||desc->Width%WH_PAGE||state!=D3D12_RESOURCE_STATE_COMMON)return E_NOTIMPL;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+    r->tile_refs=calloc((size_t)(desc->Width/WH_PAGE),sizeof(*r->tile_refs));
+    if(!r->tile_refs){free(r);return E_OUTOFMEMORY;}
     uint8_t b[8],result[8];wh_put64(b,desc->Width);
-    hr=status(wh_rpc_call(&d->rpc,45,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
+    hr=status(wh_rpc_call(&d->rpc,45,b,8,result,8));if(FAILED(hr)){free(r->tile_refs);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;
     r->heap.Type=D3D12_HEAP_TYPE_DEFAULT;r->reserved=1;*out=r;return S_OK;
 }
@@ -450,17 +452,17 @@ static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TI
         !coord||!size||!counts||flags!=D3D12_TILE_MAPPING_FLAG_NONE)
         fatal("unsupported tile mapping profile");
     if(h&&(!child(&h->obj,d,MEMHEAP)||!h->tile_pool))fatal("invalid tile heap");
-    unsigned tiles[64],used=0;uint64_t seen=0;
+    unsigned tiles[64],used=0;
     for(UINT j=0;j<regions;j++){
         unsigned first=coord[j].X,n=size[j].NumTiles;
         if(coord[j].Y||coord[j].Z||coord[j].Subresource||size[j].UseBox||!n||
             first>=r->desc.Width/WH_PAGE||n>r->desc.Width/WH_PAGE-first||n>64-used)fatal("invalid tile region");
         for(unsigned i=first;i<first+n;i++){
-            uint64_t bit=UINT64_C(1)<<i;if(seen&bit)fatal("duplicate virtual tile");seen|=bit;tiles[used++]=i;
+            for(unsigned k=0;k<used;k++)if(tiles[k]==i)fatal("duplicate virtual tile");tiles[used++]=i;
         }
     }
     uint8_t packet[8+64*32];wh_put64(packet,r->id);
-    unsigned pos=0,records=0;MemoryHeap *next[64];memcpy(next,r->tile_refs,sizeof(next));
+    unsigned pos=0,records=0;MemoryHeap *next[64];for(unsigned i=0;i<used;i++)next[i]=r->tile_refs[tiles[i]];
     for(UINT j=0;j<ranges;j++){
         UINT n=counts[j];if(!n||n>used-pos)fatal("invalid tile range count");
         D3D12_TILE_RANGE_FLAGS f=range_flags?range_flags[j]:D3D12_TILE_RANGE_FLAG_NONE;
@@ -471,7 +473,7 @@ static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TI
         for(unsigned k=0;k<n;){
             unsigned run=1,first=tiles[pos+k];
             while(k+run<n&&tiles[pos+k+run]==first+run)run++;
-            for(unsigned i=first;i<first+run;i++){
+            for(unsigned i=pos+k;i<pos+k+run;i++){
                 if(f==D3D12_TILE_RANGE_FLAG_NULL){if(!next[i])fatal("invalid tile unmap");next[i]=NULL;}
                 else{if(next[i])fatal("invalid tile map");next[i]=h;}
             }
@@ -487,8 +489,8 @@ static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TI
     if(wh_rpc_call(&d->rpc,58,packet,8+32*records,NULL,0))fatal("native tile regions failed");
     // Add new references before dropping any old ones. Guest and host
     // state change only after the complete mapping operation succeeds.
-    for(unsigned i=0;i<64;i++)if(next[i]&&next[i]!=r->tile_refs[i])addref(&next[i]->obj);
-    for(unsigned i=0;i<64;i++){MemoryHeap *old=r->tile_refs[i];r->tile_refs[i]=next[i];if(old&&old!=next[i])release(&old->obj);}
+    for(unsigned i=0;i<used;i++)if(next[i]&&next[i]!=r->tile_refs[tiles[i]])addref(&next[i]->obj);
+    for(unsigned i=0;i<used;i++){MemoryHeap *old=r->tile_refs[tiles[i]];r->tile_refs[tiles[i]]=next[i];if(old&&old!=next[i])release(&old->obj);}
 }
 static int sparse_range(const Resource *r,uint64_t offset,uint64_t bytes){
     if(!r->reserved)return 1;
