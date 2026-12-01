@@ -13,6 +13,7 @@ import stat
 import fcntl
 import contextlib
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,13 +73,48 @@ def cache_package(raw, software, temporary, source, user_sgprs):
                 require(p.is_file() and not p.is_symlink(), "invalid shader cache file")
         yield package, hit
 
-def validate_root_reads(meta, kinds):
+# Older pinned compiler revisions omit uses_code_base. Never interpret
+# absence as false for arbitrary code. This bounded, straight-line opcode
+# subset has no implicit program-counter or code-base operand.
+PC_FREE_OPS = frozenset({
+    "v_lshlrev_b32", "v_lshrrev_b32", "v_ashrrev_i32",
+    "v_mov_b32", "v_add_u32", "v_sub_u32", "v_and_b32", "v_or_b32", "v_xor_b32",
+    "s_mov_b32", "s_mov_b64", "s_add_u32", "s_sub_u32",
+    "s_and_b32", "s_or_b32", "s_xor_b32", "s_nop", "s_waitcnt",
+    "global_load_dword", "global_store_dword", "s_endpgm",
+})
+
+def validate_pc_free_legacy(meta, listing, raw):
+    require(hashlib.sha256(listing).hexdigest() == meta.get("src_sha256"),
+            "decoded listing identity mismatch")
+    decoded = bytearray()
+    for line in listing.decode("utf-8").splitlines():
+        if "encoding:" not in line:
+            continue
+        before, after = line.split("encoding:", 1)
+        # Match the single decoded mnemonic, not register names, addresses,
+        # or trailing comments. Unknown encodings/instructions reject.
+        ops = re.findall(r"\b(?:[sv]_|global_|flat_|buffer_|image_|ds_)[a-z0-9_]+\b", before)
+        require(len(ops) == 1 and ops[0] in PC_FREE_OPS,
+                "legacy reflection: opcode not reviewed for PC-free execution")
+        match = re.match(r"\s*\[([^]]+)\]", after)
+        require(match is not None, "missing decoded instruction encoding")
+        tokens = [x.strip() for x in match.group(1).split(",")]
+        require(len(tokens) in (4, 8, 12, 16) and all(re.fullmatch(r"0x[0-9a-fA-F]{2}", x) for x in tokens),
+                "invalid decoded instruction encoding")
+        decoded.extend(int(x, 16) for x in tokens)
+    require(bool(decoded) and decoded == raw, "decoded instruction extent mismatch")
+
+def validate_root_reads(meta, kinds, listing, raw):
     """Match reflected user reads against the implemented inline ABI.
 
     No driver-prefix or spill reads, code-base access, descriptor tables,
     image/sampler descriptors, or unclassified SGPR uses are authorized.
     """
-    require(meta.get("uses_code_base") is False, "shader code-base access unsupported")
+    if "uses_code_base" in meta:
+        require(meta["uses_code_base"] is False, "shader code-base access unsupported")
+    else:
+        validate_pc_free_legacy(meta, listing, raw)
     reads = meta.get("user_sgpr_reads")
     require(isinstance(reads, list), "compiler lacks root-read reflection")
     accepted = {"c": {"const32"}, "l": {"ptr64_lo", "ptr32_lo"}, "h": {"ptr64_hi"}}
@@ -88,10 +124,10 @@ def validate_root_reads(meta, kinds):
         index, kind = read["sgpr"], read["kind"]
         require(4 <= index < len(kinds) and kind in accepted.get(kinds[index], set()),
                 f"unsupported root read s{index} ({kind})")
-        if "pair" in read and kind in ("ptr64_lo", "ptr64_hi"):
+        if kind in ("ptr64_lo", "ptr64_hi"):
             # Upstream reports the two source registers in low/high order.
             low = index if kind == "ptr64_lo" else index - 1
-            require(read["pair"] == [low, low + 1] and kinds[low:low+2] == "lh",
+            require(read.get("pair") == [low, low + 1] and kinds[low:low+2] == "lh",
                     "root address pair crosses parameter boundary")
 
 def main():
@@ -158,7 +194,7 @@ def main():
                     meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
             require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
             if a.root_kinds is not None:
-                validate_root_reads(meta, a.root_kinds)
+                validate_root_reads(meta, a.root_kinds, (out / "shader.s").read_bytes(), raw)
             if os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE"):
                 print(f"V06 COMPUTE_DISK_CACHE hit={int(hit)}", file=sys.stderr, flush=True)
             sys.stdout.buffer.write(module)

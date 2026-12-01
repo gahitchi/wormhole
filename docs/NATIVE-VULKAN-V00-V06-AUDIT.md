@@ -384,3 +384,32 @@ descriptor kinds and mismatched address halves are refused rather than
 zero-filled. This check is applied to cache hits too. The external compiler
 metadata contract is taken from upstream root_sig_contract.py; actual
 classification/compatibility of the pinned compiler is subject to CI.
+
+## Physical hardware receipts (2026-12-01)
+
+User-supplied local qualification output, NVIDIA RTX 4050 Laptop GPU
+(10de:28e1), Vulkan validation layer 1.4.363. Baseline 438f6248 passed
+11 bounded PE/native gates across three runs: texture ingress/readback,
+20 MiB transfers, placed resources, shared arena, unified mixed commands,
+strict JIT cold/warm, RGBA8/BGRA8/RGBA16F translated graphics, async copy,
+fake XMem source/writeback and two-frame native presentation. The three
+local receipt hashes, as reported by the subsequent receipt chain, are:
+- 26dd15a2dbd063c4439cbd354e6001a4565774cf56b543e929095b05df5c7f66
+- eeddbe23cc4ae446b55b6e851e813253b36b4398974b8f172fe2909bd49333a8
+- b27b9d9652b8910ddc0510cd75d4e3e193d97c063cce5da462496e4205eda51a
+
+Intermediate revision 535982a35ab1f835b6f4533f91fc1cdc86e7daca passed
+strict physical inline-root fixture through slots 62 and 67, each two
+dispatches/four copies/one submission, 256 checked DWORDs, two distinct
+UAVs, updated constants, missing binding rejection and slot-67 malformed
+pointer-size rejection. No reported validation errors; sampled temperature
+peak 35.73 C. Reflection receipt SHA256 bb8661408579b35ca4110482ae0e9de6e7797f7306f92fc245564c48ca04a813;
+SPIR-V SHA256 80ea5454a8a42a6d831a40057ec5f619dc6651ba27fcef06b4fedc73c51ae7be.
+The compiler emitted user_sgpr_reads for s4/s5 constants and s6:7/s8:9
+pointer pairs but omitted uses_code_base. This explains CI 46705026611.
+The bridge now checks the explicit flag when present; otherwise it verifies
+the listing hash, exact decoded instruction byte coverage, and a conservative
+PC-free opcode allowlist. It still rejects unknown root reads and missing or
+wrong pointer-pair reflection. This is a restricted compatibility path,
+not general shader authorization; CI for the correction is pending.
+No title executed and no actual XMem provider acceptance is claimed.
