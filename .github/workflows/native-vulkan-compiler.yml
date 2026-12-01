@@ -106,6 +106,7 @@ jobs:
           wineserver -w
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/pso-test" --out "$RUNNER_TEMP/pso-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --host-marker "V06I PIPELINE_CREATE"
           test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/pso-execution/host.log")" -eq 1
+          grep -F 'V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1' "$RUNNER_TEMP/pso-execution/guest.log"
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only

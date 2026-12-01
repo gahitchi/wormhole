@@ -66,7 +66,12 @@ int main(void){
     p.pRootSignature=(ID3D12RootSignature *)root;p.VS=(D3D12_SHADER_BYTECODE){vs,nv};p.PS=(D3D12_SHADER_BYTECODE){ps,np};
     p.SampleMask=UINT32_MAX;p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;p.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;p.RasterizerState.DepthClipEnable=TRUE;
     p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;p.NumRenderTargets=1;p.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;p.SampleDesc.Count=1;p.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
-    ps[0]^=1;CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[0]^=1;
+    CHECK(nv>=48&&np>=48&&!memcmp(vs,"DXBC",4)&&!memcmp(ps,"DXBC",4));
+    /* Valid directory, different digest: exact metadata identity rejects. */
+    ps[4]^=1;CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[4]^=1;
+    /* Malformed directory must not reach pipeline creation. */
+    uint8_t offset=ps[32];ps[32]=0;bad=(void *)1;
+    CHECK(AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);ps[32]=offset;
     CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso)&&pso);
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=DXGI_FORMAT_R8G8B8A8_UNORM;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;

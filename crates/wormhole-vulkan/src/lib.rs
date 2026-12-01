@@ -7,6 +7,7 @@ pub mod host;
 pub mod provider;
 mod persistent;
 mod programs;
+mod containers;
 pub mod memory;
 pub mod suballoc;
 pub mod placement;

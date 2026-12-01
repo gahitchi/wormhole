@@ -2,6 +2,7 @@
 //! Trusted, prevalidated local native shader library. Exact guest bytecode and
 //! root bytes select the module pair; no shader-name or approximate fallback.
 use std::{fs,io::{Read,Cursor},path::Path};
+use crate::containers;
 const MAX_BLOB:usize=1024*1024;
 const MAX_PACKAGE:usize=5*MAX_BLOB+28;
 const MAX_LIBRARY:usize=64*1024*1024;
@@ -20,10 +21,11 @@ fn split(data:&[u8],count:usize,limit:usize)->Result<Vec<&[u8]>,String>{
     if at!=data.len(){return Err("unexpected trailing bytes".into());}
     Ok(parts)
 }
-pub(crate) fn request(data:&[u8])->Result<Vec<&[u8]>,String>{split(data,3,MAX_BLOB)}
+pub(crate) fn request(data:&[u8])->Result<Vec<&[u8]>,String>{let p=split(data,3,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
 fn parse(data:&[u8])->Result<Package,String>{
     if !data.starts_with(b"WHPSO1\0\0"){return Err("invalid package magic".into());}
     let p=split(&data[8..],5,MAX_BLOB)?;
+    for blob in &p[..3]{containers::validate_if_container(blob)?;}
     let vs=ash::util::read_spv(&mut Cursor::new(p[3])).map_err(|e|e.to_string())?;
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
     Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps})
