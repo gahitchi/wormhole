@@ -4,7 +4,7 @@
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
 use std::{collections::{BTreeMap,HashMap},error::Error,path::Path};
-use wormhole_vulkan::{suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
+use wormhole_vulkan::{placement::{PlacementMode,HeapLimits,MemoryKind},suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
 const FORMAT:vk::Format=vk::Format::R8G8B8A8_UNORM;
 
@@ -35,13 +35,15 @@ struct Resources<'a> {
     command_pool:vk::CommandPool,
     cache:vk::PipelineCache,
     allocated:u64,
+    heap_limits:HeapLimits,
+    placement_mode:PlacementMode,
     submitted:bool,
 }
 impl<'a> Resources<'a> {
-    fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties)->Self {
+    fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties,heap_limits:HeapLimits,placement_mode:PlacementMode)->Self {
         Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],memory:vec![],shaders:vec![],
             pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),
-            command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,submitted:false}
+            command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,heap_limits,placement_mode,submitted:false}
     }
     fn memory_type(&self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<u32>{
         (0..self.memory_properties.memory_type_count).find(|&i|
@@ -49,14 +51,25 @@ impl<'a> Resources<'a> {
             self.memory_properties.memory_types[i as usize].property_flags.contains(flags))
             .ok_or_else(||"no compatible Vulkan memory type".into())
     }
+    fn buffer_memory_type(&self,req:vk::MemoryRequirements)->Result<u32>{
+        let flags=vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT;
+        (0..self.memory_properties.memory_type_count).find(|&i|{
+            let ty=self.memory_properties.memory_types[i as usize];
+            let local=self.memory_properties.memory_heaps[ty.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            req.memory_type_bits&(1u32<<i)!=0 && ty.property_flags.contains(flags) &&
+                self.placement_mode.accepts(if local{MemoryKind::DeviceLocal}else{MemoryKind::Host})
+        }).ok_or_else(||format!("no compatible coherent buffer memory for placement={}",self.placement_mode.label()).into())
+    }
     fn allocate(&mut self,size:u64,index:u32,dedicated:Option<vk::MemoryDedicatedAllocateInfo<'_>>)->Result<vk::DeviceMemory>{
         let total=self.allocated.checked_add(size).ok_or("allocation accounting overflow")?;
         if total>128*1024*1024 {return Err("physical fixture allocation budget exceeded".into());}
+        let heap=self.memory_properties.memory_types[index as usize].heap_index as usize;
+        self.heap_limits.check(heap,size)?;
         let mut info=vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index);
         let mut dedicated=dedicated;
         if let Some(ref mut d)=dedicated { info=info.push_next(d); }
         let memory=unsafe{self.d.allocate_memory(&info,None)?};
-        self.memory.push(memory);self.allocated=total;Ok(memory)
+        self.memory.push(memory);self.allocated=total;self.heap_limits.record(heap,size)?;Ok(memory)
     }
     fn buffers(&mut self,backings:impl Iterator<Item=(u64,u64)>,max_allocations:u32)->Result<BTreeMap<u64,Buffer>>{
         let mut planner=PoolPlan::default();
@@ -72,7 +85,7 @@ impl<'a> Resources<'a> {
                 unsafe{self.d.get_buffer_memory_requirements2(&vk::BufferMemoryRequirementsInfo2::default().buffer(handle),&mut out);}
                 out.memory_requirements
             };
-            let index=self.memory_type(req,vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            let index=self.buffer_memory_type(req)?;
             planner.insert(Request{id,size:req.size,alignment:req.alignment,memory_type:index,
                 dedicated:dedicated.requires_dedicated_allocation==vk::TRUE || dedicated.prefers_dedicated_allocation==vk::TRUE})?;
             pending.insert(id,handle);
@@ -85,6 +98,9 @@ impl<'a> Resources<'a> {
         for block in planner.blocks(){
             let dedicated=block.dedicated.map(|id|vk::MemoryDedicatedAllocateInfo::default().buffer(pending[&id]));
             let memory=self.allocate(block.size,block.memory_type,dedicated)?;
+            let heap=self.memory_properties.memory_types[block.memory_type as usize].heap_index;
+            let local=self.memory_properties.memory_heaps[heap as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            println!("V02_PLACEMENT mode={} memory_type={} heap={} device_local={} bytes={}",self.placement_mode.label(),block.memory_type,heap,local,block.size);
             unsafe{
                 let ptr=self.d.map_memory(memory,0,block.size,vk::MemoryMapFlags::empty())?;
                 std::ptr::write_bytes(ptr.cast::<u8>(),0,block.size as usize);
@@ -254,7 +270,32 @@ impl Native<'_> {
         let props=unsafe{self.instance.get_physical_device_properties(self.physical)};
         let limits=props.limits;
         let memory=unsafe{self.instance.get_physical_device_memory_properties(self.physical)};
-        let mut r=Resources::new(d,memory);
+        let mode=match std::env::var("WORMHOLE_BUFFER_PLACEMENT"){
+            Ok(v)=>PlacementMode::parse(&v)?,
+            Err(std::env::VarError::NotPresent)=>PlacementMode::Default,
+            Err(e)=>return Err(e.into()),
+        };
+        // Budget is a conservative snapshot of available heap capacity, not a reservation.
+        let extensions=unsafe{self.instance.enumerate_device_extension_properties(self.physical)?};
+        let has_budget=extensions.iter().any(|e| unsafe{std::ffi::CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::memory_budget::NAME);
+        let mut budget=vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        if has_budget {
+            let mut props=vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            unsafe{self.instance.get_physical_device_memory_properties2(self.physical,&mut props);}
+        }
+        let override_cap=match std::env::var("WORMHOLE_HEAP_CAP_BYTES"){
+            Ok(v)=>Some(v.parse::<u64>()?),
+            Err(std::env::VarError::NotPresent)=>None,
+            Err(e)=>return Err(e.into()),
+        };
+        let caps:Vec<u64>=memory.memory_heaps[..memory.memory_heap_count as usize].iter().enumerate()
+            .map(|(i,h)|{
+                let free=if has_budget{h.size.min(budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))}else{h.size};
+                free.min(override_cap.unwrap_or(u64::MAX))
+            }).collect();
+        println!("V02_BUDGET source={} placement={}",if has_budget{"extension_snapshot"}else{"heap_size"},mode.label());
+        for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
+        let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
         let image_count=plan.commands().iter().filter(|c|matches!(c,Command::Draw{..})).count() as u32;
         let buffer_limit=limits.max_memory_allocation_count.checked_sub(image_count).ok_or("image allocation count exceeds device limit")?;
         let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit)?;
@@ -349,6 +390,7 @@ impl Native<'_> {
             unsafe{d.unmap_memory(b.memory);}
             outputs.push(data);
         }
+        for (i,used) in r.heap_limits.used().iter().enumerate(){println!("V02_HEAP_USED heap={i} bytes={used}");}
         Ok(Receipt{outputs,elapsed_ns:start.elapsed().as_nanos(),logical_resident_bytes:plan.memory().resident_bytes(),
             physical_allocation_bytes:Some(r.allocated),commands:plan.commands().len(),pipeline_builds:r.pipelines.len()})
     }

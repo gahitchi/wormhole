@@ -108,6 +108,13 @@ jobs:
       - name: V02 pooled backing and offset isolation
         run: |
           python3 ../../tools/native-vulkan/test_pool_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/pool-test" --require-shared
+      - name: V02 placement budget rejection
+        run: |
+          if WORMHOLE_HEAP_CAP_BYTES=64 target/debug/wormhole-vulkan --foundation "$RUNNER_TEMP/shaders" "$RUNNER_TEMP/pool-test/pool.wh" > "$RUNNER_TEMP/heap-budget.log" 2>&1; then
+            echo "over-budget allocation incorrectly succeeded"; exit 1
+          fi
+          grep -F 'heap allocation budget exceeded' "$RUNNER_TEMP/heap-budget.log"
+          ! grep -F 'FOUNDATION PASS' "$RUNNER_TEMP/heap-budget.log"
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -130,6 +137,7 @@ jobs:
             ${{ runner.temp }}/rdna-encodings.txt
             ${{ runner.temp }}/mutation.log
             ${{ runner.temp }}/pool-test/
+            ${{ runner.temp }}/heap-budget.log
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge
