@@ -1446,6 +1446,7 @@ static int mvp_capacity_ok(void){
 static int mvp_profile_ok(void){
     const char *mvp=getenv("WORMHOLE_NATIVE_MVP");if(!mvp)return 1;
     if(strcmp(mvp,"1")||!mvp_capacity_ok())return 0;
+    const char *dynamic=getenv("WORMHOLE_NATIVE_DYNAMIC_PRESENT");if(dynamic&&strcmp(dynamic,"1"))return 0;
     static const char *const required[][2]={
         {"WORMHOLE_NATIVE_GRAPHICS","1"},{"WORMHOLE_NATIVE_COMPUTE","1"},
         {"WORMHOLE_NATIVE_PRESENT","1"},{"WORMHOLE_NATIVE_INLINE_ROOTS","1"},
