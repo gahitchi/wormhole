@@ -25,7 +25,7 @@ python3 tools/native-vulkan/prepare_pso_library.py --compiler "$compiler" --out 
 export CARGO_TARGET_DIR="$out/target"
 cargo +1.85.1 build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml 2>&1 | tee "$out/build.log"
 cd "$root/crates/wormhole-vulkan"
-x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c -lws2_32 -luuid -o "$out/pe/d3d12_xs_native.dll"
+x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/pe/d3d12_xs_native.dll"
 x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-pso-guest.c -luuid -o "$out/pe/xbox-pso-guest.exe"
 x86_64-w64-mingw32-objdump -p "$out/pe/d3d12_xs_native.dll" > "$out/pe-imports.log"
 ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$out/pe-imports.log"

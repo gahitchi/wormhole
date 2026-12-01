@@ -2,7 +2,18 @@
 /* Independent synthetic XMem export fixture. Never install with a title. */
 #include "xmem-backing.h"
 static unsigned mode,acquired,released,attempts;
+static uint8_t *real_pages;
+typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
+static Invalidate callback;
+__declspec(dllexport) void WINAPI TuxBoxSetBackingInvalidationCallback(Invalidate cb){callback=cb;}
+__declspec(dllexport) void WINAPI fixture_invalidate(void){if(callback)callback(0x10000,65536);}
+__declspec(dllexport) void * WINAPI fixture_pages(void){
+    if(!real_pages)real_pages=VirtualAlloc(NULL,3*65536,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
+    return real_pages;
+}
+
 static uint64_t next_cookie=1,live_cookie;
+__declspec(dllexport) void WINAPI fixture_free_pages(void){if(real_pages&&!live_cookie){VirtualFree(real_pages,0,MEM_RELEASE);real_pages=NULL;}}
 __declspec(dllexport) void WINAPI fixture_configure(unsigned value){mode=value;attempts=0;}
 __declspec(dllexport) unsigned WINAPI fixture_acquired(void){return acquired;}
 __declspec(dllexport) unsigned WINAPI fixture_released(void){return released;}
@@ -22,6 +33,7 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t addr
     if(*count<needed){*count=needed;SetLastError(ERROR_MORE_DATA);return FALSE;}
     *count=needed;
     for(uint32_t i=0;i<needed;i++)runs[i]=(WhBackingRun){UINT64_C(0x200000)+i*WH_PAGE*2,WH_PAGE};
+    if(mode==6){if(needed!=2||!real_pages){SetLastError(ERROR_INVALID_ADDRESS);return FALSE;}runs[0]=(WhBackingRun){(uint64_t)(uintptr_t)real_pages,WH_PAGE};runs[1]=(WhBackingRun){(uint64_t)(uintptr_t)(real_pages+2*WH_PAGE),WH_PAGE};}
     if(mode==2)runs[needed-1].bytes=WH_PAGE-4;
     if(mode==5)*count=needed+1;
     return hold(cookie);

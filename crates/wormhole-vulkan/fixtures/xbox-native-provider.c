@@ -4,6 +4,7 @@
  * No host D3D12 object or Windows graphics library is used.
  */
 #include "rpc-client.h"
+#include "xmem-backing.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include <stdlib.h>
@@ -15,8 +16,11 @@ typedef struct Heap Heap;
 typedef struct { Slot *vt; volatile LONG refs; unsigned kind; Device *parent; } Obj;
 enum {DEV,RES,ALLOC,LIST,QUEUE,FENCE,HEAP,ROOT,PIPELINE,MEMHEAP};
 enum {FRESH,OPEN,CLOSED};
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; };
-typedef struct { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; } Resource;
+typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
+typedef void (WINAPI *SetInvalidation)(Invalidate);
+typedef struct { uint64_t base,bytes,token; } PagePool;
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; };
+typedef struct { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,epoch; } Resource;
 typedef struct { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; } MemoryHeap;
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; } Queue;
@@ -30,6 +34,16 @@ typedef struct { Obj obj; volatile LONG64 value; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
 static volatile LONG debug_flags;
+static volatile LONG64 backing_epoch=1;
+static void WINAPI invalidate_backing(uint64_t address,uint64_t bytes){(void)address;(void)bytes;InterlockedIncrement64(&backing_epoch);}
+static uint64_t epoch_now(void){return (uint64_t)InterlockedCompareExchange64(&backing_epoch,0,0);}
+static int pool_live(Device *d,uint64_t token){
+    for(unsigned i=0;i<64;i++)if(d->pools[i].token==token)return 1;
+    return 0;
+}
+static int backing_live(Resource *r){
+    return !r->backing||(r->epoch==epoch_now()&&pool_live(r->obj.parent,r->pool));
+}
 static int equal(const GUID *a,const GUID *b){return a&&b&&memcmp(a,b,sizeof(*a))==0;}
 static void fatal(const char *msg){
     fprintf(stderr,"Wormhole native experimental ABI: %s\n",msg);fflush(stderr);
@@ -55,8 +69,8 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);break;}
-    case RES:{Resource *r=(Resource *)o;if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");break;}
+    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){d->set_invalidation(NULL);FreeLibrary(d->xmem);}break;}
+    case RES:{Resource *r=(Resource *)o;if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_backing_release(r->backing);free(r->backing);}break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i])release(&h->slots[i]->obj);break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
@@ -164,7 +178,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
 static HRESULT WINAPI map(Resource *r,UINT sub,const D3D12_RANGE *read,void **out){
     if(!out)return E_POINTER;
     *out=NULL;
-    if(sub!=0||r->mapped||r->placed||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return E_INVALIDARG;
+    if(sub!=0||r->mapped||r->placed||r->backing||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return E_INVALIDARG;
     SIZE_T begin=read?read->Begin:0,end=read?read->End:(SIZE_T)r->desc.Width;
     if(begin>end||end>r->desc.Width)return E_INVALIDARG;
     uint8_t *bytes=calloc(1,(size_t)r->desc.Width);if(!bytes)return E_OUTOFMEMORY;
@@ -242,6 +256,69 @@ static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,cons
     hr=status(wh_rpc_call(&d->rpc,27,b,24,result,8));if(FAILED(hr)){free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->placed=1;r->desc=*desc;r->heap=h->desc.Properties;r->state=state;*out=r;return S_OK;
 }
+/* Registered page ranges are metadata only. Each source acquires its own
+ * backing hold. The callback conservatively retires every old source. */
+static HRESULT WINAPI register_pages(Device *d,uint64_t base,UINT count,SIZE_T *out){
+    if(!out)return E_POINTER;*out=0;
+    uint64_t bytes=(uint64_t)count*WH_PAGE;
+    if(!base||base%WH_PAGE||!count||count>WH_MAX_RUNS||bytes>UINT64_MAX-base)return E_INVALIDARG;
+    unsigned free_slot=64;
+    for(unsigned i=0;i<64;i++){
+        PagePool *p=&d->pools[i];
+        if(!p->token){if(free_slot==64)free_slot=i;continue;}
+        if(base<p->base+p->bytes&&p->base<base+bytes)return E_INVALIDARG;
+    }
+    if(free_slot==64||d->next_pool==UINT64_MAX)return E_OUTOFMEMORY;
+    if(!d->xmem){
+        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))return E_NOTIMPL;
+        d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
+        if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;return E_NOTIMPL;}
+        d->set_invalidation(invalidate_backing);
+    }
+    WhBacking probe={0};uint64_t epoch=epoch_now();
+    HRESULT hr=wh_backing_acquire(base,bytes,&probe);if(FAILED(hr))return hr;
+    wh_backing_release(&probe);if(epoch!=epoch_now())return E_FAIL;
+    uint64_t token=++d->next_pool;
+    d->pools[free_slot]=(PagePool){base,bytes,token};*out=(SIZE_T)token;return S_OK;
+}
+static void WINAPI unregister_pages(Device *d,SIZE_T token){
+    for(unsigned i=0;i<64;i++)if(token&&d->pools[i].token==token){d->pools[i]=(PagePool){0};return;}
+}
+static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
+    if(!default_buffer_desc(desc)||clear||state!=D3D12_RESOURCE_STATE_GENERIC_READ)return E_NOTIMPL;
+    if(!address||address%4||desc->Width>UINT64_MAX-address)return E_INVALIDARG;
+    uint64_t start=address&~(WH_PAGE-1),end=address+desc->Width;
+    if(end>UINT64_MAX-(WH_PAGE-1))return E_INVALIDARG;
+    uint64_t bytes=((end+WH_PAGE-1)&~(WH_PAGE-1))-start;
+    PagePool *pool=NULL;
+    for(unsigned i=0;i<64;i++){PagePool *p=&d->pools[i];if(p->token&&start>=p->base&&bytes<=p->bytes&&start-p->base<=p->bytes-bytes){pool=p;break;}}
+    if(!pool)return E_INVALIDARG;
+    Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+    r->backing=calloc(1,sizeof(*r->backing));if(!r->backing){free(r);return E_OUTOFMEMORY;}
+    r->epoch=epoch_now();hr=wh_backing_acquire(start,bytes,r->backing);
+    if(FAILED(hr)||r->epoch!=epoch_now()){wh_backing_release(r->backing);free(r->backing);free(r);return FAILED(hr)?hr:E_FAIL;}
+    uint8_t b[8],result[8];wh_put64(b,desc->Width);
+    hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));
+    if(FAILED(hr)){wh_backing_release(r->backing);free(r->backing);free(r);return hr;}
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+    r->guest_va=address;r->pool=pool->token;*out=r;return S_OK;
+}
+static HRESULT upload_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+    if(!backing_live(r))return E_FAIL;
+    WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
+    HRESULT hr=wh_backing_project(r->backing,r->guest_va+offset,bytes,runs,&count);if(FAILED(hr))return hr;
+    uint8_t *packet=malloc((size_t)bytes+16);if(!packet)return E_OUTOFMEMORY;
+    wh_put64(packet,r->id);wh_put64(packet+8,offset);size_t pos=16;
+    for(uint32_t i=0;i<count;i++){
+        SIZE_T read=0;
+        if(!ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,packet+pos,(SIZE_T)runs[i].bytes,&read)||read!=runs[i].bytes){free(packet);return E_FAIL;}
+        pos+=(size_t)read;
+    }
+    if(pos!=bytes+16||!backing_live(r)){free(packet);return E_FAIL;}
+    hr=status(wh_rpc_call(&r->obj.parent->rpc,11,packet,pos,NULL,0));free(packet);
+    return backing_live(r)?hr:E_FAIL;
+}
 /* One explicit synthetic RTS0 profile: one pixel-visible root constant
  * parameter, b0 space0, four DWORDs. Never infer arbitrary SGPR packing. */
 static HRESULT WINAPI create_root(Device *d,UINT node,const void *data,SIZE_T n,const GUID *iid,void **out){
@@ -304,7 +381,7 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
     if(l->phase!=OPEN||FAILED(l->error)){l->error=E_FAIL;return;}
     if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_COPY){l->error=E_NOTIMPL;return;}
     if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||!child(src?&src->obj:NULL,l->obj.parent,RES)||
-       (dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
+       dst->backing||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
 }
@@ -457,6 +534,16 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->mapped||l->copies[j].dst->mapped)fatal("mapped resource in queue submission");
     }
     if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT){execute_images(queue,count,lists);return;}
+    uint64_t epoch=epoch_now();int virtual_used=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+        Copy *c=&lists[i]->copies[j];
+        if(c->src->backing){virtual_used=1;if(!backing_live(c->src))fatal("retired guest backing");}
+    }
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+        Copy *c=&lists[i]->copies[j];
+        if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))fatal("guest backing snapshot failed");
+    }
+    if(virtual_used&&epoch!=epoch_now())fatal("guest backing invalidated before submit");
     size_t total=0;for(UINT i=0;i<count;i++)total+=lists[i]->count;
     if(!total)return;
     uint8_t *batch=malloc(total*40);if(!batch)fatal("copy batch allocation");
@@ -467,6 +554,7 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     }
     int32_t rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);
     free(batch);if(rc)fatal("native GPU copy batch failed");
+    if(virtual_used&&epoch!=epoch_now())fatal("guest backing invalidated during submit");
 }
 static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Fence,out);if(FAILED(hr))return hr;
@@ -498,7 +586,7 @@ static void common(Slot *t,unsigned n,int child_object){
 static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     (void)once;(void)param;(void)context;
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
-    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(memory_heap_vt,8,memory_heap_desc);
+    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);

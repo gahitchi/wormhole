@@ -287,7 +287,7 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
-          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$RUNNER_TEMP/xbox-native-guest.exe"
           x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" | tee "$RUNNER_TEMP/xbox-native-imports.log"
           ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/xbox-native-imports.log"
@@ -296,6 +296,17 @@ jobs:
           grep -F 'V06K XBOX COMMITTED PASS bytes=64 allocation_info=196608 invalid_rejected=1' "$RUNNER_TEMP/xbox-native-test/guest.log"
           grep -F 'V06J HEAP_CLOSE' "$RUNNER_TEMP/xbox-native-test/host.log" | grep -F 'retained_views=2'
           grep -F 'V06J HEAP_FREE' "$RUNNER_TEMP/xbox-native-test/host.log"
+      - name: V06N/O registered guest VA and staged XMem source under Wine
+        working-directory: crates/wormhole-vulkan
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
+          cp "$RUNNER_TEMP/d3d12_xs_native.dll" "$RUNNER_TEMP/xmem-backing/"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-xmem-guest.c -luuid -o "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-source-test" --marker "V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2" --host-marker "V06M ARENA UPLOAD bytes=64"
       - name: Preserve PE transport evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -307,4 +318,5 @@ jobs:
             ${{ runner.temp }}/xbox-native-test/
             ${{ runner.temp }}/xbox-native-imports.log
             ${{ runner.temp }}/xmem-backing.log
+            ${{ runner.temp }}/xmem-source-test/
           if-no-files-found: warn

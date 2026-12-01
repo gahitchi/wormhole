@@ -95,7 +95,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
           python3 tools/native-vulkan/prepare_pso_library.py --compiler "$RUNNER_TEMP/graphics-software" --out "$RUNNER_TEMP/pso-test" --software
-          x86_64-w64-mingw32-gcc -shared -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -o "$RUNNER_TEMP/pso-test/d3d12_xs_native.dll" crates/wormhole-vulkan/fixtures/xbox-native-provider.c crates/wormhole-vulkan/fixtures/rpc-client.c -lws2_32 -luuid
+          x86_64-w64-mingw32-gcc -shared -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -o "$RUNNER_TEMP/pso-test/d3d12_xs_native.dll" crates/wormhole-vulkan/fixtures/xbox-native-provider.c crates/wormhole-vulkan/fixtures/rpc-client.c crates/wormhole-vulkan/fixtures/xmem-backing.c -lws2_32 -luuid
           x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" crates/wormhole-vulkan/fixtures/xbox-pso-guest.c -luuid
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
           test "${#icds[@]}" -eq 1
