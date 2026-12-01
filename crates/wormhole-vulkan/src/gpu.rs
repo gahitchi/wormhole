@@ -4,7 +4,7 @@
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
 use wormhole_vulkan::texture::{ImageDesc,Subresource,State};
-use std::{collections::{BTreeMap,HashMap},error::Error,path::Path};
+use std::{collections::{BTreeMap,BTreeSet,HashMap},error::Error,path::Path};
 use wormhole_vulkan::{placement::{PlacementMode,HeapLimits,MemoryKind},suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
 const FORMAT:vk::Format=vk::Format::R8G8B8A8_UNORM;
@@ -47,6 +47,7 @@ struct Resources<'a> {
     layouts:Vec<vk::PipelineLayout>,
     set_layouts:Vec<vk::DescriptorSetLayout>,
     descriptor_pool:vk::DescriptorPool,
+    extra_pools:Vec<vk::DescriptorPool>,
     command_pool:vk::CommandPool,
     cache:vk::PipelineCache,
     allocated:u64,
@@ -57,7 +58,7 @@ struct Resources<'a> {
 impl<'a> Resources<'a> {
     fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties,heap_limits:HeapLimits,placement_mode:PlacementMode)->Self {
         Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],samplers:vec![],memory:vec![],shaders:vec![],
-            pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),
+            pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),extra_pools:vec![],
             command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,heap_limits,placement_mode,submitted:false}
     }
     fn memory_type(&self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<u32>{
@@ -213,6 +214,7 @@ impl Drop for Resources<'_> {
             if self.command_pool!=vk::CommandPool::null(){self.d.destroy_command_pool(self.command_pool,None);}
             for &p in &self.pipelines{self.d.destroy_pipeline(p,None);}
             if self.descriptor_pool!=vk::DescriptorPool::null(){self.d.destroy_descriptor_pool(self.descriptor_pool,None);}
+            for &pool in &self.extra_pools{self.d.destroy_descriptor_pool(pool,None);}
             for &l in &self.layouts{self.d.destroy_pipeline_layout(l,None);}
             for &l in &self.set_layouts{self.d.destroy_descriptor_set_layout(l,None);}
             for &s in &self.shaders{self.d.destroy_shader_module(s,None);}
@@ -252,8 +254,11 @@ fn make_compute(r:&mut Resources<'_>,layout:vk::PipelineLayout,program:ScalarAdd
     r.save_pipeline(result)
 }
 fn make_graphics(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path)->Result<vk::Pipeline> {
+    make_graphics_fragment(r,layout,dir,"solid.frag.spv")
+}
+fn make_graphics_fragment(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,fragment:&str)->Result<vk::Pipeline> {
     let vs=r.shader(&read_words(&dir.join("fullscreen.vert.spv"))?)?;
-    let fs=r.shader(&read_words(&dir.join("solid.frag.spv"))?)?;
+    let fs=r.shader(&read_words(&dir.join(fragment))?)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
@@ -400,7 +405,13 @@ impl Native<'_> {
                 .max_sets(dispatches).pool_sizes(&sizes),None)?};
             Some((set,layout))
         }else{None};
-        let persistent=make_persistent_images(&mut r,self.instance,self.physical,plan.images())?;
+        let sampled_sources:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageSample{src,..}=>Some(*src),_=>None}).collect();
+        let sampled_ids:BTreeSet<_>=sampled_sources.iter().map(|s|s.id).collect();
+        let persistent=make_persistent_images(&mut r,self.instance,self.physical,plan.images(),&sampled_ids)?;
+        let mut sample=if sampled_sources.is_empty(){None}else{
+            Some(Sampling::new(&mut r,self.shader_dir,&persistent,&sampled_sources)?)
+        };
+        let mut sample_draws=0usize;
         let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..}|Command::ImageDraw{..})){
             let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
             if !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC){
@@ -544,6 +555,12 @@ impl Native<'_> {
                     unsafe{d.cmd_copy_image(cb,persistent[&src.id],vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         persistent[&dst.id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[region]);}
                 },
+                Command::ImageSample{src,dst}=>{
+                    let sampler=sample.as_mut().ok_or("sampling pipeline missing")?;
+                    let (width,height)=plan.images()[&dst.id].extent(dst.mip)?;
+                    sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
+                    sample_draws+=1;
+                },
                 Command::ImageDraw{sub,rgba,left}=>{
                     let (pipeline,layout)=graphics.ok_or("persistent graphics pipeline missing")?;
                     let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
@@ -625,6 +642,10 @@ impl Native<'_> {
         if staging.is_some(){
             let zero_copied=if mode.staged(){plan.memory().resident_bytes()}else{0};
             println!("V02_STAGING mode={} zero_copied={} upload_bytes={} readback_bytes={} staging_buffer_bytes={}",mode.label(),zero_copied,upload_bytes,readback_bytes,staging_size);
+        }
+        if let Some(s)=&sample{
+            println!("V05_SAMPLING draws={sample_draws} source_views={} target_views={} descriptor_sets={} sampler_count=1",
+                s.sets.len(),s.targets.len(),s.sets.len());
         }
         if !persistent.is_empty(){
             println!("V05_PERSISTENT images={} subresources={} batches={} image_bytes={}",persistent.len(),
@@ -1104,14 +1125,15 @@ fn sub_layers(s:Subresource)->vk::ImageSubresourceLayers{
     vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(s.mip).base_array_layer(s.layer).layer_count(1)
 }
 fn make_persistent_images(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,
-    descs:&BTreeMap<u32,ImageDesc>)->Result<BTreeMap<u32,vk::Image>>{
+    descs:&BTreeMap<u32,ImageDesc>,sampled:&BTreeSet<u32>)->Result<BTreeMap<u32,vk::Image>>{
     let mut out=BTreeMap::new();
     if descs.is_empty(){return Ok(out);}
-    let usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::COLOR_ATTACHMENT;
-    let caps=unsafe{instance.get_physical_device_image_format_properties(physical,FORMAT,vk::ImageType::TYPE_2D,
-        vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
     let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
     for (&id,desc) in descs{
+        let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        if sampled.contains(&id){usage|=vk::ImageUsageFlags::SAMPLED;}
+        let caps=unsafe{instance.get_physical_device_image_format_properties(physical,FORMAT,vk::ImageType::TYPE_2D,
+            vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
         if desc.width>caps.max_extent.width || desc.height>caps.max_extent.height || desc.mips>caps.max_mip_levels ||
             desc.layers>caps.max_array_layers || !caps.sample_counts.contains(vk::SampleCountFlags::TYPE_1) ||
             desc.width>limits.max_framebuffer_width || desc.height>limits.max_framebuffer_height ||
@@ -1136,6 +1158,7 @@ fn state_vk(s:State)->(vk::ImageLayout,vk::PipelineStageFlags2,vk::AccessFlags2)
         State::Undefined=>(vk::ImageLayout::UNDEFINED,vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE),
         State::TransferDst=>(vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_WRITE),
         State::TransferSrc=>(vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_READ),
+        State::Sampled=>(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,vk::PipelineStageFlags2::FRAGMENT_SHADER,vk::AccessFlags2::SHADER_SAMPLED_READ),
         State::Color=>(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_READ|vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
     }
@@ -1172,4 +1195,67 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
         d.cmd_end_rendering(cb);
     }
     Ok(())
+}
+
+// V05C: reuse one immutable descriptor set per source subresource and
+// one view per sampled-render destination. All survive timeline completion.
+struct Sampling{
+    layout:vk::PipelineLayout,pipeline:vk::Pipeline,
+    sets:BTreeMap<Subresource,vk::DescriptorSet>,targets:BTreeMap<Subresource,vk::ImageView>,
+}
+fn persistent_view(r:&mut Resources<'_>,image:vk::Image,sub:Subresource)->Result<vk::ImageView>{
+    let view=unsafe{r.d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
+        .view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(sub_range(sub)),None)?};
+    r.views.push(view);Ok(view)
+}
+impl Sampling{
+    fn new(r:&mut Resources<'_>,dir:&Path,images:&BTreeMap<u32,vk::Image>,sources:&BTreeSet<Subresource>)->Result<Self>{
+        let d=r.d;let count=sources.len() as u32;
+        let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
+        let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None)?};
+        r.set_layouts.push(set_layout);
+        let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(8)];
+        let layout=r.layout(&[set_layout],&push)?;
+        let pipeline=make_graphics_fragment(r,layout,dir,"sample.frag.spv")?;
+        let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE).max_lod(0.0),None)?};
+        r.samplers.push(sampler);
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(count)];
+        let pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&sizes),None)?};
+        r.extra_pools.push(pool);
+        let mut sets=BTreeMap::new();
+        for &sub in sources{
+            let view=persistent_view(r,images[&sub.id],sub)?;
+            let layouts=[set_layout];
+            let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?}[0];
+            let info=[vk::DescriptorImageInfo::default().sampler(sampler).image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&info)];
+            unsafe{d.update_descriptor_sets(&writes,&[]);}
+            sets.insert(sub,set);
+        }
+        Ok(Self{layout,pipeline,sets,targets:BTreeMap::new()})
+    }
+    fn draw(&mut self,r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,src:Subresource,dst:Subresource,width:u32,height:u32)->Result<()>{
+        let view=if let Some(&v)=self.targets.get(&dst){v}else{
+            let v=persistent_view(r,image,dst)?;self.targets.insert(dst,v);v
+        };
+        let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+        let viewport=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
+        let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+        let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+        let push:Vec<u8>=[width,height].into_iter().flat_map(u32::to_ne_bytes).collect();
+        unsafe{
+            let d=r.d;d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,self.pipeline);
+            d.cmd_set_viewport(cb,0,&viewport);d.cmd_set_scissor(cb,0,&[rect]);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,self.layout,0,&[self.sets[&src]],&[]);
+            d.cmd_push_constants(cb,self.layout,vk::ShaderStageFlags::FRAGMENT,0,&push);d.cmd_draw(cb,3,1,0,0);
+            d.cmd_end_rendering(cb);
+        }
+        Ok(())
+    }
 }

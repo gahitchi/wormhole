@@ -20,6 +20,7 @@ pub enum Command {
     ImageDraw { sub:Subresource, rgba:u32, left:bool },
     ImageRead { sub:Subresource, dst:Span },
     ImageCopy { src:Subresource, dst:Subresource },
+    ImageSample { src:Subresource, dst:Subresource },
     AddressAdd { src:Span, dst:Span, delta:u32 },
     Upload { dst:Span, seed:u32 },
     Barrier { span:Span },
@@ -196,6 +197,18 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 images.write(dst,State::TransferDst)?;
                 commands.push(Command::ImageCopy{src,dst});
             },
+            27 if reads.is_empty() && g==0=>{
+                frozen=true;
+                let src=Subresource{id:a,mip:b,layer:c};let dst=Subresource{id:d,mip:e,layer:f};
+                if src==dst{return Err("image sampling feedback loop".into());}
+                images.read(src,State::Sampled)?;images.read(dst,State::Color)?;
+                let (sw,sh)=images.desc(src)?.extent(src.mip)?;
+                let (dw,dh)=images.desc(dst)?.extent(dst.mip)?;
+                if !matches!(dw/sw,1|2) || !matches!(dh/sh,1|2) || dw%sw!=0 || dh%sh!=0{
+                    return Err("unsupported image sampling scale".into());
+                }
+                commands.push(Command::ImageSample{src,dst});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -262,6 +275,17 @@ impl Backend for Reference {
                 Command::ImageUpload{sub,src}=>pixels.get_mut(&sub).unwrap().copy_from_slice(read(&storage,src)),
                 Command::ImageRead{sub,dst}=>write(&mut storage,dst).copy_from_slice(&pixels[&sub]),
                 Command::ImageCopy{src,dst}=>{let data=pixels[&src].clone();pixels.get_mut(&dst).unwrap().copy_from_slice(&data);},
+                Command::ImageSample{src,dst}=>{
+                    let (sw,sh)=plan.images[&src.id].extent(src.mip)?;
+                    let (dw,dh)=plan.images[&dst.id].extent(dst.mip)?;
+                    let source=pixels[&src].clone();
+                    let dest=pixels.get_mut(&dst).unwrap();
+                    for y in 0..dh{for x in 0..dw{
+                        let si=((y*sh/dh)*sw+x*sw/dw) as usize*4;
+                        let di=(y*dw+x) as usize*4;
+                        dest[di..di+4].copy_from_slice(&source[si..si+4]);
+                    }}
+                },
                 Command::ImageDraw{sub,rgba,left}=>{
                     let (width,_)=plan.images[&sub.id].extent(sub.mip)?;
                     for (i,pixel) in pixels.get_mut(&sub).unwrap().chunks_exact_mut(4).enumerate(){

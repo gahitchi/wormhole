@@ -26,8 +26,8 @@ impl ImageDesc{
     }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum State{Undefined,TransferDst,Color,TransferSrc}
-impl State{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Undefined),1=>Ok(Self::TransferDst),2=>Ok(Self::Color),3=>Ok(Self::TransferSrc),_=>Err("unknown image state".into())}}}
+pub enum State{Undefined,TransferDst,Color,TransferSrc,Sampled}
+impl State{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Undefined),1=>Ok(Self::TransferDst),2=>Ok(Self::Color),3=>Ok(Self::TransferSrc),4=>Ok(Self::Sampled),_=>Err("unknown image state".into())}}}
 #[derive(Default)]
 pub struct Tracker{
     descs:BTreeMap<u32,ImageDesc>,states:BTreeMap<Subresource,(State,bool)>,bytes:u64,
