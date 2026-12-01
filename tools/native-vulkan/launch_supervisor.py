@@ -76,12 +76,16 @@ def first_diagnostic(paths):
                 if any(marker in line for marker in (
                     "WORMHOLE_NATIVE_UNSUPPORTED","MVP RPC FATAL","V06E HOST FAIL",
                     "Vulkan validation ERROR","MVP PRODUCTION LOADER failed",
-                    "MVP VM failed","MVP SERIALIZER failure")):
+                    "MVP VM failed","MVP SERIALIZER failure",
+                    "err:module:import_dll","err:module:LdrInitializeThunk",
+                    "Unhandled exception")):
                     return {"log":path.name,"line":line.strip()[:512]}
     return None
 
 def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=(),
-             guest_markers=(),timeout=330):
+             guest_markers=(),timeout=330,observe=False,guard=None):
+    if observe != (marker is None):
+        raise LaunchFailure("observation mode requires no synthetic success marker")
     if not 1<=timeout<=3600:
         raise LaunchFailure("invalid guest timeout")
     host,guest,shaders,out=map(lambda p:pathlib.Path(p).resolve(),(host,guest,shaders,out))
@@ -97,6 +101,8 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
     started=time.monotonic()
     report={"passed":False,"phase":"wineboot","host_exit":None,"guest_exit":None,
             "title_execution_verified":False,"title_execution_authorized":False}
+    if observe:
+        report.update(scope="initialization_observation",guest_started=False,observation_complete=False)
     host_proc=guest_proc=aux=None
     prefix_started=False
     def phase(name):
@@ -143,13 +149,22 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                     port,token=credentials
                     guest_env=dict(env,WORMHOLE_NATIVE_PORT=port,WORMHOLE_NATIVE_TOKEN=token,
                                    WORMHOLE_NATIVE_ARENA=arena_win)
+                    if observe:
+                        guest_env["WINEDEBUG"]="-all,+loaddll,+seh"
                     phase("guest_execution")
                     guest_proc=subprocess.Popen([str(wine),str(guest)],cwd=guest.parent,env=guest_env,
                                                 stdout=gl,stderr=subprocess.STDOUT,start_new_session=True)
+                    if observe:report["guest_started"]=True
                     deadline=time.monotonic()+timeout
+                    next_guard=0.0
                     while True:
+                        now=time.monotonic()
+                        if guard is not None and now>=next_guard:
+                            guard(out)
+                            next_guard=now+1.0
                         g=guest_proc.poll();h=host_proc.poll()
-                        if h is not None and h!=0:raise LaunchFailure("native host failed during guest execution")
+                        if h is not None and (h!=0 or (observe and g is None)):
+                            raise LaunchFailure("native host exited during guest execution")
                         if g is not None:
                             if g!=0:raise LaunchFailure("guest returned nonzero status")
                             break
@@ -164,7 +179,7 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
         phase("receipt_validation")
         guest_lines=(out/"guest.log").read_text(errors="replace").splitlines()
         host_text=(out/"host.log").read_text(errors="replace")
-        if guest_lines.count(marker)!=1 or any(guest_lines.count(s)!=1 for s in guest_markers):
+        if not observe and (guest_lines.count(marker)!=1 or any(guest_lines.count(s)!=1 for s in guest_markers)):
             raise LaunchFailure("missing guest qualification marker")
         if "V06E HOST PASS" not in host_text or any(s not in host_text for s in host_markers):
             raise LaunchFailure("missing native host qualification marker")
@@ -172,7 +187,10 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
             raise LaunchFailure("Vulkan validation failure")
         phase("wine_shutdown")
         auxiliary([wineserver,"-w"],out/"wineserver-wait.log",45)
-        report["passed"]=True
+        if observe:
+            report["observation_complete"]=True
+        else:
+            report["passed"]=True
         phase("complete")
     except (Exception,KeyboardInterrupt) as exc:
         # Never serialize the environment, command arguments or RPC token.
@@ -180,7 +198,7 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
         raise
     finally:
         stop_group(aux);stop_group(guest_proc);stop_group(host_proc)
-        if prefix_started and not report["passed"]:
+        if prefix_started and not (report["passed"] or report.get("observation_complete")):
             try:
                 auxiliary([wineserver,"-k"],out/"wineserver-stop.log",15)
                 auxiliary([wineserver,"-w"],out/"wineserver-wait-failure.log",15)
