@@ -1,4 +1,3 @@
-#include <stddef.h>
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Experimental Xbox base-interface transfer subset, independently implemented.
  * Slot/signature facts reviewed against pinned TuxBox; see V06D document.

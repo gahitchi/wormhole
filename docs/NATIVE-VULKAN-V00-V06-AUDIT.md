@@ -371,3 +371,8 @@ pointer-size rejection. References: Leonida docs/fspx.md and
 D3D12 command objects section 3.5a at 7fefdb1e. Real hash prologues,
 PC-relative data, scratch-query slot 11, and additional state profiles
 remain outstanding; no claim that the actual FSR DLL executes.
+
+Compiler run 46703289076 found an undeclared little-endian decoder in the
+new layout response path (MinGW -Werror). The existing RPC implementation
+now exposes that decoder consistently through the shared header; no shader
+or rendering behavior was changed in this correction. Full CI pending.

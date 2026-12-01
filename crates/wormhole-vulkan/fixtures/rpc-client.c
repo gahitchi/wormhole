@@ -6,7 +6,7 @@
 void wh_put32(uint8_t *p,uint32_t v){for(unsigned i=0;i<4;i++)p[i]=(uint8_t)(v>>(i*8));}
 void wh_put64(uint8_t *p,uint64_t v){for(unsigned i=0;i<8;i++)p[i]=(uint8_t)(v>>(i*8));}
 uint64_t wh_get64(const uint8_t *p){uint64_t v=0;for(unsigned i=0;i<8;i++)v|=(uint64_t)p[i]<<(i*8);return v;}
-static uint32_t get32(const uint8_t *p){uint32_t v=0;for(unsigned i=0;i<4;i++)v|=(uint32_t)p[i]<<(i*8);return v;}
+uint32_t wh_get32(const uint8_t *p){uint32_t v=0;for(unsigned i=0;i<4;i++)v|=(uint32_t)p[i]<<(i*8);return v;}
 static int send_all(SOCKET s,const void *data,size_t n){
     const char *p=data;
     while(n){int r=send(s,p,(int)n,0);if(r<=0)return 0;p+=r;n-=(size_t)r;}return 1;
@@ -19,7 +19,7 @@ static int hexval(char c){if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')retur
 static int32_t receive(WhRpc *rpc,void *out,size_t n){
     uint8_t head[8];
     if(!recv_all(rpc->socket,head,8))goto broken;
-    int32_t status=(int32_t)get32(head);uint32_t length=get32(head+4);
+    int32_t status=(int32_t)wh_get32(head);uint32_t length=wh_get32(head+4);
     if(status){if(length!=0)goto broken;return status;}
     if(length!=n)goto broken;
     if(n){
@@ -81,7 +81,7 @@ int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,s
             memcpy(arena_body,body,16);wh_put32(arena_body+16,(uint32_t)(n-16));
             memcpy(rpc->arena,(const uint8_t *)body+16,n-16);
             MemoryBarrier();body=arena_body;n=20;op=30;
-        }else if(rpc->arena&&op==12&&n==20&&out_n&&get32((const uint8_t *)body+16)==out_n){
+        }else if(rpc->arena&&op==12&&n==20&&out_n&&wh_get32((const uint8_t *)body+16)==out_n){
             op=31;shared_read=1;
         }
         // On-demand compilation is synchronous; only the pipeline-create

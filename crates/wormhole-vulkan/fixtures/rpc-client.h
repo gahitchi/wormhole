@@ -11,5 +11,6 @@ int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,s
 void wh_rpc_disconnect(WhRpc *rpc);
 void wh_put32(uint8_t *p,uint32_t n);
 void wh_put64(uint8_t *p,uint64_t n);
+uint32_t wh_get32(const uint8_t *p);
 uint64_t wh_get64(const uint8_t *p);
 #endif
