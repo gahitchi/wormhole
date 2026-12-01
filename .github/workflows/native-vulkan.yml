@@ -158,6 +158,9 @@ jobs:
         run: |
           cargo +1.85.1 test --locked --manifest-path vendor/tuxbox-xg-layout/Cargo.toml
           python3 ../../tools/native-vulkan/test_xg_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/xg-test" --mode staged
+      - name: V05 configured persistent graphics state
+        run: |
+          python3 ../../tools/native-vulkan/test_graphics_state_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/graphics-state-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -192,6 +195,7 @@ jobs:
             ${{ runner.temp }}/format-test/
             ${{ runner.temp }}/bc-test/
             ${{ runner.temp }}/xg-test/
+            ${{ runner.temp }}/graphics-state-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge
