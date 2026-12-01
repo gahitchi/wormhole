@@ -61,6 +61,13 @@ jobs:
           python3 -m unittest discover -s ../../tools/native-vulkan -p 'test_*.py'
       - name: V01 native queue smoke
         run: target/debug/wormhole-vulkan
+      - name: Explicit hardware selection must reject software adapters
+        run: |
+          if env -u WORMHOLE_REQUIRE_CPU WORMHOLE_REQUIRE_DEVICE_ID=10de:28e1 target/debug/wormhole-vulkan > "$RUNNER_TEMP/selector.log" 2>&1; then
+            echo "software adapter incorrectly accepted"; exit 1
+          fi
+          grep -F 'explicit device selector matched 0 compatible non-CPU adapters' "$RUNNER_TEMP/selector.log"
+          ! grep -F 'V01 PASS' "$RUNNER_TEMP/selector.log"
       - name: V03 independently verify actual RDNA2 encodings and emitted SPIR-V
         run: |
           set -o pipefail

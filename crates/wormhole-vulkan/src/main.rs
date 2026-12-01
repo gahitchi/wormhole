@@ -83,6 +83,18 @@ impl RequiredFeatures {
     }
 }
 
+// Vulkan vendor/device IDs, not a physical PCI bus address.
+fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
+    let (vendor,device)=raw.split_once(':').ok_or("expected vendor:device")?;
+    fn hex(s:&str)->Result<u32>{
+        if s.len()!=4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("device ID fields must contain exactly four hex digits".into());
+        }
+        Ok(u32::from_str_radix(s,16)?)
+    }
+    Ok((hex(vendor)?,hex(device)?))
+}
+
 fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
     let errors = AtomicUsize::new(0);
     // The callback's user pointer remains valid until after instance destruction.
@@ -122,6 +134,14 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
     let instance = &guard.instance;
 
     let require_cpu = std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+    let required_id=match std::env::var("WORMHOLE_REQUIRE_DEVICE_ID") {
+        Ok(value)=>Some(parse_device_id(&value)?),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(error)=>return Err(error.into()),
+    };
+    if require_cpu && required_id.is_some() {
+        return Err("CPU-only and explicit hardware selection cannot be combined".into());
+    }
     let mut candidates = Vec::new();
     for physical in unsafe { instance.enumerate_physical_devices()? } {
         let props = unsafe { instance.get_physical_device_properties(physical) };
@@ -145,7 +165,9 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
         };
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
-        if !required.supported() || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU) {
+        if !required.supported() || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU)
+            || required_id.is_some_and(|id| id != (props.vendor_id,props.device_id)
+                || props.device_type == vk::PhysicalDeviceType::CPU) {
             continue;
         }
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
@@ -160,9 +182,39 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
         }
     }
     candidates.sort_by_key(|c| c.0);
+    if required_id.is_some() && candidates.len()!=1 {
+        return Err(format!("explicit device selector matched {} compatible non-CPU adapters; expected exactly one",candidates.len()).into());
+    }
     let (_, physical, family, name) = candidates.into_iter().next()
         .ok_or("no compatible Vulkan 1.3 graphics/compute queue and device")?;
     println!("selected={name} queue_family={family}");
+    let selected=unsafe{instance.get_physical_device_properties(physical)};
+    println!("selected_identity vendor={:04x} device={:04x} type={:?} driver_version_raw={} api_version_raw={}",
+        selected.vendor_id,selected.device_id,selected.device_type,selected.driver_version,selected.api_version);
+    let mut f12_inventory=vk::PhysicalDeviceVulkan12Features::default();
+    let mut f13_inventory=vk::PhysicalDeviceVulkan13Features::default();
+    {
+        let mut f=vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_inventory).push_next(&mut f13_inventory);
+        unsafe{instance.get_physical_device_features2(physical,&mut f)};
+    }
+    let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
+    let mut subgroup_control=vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    {
+        let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup).push_next(&mut subgroup_control);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p)};
+    }
+    println!("capabilities_available bda={} descriptor_indexing={} runtime_descriptor_array={} subgroup_size_control={} subgroup_size={} min_subgroup_size={} max_subgroup_size={} required_subgroup_stages={:?}",
+        f12_inventory.buffer_device_address==vk::TRUE,f12_inventory.descriptor_indexing==vk::TRUE,
+        f12_inventory.runtime_descriptor_array==vk::TRUE,f13_inventory.subgroup_size_control==vk::TRUE,
+        subgroup.subgroup_size,subgroup_control.min_subgroup_size,subgroup_control.max_subgroup_size,
+        subgroup_control.required_subgroup_size_stages);
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    for (i,heap) in memory.memory_heaps[..memory.memory_heap_count as usize].iter().enumerate() {
+        println!("memory_heap index={i} bytes={} flags={:?}",heap.size,heap.flags);
+    }
+    for (i,ty) in memory.memory_types[..memory.memory_type_count as usize].iter().enumerate() {
+        println!("memory_type index={i} heap={} flags={:?}",ty.heap_index,ty.property_flags);
+    }
     let priorities = [1.0];
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
@@ -258,6 +310,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn exact_hardware_selector_syntax() {
+        assert_eq!(parse_device_id("10de:28e1").unwrap(),(0x10de,0x28e1));
+        assert_eq!(parse_device_id("10DE:28E1").unwrap(),(0x10de,0x28e1));
+        for s in ["", "10de", "0x10de:28e1", "10de:28e1:0000", "10de:28e", "zzzz:0001"] {
+            assert!(parse_device_id(s).is_err());
+        }
+    }
     #[test]
     fn rejects_missing_required_capabilities() {
         let supported = RequiredFeatures {
