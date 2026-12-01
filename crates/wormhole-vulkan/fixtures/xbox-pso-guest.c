@@ -81,6 +81,21 @@ int main(void){
     CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&duplicate)&&duplicate&&duplicate!=pso);
     CHECK(AT(pso,2,Release)(pso)==0);
     pso=duplicate;
+    const char *life=getenv("WORMHOLE_NATIVE_TEST_PSO_LIFETIME");
+    if(life&&strcmp(life,"1")==0){
+        /* Same exact shader package, distinct render target format. */
+        const DXGI_FORMAT old=p.RTVFormats[0];
+        p.RTVFormats[0]=old==DXGI_FORMAT_R8G8B8A8_UNORM?DXGI_FORMAT_B8G8R8A8_UNORM:DXGI_FORMAT_R8G8B8A8_UNORM;
+        void *other=NULL;
+        CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&other)&&other&&other!=pso);
+        CHECK(AT(other,2,Release)(other)==0);
+        /* Last release must retire this format's native pipeline. */
+        other=NULL;
+        CHECK(!AT(d,60,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&other)&&other);
+        CHECK(AT(other,2,Release)(other)==0);
+        p.RTVFormats[0]=old;
+        puts("V06I XBOX PSO FORMAT LIFETIME PASS");
+    }
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=format;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     void *image=NULL,*buffer=NULL,*dh=NULL,*q=NULL,*a=NULL,*l=NULL;
