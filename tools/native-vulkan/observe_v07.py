@@ -20,6 +20,7 @@ import mvp_runtime as mvp
 import prepare_v07 as v07
 import prepare_v07_support as support
 import production_launch as production
+import v07_runtime_control as runtime_control
 
 SUPPORT_REV="3b0cd4a02ea2931aa4e7a978670861f58b4cc6f2"
 
@@ -52,6 +53,9 @@ def load_inputs(a):
     mvp.require(deps["module_hashes"]==expected,"unexpected dependency identity")
     for name,digest in expected.items():
         v07.require_hash(pathlib.Path(by_name[name]["source"]),digest)
+    if a.runtime_control is not None:
+        records.append(runtime_control.select(a.runtime_control,records))
+        expected[runtime_control.NAME]=runtime_control.SHA256
     return p,entry,records,bundle,compiler,expected
 
 def guard(out):
@@ -95,6 +99,10 @@ def worker(config):
                WINEDLLOVERRIDES=";".join(n[:-4]+"=n" for n in sorted(support.SUPPORT))
                                +";d3d12_xs=n;xmem=n;d3d12=b",
                XDG_CACHE_HOME=str(out/"cache"),XDG_CONFIG_HOME=str(out/"config"))
+    enabled=runtime_control.NAME in cfg["hashes"]
+    if enabled:
+        mvp.require(cfg["hashes"][runtime_control.NAME]==runtime_control.SHA256,"runtime identity mismatch")
+    runtime_control.configure(env,enabled)
     try:
         sup.run_peer(bundle/"native-host",stage/cfg["entry"],bundle,execution,env,
                      cfg["wine"],cfg["wineserver"],marker=None,observe=True,
@@ -134,6 +142,10 @@ def launch(a):
     mvp.require(10<=a.timeout<=300,"initialization observation must be 10..300 seconds")
     p,entry,records,bundle,compiler,hashes=load_inputs(a)
     out=a.out.resolve()
+    if a.runtime_control is not None:
+        control=a.runtime_control.resolve(strict=True)
+        mvp.require(out!=control and control not in out.parents and out not in control.parents,
+                    "output overlaps runtime control")
     for path in (entry.parent,bundle,compiler,mvp.ROOT,a.accepted_run.resolve(),
                  a.support_root.resolve(),a.preparation.resolve().parent,a.support_receipt.resolve().parent,
                  pathlib.Path("/tmp")):
@@ -163,6 +175,9 @@ def launch(a):
             "accepted_bundle_revision":v07.ACCEPTED,"device":v07.DEVICE,
             "headroom":headroom,"support_receipt_sha256":sup.digest(a.support_receipt),
             "initialization_approved_by_local_invocation":True,
+            "runtime_control_sha256":hashes.get(runtime_control.NAME),
+            "runtime_scope":"lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected",
+            "runtime_service_emulation":False,"runtime_probe":False,
             "title_execution_verified":False,"gameplay_verified":False,"actual_xmem_transfer_verified":False}
     try:
         args=mount_command(out,records,config,display)
@@ -195,6 +210,8 @@ def main():
     parser.add_argument("--worker",type=pathlib.Path,help=argparse.SUPPRESS)
     for k in ("accepted-run","preparation","support-receipt","support-root","out"):
         parser.add_argument("--"+k,type=pathlib.Path)
+    parser.add_argument("--runtime-control",type=pathlib.Path,
+                        help="Directory containing exact independently qualified local runtime and control log")
     parser.add_argument("--revision")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--authorize-initialization",action="store_true")
