@@ -39,6 +39,17 @@ struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,a
 struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
 #[derive(Clone,Copy)]
 enum SparsePage{Owned(vk::DeviceMemory),Tile{pool:u64,index:u64}}
+// True means a new binding is needed; false is an exact, consistent no-op.
+fn tile_transition(id:u64,at:u64,pool:u64,index:u64,old:Option<SparsePage>,occupant:Option<(u64,u64)>)->Result<bool>{
+    match old{
+        Some(SparsePage::Owned(_))=>Err(Error::Invalid),
+        Some(SparsePage::Tile{pool:p,index:i}) if p==pool&&i==index=>{
+            if occupant==Some((id,at)){Ok(false)}else{Err(Error::Backend)}
+        },
+        _ if occupant.is_some()=>Err(Error::Invalid),
+        _=>Ok(true),
+    }
+}
 struct SparseBuffer{handle:vk::Buffer,size:u64,ty:u32,heap:usize,pages:BTreeMap<u64,SparsePage>}
 struct TilePool{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,mapped:BTreeMap<u64,(u64,u64)>}
 struct TileView{handle:vk::Buffer,pool:u64,offset:u64,size:u64,reserved:u64}
@@ -555,9 +566,9 @@ impl Store{
         println!("V02L TILE_VIEW_CREATE id={id} pool={pool} offset={offset} reserved={reserved}");
         Ok(id)
     }
-    // Full preflight of a bounded list of nonoverlapping virtual regions.
-    // No implicit replacement, simultaneous physical aliases, or transfer
-    // of an occupied tile within the same call. Explicit unmap first.
+    // Preflight all regions before one bind. Replacing a pool-owned virtual
+    // tile is allowed, but simultaneous aliases and taking a physical tile
+    // currently owned by another virtual address remain unsupported.
     pub(crate) fn sparse_tile_regions(&mut self,id:u64,regions:&[[u64;4]])->Result<()>{
         if regions.is_empty()||regions.len()>64{return Err(Error::Invalid);}
         let b=self.sparse.get(&id).ok_or(Error::Invalid)?;
@@ -566,21 +577,30 @@ impl Store{
         let mut physical_pages=std::collections::BTreeSet::new();
         let mut binds=Vec::with_capacity(regions.len());
         let mut maps=Vec::new();let mut unmaps=Vec::new();
+        let mut replaced=0usize;
         for &[offset,pool,index,count] in regions{
             if count==0||count>64||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
             let bytes=count*PLACEMENT_ALIGN;
             if offset.checked_add(bytes).is_none_or(|end|end>b.size){return Err(Error::Invalid);}
-            for i in 0..count{if !virtual_pages.insert(offset+i*PLACEMENT_ALIGN){return Err(Error::Invalid);}}
+            for i in 0..count{
+                if !virtual_pages.insert(offset+i*PLACEMENT_ALIGN)||virtual_pages.len()>64{return Err(Error::Invalid);}
+            }
             if pool!=0{
                 let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
                 let start=index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Invalid)?;
                 if p.ty!=b.ty||start.checked_add(bytes).is_none_or(|end|end>p.bytes)||self.tile_view_overlap(pool,start,bytes){return Err(Error::Invalid);}
+                let before=maps.len();
                 for i in 0..count{
                     let at=offset+i*PLACEMENT_ALIGN;
-                    if b.pages.contains_key(&at)||p.mapped.contains_key(&(index+i))||!physical_pages.insert((pool,index+i)){return Err(Error::Invalid);}
-                    maps.push((at,pool,index+i));
+                    let old=b.pages.get(&at).copied();
+                    if !physical_pages.insert((pool,index+i)){return Err(Error::Invalid);}
+                    if !tile_transition(id,at,pool,index+i,old,p.mapped.get(&(index+i)).copied())?{continue;}
+                    if old.is_some(){replaced+=1;}
+                    maps.push((at,pool,index+i,old));
                 }
-                binds.push(vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(p.memory).memory_offset(start));
+                if maps.len()!=before{
+                    binds.push(vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(p.memory).memory_offset(start));
+                }
             }else{
                 if index!=0{return Err(Error::Invalid);}
                 for i in 0..count{
@@ -591,13 +611,21 @@ impl Store{
                 binds.push(vk::SparseMemoryBind::default().resource_offset(offset).size(bytes));
             }
         }
+        if binds.is_empty(){
+            println!("V02L TILE_NOOP buffer={id} tiles={} submissions=0",virtual_pages.len());
+            return Ok(());
+        }
         self.enqueue_sparse_binds(handle,&binds)?;
-        // Retain every newly bound allocation even if the wait fails.
-        for (at,pool,index) in maps{
+        // Both old and new backing remain owned by Store until completion.
+        // On failed completion the provider poisons the session: no release
+        // or further GPU operation is allowed before device teardown.
+        self.drain().map_err(|_|Error::Backend)?;
+        for (at,pool,index,old) in maps{
+            if let Some(page)=old{self.release_sparse_page(id,at,heap,page)?;}
             self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.insert(at,SparsePage::Tile{pool,index});
             self.tile_pools.get_mut(&pool).ok_or(Error::Backend)?.mapped.insert(index,(id,at));
         }
-        self.drain().map_err(|_|Error::Backend)?;
+        if replaced!=0{println!("V02L TILE_REPLACE buffer={id} tiles={replaced} submissions=1");}
         for at in unmaps{
             let page=self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.remove(&at).ok_or(Error::Backend)?;
             self.release_sparse_page(id,at,heap,page)?;
@@ -1424,5 +1452,21 @@ mod descriptor_arena_tests {
         let replacement=a.allocate(65536,65536).unwrap();
         assert_eq!(replacement.offset,65536);
         assert!(a.resolve(tables[0].id).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sparse_transition_tests{
+    use super::*;
+    #[test]
+    fn replacement_and_idempotence_never_alias(){
+        let old=Some(SparsePage::Tile{pool:5,index:9});
+        assert!(tile_transition(1,65536,5,10,old,None).unwrap());
+        assert!(tile_transition(1,65536,6,9,old,None).unwrap());
+        assert!(!tile_transition(1,65536,5,9,old,Some((1,65536))).unwrap());
+        assert!(matches!(tile_transition(1,65536,5,9,old,None),Err(Error::Backend)));
+        assert!(matches!(tile_transition(1,65536,5,10,old,Some((2,0))),Err(Error::Invalid)));
+        assert!(matches!(tile_transition(1,65536,5,10,None,Some((1,0))),Err(Error::Invalid)));
+        assert!(matches!(tile_transition(1,65536,5,10,Some(SparsePage::Owned(vk::DeviceMemory::null())),None),Err(Error::Invalid)));
     }
 }
