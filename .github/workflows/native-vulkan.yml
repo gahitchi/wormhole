@@ -168,6 +168,8 @@ jobs:
           python3 ../../tools/native-vulkan/test_depth_state_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/depth-state-test" --mode staged
       - name: V05 four-sample stencil mask and average resolve
         run: |
+          glslangValidator -V --target-env vulkan1.3 fixtures/stencil_clip.frag -o "$RUNNER_TEMP/shaders/stencil_clip.frag.spv"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/stencil_clip.frag.spv"
           python3 ../../tools/native-vulkan/test_msaa_stencil_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/msaa-stencil-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |

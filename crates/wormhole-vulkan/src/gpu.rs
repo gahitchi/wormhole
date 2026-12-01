@@ -505,7 +505,8 @@ impl Native<'_> {
             let fs=read_words(&self.shader_dir.join("solid.frag.spv"))?;
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
             let layout=r.layout(&[],&push)?;
-            let write=make_graphics_options(&mut r,layout,&vs,&fs,0,false,false,None,Some((15,true)))?;
+            let clip=read_words(&self.shader_dir.join("stencil_clip.frag.spv"))?;
+            let write=make_graphics_options(&mut r,layout,&vs,&clip,0,false,false,None,Some((15,true)))?;
             for mask in msaa_masks{msaa_pipelines.insert(mask,make_graphics_options(&mut r,layout,&vs,&fs,15,false,false,None,Some((mask,false)))?);}
             Some((layout,write))
         };
@@ -1817,8 +1818,14 @@ fn draw_msaa_stencil(r:&mut Resources<'_>,instance:&Instance,physical:vk::Physic
         d.cmd_begin_rendering(cb,&info);
         d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
         d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,write);
+        // Keep native scissor and stencil; explicitly discard fragments
+        // outside the rectangle before late stencil writes. Software
+        // multisample scissor alone leaked one sample at top/left edges.
+        let bounds:Vec<u8>=[clip.x as f32,clip.y as f32,(clip.x+clip.width) as f32,(clip.y+clip.height) as f32]
+            .iter().flat_map(|x|x.to_ne_bytes()).collect();
+        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&bounds);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_set_scissor(cb,0,&[rect]);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,paint);
         d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&fg);d.cmd_draw(cb,3,1,0,0);
-        d.cmd_set_scissor(cb,0,&[rect]);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,paint);d.cmd_draw(cb,3,1,0,0);
         d.cmd_end_rendering(cb);
     }
     Ok(())

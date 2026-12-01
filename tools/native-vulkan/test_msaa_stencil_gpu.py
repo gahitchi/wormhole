@@ -86,6 +86,7 @@ def main():
     assert re.search(r"^FOUNDATION PASS scope=synthetic readback_bytes=144 commands=15 logical_bytes=272 physical_allocation_bytes=\d+ pipeline_builds=3 .*validation_errors=0$",r.stdout,re.M)
     mutation=a.out/"mutation";mutation.mkdir()
     shutil.copyfile(a.shader_dir/"fullscreen.vert.spv",mutation/"fullscreen.vert.spv")
+    shutil.copyfile(a.shader_dir/"stencil_clip.frag.spv",mutation/"stencil_clip.frag.spv")
     wrong=mutation/"wrong.frag"
     wrong.write_text("#version 450\nlayout(location=0) out vec4 color;void main(){color=vec4(0,0,0,0);}\n")
     subprocess.run(["glslangValidator","-V","--target-env","vulkan1.3",str(wrong),"-o",str(mutation/"solid.frag.spv")],check=True)

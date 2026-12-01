@@ -57,7 +57,11 @@ glslangValidator -V --target-env vulkan1.3 crates/wormhole-vulkan/fixtures/depth
 spirv-val --target-env vulkan1.3 "$OUT/depth-shaders/depth.vert.spv"
 run_gate D5 python3 tools/native-vulkan/test_depth_state_gpu.py --binary "$BIN" --shader-dir "$OUT/depth-shaders" --out "$OUT/depth-state-test" --mode device
 echo "=== V05D6 MULTISAMPLE STENCIL ==="
-run_gate D6 python3 tools/native-vulkan/test_msaa_stencil_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/msaa-stencil-test" --mode device
+mkdir "$OUT/msaa-shaders"
+cp "$SHADERS/fullscreen.vert.spv" "$SHADERS/solid.frag.spv" "$OUT/msaa-shaders/"
+glslangValidator -V --target-env vulkan1.3 crates/wormhole-vulkan/fixtures/stencil_clip.frag -o "$OUT/msaa-shaders/stencil_clip.frag.spv"
+spirv-val --target-env vulkan1.3 "$OUT/msaa-shaders/stencil_clip.frag.spv"
+run_gate D6 python3 tools/native-vulkan/test_msaa_stencil_gpu.py --binary "$BIN" --shader-dir "$OUT/msaa-shaders" --out "$OUT/msaa-stencil-test" --mode device
 echo "=== V05E1 TRANSLATED GRAPHICS ==="
 run_gate E1 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
 echo "=== V05E2 LINKED GRAPHICS ==="
