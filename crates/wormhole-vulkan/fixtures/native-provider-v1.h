@@ -58,13 +58,12 @@ int32_t wh_native_image_batch_v2(uint64_t id,const uint8_t *input,size_t len);
  * {3,image,pipeline,rg_bits,ba_bits,packed_xywh_u16}. */
 int32_t wh_native_graphics_create_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *out);
 int32_t wh_native_graphics_destroy_v2(uint64_t id,uint64_t pipeline);
-#ifdef __cplusplus
-}
-#endif
-
 /* Device-local bounded heap / nonoverlapping buffer windows. */
 int32_t wh_native_heap_create_v2(uint64_t id,uint64_t size,uint64_t *out);
 int32_t wh_native_heap_destroy_v2(uint64_t id,uint64_t heap);
 int32_t wh_native_placed_create_v2(uint64_t id,uint64_t heap,uint64_t offset,uint64_t size,uint64_t *out);
 int32_t wh_native_placed_destroy_v2(uint64_t id,uint64_t resource);
+#ifdef __cplusplus
+}
+#endif
 #endif

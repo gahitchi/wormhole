@@ -116,6 +116,29 @@ int main(int argc,char **argv) {
     if(wh_native_timeline_v2(id,&t)||t!=8)return 47;
     if(wh_native_image_destroy_v2(id,image)||wh_native_image_destroy_v2(id,image)!=-1)return 48;
     puts("V06G IMAGE PASS persistent_pixels=6 gpu_submissions=2 padding_preserved=1");
+    uint64_t heap=0,pa=0,pb=0,bad=123;
+    if(wh_native_heap_create_v2(id,131072,&heap)||!heap)return 50;
+    if(wh_native_placed_create_v2(id,heap,0,64,&pa)||wh_native_placed_create_v2(id,heap,65536,64,&pb))return 51;
+    if(wh_native_placed_create_v2(id,heap,0,64,&bad)!=-1||bad!=123||
+       wh_native_placed_create_v2(id,heap,4,64,&bad)!=-1||bad!=123||
+       wh_native_placed_create_v2(id,heap,131072,64,&bad)!=-1||bad!=123)return 52;
+    memset(bytes,0x3c,64);
+    if(wh_native_buffer_write_v2(id,c,0,bytes,64))return 53;
+    if(wh_native_buffer_read_v2(id,heap,0,bytes,64)!=-1||!all(bytes,64,0x3c)||
+       wh_native_buffer_destroy_v2(id,heap)!=-1||wh_native_buffer_write_v2(id,pa,0,bytes,64)!=-1||
+       wh_native_buffer_copy_v2(id,c,0,heap,0,64)!=-1)return 54;
+    if(wh_native_heap_destroy_v2(id,heap)||wh_native_heap_destroy_v2(id,heap)!=-1||
+       wh_native_placed_create_v2(id,heap,0,64,&bad)!=-1||bad!=123)return 55;
+    uint64_t copies[15]={c,0,pa,0,64,pa,0,pb,0,64,pb,0,b,0,68};
+    uint8_t packet[120];
+    for(unsigned i=0;i<15;i++)for(unsigned j=0;j<8;j++)packet[i*8+j]=(uint8_t)(copies[i]>>(j*8));
+    if(wh_native_buffer_copy_many_v2(id,packet,120)!=-1||wh_native_timeline_v2(id,&t)||t!=8)return 56;
+    packet[112]=64;
+    if(wh_native_buffer_copy_many_v2(id,packet,120)||wh_native_timeline_v2(id,&t)||t!=9)return 57;
+    if(wh_native_buffer_read_v2(id,b,0,bytes,64)||!all(bytes,64,0x3c))return 58;
+    if(wh_native_placed_destroy_v2(id,pa)||wh_native_placed_destroy_v2(id,pa)!=-1||
+       wh_native_buffer_copy_v2(id,pa,0,b,0,64)!=-1||wh_native_placed_destroy_v2(id,pb))return 59;
+    puts("V06J NATIVE HEAP PASS placed=2 allocations=1 submissions=1 stale_rejected=1");
     if(wh_native_close_v2(id))return 19;
     t=99;
     if(wh_native_timeline_v2(id,&t)!=-1||t!=99||wh_native_close_v2(id)!=-1)return 20;
