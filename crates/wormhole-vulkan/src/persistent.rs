@@ -25,6 +25,11 @@ struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u
 #[derive(Clone,Copy)]
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
+type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
+type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32);
+enum OrderedGroup{
+    Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
@@ -273,7 +278,7 @@ impl Store{
     pub(crate) fn copy_many_async(&mut self,items:&[[u64;5]])->Result<u64>{
         self.copy_many_inner(items,true)
     }
-    fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
+    fn plan_copies(&self,items:&[[u64;5]])->Result<Vec<NativeCopy>>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
         let mut native=Vec::with_capacity(items.len());
         for &[src,so,dst,doff,size] in items{
@@ -282,11 +287,14 @@ impl Store{
             if a==b&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
             native.push((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)));
         }
+        Ok(native)
+    }
+    fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy]){
         // Only overlapping ranges with at least one write need a dependency.
         // Track the outstanding copies since the last barrier; bounded at 4096.
         let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
         let mut first=0;
-        let ticket=self.enqueue(|d,cb|unsafe{
+        unsafe{
             for (i,&(src,dst,region)) in native.iter().enumerate(){
                 let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
                     (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
@@ -303,7 +311,11 @@ impl Store{
                 }
                 d.cmd_copy_buffer(cb,src,dst,&[region]);
             }
-        })?;
+        }
+    }
+    fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
+        let native=self.plan_copies(items)?;
+        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native))?;
         if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
@@ -392,7 +404,7 @@ impl Store{
         Ok(())
     }
     pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{self.compute_batch(&[[pipeline,buffer,offset]])}
-    pub(crate) fn compute_batch(&mut self,items:&[[u64;3]])->Result<()>{
+    fn plan_compute(&self,items:&[[u64;3]])->Result<Vec<u64>>{
         if items.is_empty()||items.len()>64{return Err(Error::Invalid);}
         let mut addresses=Vec::with_capacity(items.len());
         // Validate every record before updating UBOs or submitting work.
@@ -404,15 +416,21 @@ impl Store{
                 .and_then(|a|a.checked_add(offset)).filter(|&a|a!=0&&a%4==0).ok_or(Error::Invalid)?;
             addresses.push(address);
         }
-        self.drain()?;
+        Ok(addresses)
+    }
+    fn prepare_compute(&self,items:&[[u64;3]],addresses:Vec<u64>,base:usize)->Result<Vec<NativeDispatch>>{
+        if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
         for (i,(&[pipeline,_,_],address)) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
             let (compute,_)=self.compute.get(identity).ok_or(Error::Backend)?;
-            let dynamic=compute.bind_address(i as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
+            let dynamic=compute.bind_address((base+i) as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
             commands.push((compute.pipeline,compute.layout,compute.set,dynamic));
         }
-        self.submit(|d,cb|unsafe{
+        Ok(commands)
+    }
+    fn record_compute(d:&Device,cb:vk::CommandBuffer,commands:&[NativeDispatch]){
+        unsafe{
             let mut previous=vk::Pipeline::null();
             for (i,&(pipe,layout,set,dynamic)) in commands.iter().enumerate(){
                 if i!=0{
@@ -429,7 +447,13 @@ impl Store{
                 d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[dynamic]);
                 d.cmd_dispatch(cb,1,1,1);
             }
-        })?;
+        }
+    }
+    pub(crate) fn compute_batch(&mut self,items:&[[u64;3]])->Result<()>{
+        let addresses=self.plan_compute(items)?;
+        self.drain()?;
+        let commands=self.prepare_compute(items,addresses,0)?;
+        self.submit(|d,cb|Self::record_compute(d,cb,&commands))?;
         for &[_,_,offset] in items{println!("V06Q DISPATCH words=64 offset={offset}");}
         println!("V06 COMPUTE_BATCH dispatches={} submissions=1",items.len());Ok(())
     }
@@ -458,9 +482,8 @@ impl Store{
     // Packet records: op,image, arguments. Validate all records against a
     // shadow initialization state before any GPU work. Every image returns
     // to GENERAL between operations. The C ABI is explicitly not guest state.
-    pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
+    fn plan_images(&self,items:&[[u64;6]],initialized:&mut std::collections::BTreeSet<u64>)->Result<Vec<ImageCommand>>{
         if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
-        let mut initialized=std::collections::BTreeSet::new();
         let mut native=Vec::with_capacity(items.len());
         for &[op,id,a,b,c,e] in items{
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
@@ -493,6 +516,9 @@ impl Store{
                 _=>return Err(Error::Invalid)
             }
         }
+        Ok(native)
+    }
+    fn record_images(d:&Device,cb:vk::CommandBuffer,native:&[ImageCommand]){
         let transition=|d:&Device,cb:vk::CommandBuffer,image:vk::Image,old:vk::ImageLayout,new:vk::ImageLayout|{
             let (stage,access)=if old==vk::ImageLayout::UNDEFINED{(vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE)}else{
                 (vk::PipelineStageFlags2::ALL_COMMANDS,vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)};
@@ -502,7 +528,7 @@ impl Store{
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
         };
-        self.submit(|d,cb|unsafe{
+        unsafe{
             for cmd in native.iter().copied(){
                 match cmd{
                     ImageCommand::Clear(view,width,height,rgba,old,image)=>{
@@ -537,9 +563,81 @@ impl Store{
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
                 d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             }
-        })?;
+        }
+    }
+    pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
+        let mut initialized=std::collections::BTreeSet::new();
+        let native=self.plan_images(items,&mut initialized)?;
+        self.submit(|d,cb|Self::record_images(d,cb,&native))?;
         for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
         println!("V06G IMAGE_BATCH count={} submissions=1",native.len());
+        Ok(())
+    }
+    /// One native command buffer for the complete ordered guest submission.
+    /// Validate resource ranges and image initialization across the whole
+    /// stream before writing root data or recording any Vulkan command.
+    pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
+        if items.is_empty()||items.len()>4416{return Err(Error::Invalid);}
+        enum Plan{
+            Copy(Vec<NativeCopy>),
+            Compute(Vec<[u64;3]>,Vec<u64>,usize),
+            Image(Vec<ImageCommand>),
+        }
+        let mut plans=Vec::new();
+        let mut initialized=std::collections::BTreeSet::new();
+        let (mut copies,mut computes,mut images)=(0usize,0usize,0usize);
+        let mut start=0;
+        while start<items.len(){
+            let kind=items[start][0];
+            let end=start+items[start..].iter().take_while(|r|r[0]==kind).count();
+            let group=&items[start..end];
+            match kind{
+                16=>{
+                    copies+=group.len();if copies>4096||group.iter().any(|r|r[6]!=0){return Err(Error::Invalid);}
+                    let values:Vec<[u64;5]>=group.iter().map(|r|r[1..6].try_into().unwrap()).collect();
+                    plans.push(Plan::Copy(self.plan_copies(&values)?));
+                },
+                38=>{
+                    let base=computes;computes+=group.len();
+                    if computes>64||group.iter().any(|r|r[4..].iter().any(|&v|v!=0)){return Err(Error::Invalid);}
+                    let values:Vec<[u64;3]>=group.iter().map(|r|r[1..4].try_into().unwrap()).collect();
+                    let addresses=self.plan_compute(&values)?;
+                    plans.push(Plan::Compute(values,addresses,base));
+                },
+                21=>{
+                    images+=group.len();if images>256{return Err(Error::Invalid);}
+                    let values:Vec<[u64;6]>=group.iter().map(|r|r[1..].try_into().unwrap()).collect();
+                    plans.push(Plan::Image(self.plan_images(&values,&mut initialized)?));
+                },
+                _=>return Err(Error::Invalid),
+            }
+            start=end;
+        }
+        self.drain()?;
+        let native=plans.into_iter().map(|plan|match plan{
+            Plan::Copy(p)=>Ok(OrderedGroup::Copy(p)),
+            Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
+            Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
+        }).collect::<Result<Vec<_>>>()?;
+        self.submit(|d,cb|{
+            for (i,group) in native.iter().enumerate(){
+                if i!=0{
+                    let barriers=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
+                }
+                match group{
+                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p),
+                    OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
+                    OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
+                }
+            }
+        })?;
+        for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
         Ok(())
     }
     pub(crate) fn present(&mut self,id:u64,token:u64)->Result<()>{

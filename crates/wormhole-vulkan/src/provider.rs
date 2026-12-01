@@ -309,3 +309,15 @@ pub unsafe extern "C" fn wh_native_compute_batch_v2(id:u64,input:*const u8,len:u
         buffer_call(id,|s|s.compute_batch(&items))
     })
 }
+
+/// # Safety
+/// input points to immutable little-endian 56-byte tagged records for len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_ordered_batch_v2(id:u64,input:*const u8,len:usize)->i32{
+    if input.is_null()||len==0||len%56!=0||len>4416*56{return INVALID;}
+    status(||{
+        let input=unsafe{slice::from_raw_parts(input,len)};
+        let items:Vec<[u64;7]>=input.chunks_exact(56).map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
+        buffer_call(id,|s|s.ordered_batch(&items))
+    })
+}

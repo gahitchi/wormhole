@@ -191,9 +191,8 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_COMPUTE_MULTI=1 WORMHOLE_NATIVE_COMPUTE_MIXED=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
-          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-mixed-execution" --marker "V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1" --guest-marker "V06 MIXED COMPUTE dispatches=2 copies=2 groups=4" --host-marker "V06 COMPUTE_BATCH dispatches=1 submissions=1"
-          test "$(grep -c 'V06 COMPUTE_BATCH dispatches=1 submissions=1' "$RUNNER_TEMP/compute-mixed-execution/host.log")" -eq 2
-          test "$(grep -c 'V06C COPY_BATCH count=1 submissions=1' "$RUNNER_TEMP/compute-mixed-execution/host.log")" -eq 2
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-mixed-execution" --marker "V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1" --guest-marker "V06 MIXED COMPUTE dispatches=2 copies=2 groups=4" --host-marker "V06 MIXED_NATIVE groups=4 dispatches=2 copies=2 image_ops=0 submissions=1"
+          test "$(grep -c 'V06 MIXED_NATIVE' "$RUNNER_TEMP/compute-mixed-execution/host.log")" -eq 1
       - name: Execute direct queue with compute, image and transfer commands
         run: |
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
@@ -201,8 +200,8 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_COMPUTE_MULTI=1 WORMHOLE_NATIVE_COMPUTE_MIXED=1 WORMHOLE_NATIVE_COMPUTE_DIRECT=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
-          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-direct-execution" --marker "V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128" --guest-marker "V06 MIXED DIRECT dispatches=2 copies=2 image_ops=3 groups=5" --host-marker "V06 COMPUTE_BATCH dispatches=1 submissions=1"
-          test "$(grep -c 'V06 COMPUTE_BATCH dispatches=1 submissions=1' "$RUNNER_TEMP/compute-direct-execution/host.log")" -eq 2
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-direct-execution" --marker "V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128" --guest-marker "V06 MIXED DIRECT dispatches=2 copies=2 image_ops=3 groups=5" --host-marker "V06 MIXED_NATIVE groups=5 dispatches=2 copies=2 image_ops=2 submissions=1"
+          test "$(grep -c 'V06 MIXED_NATIVE' "$RUNNER_TEMP/compute-direct-execution/host.log")" -eq 1
       - name: Compile previously unseen compute container during Xbox PSO creation
         run: |
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)

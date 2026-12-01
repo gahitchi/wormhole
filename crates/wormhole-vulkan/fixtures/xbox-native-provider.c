@@ -701,6 +701,34 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->dispatch_count;j++)if(l->dispatches[j].uav->mapped)fatal("mapped compute UAV");
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
     }
+    // Mixed operations travel as one ordered wire packet. The host
+    // validates all records and submits one native command buffer.
+    unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
+    if(kinds>1){
+        size_t capacity=total_dispatch+total_copy+total_image;
+        uint8_t *packet=calloc(capacity,56);if(!packet)fatal("ordered packet allocation");
+        size_t n=0;unsigned previous=0,groups=0;
+        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+            List *l=lists[i];unsigned op=l->ordered[j],kind=op>=128?21:op>=64?38:16;
+            if(kind==21&&!l->images[op-128].words[0])continue;
+            if(kind!=previous){groups++;previous=kind;}
+            uint8_t *p=packet+n*56;wh_put64(p,kind);p+=8;
+            if(kind==38){
+                ComputeDispatch *c=&l->dispatches[op-64];wh_put64(p,c->pipeline->id);wh_put64(p+8,c->uav->id);wh_put64(p+16,c->offset);
+            }else if(kind==21){
+                ImageOp *c=&l->images[op-128];for(unsigned v=0;v<6;v++)wh_put64(p+8*v,c->words[v]);
+            }else{
+                Copy *c=&l->copies[op];wh_put64(p,c->src->id);wh_put64(p+8,c->so);wh_put64(p+16,c->dst->id);wh_put64(p+24,c->doff);wh_put64(p+32,c->n);
+            }
+            n++;
+        }
+        int32_t rc=n?wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0):0;free(packet);
+        if(rc)fatal("native unified batch failed");
+        for(size_t k=0;k<used;k++)resources[k]->state=states[k];
+        if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
+        if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
+        queue->ticket=0;return;
+    }
     uint8_t b[256*48];size_t n=0;unsigned kind=0,groups=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
         List *l=lists[i];unsigned op=l->ordered[j],next_kind=op>=128?21:op>=64?38:16;

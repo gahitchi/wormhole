@@ -294,3 +294,17 @@ CI adds BGRA8 and RGBA16F actual translated draws and byte-exact pitched
 readback. Presentation still accepts RGBA8 UNORM only; texture upload,
 arrays, mips, depth, sampled/storage images and arbitrary PSO state remain
 open on the persistent Xbox path. Hosted acceptance pending.
+
+## Unified native mixed command submission
+
+The production persistent direct/compute path now encodes mixed operations in
+one ordered RPC (opcode 40). The existing copy, image and compute validators
+and recorders are shared with homogeneous submissions. Host preflight checks
+all ranges, native PSO identities and shadow image initialization before
+writing root data; distinct dynamic UBO slices span the complete batch.
+Conservative full memory dependencies separate adjacent operation groups;
+existing intra-group barriers remain. The complete sequence records into
+one Vulkan command buffer and signals one timeline submission. Mixed CI
+requires a single native submission with the existing compute/copy/image
+output oracles. Mixed XMem writes, multi-queue ownership and asynchronous
+mixed submission remain unresolved; current completion is synchronous.
