@@ -263,3 +263,8 @@ pub extern "C" fn wh_native_wait_ticket_v2(id:u64,ticket:u64)->i32{
             crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})
     })
 }
+
+#[no_mangle]
+pub extern "C" fn wh_native_present_v2(id:u64,image:u64,token:u64)->i32{
+    status(||buffer_call(id,|s|s.present(image,token)))
+}

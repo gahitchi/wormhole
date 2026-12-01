@@ -147,7 +147,9 @@ impl Context {
         return Err("Khronos validation layer is required, not optional".into());
     }
     let layer_names = [layer.as_ptr()];
-    let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+    let present=persistent_cache&&std::env::var("WORMHOLE_NATIVE_PRESENT").as_deref()==Ok("1");
+    let mut extensions=vec![ash::ext::debug_utils::NAME.as_ptr()];
+    if present{extensions.extend([ash::khr::surface::NAME.as_ptr(),ash::khr::xlib_surface::NAME.as_ptr()]);}
     let app = vk::ApplicationInfo::default()
         .application_name(c"Wormhole V01")
         .api_version(vk::API_VERSION_1_3);
@@ -279,7 +281,8 @@ impl Context {
         .synchronization2(true).dynamic_rendering(true);
     let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
-    let extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
+    let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
+    if present{extension_names.push(ash::khr::swapchain::NAME.as_ptr());}
     let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
     let mut create = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extension_names)
         .queue_create_infos(&queues)
@@ -318,7 +321,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}

@@ -317,6 +317,18 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-async-guest.c -luuid -o "$RUNNER_TEMP/xbox-async-guest.exe"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-async-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/async-test" --marker "V06R XBOX ASYNC PASS bytes=1048576 fence64=1" --host-marker "V06R COPY_ASYNC ticket=2 count=1"
+      - name: V06S real native X11 swapchain and Xbox PresentX slot
+        working-directory: crates/wormhole-vulkan
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb xauth libx11-6
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_PRESENT=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-present-guest.c -luuid -o "$RUNNER_TEMP/xbox-present-guest.exe"
+          xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-present-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/present-test" --marker "V06S XBOX PRESENT PASS frames=2 tokens=11,12" --host-marker "V06S PRESENT PASS frame=2 token=12"
+          grep -F 'V06S PRESENT PASS frame=1 token=11' "$RUNNER_TEMP/present-test/host.log"
       - name: Preserve PE transport evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -330,4 +342,5 @@ jobs:
             ${{ runner.temp }}/xmem-backing.log
             ${{ runner.temp }}/xmem-source-test/
             ${{ runner.temp }}/async-test/
+            ${{ runner.temp }}/present-test/
           if-no-files-found: warn

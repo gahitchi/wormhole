@@ -60,6 +60,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
             result(code,ticket.to_le_bytes().to_vec())
         },
         33 if b.len()==8=>result(p::wh_native_wait_ticket_v2(id,u64_at(b,0)),vec![]),
+        34 if b.len()==16=>result(p::wh_native_present_v2(id,u64_at(b,0),u64_at(b,8)),vec![]),
         // Arena access is serialized by the authenticated request/reply
         // stream. No addresses from the PE process enter Vulkan.
         30|31 if b.len()==20=>{

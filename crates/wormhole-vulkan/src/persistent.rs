@@ -18,20 +18,21 @@ struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 pub(crate) struct Store{
+    presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let max_count=unsafe{instance.get_physical_device_properties(physical)}.limits.max_memory_allocation_count.min(64) as usize;
         let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),None)?};
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
@@ -399,6 +400,40 @@ impl Store{
         println!("V06G IMAGE_BATCH count={} submissions=1",native.len());
         Ok(())
     }
+    pub(crate) fn present(&mut self,id:u64,token:u64)->Result<()>{
+        let image=self.images.get(&id).filter(|i|i.initialized).ok_or(Error::Invalid)?;
+        let (source,width,height)=(image.handle,image.width,image.height);
+        let loaders=self.present_loaders.clone().ok_or(Error::Invalid)?;
+        let mut presenter=match self.presenter.take(){
+            Some(p)=>p,
+            None=>crate::presentation::Presenter::new(loaders,&self.instance,&self.device,self.physical,self.family,width,height)
+                .map_err(|e|{eprintln!("V06S initialization: {e}");Error::Backend})?,
+        };
+        let result=(||->Result<()>{
+            if presenter.width!=width||presenter.height!=height{return Err(Error::Invalid);}
+            let (index,dest,old)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
+            self.submit(|d,cb|unsafe{
+                let transition=|image,old,new,src_stage,src_access,dst_stage,dst_access|{
+                    let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+                        .old_layout(old).new_layout(new).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_stage_mask(src_stage).src_access_mask(src_access).dst_stage_mask(dst_stage).dst_access_mask(dst_access)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));
+                };
+                let all=vk::PipelineStageFlags2::ALL_COMMANDS;let transfer=vk::PipelineStageFlags2::ALL_TRANSFER;let none=vk::PipelineStageFlags2::NONE;
+                let access=vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE;let na=vk::AccessFlags2::NONE;
+                transition(source,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,all,access,transfer,vk::AccessFlags2::TRANSFER_READ);
+                transition(dest,old,vk::ImageLayout::TRANSFER_DST_OPTIMAL,none,na,transfer,vk::AccessFlags2::TRANSFER_WRITE);
+                let sub=vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
+                let ext=[vk::Offset3D{x:0,y:0,z:0},vk::Offset3D{x:width as i32,y:height as i32,z:1}];
+                let region=[vk::ImageBlit::default().src_subresource(sub).src_offsets(ext).dst_subresource(sub).dst_offsets(ext)];
+                d.cmd_blit_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region,vk::Filter::NEAREST);
+                transition(source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL,transfer,vk::AccessFlags2::TRANSFER_READ,all,access);
+                transition(dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::PRESENT_SRC_KHR,transfer,vk::AccessFlags2::TRANSFER_WRITE,none,na);
+            })?;
+            presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend})
+        })();
+        self.presenter=Some(presenter);result
+    }
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
         let img=self.images.remove(&id).ok_or(Error::Invalid)?;
         unsafe{self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);self.device.free_memory(img.memory,None);}
@@ -415,6 +450,7 @@ impl Drop for Store{
     fn drop(&mut self){
         unsafe{
             let _=self.device.device_wait_idle();
+            self.presenter.take();
             self.device.destroy_command_pool(self.pool,None);
             self.pipelines.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);self.device.free_memory(i.memory,None);}

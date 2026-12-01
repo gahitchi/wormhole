@@ -42,5 +42,6 @@ name = "wormhole-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "libloading",
  "tuxbox-xg-layout",
 ]

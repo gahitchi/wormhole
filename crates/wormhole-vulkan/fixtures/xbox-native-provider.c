@@ -598,6 +598,14 @@ static HRESULT WINAPI queue_wait(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
     return on_completion(f,n,NULL);
 }
+typedef struct { uint64_t token; uint32_t resource_count,padding; Resource *const *resources; } PresentPlane;
+static HRESULT WINAPI present_x(Queue *q,UINT count,const PresentPlane *planes,const void *params){
+    if(q->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||count!=1||!planes||params||planes->resource_count!=1||!planes->resources)return E_NOTIMPL;
+    Resource *r=planes->resources[0];
+    if(!child(r?&r->obj:NULL,q->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||r->state!=D3D12_RESOURCE_STATE_COPY_SOURCE)return E_INVALIDARG;
+    uint8_t b[16];wh_put64(b,r->id);wh_put64(b+8,planes->token);
+    return status(wh_rpc_call(&q->obj.parent->rpc,34,b,16,NULL,0));
+}
 #define SLOT(table,i,fn) (table)[i]=(Slot)(fn)
 static void common(Slot *t,unsigned n,int child_object){
     for(unsigned i=0;i<n;i++)t[i]=unsupported;
@@ -611,7 +619,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
-    SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);
+    SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
     return TRUE;
 }
