@@ -8,4 +8,5 @@ pub mod shader;
 pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
+pub mod commands;
 pub type Result<T> = std::result::Result<T, String>;

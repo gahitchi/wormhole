@@ -307,6 +307,12 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
     Ok(())
 }
 
+fn read_command_stream(path:&Path)->Result<Vec<u8>>{
+    use std::io::Read;
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
@@ -333,6 +339,20 @@ fn run() -> Result<()> {
         },
         [flag,path] if flag=="--write-fixture"=>{std::fs::write(path,runtime::fixture())?;Ok(())},
         [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture())),false,None),
+        [flag,input,output] if flag=="--lower-command-stream"=>{
+            let input=read_command_stream(Path::new(input))?;
+            let lowered=wormhole_vulkan::commands::lower(&input)?;
+            std::fs::write(output,&lowered.wire)?;
+            println!("V04 LOWER PASS {}",lowered.stats);
+            Ok(())
+        },
+        [flag,dir,path] if flag=="--command-stream"=>{
+            let input=read_command_stream(Path::new(path))?;
+            let lowered=wormhole_vulkan::commands::lower(&input)?;
+            probe(Some((Path::new(dir),&lowered.wire)),false,None)?;
+            println!("V04 COMMAND PASS {}",lowered.stats);
+            Ok(())
+        },
         [flag,dir,path] if flag=="--heap-bridge"=>{
             use std::io::Read;
             let mut input=Vec::new();
@@ -347,7 +367,7 @@ fn run() -> Result<()> {
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 fn main() {
