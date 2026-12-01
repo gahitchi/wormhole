@@ -36,6 +36,15 @@ class Exports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "forwarded"):
             exports(b)
 
+    def test_reference_forwarder_metadata_only(self):
+        b = fixture()
+        struct.pack_into("<I", b, 0x240, 0x10f0)
+        name = b"other.Create\\0".replace(b"\\0", b"\0")
+        b[0x2f0:0x2f0+len(name)] = name
+        self.assertEqual(exports(b, reference=True), EXPECTED)
+        with self.assertRaisesRegex(ValueError, "forwarded"):
+            exports(b)
+
     def test_ordinal_only(self):
         b = fixture()
         struct.pack_into("<I", b, 0x244, 0x1203)
