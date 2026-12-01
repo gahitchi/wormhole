@@ -1,0 +1,33 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "xmem-backing.h"
+#include <stdio.h>
+typedef void (WINAPI *Slot)(void);
+typedef void (WINAPI *Configure)(unsigned);
+typedef unsigned (WINAPI *Counter)(void);
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
+int main(void){
+    WhBacking b={0};uint64_t base=UINT64_C(0x10000);
+    CHECK(FAILED(wh_backing_acquire(base,WH_PAGE,&b))&&!b.module);
+    HMODULE m=LoadLibraryW(L"xmem.dll");CHECK(m);
+    Configure configure=(Configure)(Slot)GetProcAddress(m,"fixture_configure");
+    Counter acquired=(Counter)(Slot)GetProcAddress(m,"fixture_acquired"),released=(Counter)(Slot)GetProcAddress(m,"fixture_released"),attempts=(Counter)(Slot)GetProcAddress(m,"fixture_attempts");
+    CHECK(configure&&acquired&&released&&attempts);
+    configure(0);CHECK(!wh_backing_acquire(base,WH_PAGE*2,&b)&&b.count==1&&acquired()==1&&released()==0);
+    CHECK(wh_backing_acquire(base,WH_PAGE,&b)==E_INVALIDARG);
+    WhBackingRun pieces[16]={{0}};uint32_t n=16;
+    CHECK(!wh_backing_project(&b,base+4,16,pieces,&n)&&n==1&&pieces[0].address==0x100004&&pieces[0].bytes==16);
+    wh_backing_release(&b);wh_backing_release(&b);CHECK(released()==1&&!b.module);
+    configure(1);CHECK(!wh_backing_acquire(base,WH_PAGE*10,&b)&&b.count==10&&attempts()==2);
+    n=1;pieces[0]=(WhBackingRun){123,456};
+    CHECK(wh_backing_project(&b,base+WH_PAGE-4,8,pieces,&n)==HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)&&n==2&&pieces[0].address==123&&pieces[0].bytes==456);
+    n=16;CHECK(!wh_backing_project(&b,base+WH_PAGE-4,8,pieces,&n)&&n==2&&pieces[0].address==0x20fffc&&pieces[0].bytes==4&&pieces[1].address==0x220000&&pieces[1].bytes==4);
+    CHECK(wh_backing_project(&b,base+WH_PAGE*10-4,8,pieces,&n)==E_INVALIDARG);
+    wh_backing_release(&b);CHECK(released()==2);
+    configure(2);CHECK(wh_backing_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&released()==3);
+    configure(3);CHECK(wh_backing_acquire(base,WH_PAGE,&b)==HRESULT_FROM_WIN32(ERROR_NOT_FOUND)&&!b.module&&released()==3);
+    configure(4);CHECK(wh_backing_acquire(base,WH_PAGE,&b)==E_INVALIDARG&&!b.module&&released()==4);
+    configure(5);CHECK(wh_backing_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&released()==5);
+    CHECK(wh_backing_acquire(base+1,WH_PAGE,&b)==E_INVALIDARG&&wh_backing_acquire(base,WH_PAGE*257,&b)==E_INVALIDARG);
+    CHECK(acquired()==released()&&released()==5);
+    FreeLibrary(m);puts("V06L XMEM HOLD PASS contiguous=1 scattered=10 retry=1 holds_released=5");return 0;
+}

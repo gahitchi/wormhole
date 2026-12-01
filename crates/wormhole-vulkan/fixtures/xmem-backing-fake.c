@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Independent synthetic XMem export fixture. Never install with a title. */
+#include "xmem-backing.h"
+static unsigned mode,acquired,released,attempts;
+static uint64_t next_cookie=1,live_cookie;
+__declspec(dllexport) void WINAPI fixture_configure(unsigned value){mode=value;attempts=0;}
+__declspec(dllexport) unsigned WINAPI fixture_acquired(void){return acquired;}
+__declspec(dllexport) unsigned WINAPI fixture_released(void){return released;}
+__declspec(dllexport) unsigned WINAPI fixture_attempts(void){return attempts;}
+static BOOL hold(uint64_t *cookie){
+    if(live_cookie){SetLastError(ERROR_BUSY);return FALSE;}
+    *cookie=live_cookie=next_cookie++;acquired++;return TRUE;
+}
+__declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBacking(uint64_t address,uint64_t bytes,uint64_t *backing,uint64_t *cookie){
+    (void)address;(void)bytes;
+    if(mode==0||mode==4){*backing=mode==4?1:UINT64_C(0x100000);return hold(cookie);}
+    SetLastError(mode==3?ERROR_NOT_FOUND:ERROR_NOT_SUPPORTED);return FALSE;
+}
+__declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t address,uint64_t bytes,WhBackingRun *runs,uint32_t *count,uint64_t *cookie){
+    (void)address;attempts++;
+    uint32_t needed=(uint32_t)(bytes/WH_PAGE);
+    if(*count<needed){*count=needed;SetLastError(ERROR_MORE_DATA);return FALSE;}
+    *count=needed;
+    for(uint32_t i=0;i<needed;i++)runs[i]=(WhBackingRun){UINT64_C(0x200000)+i*WH_PAGE*2,WH_PAGE};
+    if(mode==2)runs[needed-1].bytes=WH_PAGE-4;
+    if(mode==5)*count=needed+1;
+    return hold(cookie);
+}
+__declspec(dllexport) void WINAPI TuxBoxReleasePhysicalBacking(uint64_t cookie){
+    if(cookie==live_cookie&&cookie){released++;live_cookie=0;}
+}

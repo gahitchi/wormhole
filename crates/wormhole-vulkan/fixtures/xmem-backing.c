@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "xmem-backing.h"
+#include <string.h>
+typedef BOOL (WINAPI *Acquire)(uint64_t,uint64_t,uint64_t *,uint64_t *);
+typedef BOOL (WINAPI *AcquireRuns)(uint64_t,uint64_t,WhBackingRun *,uint32_t *,uint64_t *);
+typedef void (WINAPI *Slot)(void);
+static HRESULT failed(DWORD e){return e?HRESULT_FROM_WIN32(e):E_FAIL;}
+static int valid_run(WhBackingRun r){
+    return r.address&&r.address%WH_PAGE==0&&r.bytes&&r.bytes%WH_PAGE==0&&r.bytes<=UINT64_MAX-r.address;
+}
+void wh_backing_release(WhBacking *b){
+    if(!b||!b->module)return;
+    HMODULE module=b->module;WhReleaseBacking release=b->release;uint64_t cookie=b->cookie;
+    memset(b,0,sizeof(*b));release(cookie);FreeLibrary(module);
+}
+HRESULT wh_backing_acquire(uint64_t base,uint64_t bytes,WhBacking *out){
+    if(!out)return E_POINTER;
+    if(out->module||!base||base%WH_PAGE||!bytes||bytes%WH_PAGE||bytes/WH_PAGE>WH_MAX_RUNS||bytes>UINT64_MAX-base)return E_INVALIDARG;
+    WhBacking b={0};b.base=base;b.bytes=bytes;
+    if(!GetModuleHandleExW(0,L"xmem.dll",&b.module))return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
+    Acquire acquire=(Acquire)(Slot)GetProcAddress(b.module,"TuxBoxAcquirePhysicalBacking");
+    AcquireRuns runs=(AcquireRuns)(Slot)GetProcAddress(b.module,"TuxBoxAcquirePhysicalBackingRuns");
+    b.release=(WhReleaseBacking)(Slot)GetProcAddress(b.module,"TuxBoxReleasePhysicalBacking");
+    if(!acquire||!b.release){FreeLibrary(b.module);return E_NOTIMPL;}
+    uint64_t address=0;
+    SetLastError(ERROR_SUCCESS);
+    if(acquire(base,bytes,&address,&b.cookie)){
+        b.count=1;b.runs[0]=(WhBackingRun){address,bytes};
+    }else{
+        DWORD e=GetLastError();
+        if(e!=ERROR_NOT_SUPPORTED||!runs){FreeLibrary(b.module);return failed(e);}
+        b.count=bytes/WH_PAGE<8?(uint32_t)(bytes/WH_PAGE):8;
+        uint32_t capacity=b.count;
+        b.cookie=0;SetLastError(ERROR_SUCCESS);
+        if(!runs(base,bytes,b.runs,&b.count,&b.cookie)){
+            e=GetLastError();
+            if((e!=ERROR_MORE_DATA&&e!=ERROR_INSUFFICIENT_BUFFER)||b.count<=capacity||b.count>bytes/WH_PAGE){
+                FreeLibrary(b.module);return failed(e);
+            }
+            capacity=b.count;b.cookie=0;SetLastError(ERROR_SUCCESS);
+            if(!runs(base,bytes,b.runs,&b.count,&b.cookie)){e=GetLastError();FreeLibrary(b.module);return failed(e);}
+        }
+        if(!b.count||b.count>capacity){wh_backing_release(&b);return E_INVALIDARG;}
+    }
+    uint64_t total=0;
+    for(uint32_t i=0;i<b.count;i++){
+        WhBackingRun r=b.runs[i];
+        if(!valid_run(r)||r.bytes>bytes-total){wh_backing_release(&b);return E_INVALIDARG;}
+        total+=r.bytes;
+    }
+    if(total!=bytes){wh_backing_release(&b);return E_INVALIDARG;}
+    *out=b;return S_OK;
+}
+HRESULT wh_backing_project(const WhBacking *b,uint64_t address,uint64_t bytes,WhBackingRun *out,uint32_t *count){
+    if(!count)return E_POINTER;
+    if(!b||!b->module||!bytes||address<b->base||bytes>b->bytes||address-b->base>b->bytes-bytes)return E_INVALIDARG;
+    uint64_t start=address-b->base,end=start+bytes,cursor=0;
+    WhBackingRun tmp[WH_MAX_RUNS];uint32_t used=0;
+    for(uint32_t i=0;i<b->count;i++){
+        WhBackingRun r=b->runs[i];uint64_t next=cursor+r.bytes;
+        uint64_t lo=start>cursor?start:cursor,hi=end<next?end:next;
+        if(lo<hi)tmp[used++]=(WhBackingRun){r.address+lo-cursor,hi-lo};
+        cursor=next;
+    }
+    if(!out||*count<used){*count=used;return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);}
+    memcpy(out,tmp,used*sizeof(*tmp));*count=used;return S_OK;
+}

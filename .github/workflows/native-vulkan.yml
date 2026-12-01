@@ -250,6 +250,16 @@ jobs:
           wineserver -w
           python3 ../../tools/native-vulkan/test_heap_bridge.py --emit "$RUNNER_TEMP/heap-reference.bin"
           cmp "$RUNNER_TEMP/heap-reference.bin" "$RUNNER_TEMP/heap-guest.bin"
+      - name: V06L XMem PE backing acquisition and hold controls
+        working-directory: crates/wormhole-vulkan
+        run: |
+          mkdir "$RUNNER_TEMP/xmem-backing"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -shared fixtures/xmem-backing-fake.c -o "$RUNNER_TEMP/xmem-backing/xmem.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xmem-backing.c fixtures/xmem-backing-test.c -o "$RUNNER_TEMP/xmem-backing/hold-test.exe"
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
+          cd "$RUNNER_TEMP/xmem-backing"
+          wine ./hold-test.exe | tee "$RUNNER_TEMP/xmem-backing.log"
+          grep -F 'V06L XMEM HOLD PASS contiguous=1 scattered=10 retry=1 holds_released=5' "$RUNNER_TEMP/xmem-backing.log"
       - name: V06E actual PE to native Vulkan RPC
         working-directory: crates/wormhole-vulkan
         run: |
@@ -292,4 +302,5 @@ jobs:
             ${{ runner.temp }}/rpc-test/
             ${{ runner.temp }}/xbox-native-test/
             ${{ runner.temp }}/xbox-native-imports.log
+            ${{ runner.temp }}/xmem-backing.log
           if-no-files-found: warn
