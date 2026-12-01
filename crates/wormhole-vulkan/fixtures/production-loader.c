@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <wchar.h>
+#include <stdlib.h>
 typedef void (WINAPI *Slot)(void);
 typedef ULONG (WINAPI *Release)(void *);
 typedef struct {uint32_t flags,entries,preserve,pad;uint64_t start,end;} VmRecord;
@@ -28,6 +29,22 @@ int main(int argc,char **argv){
     DWORD b=GetModuleFileNameW(m,actual,4096);
     CHECK(a&&a<4096&&b&&b<4096&&!_wcsicmp(expected,actual));
     CHECK(!GetModuleHandleW(L"d3d12_xs_native.dll"));
+    /* Local accepted XMem probe only: verify module path and named export
+       resolution, without inventing allocation signatures or invoking them. */
+    HMODULE memory=NULL;
+    const char *probe=getenv("WORMHOLE_NATIVE_PROBE_XMEM");
+    if(probe&&!strcmp(probe,"1")){
+        memory=LoadLibraryW(L"xmem.dll");CHECK(memory);
+        a=GetFullPathNameW(L"xmem.dll",4096,expected,NULL);
+        b=GetModuleFileNameW(memory,actual,4096);
+        CHECK(a&&a<4096&&b&&b<4096&&!_wcsicmp(expected,actual));
+        const char *required[]={"XMemAlloc","XMemAllocDefault","XMemAllocatePhysicalPages",
+            "XMemFree","XMemFreeDefault","XMemFreePhysicalPages","XMemGetWorkingSetStatistics",
+            "XMemIsToolsMemAvailable","XMemMapPhysicalPages","XMemMapPhysicalPagesScatter",
+            "XMemTransferMemory","XMemVirtualAlloc"};
+        for(unsigned i=0;i<sizeof(required)/sizeof(required[0]);i++)CHECK(GetProcAddress(memory,required[i]));
+        puts("MVP ACTUAL XMEM LOADER PASS named_exports=12");
+    }
     const char *names[]={"D3D12ConfigureVirtualMemoryX","D3D12SerializeVersionedRootSignature","D3D12XboxCreateDevice"};
     const WORD ord[]={5,11,13};
     for(unsigned i=0;i<3;i++){
@@ -54,6 +71,7 @@ int main(int argc,char **argv){
     r.entries=33;
     CHECK(D3D12ConfigureVirtualMemoryX(&r)==E_FAIL&&r.end==UINT64_C(0x7f8000000));
     CHECK(((Release)(*(Slot **)dev)[2])(dev)==0);
+    if(memory)FreeLibrary(memory);
     puts("MVP PRODUCTION LOADER PASS direct_imports=3 ordinals=3 native_device=1");
     return 0;
 }
