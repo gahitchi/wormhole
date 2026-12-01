@@ -16,6 +16,12 @@ on:
       - 'tools/native-vulkan/test_pe_rpc.py'
       - 'tools/native-vulkan/install_ci_wsi_layer.sh'
       - '.github/workflows/native-vulkan-mvp.yml'
+  pull_request:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-mvp.yml'
   workflow_dispatch:
 permissions:
   contents: read
