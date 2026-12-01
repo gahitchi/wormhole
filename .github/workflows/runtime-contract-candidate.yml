@@ -27,6 +27,7 @@ jobs:
           set -euo pipefail
           root="$RUNNER_TEMP/runtime-contract-source"
           git init -q "$root"
+          git -C "$root" config core.autocrlf false
           git -C "$root" fetch --depth=1 https://github.com/brcly/TuxBox.git 11a278a993652c6d0b39399531282d10705daddc
           git -C "$root" checkout --detach FETCH_HEAD
           test "$(git -C "$root" rev-parse HEAD)" = 11a278a993652c6d0b39399531282d10705daddc
