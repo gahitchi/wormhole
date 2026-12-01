@@ -27,3 +27,29 @@ a disjoint notification before two GPU copies, then an overlapping
 notification that must reject a new command. V02H lease and write
 tracking markers are retained. Hosted and actual-provider qualification
 pending. No title execution.
+
+## Physical acceptance (maintainer receipt, 2026-12-01)
+
+Revision 759a8a3a579b812109bcea074254cc46d785c24c passed foundation
+46721636356 and compiler 46721636403. The focused RTX 4050 (10de:28e1)
+receipt reports exit 0, legacy read/write and temporary access read/write
+4/4, the mapping controls, selective invalidation, 8 balanced temporary
+leases and 2 writes/64 bytes. Peak sampled temperature 51.57 C. Host
+SHA-256 f4874739b04adb692041b4f0ffb27d7fb54c5f8153d954102c9ba1e2f1c28a37,
+PE provider 1d308e2a9e2cafc3138eb7edd9e554138c6d048e522a8bef5fc35a0a450c4c48.
+Accepted for synthetic XMem backed by actual Vulkan, not actual XMem or
+title behavior. Supersedes earlier pending status.
+
+## V02J actual-provider fixture
+
+Add xbox-xmem-real-guest.c for a bounded isolated actual-provider test.
+Allocation/map/free and virtual reservation contracts were checked against
+TuxBox 6e2c5dab406139014ed3f710151de023519c4265 (xmem.h,
+physical_pages.rs, tests/physical_backing.rs, virtual_memory.rs).
+Three tokens, two mapped pages, one unmapped page. Cross-page CPU data
+read twice through Vulkan, writeback and alias read in order, two guards,
+hole and retired pool rejection and cleanup. Write-watch availability
+and observed marks are diagnostic, not yet a full tracking gate.
+Use the known local XMem binary from the V00 inventory in an isolated
+directory; no fake XMem, title files or live prefix. No remap callback or
+general shader-write claim. Fixture qualification pending.
