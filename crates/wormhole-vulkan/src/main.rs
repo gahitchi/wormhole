@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! V01 standalone foundation smoke, not an Xbox device or renderer.
+use ash::{vk, Device, Entry, Instance};
+use std::error::Error;
+use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const TIMEOUT_NS: u64 = 5_000_000_000;
+
+unsafe extern "system" fn validation_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut c_void,
+) -> vk::Bool32 {
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        if let Some(errors) = unsafe { user.cast::<AtomicUsize>().as_ref() } {
+            errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Some(data) = unsafe { data.as_ref() } {
+        if !data.p_message.is_null() {
+            let msg = unsafe { CStr::from_ptr(data.p_message) };
+            eprintln!("Vulkan validation {severity:?}: {}", msg.to_string_lossy());
+        }
+    }
+    vk::FALSE
+}
+
+struct InstanceGuard {
+    instance: Instance,
+    debug: ash::ext::debug_utils::Instance,
+    messenger: Option<vk::DebugUtilsMessengerEXT>,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(messenger) = self.messenger {
+                self.debug.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+struct DeviceGuard {
+    device: Device,
+    semaphore: Option<vk::Semaphore>,
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            // Complete any submitted work before destroying its synchronization objects.
+            let _ = self.device.device_wait_idle();
+            if let Some(semaphore) = self.semaphore {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredFeatures {
+    api_version: u32,
+    timeline: bool,
+    synchronization2: bool,
+    dynamic_rendering: bool,
+}
+
+impl RequiredFeatures {
+    fn supported(self) -> bool {
+        self.api_version >= vk::API_VERSION_1_3
+            && self.timeline
+            && self.synchronization2
+            && self.dynamic_rendering
+    }
+}
+
+fn probe() -> Result<()> {
+    let errors = AtomicUsize::new(0);
+    // The callback's user pointer remains valid until after instance destruction.
+    let entry = unsafe { Entry::load()? };
+    let version = unsafe { entry.try_enumerate_instance_version()? }
+        .unwrap_or(vk::API_VERSION_1_0);
+    if version < vk::API_VERSION_1_3 {
+        return Err("Vulkan loader does not support 1.3".into());
+    }
+    let layer = c"VK_LAYER_KHRONOS_validation";
+    let layers = unsafe { entry.enumerate_instance_layer_properties()? };
+    if !layers.iter().any(|p| unsafe { CStr::from_ptr(p.layer_name.as_ptr()) } == layer) {
+        return Err("Khronos validation layer is required, not optional".into());
+    }
+    let layer_names = [layer.as_ptr()];
+    let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"Wormhole V01")
+        .api_version(vk::API_VERSION_1_3);
+    let mut debug_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+        .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING)
+        .message_type(vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+            | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+            | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
+        .pfn_user_callback(Some(validation_callback))
+        .user_data(std::ptr::from_ref(&errors).cast_mut().cast());
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_layer_names(&layer_names)
+        .enabled_extension_names(&extensions)
+        .push_next(&mut debug_info);
+    let instance = unsafe { entry.create_instance(&info, None)? };
+    let debug = ash::ext::debug_utils::Instance::new(&entry, &instance);
+    let mut guard = InstanceGuard { instance, debug, messenger: None };
+    guard.messenger = Some(unsafe { guard.debug.create_debug_utils_messenger(&debug_info, None)? });
+    let instance = &guard.instance;
+
+    let require_cpu = std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+    let mut candidates = Vec::new();
+    for physical in unsafe { instance.enumerate_physical_devices()? } {
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        {
+            let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut f12)
+                .push_next(&mut f13);
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        }
+        let required = RequiredFeatures {
+            api_version: props.api_version,
+            timeline: f12.timeline_semaphore == vk::TRUE,
+            synchronization2: f13.synchronization2 == vk::TRUE,
+            dynamic_rendering: f13.dynamic_rendering == vk::TRUE,
+        };
+        println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
+            props.device_type, props.vendor_id, props.device_id);
+        if !required.supported() || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU) {
+            continue;
+        }
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        if let Some(family) = families.iter().position(|q| q.queue_count > 0
+            && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) {
+            let priority = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                _ => 2,
+            };
+            candidates.push((priority, physical, family as u32, name.into_owned()));
+        }
+    }
+    candidates.sort_by_key(|c| c.0);
+    let (_, physical, family, name) = candidates.into_iter().next()
+        .ok_or("no compatible Vulkan 1.3 graphics/compute queue and device")?;
+    println!("selected={name} queue_family={family}");
+    let priorities = [1.0];
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(family)
+        .queue_priorities(&priorities)];
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+        .synchronization2(true).dynamic_rendering(true);
+    let create = vk::DeviceCreateInfo::default()
+        .queue_create_infos(&queues)
+        .push_next(&mut f12)
+        .push_next(&mut f13);
+    let device = unsafe { instance.create_device(physical, &create, None)? };
+    let mut device_guard = DeviceGuard { device, semaphore: None };
+    let device = &device_guard.device;
+    let queue = unsafe { device.get_device_queue(family, 0) };
+    let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+    let create = vk::SemaphoreCreateInfo::default().push_next(&mut timeline);
+    let semaphore = unsafe { device.create_semaphore(&create, None)? };
+    device_guard.semaphore = Some(semaphore);
+    let before = unsafe { device.get_semaphore_counter_value(semaphore)? };
+    if before != 0 {
+        return Err(format!("initial timeline value was {before}, expected 0").into());
+    }
+    let signal = [vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore).value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+    let submit = [vk::SubmitInfo2::default().signal_semaphore_infos(&signal)];
+    unsafe { device.queue_submit2(queue, &submit, vk::Fence::null())? };
+    let semaphores = [semaphore];
+    let values = [1];
+    let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+    unsafe { device.wait_semaphores(&wait, TIMEOUT_NS)? };
+    let after = unsafe { device.get_semaphore_counter_value(semaphore)? };
+    if after != 1 {
+        return Err(format!("timeline value was {after}, expected 1").into());
+    }
+    drop(device_guard);
+    drop(guard);
+    let validation_errors = errors.load(Ordering::Relaxed);
+    if validation_errors != 0 {
+        return Err(format!("{validation_errors} Vulkan validation errors").into());
+    }
+    println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
+    Ok(())
+}
+
+fn main() {
+    if let Err(error) = probe() {
+        eprintln!("V01 FAIL: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_missing_required_capabilities() {
+        let supported = RequiredFeatures {
+            api_version: vk::API_VERSION_1_3,
+            timeline: true,
+            synchronization2: true,
+            dynamic_rendering: true,
+        };
+        assert!(supported.supported());
+        assert!(!RequiredFeatures { api_version: vk::API_VERSION_1_2, ..supported }.supported());
+        assert!(!RequiredFeatures { timeline: false, ..supported }.supported());
+        assert!(!RequiredFeatures { synchronization2: false, ..supported }.supported());
+        assert!(!RequiredFeatures { dynamic_rendering: false, ..supported }.supported());
+    }
+}
