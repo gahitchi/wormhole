@@ -23,7 +23,7 @@ struct Resource{backing:u32,offset:u32,size:u32,state:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct View{resource:u32,offset:u32,size:u32,width:u32,height:u32}
 #[derive(Clone,Copy,Debug)]
-enum Pipeline{Scalar(u32,u32),Translated(u32),Solid,Raster,Sampled,StateDraw(u32),TranslatedGraphics(bool),VertexGraphics}
+enum Pipeline{Scalar(u32,u32),Translated(u32),Solid,Raster,Sampled,StateDraw(u32),TranslatedGraphics(bool),VertexGraphics,BindlessGraphics(u32)}
 #[derive(Debug)]
 struct Heap{kind:u32,count:u32,views:BTreeMap<u32,View>}
 #[derive(Debug,Default)]
@@ -233,7 +233,7 @@ impl Stream{
                         self.work([19,v.resource,v.offset,wave,0,0,0,0])?;
                         self.stats.translated+=1;
                     },
-                    Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics=>return Err("graphics pipeline used for dispatch".into()),
+                    Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics|Pipeline::BindlessGraphics(_)=>return Err("graphics pipeline used for dispatch".into()),
                 }
                 self.descriptor_uses.insert((heap,slot),self.submitted+1);
                 self.stats.gpu_resolves+=1;
@@ -331,6 +331,7 @@ impl Stream{
                     7 if d==0=>{crate::texture::validate_draw_state(c)?;Pipeline::StateDraw(c)},
                     8 if c<=1 && d==0=>Pipeline::TranslatedGraphics(c==1),
                     9 if c==0 && d==0=>Pipeline::VertexGraphics,
+                    10 if c<=2 && d==0=>Pipeline::BindlessGraphics(c),
                     _=>return Err("unsupported pipeline definition".into()),
                 };
                 self.pipelines.insert(a,p);
@@ -396,7 +397,7 @@ impl Stream{
                 let l=self.list(a)?;
                 if l.root!=1{return Err("compute root signature required".into());}
                 let p=l.pipeline.ok_or("compute pipeline not bound")?;
-                if matches!(p,Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics){return Err("graphics pipeline used for dispatch".into());}
+                if matches!(p,Pipeline::Solid|Pipeline::Raster|Pipeline::Sampled|Pipeline::StateDraw(_)|Pipeline::TranslatedGraphics(_)|Pipeline::VertexGraphics|Pipeline::BindlessGraphics(_)){return Err("graphics pipeline used for dispatch".into());}
                 let heap=l.heap.ok_or("descriptor heap not bound")?;let slot=l.table.ok_or("root table not bound")?;
                 self.record(a,Record::Dispatch{pipeline:p,heap,slot,groups:b})?;
             },
@@ -478,6 +479,12 @@ impl Stream{
                 let l=self.list(a)?;
                 if l.root!=2 || !matches!(l.pipeline,Some(Pipeline::VertexGraphics)){return Err("vertex graphics pipeline/root required".into());}
                 self.record(a,Record::Image([31,b,c,d,e,f,g,0]))?;
+            },
+            52=>{
+                let l=self.list(a)?;
+                if l.root!=2{return Err("bindless graphics pipeline/root required".into());}
+                let mode=match l.pipeline{Some(Pipeline::BindlessGraphics(m))=>m,_=>return Err("bindless graphics pipeline/root required".into())};
+                self.record(a,Record::Image([32,b,c,d,e,f,g,mode]))?;
             },
             40 if zero(4)=>{
                 if self.submitted==0{return Err("readback before submission".into());}

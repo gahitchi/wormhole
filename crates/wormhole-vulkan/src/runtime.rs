@@ -21,6 +21,7 @@ pub enum Command {
     ImageStateDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, state:u32 },
     ImageTranslatedDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, smooth:bool },
     ImageVertexDraw { sub:Subresource, vertices:Span, rgba:u32 },
+    ImageBindlessDraw { src:Subresource, dst:Subresource, mode:u32 },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -268,6 +269,14 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if f.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
                 commands.push(Command::ImageVertexDraw{sub,vertices,rgba:f});
             },
+            32 if reads.is_empty() && g<=2=>{
+                frozen=true;
+                let src=Subresource{id:a,mip:b,layer:c};let dst=Subresource{id:d,mip:e,layer:f};
+                if src==dst{return Err("image sampling feedback loop".into());}
+                images.read(src,State::Sampled)?;images.read(dst,State::Color)?;
+                if images.desc(src)?.format!=Format::Rgba8{return Err("bindless fixture requires RGBA8 source".into());}
+                commands.push(Command::ImageBindlessDraw{src,dst,mode:g});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -360,6 +369,10 @@ impl Backend for Reference {
                         let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
                     }}
+                },
+                Command::ImageBindlessDraw{src,dst,mode}=>{
+                    let rgba=match mode{0=>pixels[&src][..4].try_into().unwrap(),1=>[255;4],2=>[0,0,255,255],_=>unreachable!()};
+                    for p in pixels.get_mut(&dst).unwrap().chunks_exact_mut(4){p.copy_from_slice(&rgba);}
                 },
                 Command::ImageVertexDraw{sub,vertices,rgba}=>{
                     let (w,h)=plan.images[&sub.id].extent(sub.mip)?;

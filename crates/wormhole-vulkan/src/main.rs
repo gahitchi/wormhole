@@ -98,9 +98,9 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
 
 fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
-    let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..})));
+    let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..}|runtime::Command::ImageBindlessDraw{..})));
     let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
-    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0);
+    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0) || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageBindlessDraw{..})));
     let needs_translated=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
     let needs_bda=needs_translated || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
     let errors = AtomicUsize::new(0);

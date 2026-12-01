@@ -367,6 +367,7 @@ impl Native<'_> {
         println!("V02_BUDGET source={} placement={}",if has_budget{"extension_snapshot"}else{"heap_size"},mode.label());
         for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
+        let needs_bindless=plan.commands().iter().any(|c|matches!(c,Command::ImageBindlessDraw{..}));
         let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,_=>0}).sum::<u32>()+plan.images().len() as u32;
         // One zero source can initialize each backing; uploads and readbacks
         // use distinct packed regions, all sizes and offsets are four-aligned.
@@ -374,7 +375,7 @@ impl Native<'_> {
         let upload_bytes:u64=plan.commands().iter().filter_map(|c|match c{Command::Upload{dst,..}=>Some(dst.size),_=>None}).sum();
         let readback_bytes:u64=if mode.staged(){plan.reads().iter().map(|s|s.size).sum()}else{0};
         let staging_size=zero_bytes.checked_add(upload_bytes).and_then(|n|n.checked_add(readback_bytes)).ok_or("staging size overflow")?;
-        let reserve=image_count+u32::from(staging_size>0);
+        let reserve=image_count+u32::from(staging_size>0)+if needs_bindless{2}else{0};
         let buffer_limit=limits.max_memory_allocation_count.checked_sub(reserve).ok_or("image/staging allocation count exceeds device limit")?;
         let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit,self.bda)?;
         let staging=if staging_size>0{
@@ -426,6 +427,11 @@ impl Native<'_> {
         let mut sample=if sampled_sources.is_empty(){None}else{
             Some(Sampling::new(&mut r,self.shader_dir,&persistent,plan.images(),&sampled_sources)?)
         };
+        let bindless_sources:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageBindlessDraw{src,..}=>Some(*src),_=>None}).collect();
+        let mut bindless=if bindless_sources.is_empty(){None}else{
+            Some(GraphicsBindless::new(&mut r,self.instance,self.physical,self.shader_dir,&persistent,&bindless_sources)?)
+        };
+        let mut bindless_draws=0usize;
         let mut sample_draws=0usize;
         let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..}|Command::ImageDraw{..})){
             let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
@@ -445,14 +451,14 @@ impl Native<'_> {
                 let (v,p)=if smooth{("vs_smooth.spv","ps_smooth.spv")}else{("vs_fixture.spv","ps_fixture.spv")};
                 let vs=read_words(&self.shader_dir.join(v))?;
                 let fs=read_words(&self.shader_dir.join(p))?;
-                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth,false)?;
+                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth,false,false)?;
                 translated_graphics.insert(smooth,(make_graphics_modules(&mut r,layout,&vs,&fs,15,false)?,layout));
             }
         }
         let vertex_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageVertexDraw{..})){
             let vs=read_words(&self.shader_dir.join("vs_fetch.spv"))?;
             let fs=read_words(&self.shader_dir.join("ps_fetch.spv"))?;
-            check_graphics_fixture(self.instance,self.physical,&vs,&fs,false,true)?;
+            check_graphics_fixture(self.instance,self.physical,&vs,&fs,false,true,false)?;
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
             let layout=r.layout(&[],&push)?;
             Some((make_graphics_modules(&mut r,layout,&vs,&fs,15,true)?,layout))
@@ -510,6 +516,7 @@ impl Native<'_> {
             }
             global_barrier(d,cb);
         }
+        if let Some(b)=&bindless{b.initialize(d,cb);}
         let mut upload_offset=zero_bytes;
         for (index,&command) in plan.commands().iter().enumerate(){
             match command {
@@ -618,6 +625,12 @@ impl Native<'_> {
                     let (width,height)=plan.images()[&dst.id].extent(dst.mip)?;
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
+                },
+                Command::ImageBindlessDraw{src,dst,mode}=>{
+                    let b=bindless.as_mut().ok_or("bindless graphics resources missing")?;
+                    let (width,height)=plan.images()[&dst.id].extent(dst.mip)?;
+                    b.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height,mode)?;
+                    bindless_draws+=1;
                 },
                 Command::ImageVertexDraw{sub,vertices,rgba}=>{
                     let (pipeline,layout)=vertex_graphics.ok_or("vertex graphics pipeline missing")?;
@@ -743,6 +756,9 @@ impl Native<'_> {
         if let Some(s)=&sample{
             println!("V05_SAMPLING draws={sample_draws} source_views={} target_views={} descriptor_sets={} sampler_count=1",
                 s.sets.len(),s.targets.len(),s.sets.len());
+        }
+        if let Some(b)=&bindless{
+            println!("V05_BINDLESS_GRAPHICS draws={bindless_draws} source_sets={} target_views={} samplers=2 table=1",b.sets.len(),b.targets.len());
         }
         if vertex_draws>0{println!("V05_VERTEX_FETCH draws={vertex_draws} stride=16 vertices_per_draw=3");}
         if translated_draws>0{
@@ -1381,7 +1397,7 @@ impl Sampling{
 
 // Strictly bounded fixture shader capabilities; reject subgroup operations,
 // storage, arbitrary descriptors and other unnegotiated SPIR-V features.
-fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool,fetch:bool)->Result<()>{
+fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool,fetch:bool,bindless:bool)->Result<()>{
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
     let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);
         unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
@@ -1393,20 +1409,31 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
             if !modes.is_empty(){return Err("software requires separate endpoint graphics profile".into());}
         }else if modes!=[(4459,16),(4461,32)] || float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE ||
             float.shader_denorm_preserve_float16!=vk::TRUE{return Err("strict graphics floating-point profile unsupported".into());}
-        let mut i=5;let mut entries=0;
+        let mut i=5;let mut entries=0;let mut bindings=BTreeMap::new();let mut sets=BTreeMap::new();
         while i<words.len(){
             let n=(words[i]>>16) as usize;let op=words[i]&65535;
             if op==17{
-                if n!=2 || !matches!(words[i+1],1|4427|4464|4466){return Err("unsupported translated graphics capability".into());}
+                if n!=2 || !(matches!(words[i+1],1|4427|4464|4466) ||
+                    (bindless && model==4 && matches!(words[i+1],29|5302))){
+                    return Err("unsupported translated graphics capability".into());
+                }
             }
             if op==15{
                 if n<4 || words[i+1]!=model{return Err("wrong translated graphics execution model".into());}
                 entries+=1;
             }
-            if op==71 && n>=3 && matches!(words[i+2],33|34){return Err("translated graphics descriptors unsupported".into());}
+            if op==71 && n>=3 && matches!(words[i+2],33|34){
+                if !bindless || model!=4 || n!=4{return Err("translated graphics descriptors unsupported".into());}
+                let map=if words[i+2]==33{&mut bindings}else{&mut sets};
+                if map.insert(words[i+1],words[i+3]).is_some(){return Err("duplicate graphics descriptor decoration".into());}
+            }
             i+=n;
         }
         if entries!=1{return Err("expected one graphics entry point".into());}
+        if bindless && model==4 && (bindings.values().copied().collect::<BTreeSet<_>>()!=BTreeSet::from([0,1,2]) ||
+            bindings.keys().ne(sets.keys()) || sets.values().any(|&s|s!=0)){
+            return Err("translated graphics descriptor ABI mismatch".into());
+        }
     }
     let (vin,vout,_)=graphics_locations(vs)?;
     let (fin,fout,flat)=graphics_locations(fs)?;
@@ -1454,4 +1481,96 @@ fn graphics_locations(words:&[u32])->Result<(BTreeSet<u32>,BTreeSet<u32>,BTreeSe
         if !inserted{return Err("duplicate stage location".into());}
     }
     Ok((input,output,flat))
+}
+
+// V05E5: one immutable source set per view. This avoids binding unrelated
+// images whose layout may be changing in another batch. Synthetic T#/S# keys
+// use the reviewed table format, not a general guest descriptor decoder.
+fn graphics_image_key(miss:bool)->[u32;8]{[if miss{0x30}else{0x10},56<<20,0,0,0,0,0,0]}
+struct GraphicsBindless{
+    fallback:vk::Image,layout:vk::PipelineLayout,pipeline:vk::Pipeline,
+    sets:BTreeMap<Subresource,vk::DescriptorSet>,targets:BTreeMap<Subresource,vk::ImageView>,
+}
+impl GraphicsBindless{
+    fn new(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,dir:&Path,
+        images:&BTreeMap<u32,vk::Image>,sources:&BTreeSet<Subresource>)->Result<Self>{
+        let d=r.d;let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+        let count=sources.len() as u32;
+        let snapshot=wormhole_vulkan::descriptor::Snapshot::build_bindless(&[(graphics_image_key(false),1)],2,
+            &[(sampler_words()[0],1)],2,16)?;
+        let bytes=snapshot.bytes();
+        if limits.max_per_stage_descriptor_sampled_images<2 || limits.max_descriptor_set_sampled_images<2 ||
+            limits.max_per_stage_descriptor_samplers<2 || limits.max_descriptor_set_samplers<2 ||
+            limits.max_per_stage_descriptor_storage_buffers<1 || limits.max_descriptor_set_storage_buffers<1 ||
+            limits.max_per_stage_resources<5 || bytes.len() as u64>limits.max_storage_buffer_range as u64{
+            return Err("graphics descriptor limits unsupported".into());
+        }
+        let table=r.staging_usage(bytes.len() as u64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        unsafe{
+            let ptr=d.map_memory(table.memory,0,bytes.len() as u64,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());d.unmap_memory(table.memory);
+        }
+        let fallback=make_persistent_images(r,instance,physical,&BTreeMap::from([(0,ImageDesc::new(1,1,1,1)?)]),&BTreeSet::from([0]))?[&0];
+        let fallback_view=persistent_view(r,fallback,Subresource{id:0,mip:0,layer:0},Format::Rgba8)?;
+        let mut samplers=Vec::new();
+        for mode in [vk::SamplerAddressMode::CLAMP_TO_EDGE,vk::SamplerAddressMode::CLAMP_TO_BORDER]{
+            let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
+                .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+                .address_mode_u(mode).address_mode_v(mode).address_mode_w(mode)
+                .border_color(vk::BorderColor::FLOAT_OPAQUE_WHITE).max_lod(0.),None)?};
+            r.samplers.push(sampler);samplers.push(sampler);
+        }
+        let bindings=[
+            vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(2).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(2).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+            vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT),
+        ];
+        let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
+        r.set_layouts.push(set_layout);
+        let sizes=[
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(count*2),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(count*2),
+            vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(count),
+        ];
+        let pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(count).pool_sizes(&sizes),None)?};
+        r.extra_pools.push(pool);let mut sets=BTreeMap::new();
+        for &sub in sources{
+            let view=persistent_view(r,images[&sub.id],sub,Format::Rgba8)?;
+            let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]))?}[0];
+            let ii=[fallback_view,view].map(|v|vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL));
+            let si:Vec<_>=samplers.iter().map(|&s|vk::DescriptorImageInfo::default().sampler(s)).collect();
+            let bi=[vk::DescriptorBufferInfo::default().buffer(table.handle).range(bytes.len() as u64)];
+            let writes=[
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&si),
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi)];
+            unsafe{d.update_descriptor_sets(&writes,&[]);}sets.insert(sub,set);
+        }
+        let vs=read_words(&dir.join("vs_bindless.spv"))?;let ps=read_words(&dir.join("ps_bindless.spv"))?;
+        check_graphics_fixture(instance,physical,&vs,&ps,false,false,true)?;
+        let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+        let layout=r.layout(&[set_layout],&push)?;
+        let pipeline=make_graphics_modules(r,layout,&vs,&ps,15,false)?;
+        Ok(Self{fallback,layout,pipeline,sets,targets:BTreeMap::new()})
+    }
+    fn initialize(&self,d:&Device,cb:vk::CommandBuffer){
+        let s=Subresource{id:0,mip:0,layer:0};
+        transition_subresource(d,cb,self.fallback,s,State::Undefined,State::TransferDst);
+        unsafe{d.cmd_clear_color_image(cb,self.fallback,vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &vk::ClearColorValue{float32:[0.,0.,1.,1.]},&[sub_range(s)]);}
+        transition_subresource(d,cb,self.fallback,s,State::TransferDst,State::Sampled);
+    }
+    fn draw(&mut self,r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,src:Subresource,dst:Subresource,width:u32,height:u32,mode:u32)->Result<()>{
+        let view=if let Some(&v)=self.targets.get(&dst){v}else{
+            let v=persistent_view(r,image,dst,Format::Rgba8)?;self.targets.insert(dst,v);v
+        };
+        let mut push=[0u32;32];
+        push[4..12].copy_from_slice(&graphics_image_key(mode==2));
+        push[12..16].copy_from_slice(&sampler_words()[if mode==1{0}else{2}]);
+        let bytes:Vec<u8>=push.into_iter().flat_map(u32::to_ne_bytes).collect();
+        unsafe{r.d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,self.layout,0,&[self.sets[&src]],&[]);}
+        draw_push_view(r.d,cb,view,self.pipeline,self.layout,width,height,DrawRect{x:0,y:0,width,height},
+            vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&bytes,None);
+        Ok(())
+    }
 }
