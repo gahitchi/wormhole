@@ -368,3 +368,8 @@ pub extern "C" fn wh_native_sparse_map_tile_v2(id:u64,buffer:u64,offset:u64,pool
 pub extern "C" fn wh_native_tile_pool_destroy_v2(id:u64,pool:u64)->i32{
     status(||buffer_call(id,|s|s.tile_pool_destroy(pool)))
 }
+
+#[no_mangle]
+pub extern "C" fn wh_native_sparse_tile_batch_v2(id:u64,buffer:u64,offset:u64,pool:u64,index:u64,count:u64)->i32{
+    status(||buffer_call(id,|s|s.sparse_tile_batch(buffer,offset,pool,index,count)))
+}

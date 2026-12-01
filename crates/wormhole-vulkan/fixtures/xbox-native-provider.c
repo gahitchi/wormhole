@@ -398,21 +398,25 @@ static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TI
     if(!d->sparse_guest||!child(r?&r->obj:NULL,d,RES)||!r->reserved||
         q->type!=D3D12_COMMAND_LIST_TYPE_COPY||regions!=1||ranges!=1||!coord||!size||
         coord->Y||coord->Z||coord->Subresource||coord->X>=r->desc.Width/WH_PAGE||
-        size->UseBox||size->NumTiles!=1||!counts||*counts!=1||flags!=D3D12_TILE_MAPPING_FLAG_NONE)
+        size->UseBox||!size->NumTiles||size->NumTiles>r->desc.Width/WH_PAGE-coord->X||
+        !counts||*counts!=size->NumTiles||flags!=D3D12_TILE_MAPPING_FLAG_NONE)
         fatal("unsupported tile mapping profile");
-    unsigned i=coord->X;uint8_t b[32];wh_put64(b,r->id);wh_put64(b+8,(uint64_t)i*WH_PAGE);
+    unsigned first=coord->X,n=size->NumTiles;
+    uint8_t b[40];wh_put64(b,r->id);wh_put64(b+8,(uint64_t)first*WH_PAGE);wh_put64(b+32,n);
     D3D12_TILE_RANGE_FLAGS f=range_flags?*range_flags:D3D12_TILE_RANGE_FLAG_NONE;
     if(f==D3D12_TILE_RANGE_FLAG_NULL){
-        if(h||!r->tile_refs[i])fatal("invalid tile unmap");
-        wh_put32(b+16,0);
-        if(wh_rpc_call(&d->rpc,46,b,20,NULL,0))fatal("native tile unmap failed");
-        MemoryHeap *old=r->tile_refs[i];r->tile_refs[i]=NULL;release(&old->obj);
+        if(h)fatal("invalid tile unmap");
+        for(unsigned i=first;i<first+n;i++)if(!r->tile_refs[i])fatal("invalid tile unmap");
+        wh_put64(b+16,0);wh_put64(b+24,0);
+        if(wh_rpc_call(&d->rpc,51,b,40,NULL,0))fatal("native tile unmap failed");
+        for(unsigned i=first;i<first+n;i++){MemoryHeap *old=r->tile_refs[i];r->tile_refs[i]=NULL;release(&old->obj);}
     }else if(f==D3D12_TILE_RANGE_FLAG_NONE){
         if(!child(h?&h->obj:NULL,d,MEMHEAP)||!h->tile_pool||!offsets||
-            *offsets>=h->desc.SizeInBytes/WH_PAGE||r->tile_refs[i])fatal("invalid tile map");
+            *offsets>=h->desc.SizeInBytes/WH_PAGE||n>h->desc.SizeInBytes/WH_PAGE-*offsets)fatal("invalid tile map");
+        for(unsigned i=first;i<first+n;i++)if(r->tile_refs[i])fatal("invalid tile map");
         wh_put64(b+16,h->id);wh_put64(b+24,*offsets);
-        if(wh_rpc_call(&d->rpc,49,b,32,NULL,0))fatal("native tile map failed");
-        addref(&h->obj);r->tile_refs[i]=h;
+        if(wh_rpc_call(&d->rpc,51,b,40,NULL,0))fatal("native tile map failed");
+        for(unsigned i=first;i<first+n;i++){addref(&h->obj);r->tile_refs[i]=h;}
     }else fatal("unsupported tile range flag");
 }
 static int sparse_range(const Resource *r,uint64_t offset,uint64_t bytes){

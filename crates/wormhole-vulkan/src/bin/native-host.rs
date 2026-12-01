@@ -72,6 +72,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         48 if b.len()==16=>{let mut h=0;let code=unsafe{p::wh_native_tile_pool_create_v2(id,u64_at(b,0),u64_at(b,8),&mut h)};result(code,h.to_le_bytes().to_vec())},
         49 if b.len()==32=>result(p::wh_native_sparse_map_tile_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24)),vec![]),
         50 if b.len()==8=>result(p::wh_native_tile_pool_destroy_v2(id,u64_at(b,0)),vec![]),
+        51 if b.len()==40=>result(p::wh_native_sparse_tile_batch_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),u64_at(b,32)),vec![]),
         44 if b.len()==24=>{let mut table=0;let code=unsafe{p::wh_native_table_snapshot_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut table)};result(code,table.to_le_bytes().to_vec())},
         41 if !b.is_empty()&&b.len()<=1024*1024=>{let mut layout=vec![0u8;128];let code=unsafe{p::wh_native_inline_layout_v2(id,b.as_ptr(),b.len(),layout.as_mut_ptr())};result(code,layout)},
         40 if !b.is_empty()&&b.len()%56==0&&b.len()<=6464*56=>result(unsafe{p::wh_native_ordered_batch_v2(id,b.as_ptr(),b.len())},vec![]),

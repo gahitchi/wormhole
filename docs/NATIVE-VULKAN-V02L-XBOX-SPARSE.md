@@ -17,3 +17,26 @@ host unbind and release all refs after native reserved-buffer destruction.
 Copy-list recording and submission both reject holes. No map to CPU,
 shader addresses, or guest MakeResident/Evict success claimed. Host
 and guest tests pending; preserve baseline when opt-in disabled.
+
+## Physical acceptance (maintainer receipt, 2026-12-01)
+
+Fixture 4f96153ee182c234a382f667f2ec96084651e729, native sources
+9fdaa70c73e9e3ba3b8a946395f9cab9ee7091e9 verified unchanged.
+10de:28e1 exit 0; three mappings, retained bytes 64, hole rejected,
+heap retained, cleanup. Host SHA-256
+3b13452961675c10de61b4325a20ec6196b53841d086fb2312884dcac4227bdb;
+PE provider SHA-256
+605af4c19ee8f3c8a8c66b9248f18b2da58b2241c4ee57a5690c6d6166f6f233.
+No title. Temperature samples are contextual, not isolated benchmarks:
+maintainer reports concurrent Roblox activity during some earlier tests.
+Compiler workflow 46729679475 failed fetching pinned Leonida source,
+not compiling shaders; no change of compiler pin authorized.
+
+## Contiguous tile batching follow-up
+
+RPC 51 maps or unmaps a contiguous region of 1–64 pool-owned tiles
+with full preflight and one vkQueueBindSparse operation. No replacement,
+multiple disjoint regions, or simultaneous aliases. Guest refs change
+only after confirmed host success. Single-tile requests use the same
+new batch path. Qualification pending; previous single-tile receipt
+applies to the previous implementation. No MakeResident/Evict claim.

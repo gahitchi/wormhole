@@ -323,11 +323,14 @@ impl Store{
         Ok(id)
     }
     fn enqueue_sparse(&mut self,handle:vk::Buffer,offset:u64,memory:vk::DeviceMemory,memory_offset:u64)->Result<u64>{
+        self.enqueue_sparse_range(handle,offset,memory,memory_offset,PLACEMENT_ALIGN)
+    }
+    fn enqueue_sparse_range(&mut self,handle:vk::Buffer,offset:u64,memory:vk::DeviceMemory,memory_offset:u64,bytes:u64)->Result<u64>{
         self.drain()?;
         let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
         let next=current.checked_add(1).ok_or(Error::Backend)?;
         let sem=[self.timeline];let waits=[current];let signals=[next];
-        let binds=[vk::SparseMemoryBind::default().resource_offset(offset).size(PLACEMENT_ALIGN).memory(memory).memory_offset(memory_offset)];
+        let binds=[vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(memory).memory_offset(memory_offset)];
         let buffers=[vk::SparseBufferMemoryBindInfo::default().buffer(handle).binds(&binds)];
         let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits).signal_semaphore_values(&signals);
         let info=vk::BindSparseInfo::default().wait_semaphores(&sem).signal_semaphores(&sem).buffer_binds(&buffers).push_next(&mut timeline);
@@ -397,6 +400,45 @@ impl Store{
         self.tile_pools.get_mut(&pool).ok_or(Error::Backend)?.mapped.insert(index,(id,offset));
         self.drain().map_err(|_|Error::Backend)?;
         println!("V02L TILE_MAP buffer={id} offset={offset} pool={pool} index={index}");
+        Ok(())
+    }
+    // Entire contiguous mapping is validated before a single queue bind.
+    // Pool 0 means unbind: only pool-owned pages may be removed here.
+    pub(crate) fn sparse_tile_batch(&mut self,id:u64,offset:u64,pool:u64,index:u64,count:u64)->Result<()>{
+        if count==0||count>64||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
+        let bytes=count*PLACEMENT_ALIGN;
+        let b=self.sparse.get(&id).ok_or(Error::Invalid)?;
+        if offset.checked_add(bytes).is_none_or(|end|end>b.size){return Err(Error::Invalid);}
+        let (handle,heap)=(b.handle,b.heap);
+        if pool!=0{
+            let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
+            let start=index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Invalid)?;
+            if p.ty!=b.ty||start.checked_add(bytes).is_none_or(|end|end>p.bytes){return Err(Error::Invalid);}
+            for i in 0..count{
+                if b.pages.contains_key(&(offset+i*PLACEMENT_ALIGN))||p.mapped.contains_key(&(index+i)){return Err(Error::Invalid);}
+            }
+            let memory=p.memory;
+            self.enqueue_sparse_range(handle,offset,memory,start,bytes)?;
+            for i in 0..count{
+                let at=offset+i*PLACEMENT_ALIGN;
+                self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.insert(at,SparsePage::Tile{pool,index:index+i});
+                self.tile_pools.get_mut(&pool).ok_or(Error::Backend)?.mapped.insert(index+i,(id,at));
+            }
+            self.drain().map_err(|_|Error::Backend)?;
+        }else{
+            if index!=0{return Err(Error::Invalid);}
+            for i in 0..count{
+                if !matches!(b.pages.get(&(offset+i*PLACEMENT_ALIGN)),Some(SparsePage::Tile{..})){return Err(Error::Invalid);}
+            }
+            self.enqueue_sparse_range(handle,offset,vk::DeviceMemory::null(),0,bytes)?;
+            self.drain().map_err(|_|Error::Backend)?;
+            for i in 0..count{
+                let at=offset+i*PLACEMENT_ALIGN;
+                let page=self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.remove(&at).ok_or(Error::Backend)?;
+                self.release_sparse_page(id,at,heap,page)?;
+            }
+        }
+        println!("V02L TILE_BATCH buffer={id} offset={offset} pool={pool} count={count} submissions=1");
         Ok(())
     }
     fn release_sparse_page(&mut self,id:u64,offset:u64,heap:usize,page:SparsePage)->Result<()>{
