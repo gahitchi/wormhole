@@ -136,3 +136,14 @@ via pinned Leonida. FSPX and XDAT compute pipelines produce different exact
 64-word patterns in one native submission; reject digest mutation, retain
 pipeline lifetime after external release. CI pending. Both still use the
 bounded wave64 one-root-UAV profile, not arbitrary descriptor layouts.
+
+## Live compute PSO reuse
+
+Exact immutable package identity (keyed hash bucket and full-byte-match ordinal)
+now selects a shared live Vulkan pipeline. Distinct monotonically allocated guest
+handles have independent lifetime and stale-handle rejection. Bound to eight
+unique live pipelines and 128 live handles; final release drops native objects.
+No cross-session or inactive-pipeline retention. The Wine compute fixtures now
+create duplicate COM PSOs, release the original and execute via the second.
+Hosted and strict hardware scripts require one reuse marker and unchanged unique
+pipeline creation counts. CI and hardware receipts pending.

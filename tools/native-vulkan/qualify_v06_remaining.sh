@@ -48,6 +48,7 @@ run arena "$out/pe/arena-guest.exe" 'V06M SHARED ARENA PASS bytes=1048576 invali
 run xmem-source "$out/xmem/xbox-xmem-guest.exe" 'V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2' 'V06M ARENA UPLOAD bytes=64'
 WORMHOLE_NATIVE_COMPUTE=1 run compute-execution "$out/compute/xbox-compute-guest.exe" 'V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1' 'V06Q DISPATCH words=64 offset=256'
 test "$(grep -c 'V06Q COMPUTE_CREATE' "$out/compute-execution/host.log")" -eq 1
+test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$out/compute-execution/host.log")" -eq 1
 WORMHOLE_NATIVE_ASYNC_COPY=1 run async "$out/pe/xbox-async-guest.exe" 'V06R XBOX ASYNC PASS bytes=1048576 fence64=1' 'V06R COPY_ASYNC ticket=2 count=1'
 WORMHOLE_NATIVE_PRESENT=1 run present "$out/pe/xbox-present-guest.exe" 'V06S XBOX PRESENT PASS frames=2 tokens=11,12' 'V06S PRESENT PASS frame=2 token=12'
 grep -F 'V06S PRESENT PASS frame=1 token=11' "$out/present/host.log"

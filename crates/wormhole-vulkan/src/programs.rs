@@ -79,6 +79,7 @@ impl ComputePackage{
 }
 /// Trusted prevalidated modules, indexed by a process-local keyed hash.
 /// Exact full guest bytes are always compared, including on hash collision.
+pub(crate) type ComputeIdentity=(u64,usize);
 pub(crate) struct ComputeLibrary{
     hasher:RandomState,entries:HashMap<u64,Vec<ComputePackage>>,
 }
@@ -124,10 +125,12 @@ impl ComputeLibrary{
         }
         Ok(result)
     }
-    pub(crate) fn lookup(&self,data:&[u8])->Result<Option<&ComputePackage>,String>{
+    pub(crate) fn lookup(&self,data:&[u8])->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
         let p=split(data,2,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
-        Ok(self.entries.get(&self.key(p[0],p[1])).and_then(|bucket|bucket.iter().find(|e|e.root==p[0]&&e.code==p[1])))
+        let key=self.key(p[0],p[1]);
+        Ok(self.entries.get(&key).and_then(|bucket|bucket.iter().enumerate()
+            .find(|(_,e)|e.root==p[0]&&e.code==p[1]).map(|(index,e)|((key,index),e))))
     }
 }
 #[cfg(test)]
@@ -139,7 +142,13 @@ mod compute_library_tests{
     #[test]fn indexed_exact_identity(){
         let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new()};
         for i in 0..1024u32{l.insert(ComputePackage{root:vec![1],code:i.to_le_bytes().to_vec(),words:vec![i]}).unwrap();}
-        for i in 0..1024u32{assert_eq!(l.lookup(&packet(&[1],&i.to_le_bytes())).unwrap().unwrap().words,[i]);}
+        let mut identities=std::collections::BTreeSet::new();
+        for i in 0..1024u32{
+            let request=packet(&[1],&i.to_le_bytes());
+            let (identity,p)=l.lookup(&request).unwrap().unwrap();
+            assert_eq!(p.words,[i]);assert!(identities.insert(identity));
+            assert_eq!(l.lookup(&request).unwrap().unwrap().0,identity);
+        }
         assert!(l.lookup(&packet(&[2],&3u32.to_le_bytes())).unwrap().is_none());
         assert!(l.lookup(&packet(&[1],&1024u32.to_le_bytes())).unwrap().is_none());
         assert!(l.insert(ComputePackage{root:vec![1],code:3u32.to_le_bytes().to_vec(),words:vec![999]}).is_err());

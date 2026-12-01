@@ -55,6 +55,9 @@ int main(void){
     CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
     D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
     CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
+    // Independently created COM objects must retain a shared native pipeline.
+    void *duplicate=NULL;CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&duplicate));
+    CHECK(duplicate&&duplicate!=pso);CHECK(AT(pso,2,Release)(pso)==0);pso=duplicate;
     if(multi){
         size_t n=read_file("cs2.guest",cs2,sizeof(cs2));CHECK(n);
         p.CS=(D3D12_SHADER_BYTECODE){cs2,n};

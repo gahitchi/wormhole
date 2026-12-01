@@ -168,6 +168,7 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-execution" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06Q DISPATCH words=64 offset=256"
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-execution/host.log")" -eq 1
+          test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-execution/host.log")" -eq 1
       - name: Execute FSPX and XDAT pipelines in a single native compute submission
         run: |
           python3 tools/native-vulkan/prepare_xdat_compute.py --source "$RUNNER_TEMP/leonida" --helper "$RUNNER_TEMP/xdat-decoder" --out "$RUNNER_TEMP/compute-test" --software
@@ -178,6 +179,7 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-multi-execution" --marker "V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2" --host-marker "V06 COMPUTE_BATCH dispatches=2 submissions=1"
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-multi-execution/host.log")" -eq 2
+          test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-multi-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
