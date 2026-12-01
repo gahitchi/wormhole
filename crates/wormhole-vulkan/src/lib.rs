@@ -5,6 +5,7 @@ mod gpu;
 mod recycle_gpu;
 pub mod host;
 mod provider;
+mod persistent;
 pub mod memory;
 pub mod suballoc;
 pub mod placement;

@@ -117,6 +117,7 @@ impl Requirements {
 }
 /// Field order is intentional: destroy device, instance, then loader/callback data.
 pub(crate) struct Context {
+    buffers:Option<crate::persistent::Store>,
     device_guard:DeviceGuard,
     guard:InstanceGuard,
     _entry:Entry,
@@ -317,7 +318,8 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        Ok(Self{device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}
     pub(crate) fn supports(&self,plan:&runtime::Plan)->bool{
@@ -343,9 +345,18 @@ impl Context {
         if result.is_err(){self.failed=true;}
         result
     }
+    pub(crate) fn buffer_op<T>(&mut self,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=f(self.buffers.as_mut().ok_or(Error::Backend)?);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
     pub(crate) fn close(self)->Result<()>{
-        let Self{device_guard,guard,_entry,errors,..}=self;
-        drop(device_guard);drop(guard);drop(_entry);
+        let Self{buffers,device_guard,guard,_entry,errors,..}=self;
+        drop(buffers);drop(device_guard);drop(guard);drop(_entry);
         let count=errors.load(Ordering::Relaxed);
         if count!=0{return Err(format!("{count} Vulkan validation errors").into());}
         Ok(())

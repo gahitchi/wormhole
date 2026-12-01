@@ -95,6 +95,7 @@ jobs:
           LD_LIBRARY_PATH="$PWD/target/debug" "$RUNNER_TEMP/native-provider-guest" "$RUNNER_TEMP/shaders" | tee "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06B SESSION PASS calls=3 timeline=1->4 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
+          grep -F 'V06C BUFFER PASS gpu_submissions=2 persistent_bytes=64 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \

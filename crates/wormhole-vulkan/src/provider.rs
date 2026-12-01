@@ -130,3 +130,39 @@ pub extern "C" fn wh_native_close_v2(id:u64)->i32{
 }
 #[no_mangle]
 pub extern "C" fn wh_native_session_abi_version()->u32{2}
+
+// V06C persistent resource ABI. Resource IDs are scoped to a live session.
+fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
+    use crate::persistent::Error;
+    let mut registry=sessions().lock().map_err(|_|PANIC)?;
+    let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+    session.context.buffer_op(f).map_err(|e|match e{Error::Invalid=>INVALID,Error::Limit=>SIZE,Error::Backend=>BACKEND})
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let buffer=buffer_call(id,|s|s.create(size))?;unsafe{out.write_unaligned(buffer)};Ok(())})
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_buffer_write_v2(id:u64,buffer:u64,offset:u64,data:*const u8,n:usize)->i32{
+    if data.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
+    status(||buffer_call(id,|s|s.write(buffer,offset,unsafe{slice::from_raw_parts(data,n)})))
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_buffer_read_v2(id:u64,buffer:u64,offset:u64,out:*mut u8,n:usize)->i32{
+    if out.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
+    status(||{let data=buffer_call(id,|s|s.read(buffer,offset,n))?;
+        unsafe{slice::from_raw_parts_mut(out,n)}.copy_from_slice(&data);Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_buffer_fill_v2(id:u64,buffer:u64,offset:u64,size:u64,value:u32)->i32{
+    status(||buffer_call(id,|s|s.fill(buffer,offset,size,value)))
+}
+#[no_mangle]
+pub extern "C" fn wh_native_buffer_copy_v2(id:u64,src:u64,so:u64,dst:u64,doff:u64,size:u64)->i32{
+    status(||buffer_call(id,|s|s.copy(src,so,dst,doff,size)))
+}
+#[no_mangle]
+pub extern "C" fn wh_native_buffer_destroy_v2(id:u64,buffer:u64)->i32{
+    status(||buffer_call(id,|s|s.destroy(buffer)))
+}

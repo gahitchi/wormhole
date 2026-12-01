@@ -32,6 +32,16 @@ int32_t wh_native_open_v2(const uint8_t *dir,size_t len,uint32_t features,uint64
 int32_t wh_native_submit_v2(uint64_t id,const uint8_t *input,size_t len,uint8_t *out,size_t n);
 int32_t wh_native_timeline_v2(uint64_t id,uint64_t *out);
 int32_t wh_native_close_v2(uint64_t id);
+/* V06C: zero-initialized coherent buffers, session-local non-reused IDs.
+ * Total 16 MiB logical/64 MiB allocated, max 64 objects. Fill/copy are
+ * real synchronous GPU submissions; read/write are mapped host operations.
+ * These IDs are distinct from V04 batch-local resource IDs. */
+int32_t wh_native_buffer_create_v2(uint64_t id,uint64_t size,uint64_t *out);
+int32_t wh_native_buffer_write_v2(uint64_t id,uint64_t buffer,uint64_t offset,const uint8_t *data,size_t n);
+int32_t wh_native_buffer_read_v2(uint64_t id,uint64_t buffer,uint64_t offset,uint8_t *out,size_t n);
+int32_t wh_native_buffer_fill_v2(uint64_t id,uint64_t buffer,uint64_t offset,uint64_t size,uint32_t value);
+int32_t wh_native_buffer_copy_v2(uint64_t id,uint64_t src,uint64_t so,uint64_t dst,uint64_t doff,uint64_t size);
+int32_t wh_native_buffer_destroy_v2(uint64_t id,uint64_t buffer);
 #ifdef __cplusplus
 }
 #endif

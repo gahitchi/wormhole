@@ -72,6 +72,25 @@ int main(int argc,char **argv) {
         const uint8_t green[4]={0,255,0,255};
         for(unsigned i=16;i<sizeof(out);i+=4)if(memcmp(out+i,green,4))return 18;
     }
+    uint64_t a=0,b=0,c=0;
+    uint8_t bytes[64],seed[16];
+    memset(seed,0x6a,sizeof(seed));
+    if(wh_native_buffer_create_v2(id,64,&a)||wh_native_buffer_create_v2(id,64,&b)||a==b)return 23;
+    if(wh_native_buffer_create_v2(id,16*1024*1024,&c)!=-2||c!=0)return 24;
+    if(wh_native_buffer_read_v2(id,a,0,bytes,64)||!all(bytes,64,0))return 25;
+    if(wh_native_buffer_write_v2(id,a,0,seed,16))return 26;
+    if(wh_native_buffer_fill_v2(id,a,16,48,0x22222222))return 27;
+    if(wh_native_buffer_copy_v2(id,a,0,b,0,64))return 28;
+    if(wh_native_buffer_read_v2(id,b,0,bytes,64)||!all(bytes,16,0x6a)||!all(bytes+16,48,0x22))return 29;
+    if(wh_native_timeline_v2(id,&t)||t!=6)return 30;
+    if(wh_native_buffer_copy_v2(id,b,0,b,4,32)!=-1||wh_native_buffer_fill_v2(id,b,4,64,0)!=-1)return 31;
+    if(wh_native_buffer_destroy_v2(id,a)||wh_native_buffer_destroy_v2(id,a)!=-1)return 32;
+    memset(bytes,0xa5,sizeof(bytes));
+    if(wh_native_buffer_read_v2(id,a,0,bytes,64)!=-1||!all(bytes,64,0xa5))return 33;
+    if(wh_native_buffer_create_v2(id,64,&c)||c==a||c==b)return 34;
+    if(wh_native_buffer_read_v2(id,c,0,bytes,64)||!all(bytes,64,0))return 35;
+    if(wh_native_timeline_v2(id,&t)||t!=6)return 36;
+    puts("V06C BUFFER PASS gpu_submissions=2 persistent_bytes=64 stale_rejected=1");
     if(wh_native_close_v2(id))return 19;
     t=99;
     if(wh_native_timeline_v2(id,&t)!=-1||t!=99||wh_native_close_v2(id)!=-1)return 20;
