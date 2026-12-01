@@ -75,6 +75,14 @@ int main(void){
     flags[0]=flags[1]=D3D12_TILE_RANGE_FLAG_NULL;
     AT(queue,8,Update)(queue,r,2,coords,sizes,NULL,2,flags,NULL,counts,D3D12_TILE_MAPPING_FLAG_NONE);
     tile(queue,r,heap,upper-1,physical,2);
+    // Keep old backing alive across cross-heap replacement, and then
+    // prove the released physical tile still contains its original bytes.
+    void *alternate=NULL;hd.SizeInBytes=PAGE;
+    CHECK(!AT(dev,28,WhHeapCreate)(dev,&hd,&IID_ID3D12Heap,&alternate));
+    tile(queue,r,alternate,upper-1,0,1);
+    tile(queue,r,alternate,upper-1,0,1); // exact no-op
+    CHECK(AT(alternate,2,Release)(alternate)==1);
+    tile(queue,r,heap,upper-1,physical,1);
     CHECK(AT(heap,2,Release)(heap)==3); // two mappings and one placed view retain pool
     AT(list,15,Copy)(list,dst,0,r,(uint64_t)(upper-1)*PAGE,64);CHECK(!AT(list,9,NoArg)(list));AT(queue,10,Execute)(queue,1,lists);
     CHECK(!AT(dst,8,Map)(dst,0,&full,(void **)&mapped));for(unsigned i=0;i<64;i++)CHECK(mapped[i]==(uint8_t)(i^0x9a));AT(dst,9,Unmap)(dst,0,&empty);
@@ -89,5 +97,6 @@ int main(void){
     CHECK(AT(r,2,Release)(r)==0);CHECK(AT(placed,2,Release)(placed)==0);AT(upload,2,Release)(upload);AT(dst,2,Release)(dst);CHECK(AT(dev,2,Release)(dev)==0);
     FreeLibrary(m);puts("V02L XBOX REGIONS PASS sparse_tiles=2 placed_views=1 disjoint=2 bytes=128 overlap_rejected=1 hole_rejected=1 heap_retained=1 cleanup=1");
     if(upper>2)puts("V02L LARGE SPARSE XBOX PASS virtual_tiles=68 pool_tiles=66 high_index_remap=1");
+    puts("V02L REPLACEMENT XBOX PASS cross_heap=2 noop=1 old_bytes_retained=1");
     return 0;
 }
