@@ -65,6 +65,34 @@ class LayoutTests(unittest.TestCase):
             self.assertEqual(json.loads(args[-1])["fixture.exe"]["sha256"],"a"*64)
             self.assertEqual(json.loads(args[-1])["xmem.dll"]["sha256"],"c"*64)
 
+    def test_dependency_walk(self):
+        support=self.root/"support.dll";support.write_bytes(b"support")
+        records,_=self.layout()
+        def parse(data,*,targets):
+            self.assertIsNone(targets)
+            if data[:7]==b"fixture":
+                return [{"dll":"support.dll","name":"call","delay":False},
+                        {"dll":"d3d12_xs.dll","ordinal":13,"delay":False},
+                        {"dll":"kernel32.dll","name":"GetLastError","delay":False}]
+            if data[:7]==b"support":
+                return [{"dll":"xmem.dll","name":"XMemAlloc","delay":True}]
+            return []
+        with patch("prepare_v07.imports",side_effect=parse),patch(
+                "prepare_v07.overlay.native_exports",return_value={"D3D12XboxCreateDevice":13}),patch(
+                "prepare_v07.overlay.xmem_exports",return_value={"XMemAlloc":1}):
+            r=v07.dependency_inventory(records,self.entry,self.providers)
+        self.assertEqual(set(r["module_hashes"]),{"fixture.exe","support.dll","d3d12_xs.dll","xmem.dll"})
+        self.assertEqual(r["external_unresolved_at_static_stage"],["kernel32.dll"])
+        self.assertFalse(r["dynamic_lookup_verified"])
+
+    def test_dependency_missing_provider_export(self):
+        records,_=self.layout()
+        with patch("prepare_v07.imports",return_value=[{"dll":"d3d12_xs.dll","ordinal":99,"delay":False}]),patch(
+                "prepare_v07.overlay.native_exports",return_value={"D3D12XboxCreateDevice":13}),patch(
+                "prepare_v07.overlay.xmem_exports",return_value={}):
+            with self.assertRaisesRegex(RuntimeError,"missing staged provider export"):
+                v07.dependency_inventory(records,self.entry,self.providers)
+
     def test_bad_receipt(self):
         with self.assertRaisesRegex(RuntimeError,"accepted receipt identity mismatch"):
             v07.require_hash(self.entry,"a"*64)
