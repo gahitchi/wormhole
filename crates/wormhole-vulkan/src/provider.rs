@@ -243,3 +243,23 @@ pub unsafe extern "C" fn wh_native_committed_create_v2(id:u64,size:u64,out:*mut 
     if out.is_null(){return INVALID;}
     status(||{let r=buffer_call(id,|s|s.committed_create(size))?;unsafe{out.write_unaligned(r)};Ok(())})
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_buffer_copy_async_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
+    if input.is_null()||out.is_null()||len==0||len%40!=0||len>4096*40{return INVALID;}
+    status(||{
+        let items:Vec<[u64;5]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(40).map(|record|
+            std::array::from_fn(|i|u64::from_le_bytes(record[i*8..i*8+8].try_into().unwrap()))).collect();
+        let ticket=buffer_call(id,|s|s.copy_many_async(&items))?;
+        unsafe{out.write_unaligned(ticket)};Ok(())
+    })
+}
+#[no_mangle]
+pub extern "C" fn wh_native_wait_ticket_v2(id:u64,ticket:u64)->i32{
+    status(||{
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        session.context.wait_ticket(ticket).map_err(|e|match e{
+            crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})
+    })
+}

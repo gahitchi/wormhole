@@ -55,6 +55,11 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         27 if b.len()==24=>{let mut v=0;let code=unsafe{p::wh_native_placed_create_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut v)};result(code,v.to_le_bytes().to_vec())},
         28 if b.len()==8=>result(p::wh_native_placed_destroy_v2(id,u64_at(b,0)),vec![]),
         29 if b.len()==8=>{let mut v=0;let code=unsafe{p::wh_native_committed_create_v2(id,u64_at(b,0),&mut v)};result(code,v.to_le_bytes().to_vec())},
+        32 if !b.is_empty()&&b.len()%40==0&&b.len()<=4096*40=>{
+            let mut ticket=0;let code=unsafe{p::wh_native_buffer_copy_async_v2(id,b.as_ptr(),b.len(),&mut ticket)};
+            result(code,ticket.to_le_bytes().to_vec())
+        },
+        33 if b.len()==8=>result(p::wh_native_wait_ticket_v2(id,u64_at(b,0)),vec![]),
         // Arena access is serialized by the authenticated request/reply
         // stream. No addresses from the PE process enter Vulkan.
         30|31 if b.len()==20=>{

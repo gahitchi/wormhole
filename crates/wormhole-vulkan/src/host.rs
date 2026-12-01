@@ -327,12 +327,14 @@ impl Context {
     }
     pub(crate) fn timeline(&self)->Result<u64>{
         if self.failed{return Err("context poisoned".into());}
+        if self.errors.load(Ordering::Relaxed)!=0{return Err("Vulkan validation errors".into());}
         Ok(unsafe{self.device_guard.device.get_semaphore_counter_value(self.semaphore)?})
     }
     pub(crate) fn execute(&mut self,shader_dir:&Path,plan:&runtime::Plan)->Result<runtime::Receipt>{
         if self.failed{return Err("context poisoned".into());}
         if !self.supports(plan){return Err("context feature profile insufficient".into());}
         let result=(||->Result<runtime::Receipt>{
+            if let Some(buffers)=self.buffers.as_mut(){buffers.drain().map_err(|e|format!("pending transfer: {e:?}"))?;}
             let expected=Reference.execute(plan)?;
             let mut backend=gpu::Native{instance:&self.guard.instance,device:&self.device_guard.device,
                 physical:self.physical,family:self.family,queue:self.queue,semaphore:self.semaphore,
@@ -348,10 +350,18 @@ impl Context {
     pub(crate) fn buffer_op<T>(&mut self,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,crate::persistent::Error>{
         use crate::persistent::Error;
         if self.failed{return Err(Error::Backend);}
-        let result=f(self.buffers.as_mut().ok_or(Error::Backend)?);
+        let result=(||{let buffers=self.buffers.as_mut().ok_or(Error::Backend)?;buffers.drain()?;f(buffers)})();
+
         if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
             self.failed=true;return Err(Error::Backend);
         }
+        result
+    }
+    pub(crate) fn wait_ticket(&mut self,ticket:u64)->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=self.buffers.as_mut().ok_or(Error::Backend)?.wait_ticket(ticket);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{self.failed=true;return Err(Error::Backend);}
         result
     }
     pub(crate) fn close(self)->Result<()>{

@@ -20,7 +20,7 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
 pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
@@ -31,7 +31,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
@@ -154,7 +154,31 @@ impl Store{
         }
         Ok(data)
     }
+    pub(crate) fn drain(&mut self)->Result<()>{
+        if let Some(ticket)=self.pending{
+            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
+            self.pending=None;
+        }
+        Ok(())
+    }
+    pub(crate) fn wait_ticket(&mut self,ticket:u64)->Result<()>{
+        let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+        if ticket==0||ticket>current.max(self.pending.unwrap_or(0)){return Err(Error::Invalid);}
+        if ticket>current{
+            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
+        }
+        if self.pending.is_some_and(|p|p<=ticket){self.pending=None;}
+        println!("V06R WAIT ticket={ticket}");
+        Ok(())
+    }
     fn submit(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<()>{
+        let ticket=self.enqueue(record)?;
+        self.drain()?;
+        if unsafe{self.device.get_semaphore_counter_value(self.timeline)?}!=ticket{return Err(Error::Backend);}
+        Ok(())
+    }
+    fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{
+        self.drain()?;
         let d=&self.device;let cb=self.cb;
         unsafe{
             d.reset_command_pool(self.pool,vk::CommandPoolResetFlags::empty())?;
@@ -179,10 +203,9 @@ impl Store{
             let waits=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             let signals=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
             d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
-            d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[next]),30_000_000_000)?;
-            if d.get_semaphore_counter_value(self.timeline)?!=next{return Err(Error::Backend);}
+            self.pending=Some(next);
+            Ok(next)
         }
-        Ok(())
     }
     pub(crate) fn fill(&mut self,id:u64,offset:u64,size:u64,value:u32)->Result<()>{
         if offset%4!=0||size%4!=0{return Err(Error::Invalid);}
@@ -194,6 +217,12 @@ impl Store{
     }
     /// Validate every copy before recording or submitting any GPU work.
     pub(crate) fn copy_many(&mut self,items:&[[u64;5]])->Result<()>{
+        self.copy_many_inner(items,false).map(|_|())
+    }
+    pub(crate) fn copy_many_async(&mut self,items:&[[u64;5]])->Result<u64>{
+        self.copy_many_inner(items,true)
+    }
+    fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
         let mut native=Vec::with_capacity(items.len());
         for &[src,so,dst,doff,size] in items{
@@ -206,7 +235,7 @@ impl Store{
         // Track the outstanding copies since the last barrier; bounded at 4096.
         let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
         let mut first=0;
-        self.submit(|d,cb|unsafe{
+        let ticket=self.enqueue(|d,cb|unsafe{
             for (i,&(src,dst,region)) in native.iter().enumerate(){
                 let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
                     (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
@@ -224,8 +253,9 @@ impl Store{
                 d.cmd_copy_buffer(cb,src,dst,&[region]);
             }
         })?;
+        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
-        Ok(())
+        Ok(ticket)
     }
     pub(crate) fn image_create(&mut self,width:u32,height:u32)->Result<u64>{
         if width==0||height==0||width>2048||height>2048{return Err(Error::Invalid);}

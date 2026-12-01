@@ -64,6 +64,11 @@ int32_t wh_native_heap_destroy_v2(uint64_t id,uint64_t heap);
 int32_t wh_native_placed_create_v2(uint64_t id,uint64_t heap,uint64_t offset,uint64_t size,uint64_t *out);
 int32_t wh_native_placed_destroy_v2(uint64_t id,uint64_t resource);
 int32_t wh_native_committed_create_v2(uint64_t id,uint64_t size,uint64_t *out);
+/* At most one outstanding copy batch. Returns an actual Vulkan timeline
+ * ticket without waiting for that submission. Other resource operations
+ * drain pending work before touching GPU objects; wait_ticket is explicit. */
+int32_t wh_native_buffer_copy_async_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *ticket);
+int32_t wh_native_wait_ticket_v2(uint64_t id,uint64_t ticket);
 #ifdef __cplusplus
 }
 #endif

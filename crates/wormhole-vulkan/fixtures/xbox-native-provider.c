@@ -19,18 +19,18 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy; };
 typedef struct { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,epoch; } Resource;
 typedef struct { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; } MemoryHeap;
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
-typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; } Queue;
+typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
 struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t base; Resource *slots[64]; };
 typedef struct { Obj obj; uint8_t bytes[92]; } Root;
 typedef struct { Obj obj; uint64_t id; Root *root; } Pipeline;
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; } List;
-typedef struct { Obj obj; volatile LONG64 value; } Fence;
+typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
 static volatile LONG debug_flags;
@@ -552,7 +552,11 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         Copy *c=&lists[i]->copies[j];uint8_t *b=batch+next;next+=40;
         wh_put64(b,c->src->id);wh_put64(b+8,c->so);wh_put64(b+16,c->dst->id);wh_put64(b+24,c->doff);wh_put64(b+32,c->n);
     }
-    int32_t rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);
+    int32_t rc;
+    if(q->parent->async_copy&&!virtual_used){
+        uint8_t result[8];rc=wh_rpc_call(&q->parent->rpc,32,batch,total*40,result,8);
+        if(!rc)queue->ticket=wh_get64(result);
+    }else{rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);queue->ticket=0;}
     free(batch);if(rc)fatal("native GPU copy batch failed");
     if(virtual_used&&epoch!=epoch_now())fatal("guest backing invalidated during submit");
 }
@@ -562,20 +566,37 @@ static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS 
     Fence *f=calloc(1,sizeof(*f));if(!f)return E_OUTOFMEMORY;
     init_obj(&f->obj,fence_vt,FENCE,d);f->value=(LONG64)initial;*out=f;return S_OK;
 }
-static uint64_t WINAPI completed(Fence *f){return (uint64_t)InterlockedCompareExchange64(&f->value,0,0);}
-static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){InterlockedExchange64(&f->value,(LONG64)n);return S_OK;}
+static uint64_t WINAPI completed(Fence *f){
+    if(f->ticket){
+        uint8_t b[8];if(wh_rpc_call(&f->obj.parent->rpc,4,NULL,0,b,8))fatal("native fence poll failed");
+        if(wh_get64(b)>=f->ticket){InterlockedExchange64(&f->value,(LONG64)f->signal);f->ticket=0;}
+    }
+    return (uint64_t)InterlockedCompareExchange64(&f->value,0,0);
+}
+static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
+    (void)completed(f);if(f->ticket)return E_NOTIMPL;
+    InterlockedExchange64(&f->value,(LONG64)n);return S_OK;
+}
 static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
-    if(completed(f)<n)return E_NOTIMPL;
+    if(completed(f)<n){
+        /* Null event means block for a known pending signal. No event
+           worker yet: unsatisfied non-null events reject explicitly. */
+        if(event||!f->ticket||f->signal<n)return E_NOTIMPL;
+        uint8_t b[8];wh_put64(b,f->ticket);
+        HRESULT hr=status(wh_rpc_call(&f->obj.parent->rpc,33,b,8,NULL,0));if(FAILED(hr))return hr;
+        if(completed(f)<n)return E_FAIL;
+    }
     return !event||SetEvent(event)?S_OK:E_FAIL;
 }
-static HRESULT WINAPI queue_signal(Obj *q,Fence *f,uint64_t n){
-    if(!child(f?&f->obj:NULL,q->parent,FENCE))return E_INVALIDARG;
-    /* Execute is synchronous and returns only after actual GPU completion. */
+static HRESULT WINAPI queue_signal(Queue *q,Fence *f,uint64_t n){
+    if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
+    (void)completed(f);if(f->ticket)return E_NOTIMPL;
+    if(q->ticket){f->ticket=q->ticket;f->signal=n;(void)completed(f);return S_OK;}
     return signal_fence(f,n);
 }
-static HRESULT WINAPI queue_wait(Obj *q,Fence *f,uint64_t n){
-    if(!child(f?&f->obj:NULL,q->parent,FENCE))return E_INVALIDARG;
-    return completed(f)>=n?S_OK:E_NOTIMPL;
+static HRESULT WINAPI queue_wait(Queue *q,Fence *f,uint64_t n){
+    if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
+    return on_completion(f,n,NULL);
 }
 #define SLOT(table,i,fn) (table)[i]=(Slot)(fn)
 static void common(Slot *t,unsigned n,int child_object){
@@ -612,7 +633,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
     uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
-    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;*out=d;return S_OK;
+    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;*out=d;return S_OK;
 }
 __declspec(dllexport) HRESULT WINAPI D3D12XboxSetProcessDebugFlags(uint32_t flags){
     InterlockedExchange(&debug_flags,(LONG)(flags&0x83f00001u));return S_OK;
