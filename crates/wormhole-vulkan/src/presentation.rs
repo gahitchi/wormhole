@@ -8,6 +8,7 @@ struct Window{
     _lib:libloading::Library,display:usize,id:c_ulong,
     destroy:unsafe extern "C" fn(Display,c_ulong)->c_int,
     close:unsafe extern "C" fn(Display)->c_int,
+    unmap:unsafe extern "C" fn(Display,c_ulong)->c_int,
     resize:unsafe extern "C" fn(Display,c_ulong,c_uint,c_uint)->c_int,
     sync:unsafe extern "C" fn(Display,c_int)->c_int,
     geometry:unsafe extern "C" fn(Display,c_ulong,*mut c_ulong,*mut c_int,*mut c_int,*mut c_uint,*mut c_uint,*mut c_uint,*mut c_uint)->c_int,
@@ -34,6 +35,7 @@ impl Window{
         let sync=*lib.get::<unsafe extern "C" fn(Display,c_int)->c_int>(b"XSync\0")?;
         let destroy=*lib.get::<unsafe extern "C" fn(Display,c_ulong)->c_int>(b"XDestroyWindow\0")?;
         let close=*lib.get::<unsafe extern "C" fn(Display)->c_int>(b"XCloseDisplay\0")?;
+        let unmap=*lib.get::<unsafe extern "C" fn(Display,c_ulong)->c_int>(b"XUnmapWindow\0")?;
         let resize=*lib.get::<unsafe extern "C" fn(Display,c_ulong,c_uint,c_uint)->c_int>(b"XResizeWindow\0")?;
         let geometry=*lib.get::<unsafe extern "C" fn(Display,c_ulong,*mut c_ulong,*mut c_int,*mut c_int,*mut c_uint,*mut c_uint,*mut c_uint,*mut c_uint)->c_int>(b"XGetGeometry\0")?;
         let check_event=*lib.get::<unsafe extern "C" fn(Display,c_ulong,c_int,*mut XEvent)->c_int>(b"XCheckTypedWindowEvent\0")?;
@@ -47,13 +49,14 @@ impl Window{
         if id==0{close(display);return Err("X window creation failed".into());}
         let wm_protocols=atom(display,c"WM_PROTOCOLS".as_ptr(),0);
         let wm_delete=atom(display,c"WM_DELETE_WINDOW".as_ptr(),0);
-        let window=Self{_lib:lib,display:display as usize,id,destroy,close,resize,sync,geometry,check_event,wm_protocols,wm_delete};
+        let window=Self{_lib:lib,display:display as usize,id,destroy,close,unmap,resize,sync,geometry,check_event,wm_protocols,wm_delete};
         let mut protocol=wm_delete;
         if wm_protocols==0||wm_delete==0||set_protocol(display,id,&mut protocol,1)==0{return Err("X11 WM protocol setup failed".into());}
         set_name(display,id,c"Wormhole Native Vulkan".as_ptr());
         map(display,id);sync(display,0);
         Ok(window)
     }}
+    fn hide(&self){unsafe{(self.unmap)(self.display as Display,self.id);(self.sync)(self.display as Display,0);}}
     fn resize(&self,width:u32,height:u32){unsafe{
         (self.resize)(self.display as Display,self.id,width,height);
         (self.sync)(self.display as Display,0);
@@ -94,6 +97,7 @@ impl Presenter{
         let mut p=Self{loaders,device:device.clone(),_window:window,surface,chain:vk::SwapchainKHR::null(),fence:vk::Fence::null(),acquired:vk::Semaphore::null(),finished:vec![],images:vec![],seen:vec![],width,height,frames:0,instance:instance.clone(),physical,family,source_extent:extent,dynamic,dirty:false,closed:false,generation:0};
         let initial=if dynamic{p.drawable_extent()?}else{extent};
         p.create_chain(initial)?;
+        if dynamic{println!("MVP WSI WINDOW id={}",p._window.id);}
         Ok(p)
     }
     fn create_chain(&mut self,extent:vk::Extent2D)->Result<()>{
@@ -151,16 +155,22 @@ impl Presenter{
         if extent.width==0||extent.height==0{return Err("zero drawable extent".into());}
         Ok(extent)
     }
-    pub(crate) fn prepare(&mut self,width:u32,height:u32)->Result<()>{
-        if !self.dynamic{return Ok(());}
-        if self.closed||self._window.close_requested(){self.closed=true;return Err("presentation window close requested".into());}
+    pub(crate) fn prepare(&mut self,width:u32,height:u32)->Result<bool>{
+        if !self.dynamic{return Ok(true);}
+        if self.closed{return Ok(false);}
+        if self._window.close_requested(){
+            unsafe{self.device.device_wait_idle()?;}
+            self.destroy_chain();self._window.hide();self.closed=true;
+            println!("MVP WSI CLOSE frame={} generation={}",self.frames,self.generation);
+            return Ok(false);
+        }
         let source=vk::Extent2D{width,height};
         if source!=self.source_extent{
             self._window.resize(width,height);self.source_extent=source;
         }
         let extent=self.drawable_extent()?;
         if self.dirty||extent.width!=self.width||extent.height!=self.height{self.rebuild(extent)?;}
-        Ok(())
+        Ok(true)
     }
     pub(crate) fn acquire(&mut self)->Result<(u32,vk::Image,vk::ImageLayout,vk::Semaphore,vk::Semaphore)>{
         unsafe{
