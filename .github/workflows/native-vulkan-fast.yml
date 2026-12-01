@@ -7,7 +7,7 @@ on:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan*.yml'
   pull_request:
-    branches: [experimental/native-vulkan, mvp/consolidation-qualification]
+    branches: [experimental/native-vulkan, mvp/consolidation-qualification, mvp/essential-interfaces]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -29,7 +29,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Pinned Rust toolchain
-        run: rustup toolchain install 1.85.1 --profile minimal
+        run: |
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.85.1 --profile minimal; then break; fi
+            test "$attempt" -lt 3 || exit 1
+            sleep "$((attempt * 3))"
+          done
       - name: Cache registry inputs (lockfile keyed, no build outputs)
         uses: actions/cache@v4
         with:
@@ -85,7 +90,7 @@ jobs:
       - name: Install Wine for CPU metadata ABI only
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools
+          sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools xvfb xauth libx11-6
       - name: Execute versioned root signature serialization without a GPU device
         run: |
           export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12=b'
@@ -106,7 +111,11 @@ jobs:
           timeout 45s wineserver -w
       - name: Qualify VM factory transitions and configured range admission
         run: |
-          rustup toolchain install 1.85.1 --profile minimal
+          for attempt in 1 2 3; do
+            if rustup toolchain install 1.85.1 --profile minimal; then break; fi
+            test "$attempt" -lt 3 || exit 1
+            sleep "$((attempt * 3))"
+          done
           cargo +1.85.1 build --locked --bin native-host
           shopt -s nullglob
           icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
@@ -119,4 +128,52 @@ jobs:
           for mode in implicit explicit; do
             WORMHOLE_VM_TEST_DEVICE="$mode" python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/vm-pe/xbox-vm-contract-guest.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/vm-device-$mode" --marker "MVP VM DEVICE PASS mode=$mode"
           done
+          timeout 45s wineserver -w
+      - name: Qualify production DLL name and direct Xbox loader imports
+        run: |
+          out="$RUNNER_TEMP/production-pe"
+          mkdir "$out"
+          cp "$RUNNER_TEMP/pe/d3d12_xs_native_ordinal.dll" "$out/d3d12_xs.dll"
+          printf '%s\n' 'LIBRARY d3d12_xs.dll' 'EXPORTS' 'D3D12ConfigureVirtualMemoryX @5' 'D3D12SerializeVersionedRootSignature @11' 'D3D12XboxCreateDevice @13' > "$out/production-imports.def"
+          x86_64-w64-mingw32-dlltool -D d3d12_xs.dll -d "$out/production-imports.def" -l "$out/libproduction.a"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/production-loader.c "$out/libproduction.a" -luuid -o "$out/production-loader.exe"
+          PYTHONPATH=../../tools/native-vulkan python3 - "$out/production-loader.exe" <<'PY'
+          import sys
+          from pathlib import Path
+          from audit_mvp_imports import imports
+          from production_overlay import D3D12
+          entries = imports(Path(sys.argv[1]).read_bytes())
+          assert len(entries)==3
+          assert all(r["dll"]=="d3d12_xs.dll" and not r["delay"] for r in entries)
+          assert {r.get("name") for r in entries}==D3D12
+          PY
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12_xs=n;d3d12=b'
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$out/production-loader.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/production-loader" --marker "MVP PRODUCTION LOADER PASS direct_imports=3 ordinals=3 native_device=1"
+          timeout 45s wineserver -w
+      - name: XMem staged transfers under combined graphics compute feature profile
+        run: |
+          out="$RUNNER_TEMP/combined-xmem"
+          mkdir "$out"
+          cp "$RUNNER_TEMP/pe/"{d3d12_xs_native_ordinal.dll,xbox-xmem-guest.exe,xmem.dll} "$out/"
+          mv "$out/d3d12_xs_native_ordinal.dll" "$out/d3d12_xs_native.dll"
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='xmem=n;d3d12_xs_native=n'
+          export WORMHOLE_NATIVE_MVP=1 WORMHOLE_NATIVE_MVP_XMEM=1
+          export WORMHOLE_NATIVE_XMEM_ACCESS=1 WORMHOLE_NATIVE_XMEM_WRITEBACK=1
+          export WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_PRESENT=1
+          export WORMHOLE_NATIVE_INLINE_ROOTS=1 WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_BUFFER_TABLES=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1
+          export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=32
+          # This focused transfer test never invokes JIT; the full dataflow
+          # gate uses the actual pinned compiler, not these placeholder paths.
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT="$(realpath ../../tools/native-vulkan/compile_runtime_compute.py)"
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/unused-compiler"
+          export WORMHOLE_NATIVE_SHADER_CACHE="$RUNNER_TEMP/combined-cache"
+          xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$out/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/combined-transfer" --marker "V02H XMEM ACCESS PASS leases=8 writes=2 bytes=64 balanced=1" --guest-marker "V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1" --host-marker "MVP XMEM PROFILE accepted staged_copy_only=1"
           timeout 45s wineserver -w

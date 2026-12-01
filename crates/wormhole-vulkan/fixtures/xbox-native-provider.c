@@ -1433,13 +1433,17 @@ static int mvp_profile_ok(void){
     };
     static const char *const incompatible[]={
         "WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE","WORMHOLE_NATIVE_RESIDENCY",
-        "WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XMEM_WRITEBACK","WORMHOLE_NATIVE_XMEM_ACCESS",
+        "WORMHOLE_NATIVE_ASYNC_COPY",
         "WORMHOLE_NATIVE_XDAT_HELPER"
     };
     for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++){
         const char *value=getenv(required[i][0]);
         if(!value||strcmp(value,required[i][1])){fprintf(stderr,"MVP missing or invalid %s\n",required[i][0]);return 0;}
     }
+    const char *xmem=getenv("WORMHOLE_NATIVE_MVP_XMEM");
+    if(xmem&&strcmp(xmem,"1"))return 0;
+    const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS"),*writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");
+    if(xmem?(!access||strcmp(access,"1")||!writeback||strcmp(writeback,"1")):(access||writeback))return 0;
     for(size_t i=0;i<sizeof(incompatible)/sizeof(incompatible[0]);i++){
         if(getenv(incompatible[i])){fprintf(stderr,"MVP incompatible %s\n",incompatible[i]);return 0;}
     }

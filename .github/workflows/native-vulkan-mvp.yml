@@ -76,6 +76,15 @@ jobs:
           grep -F 'V06S SYNC NEGATIVE PASS overlapping_writes_detected=1 never_submitted=1' "$RUNNER_TEMP/mvp-sync-negative.log"
           xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-run" --software
           grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/mvp-run/execution/host.log"
+      - name: Combined shader result and XMem alias dataflow
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_LAYER_PATH="$RUNNER_TEMP/mvp-wsi/layer"
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-xmem-run" --software --xmem-fixture
+          grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/mvp-xmem-run/execution/host.log"
       - name: Reject mutated bundle before launching any process
         run: |
           printf X >> "$RUNNER_TEMP/mvp-bundle/d3d12_xs_native.dll"
@@ -92,4 +101,7 @@ jobs:
             ${{ runner.temp }}/mvp-run/execution/guest.log
             ${{ runner.temp }}/mvp-run/wineboot.log
             ${{ runner.temp }}/mvp-sync-negative.log
+            ${{ runner.temp }}/mvp-xmem-run/receipt.json
+            ${{ runner.temp }}/mvp-xmem-run/execution/host.log
+            ${{ runner.temp }}/mvp-xmem-run/execution/guest.log
           if-no-files-found: warn
