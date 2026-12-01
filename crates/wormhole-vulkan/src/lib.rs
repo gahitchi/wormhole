@@ -3,6 +3,7 @@
 pub mod memory;
 pub mod suballoc;
 pub mod placement;
+pub mod recycle;
 pub mod shader;
 pub mod runtime;
 pub type Result<T> = std::result::Result<T, String>;
