@@ -85,11 +85,38 @@ jobs:
       - name: Install Wine for CPU metadata ABI only
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wine wine64
+          sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools
       - name: Execute versioned root signature serialization without a GPU device
         run: |
           export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12=b'
           cd "$RUNNER_TEMP/pe"
           timeout 120s wine ./xbox-root-serialize-guest.exe 2>&1 | tee "$RUNNER_TEMP/serializer.log"
-          grep -Fx 'MVP SERIALIZER PASS ordinal=11 versions=2 invalid=4 desktop_devices=0' "$RUNNER_TEMP/serializer.log"
+          tr -d '\r' < "$RUNNER_TEMP/serializer.log" | grep -Fx 'MVP SERIALIZER PASS ordinal=11 versions=2 invalid=4 desktop_devices=0'
+          timeout 45s wineserver -w
+      - name: Check VM exports and all three address limit profiles
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64
+          mkdir "$RUNNER_TEMP/vm-pe"
+          cp "$RUNNER_TEMP/pe/"{d3d12_xs_native_ordinal.dll,xbox-vm-contract-guest.exe} "$RUNNER_TEMP/vm-pe/"
+          cd "$RUNNER_TEMP/vm-pe"
+          for entries in 0 1 33; do
+            timeout 90s wine ./xbox-vm-contract-guest.exe "$entries" 2>&1 | tee "$RUNNER_TEMP/vm-$entries.log"
+            tr -d '\r' < "$RUNNER_TEMP/vm-$entries.log" | grep -Fx "MVP VM METADATA PASS entries=$entries invalid=3 preserve=1 repeat=1"
+          done
+          timeout 45s wineserver -w
+      - name: Qualify VM factory transitions and configured range admission
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --locked --bin native-host
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64
+          mkdir "$RUNNER_TEMP/vm-shaders"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$RUNNER_TEMP/vm-shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/vm-shaders/solid.frag.spv"
+          for mode in implicit explicit; do
+            WORMHOLE_VM_TEST_DEVICE="$mode" python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/vm-pe/xbox-vm-contract-guest.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/vm-device-$mode" --marker "MVP VM DEVICE PASS mode=$mode"
+          done
           timeout 45s wineserver -w
