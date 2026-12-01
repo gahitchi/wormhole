@@ -3,7 +3,7 @@
 //! barriers, coherent memory and immutable descriptor sets are deliberate V01-V06
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
-use wormhole_vulkan::texture::{Format,ImageDesc,Subresource,State};
+use wormhole_vulkan::texture::{Format,ImageDesc,Subresource,State,DrawRect};
 use std::{collections::{BTreeMap,BTreeSet,HashMap},error::Error,path::Path};
 use wormhole_vulkan::{placement::{PlacementMode,HeapLimits,MemoryKind},suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
@@ -257,6 +257,9 @@ fn make_graphics(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path)->Resu
     make_graphics_fragment(r,layout,dir,"solid.frag.spv")
 }
 fn make_graphics_fragment(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,fragment:&str)->Result<vk::Pipeline> {
+    make_graphics_state(r,layout,dir,fragment,15)
+}
+fn make_graphics_state(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,fragment:&str,state:u32)->Result<vk::Pipeline> {
     let vs=r.shader(&read_words(&dir.join("fullscreen.vert.spv"))?)?;
     let fs=r.shader(&read_words(&dir.join(fragment))?)?;
     let stages=[
@@ -269,8 +272,10 @@ fn make_graphics_fragment(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Pa
     let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
     let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-    let attachment=[vk::PipelineColorBlendAttachmentState::default().color_write_mask(
-        vk::ColorComponentFlags::R|vk::ColorComponentFlags::G|vk::ColorComponentFlags::B|vk::ColorComponentFlags::A)];
+    let attachment=[vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::from_raw(state&15)).blend_enable(state&16!=0)
+        .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ZERO).alpha_blend_op(vk::BlendOp::ADD)];
     let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
     let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
     let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
@@ -424,6 +429,18 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
         }else{None};
+        let states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageStateDraw{state,..}=>Some(*state),_=>None}).collect();
+        let mut configured=BTreeMap::new();let mut configured_views=BTreeMap::new();let mut configured_draws=0usize;
+        let configured_layout=if states.is_empty(){None}else{
+            let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
+            if !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND){
+                return Err("configured graphics format unsupported".into());
+            }
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
+            let layout=r.layout(&[],&push)?;
+            for state in states{configured.insert(state,make_graphics_state(&mut r,layout,self.shader_dir,"solid.frag.spv",state)?);}
+            Some(layout)
+        };
         let raster=if plan.commands().iter().any(|c|matches!(c,Command::Raster{..})){
             let depth=unsafe{self.instance.get_physical_device_format_properties(self.physical,vk::Format::D32_SFLOAT)}.optimal_tiling_features;
             let color=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
@@ -572,6 +589,16 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
+                Command::ImageStateDraw{sub,rgba,rect,state}=>{
+                    let layout=configured_layout.ok_or("configured layout missing")?;
+                    let view=if let Some(&v)=configured_views.get(&sub){v}else{
+                        let v=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
+                        configured_views.insert(sub,v);v
+                    };
+                    let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
+                    draw_color_view(d,cb,view,configured[&state],layout,width,height,rgba,rect);
+                    configured_draws+=1;
+                },
                 Command::ImageDraw{sub,rgba,left}=>{
                     let (pipeline,layout)=graphics.ok_or("persistent graphics pipeline missing")?;
                     let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
@@ -657,6 +684,9 @@ impl Native<'_> {
         if let Some(s)=&sample{
             println!("V05_SAMPLING draws={sample_draws} source_views={} target_views={} descriptor_sets={} sampler_count=1",
                 s.sets.len(),s.targets.len(),s.sets.len());
+        }
+        if configured_draws>0{
+            println!("V05_GRAPHICS_STATE draws={configured_draws} pipeline_variants={} target_views={}",configured.len(),configured_views.len());
         }
         if !persistent.is_empty(){
             println!("V05_PERSISTENT images={} subresources={} batches={} image_bytes={}",persistent.len(),
@@ -1197,8 +1227,14 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
     let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
         .view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(sub_range(sub)),None)?};
     r.views.push(view);
+    draw_color_view(d,cb,view,pipeline,layout,width,height,rgba,DrawRect{x:0,y:0,width:if left{width/2}else{width},height});
+    Ok(())
+}
+fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
+    layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,clip:DrawRect){
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
-    let scissor=vk::Rect2D{extent:vk::Extent2D{width:if left{width/2}else{width},height},..rect};
+    let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
+        extent:vk::Extent2D{width:clip.width,height:clip.height}};
     let vp=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
     let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
@@ -1210,7 +1246,6 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
         d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&color);d.cmd_draw(cb,3,1,0,0);
         d.cmd_end_rendering(cb);
     }
-    Ok(())
 }
 
 // V05C: reuse one immutable descriptor set per source subresource and

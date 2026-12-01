@@ -172,3 +172,39 @@ mod bc_tests{
         assert_eq!(sample_pixel(Format::Bc3,&bc3,4,1,0),[0,0,255,0]);
     }
 }
+
+// V05D4 bounded native graphics state, not Xbox packed PSO fields.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DrawRect{pub x:u32,pub y:u32,pub width:u32,pub height:u32}
+impl DrawRect{
+    pub fn parse(xy:u32,wh:u32,width:u32,height:u32)->Result<Self>{
+        let r=Self{x:xy&65535,y:xy>>16,width:wh&65535,height:wh>>16};
+        if r.width==0 || r.height==0 || r.x+r.width>width || r.y+r.height>height{
+            return Err("scissor rectangle out of bounds".into());
+        }
+        Ok(r)
+    }
+}
+pub fn validate_draw_state(state:u32)->Result<()>{
+    if state&!31!=0 || state&15==0{return Err("unsupported graphics state".into());}Ok(())
+}
+pub fn blend_pixel(dst:&mut [u8],rgba:u32,state:u32){
+    let src=rgba.to_le_bytes();
+    for i in 0..4{
+        if state&(1<<i)!=0{
+            dst[i]=if state&16!=0 && i<3{dst[i].saturating_add(src[i])}else{src[i]};
+        }
+    }
+}
+#[cfg(test)]
+mod draw_state_tests{
+    use super::*;
+    #[test]fn masked_add_and_rectangle(){
+        let mut p=[250,20,30,40];blend_pixel(&mut p,0xff040a10,17);
+        assert_eq!(p,[255,20,30,40]);
+        blend_pixel(&mut p,0xff040a10,10);assert_eq!(p,[255,10,30,255]);
+        assert!(validate_draw_state(16).is_err());assert!(validate_draw_state(32).is_err());
+        assert_eq!(DrawRect::parse(1|(2<<16),3|(4<<16),4,6).unwrap(),DrawRect{x:1,y:2,width:3,height:4});
+        assert!(DrawRect::parse(1,4|(1<<16),4,4).is_err());
+    }
+}
