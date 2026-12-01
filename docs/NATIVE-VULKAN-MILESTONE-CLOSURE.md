@@ -132,3 +132,56 @@ resume only the failed stage after proving unchanged binaries/sources.
 Do not require the maintainer to launch a game until V07 and explicit
 approval. Do not equate development speed with acceptance or delete
 existing evidence. Keep unrelated backends unchanged.
+
+
+## MVP-first execution policy (maintainer direction, 2026-12-01)
+
+This supersedes the requirement to exhaustively finish each subsystem before
+working on higher layers. The original V00–V08 production exit criteria and
+accepted evidence remain unchanged; an MVP pass is a separate, narrower
+checkpoint, not full milestone closure.
+
+1. V02 MVP: bounded correct resource allocation, lifetime, checked memory
+   transfers and necessary guest backing. Defer advanced sparse aliasing,
+   general residency and zero-copy until the observed workload requires them.
+2. V03–V05 MVP: integrate the existing compiler, root bindings, resource
+   views, pipeline states and command paths into one executable Vulkan
+   configuration. Implement missing behavior required by that path in
+   coherent batches; do not extend speculative profiles or repeat accepted
+   synthetic cases without a regression reason.
+3. V06 MVP: reconcile required exports and feature switches, construct an
+   isolated native bundle, run an integrated PE/native smoke with real
+   shader output and presentation, and prepare the private launcher.
+   Unsupported operations must report exact boundary/slot and stop.
+4. V07 MVP: with explicit maintainer approval, run the private title and
+   prioritize the first reproducible runtime failure. Repeat only the
+   affected qualification and advance through initialization to gameplay.
+5. V08 MVP exit: verified interactive gameplay with correct visible
+   rendering and no silent D3D12 fallback. Record title scope, stability,
+   resource pressure and frame timing; do not impose an arbitrary FPS target.
+   Continue to full V00–V08 closure and optimization using measured evidence.
+
+Correctness, ownership, synchronization, validation, provenance, fail-closed
+unsupported interfaces and reproducibility remain mandatory. No bypassing
+validation or pretending unsupported calls succeed. Reuse accepted receipts.
+Fast CI for each source batch; full relevant hosted gates and consolidated
+physical evidence before the launch candidate. An unavailable external
+compiler or GPU receipt is an explicit blocker, not a passed gate.
+No proprietary data in GitHub or public receipts. Preserve reference backend.
+
+### Last V02 batch before MVP integration focus
+
+Pool-owned sparse bindings now support replacing a mapped virtual tile with
+an unoccupied physical tile (including a different heap), and exact repeated
+mappings can complete without a queue operation. The entire transaction
+is preflighted; old and new backing survive through queue completion,
+and the provider marks the session failed on backend error. Guest heap
+references publish only on success. Simultaneous physical aliases,
+replacement of internally owned pages and taking another live virtual
+tile's backing in the same transaction still reject. Portable transition
+tests and focused host/Xbox fixture changes are committed; qualification
+pending. No physical or title acceptance claimed.
+
+Next action: audit integrated native configuration and production launcher
+readiness, rather than broadening sparse-memory capability without a
+demonstrated MVP need.
