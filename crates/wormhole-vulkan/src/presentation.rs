@@ -155,6 +155,7 @@ impl Presenter{
         if extent.width==0||extent.height==0{return Err("zero drawable extent".into());}
         Ok(extent)
     }
+    pub(crate) fn dynamic(&self)->bool{self.dynamic}
     pub(crate) fn prepare(&mut self,width:u32,height:u32)->Result<bool>{
         if !self.dynamic{return Ok(true);}
         if self.closed{return Ok(false);}
