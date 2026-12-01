@@ -75,7 +75,7 @@ def first_diagnostic(paths):
             for line in f:
                 # Report a rejected runtime interface before its downstream
                 # exception when the chronological log establishes that order.
-                rejected=re.search(r"TuxBox xgameruntime: unsupported API class ([0-9a-fA-F-]{36}) \\(interface ([0-9a-fA-F-]{36})\\)",line)
+                rejected=re.search(r"TuxBox xgameruntime: unsupported API class ([0-9a-fA-F-]{36}) \(interface ([0-9a-fA-F-]{36})\)",line)
                 if rejected:
                     return {"log":path.name,"line":rejected.group(0)}
                 if any(marker in line for marker in (
