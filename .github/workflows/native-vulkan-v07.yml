@@ -21,5 +21,20 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
           python3 -m compileall -q tools/native-vulkan
+      - name: Real isolated Linux network observation
+        run: |
+          sudo unshare --net -- python3 tools/native-vulkan/runtime_network_status.py > network.json
+          python3 - <<'PY'
+          import json
+          with open("network.json") as f:
+              result = json.load(f)
+          assert result["inspection_complete"] is True, result
+          assert result["active_non_loopback_interfaces"] == 0, result
+          assert result["link_state"] == "no_active_non_loopback", result
+          assert result["internet_reachability"] == "unknown", result
+          assert result["authenticated_user_verified"] is False, result
+          assert result["entitlements_verified"] is False, result
+          print("REAL NAMESPACE OBSERVATION PASS")
+          PY
       - name: Explicit preparation scope
         run: echo 'No private application inputs, GPU execution or title launch in this gate.'
