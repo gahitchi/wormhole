@@ -4,6 +4,7 @@ on:
     branches: [mvp/consolidated-launch, experimental/native-vulkan]
     paths:
       - 'tools/native-vulkan/**'
+      - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-v07.yml'
   workflow_dispatch:
 permissions:
@@ -14,7 +15,7 @@ concurrency:
 jobs:
   portable:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Portable import, receipt and mount-layout correctness
@@ -36,5 +37,10 @@ jobs:
           assert result["entitlements_verified"] is False, result
           print("REAL NAMESPACE OBSERVATION PASS")
           PY
+      - name: Compile native engine and verify exact graphics package identity
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib graphics_identity_exact_all_three_parts
+          cargo +1.85.1 check --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bins
       - name: Explicit preparation scope
         run: echo 'No private application inputs, GPU execution or title launch in this gate.'
