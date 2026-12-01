@@ -76,7 +76,12 @@ static int mvp_graphics_create(void *d,MvpGraphics *g){
     CHECK(!AT(d,60,GraphicsPso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&g->pso));
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     D3D12_RESOURCE_DESC im={0};im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=im.Height=8;im.DepthOrArraySize=im.MipLevels=1;im.Format=DXGI_FORMAT_R8G8B8A8_UNORM;im.SampleDesc.Count=1;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&g->image));
+    D3D12_RESOURCE_ALLOCATION_INFO ai={0};
+    CHECK(AT(d,25,AllocationInfo)(&ai,d,0,1,&im)==&ai&&ai.SizeInBytes&&ai.SizeInBytes!=UINT64_MAX&&ai.Alignment==65536);
+    D3D12_HEAP_DESC memory_desc={0};memory_desc.SizeInBytes=ai.SizeInBytes;memory_desc.Properties=heap;memory_desc.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+    void *memory=NULL;CHECK(!AT(d,28,CreateMemoryHeap)(d,&memory_desc,&IID_ID3D12Heap,&memory));
+    CHECK(!AT(d,29,CreatePlaced)(d,memory,0,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&g->image));
+    CHECK(AT(memory,2,Release)(memory)==0); // native image retains backing after heap close
     heap.Type=D3D12_HEAP_TYPE_READBACK;D3D12_RESOURCE_DESC b={0};b.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;b.Width=2048;b.Height=1;b.DepthOrArraySize=b.MipLevels=1;b.SampleDesc.Count=1;b.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&b,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&g->readback));
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=1;
@@ -126,7 +131,12 @@ static int table_compute(void){
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=512;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     void *x=NULL,*readback=NULL,*q=NULL,*a=NULL,*l=NULL,*cpu=NULL,*gpu=NULL;
-    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
+    if(mvp){
+        D3D12_HEAP_DESC h={0};h.SizeInBytes=2*65536;h.Properties=heap;h.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        void *memory=NULL;CHECK(!AT(d,28,CreateMemoryHeap)(d,&h,&IID_ID3D12Heap,&memory));
+        CHECK(!AT(d,29,CreatePlaced)(d,memory,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
+        CHECK(AT(memory,2,Release)(memory)==0);
+    }else CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
     heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=2;
