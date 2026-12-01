@@ -24,7 +24,7 @@ int main()
         return 3;
     }
     std::printf("network_initialized=%u\n", static_cast<unsigned>(hint.networkInitialized));
-    std::printf("connectivity_level_hint=%u\n", static_cast<unsigned>(hint.connectivityLevelHint));
+    std::printf("connectivity_level_hint=%u\n", static_cast<unsigned>(hint.connectivityLevel));
     std::printf("endpoint_reachability=not_tested\n");
     std::printf("identity_and_entitlements=not_tested\n");
     // A successful query does not mean the network is ready or connected.
