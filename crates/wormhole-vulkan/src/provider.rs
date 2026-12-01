@@ -180,3 +180,24 @@ pub unsafe extern "C" fn wh_native_buffer_copy_many_v2(id:u64,input:*const u8,le
         buffer_call(id,|s|s.copy_many(&items))
     })
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_create_v2(id:u64,width:u32,height:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let image=buffer_call(id,|s|s.image_create(width,height))?;unsafe{out.write_unaligned(image)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_image_destroy_v2(id:u64,image:u64)->i32{
+    status(||buffer_call(id,|s|s.image_destroy(image)))
+}
+/// # Safety
+/// input is a valid readable byte region containing 48-byte little-endian records.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_batch_v2(id:u64,input:*const u8,len:usize)->i32{
+    if input.is_null()||len==0||len%48!=0||len>256*48{return INVALID;}
+    status(||{
+        let items:Vec<[u64;6]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(48).map(|record|
+            std::array::from_fn(|i|u64::from_le_bytes(record[i*8..i*8+8].try_into().unwrap()))).collect();
+        buffer_call(id,|s|s.image_batch(&items))
+    })
+}

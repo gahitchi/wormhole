@@ -45,6 +45,13 @@ int32_t wh_native_buffer_destroy_v2(uint64_t id,uint64_t buffer);
 /* 1..4096 little-endian records of five u64s: src, so, dst, doff, size.
  * The entire batch is validated before recording. Exactly one GPU submit. */
 int32_t wh_native_buffer_copy_many_v2(uint64_t id,const uint8_t *input,size_t len);
+/* Persistent RGBA8 single mip/layer render target. Each 48-byte LE record
+ * is six u64s: clear {1,image,Rbits,Gbits,Bbits,Abits}; pitched read
+ * {2,image,buffer,offset,row_pitch,0}. Whole batch validates first.
+ * Images and buffers share the session's ID and budget namespace. */
+int32_t wh_native_image_create_v2(uint64_t id,uint32_t width,uint32_t height,uint64_t *out);
+int32_t wh_native_image_destroy_v2(uint64_t id,uint64_t image);
+int32_t wh_native_image_batch_v2(uint64_t id,const uint8_t *input,size_t len);
 #ifdef __cplusplus
 }
 #endif

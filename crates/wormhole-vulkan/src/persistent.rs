@@ -10,10 +10,13 @@ pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
 impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");Self::Backend}}
 struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64}
+struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,allocated:u64,initialized:bool}
+#[derive(Clone,Copy)]
+enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32)}
 pub(crate) struct Store{
     device:Device,props:vk::PhysicalDeviceMemoryProperties,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,
-    live:BTreeMap<u64,Buffer>,next:u64,logical:u64,allocated:u64,max_count:usize,
+    live:BTreeMap<u64,Buffer>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore)->Result<Self>{
@@ -23,11 +26,11 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{device:device.clone(),props,queue,timeline,pool,cb,live:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{device:device.clone(),props,queue,timeline,pool,cb,live:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
-        if size>MAX_BYTES||self.logical.checked_add(size).ok_or(Error::Limit)?>MAX_BYTES||self.live.len()>=self.max_count{return Err(Error::Limit);}
+        if size>MAX_BYTES||self.logical.checked_add(size).ok_or(Error::Limit)?>MAX_BYTES||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=&self.device;
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
@@ -90,13 +93,13 @@ impl Store{
             let barriers=[vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS|vk::PipelineStageFlags2::HOST)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE|vk::AccessFlags2::HOST_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                 .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             record(d,cb);
             let barriers=[vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                 .dst_stage_mask(vk::PipelineStageFlags2::HOST|vk::PipelineStageFlags2::ALL_COMMANDS)
                 .dst_access_mask(vk::AccessFlags2::HOST_READ|vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
@@ -155,6 +158,117 @@ impl Store{
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(())
     }
+    pub(crate) fn image_create(&mut self,width:u32,height:u32)->Result<u64>{
+        if width==0||height==0||width>2048||height>2048{return Err(Error::Invalid);}
+        let logical=u64::from(width)*u64::from(height)*4;
+        if self.logical.checked_add(logical).ok_or(Error::Limit)?>MAX_BYTES||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let d=&self.device;
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(vk::Format::R8G8B8A8_UNORM)
+            .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+        let handle=unsafe{d.create_image(&info,None)?};
+        let mut memory=vk::DeviceMemory::null();
+        let result=(||->Result<(vk::ImageView,u64)>{
+            let mut dedicated=vk::MemoryDedicatedRequirements::default();
+            let req={
+                let mut out=vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                unsafe{d.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(handle),&mut out);}
+                out.memory_requirements
+            };
+            if self.allocated.checked_add(req.size).ok_or(Error::Limit)?>MAX_ALLOCATED{return Err(Error::Limit);}
+            let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).ok_or(Error::Backend)?;
+            let mut dedicated_info=vk::MemoryDedicatedAllocateInfo::default().image(handle);
+            let mut alloc=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            if dedicated.requires_dedicated_allocation==vk::TRUE{alloc=alloc.push_next(&mut dedicated_info);}
+            memory=unsafe{d.allocate_memory(&alloc,None)?};
+            unsafe{d.bind_image_memory(handle,memory,0)?;}
+            let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(vk::ImageViewType::TYPE_2D)
+                .format(vk::Format::R8G8B8A8_UNORM).subresource_range(Self::image_range()),None)?};
+            Ok((view,req.size))
+        })();
+        let (view,allocated)=match result{Ok(v)=>v,Err(e)=>{unsafe{d.destroy_image(handle,None);if memory!=vk::DeviceMemory::null(){d.free_memory(memory,None);}}return Err(e);}};
+        self.images.insert(id,Image{handle,view,memory,width,height,allocated,initialized:false});
+        self.next=next;self.logical+=logical;self.allocated+=allocated;Ok(id)
+    }
+    fn image_range()->vk::ImageSubresourceRange{
+        vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
+    }
+    // Packet records: op,image, arguments. Validate all records against a
+    // shadow initialization state before any GPU work. Every image returns
+    // to GENERAL between operations. The C ABI is explicitly not guest state.
+    pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
+        if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
+        let mut initialized=std::collections::BTreeSet::new();
+        let mut native=Vec::with_capacity(items.len());
+        for &[op,id,a,b,c,e] in items{
+            let img=self.images.get(&id).ok_or(Error::Invalid)?;
+            match op{
+                1=>{
+                    let rgba=[a,b,c,e].map(|x|u32::try_from(x).map(f32::from_bits));
+                    let [Ok(r),Ok(g),Ok(b),Ok(alpha)]=rgba else{return Err(Error::Invalid);};
+                    if ![r,g,b,alpha].iter().all(|v|v.is_finite()&&*v>=0.0&&*v<=1.0){return Err(Error::Invalid);}
+                    let old=img.initialized||initialized.contains(&id);
+                    native.push(ImageCommand::Clear(img.view,img.width,img.height,[r,g,b,alpha],old,img.handle));
+                    initialized.insert(id);
+                },
+                2=>{
+                    if e!=0||(!img.initialized&&!initialized.contains(&id))||b%4!=0||c%4!=0||c<u64::from(img.width)*4||c>u64::from(u32::MAX){return Err(Error::Invalid);}
+                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*4)).ok_or(Error::Invalid)?;
+                    let buf=self.range(a,b,n)?;
+                    native.push(ImageCommand::Read(img.handle,buf.handle,b,(c/4) as u32,img.width,img.height));
+                },
+                _=>return Err(Error::Invalid)
+            }
+        }
+        let transition=|d:&Device,cb:vk::CommandBuffer,image:vk::Image,old:vk::ImageLayout,new:vk::ImageLayout|{
+            let (stage,access)=if old==vk::ImageLayout::UNDEFINED{(vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE)}else{
+                (vk::PipelineStageFlags2::ALL_COMMANDS,vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)};
+            let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+                .old_layout(old).new_layout(new).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .src_stage_mask(stage).src_access_mask(access).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+            unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+        };
+        self.submit(|d,cb|unsafe{
+            for cmd in native.iter().copied(){
+                match cmd{
+                    ImageCommand::Clear(view,width,height,rgba,old,image)=>{
+                        transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        let attachment=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                            .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
+                            .clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:rgba}})];
+                        d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}})
+                            .layer_count(1).color_attachments(&attachment));
+                        d.cmd_end_rendering(cb);
+                        transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::Read(image,buffer,offset,row,width,height)=>{
+                        transition(d,cb,image,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        let copy=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).buffer_image_height(height)
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                            .image_extent(vk::Extent3D{width,height,depth:1})];
+                        d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffer,&copy);
+                        transition(d,cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
+                    }
+                }
+                // Also orders overlapping destination buffer writes.
+                let barriers=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
+            }
+        })?;
+        for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        println!("V06G IMAGE_BATCH count={} submissions=1",native.len());
+        Ok(())
+    }
+    pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
+        let img=self.images.remove(&id).ok_or(Error::Invalid)?;
+        unsafe{self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);self.device.free_memory(img.memory,None);}
+        self.logical-=u64::from(img.width)*u64::from(img.height)*4;self.allocated-=img.allocated;Ok(())
+    }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
         unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
@@ -166,6 +280,7 @@ impl Drop for Store{
         unsafe{
             let _=self.device.device_wait_idle();
             self.device.destroy_command_pool(self.pool,None);
+            for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);self.device.free_memory(i.memory,None);}
             for b in self.live.values(){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
         }
     }

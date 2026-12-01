@@ -97,6 +97,7 @@ jobs:
           grep -F 'V06B SESSION PASS calls=3 timeline=1->4 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06C BUFFER PASS gpu_submissions=2 persistent_bytes=64 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06C COPY_BATCH count=2 submissions=1' "$RUNNER_TEMP/native-provider.log"
+          grep -F 'V06G IMAGE PASS persistent_pixels=6 gpu_submissions=2 padding_preserved=1' "$RUNNER_TEMP/native-provider.log"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \

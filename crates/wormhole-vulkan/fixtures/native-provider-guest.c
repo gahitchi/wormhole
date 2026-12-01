@@ -99,6 +99,23 @@ int main(int argc,char **argv) {
     if(wh_native_buffer_read_v2(id,c,0,bytes,64)||!all(bytes,64,0))return 35;
     if(wh_native_timeline_v2(id,&t)||t!=6)return 36;
     puts("V06C BUFFER PASS gpu_submissions=2 persistent_bytes=64 stale_rejected=1");
+    uint64_t image=0;
+    if(wh_native_image_create_v2(id,3,2,&image)||!image)return 40;
+    uint64_t image_words[12]={1,image,0,0x3f800000,0,0x3f800000,2,image,b,0,16,0};
+    uint8_t image_batch[96];
+    for(unsigned i=0;i<12;i++)for(unsigned j=0;j<8;j++)image_batch[8*i+j]=(uint8_t)(image_words[i]>>(8*j));
+    if(wh_native_image_batch_v2(id,image_batch+48,48)!=-1)return 41;
+    if(wh_native_image_batch_v2(id,image_batch,48))return 42;
+    if(wh_native_image_batch_v2(id,image_batch+48,48))return 43;
+    if(wh_native_buffer_read_v2(id,b,0,bytes,32))return 44;
+    for(unsigned y=0;y<2;y++)for(unsigned x=0;x<3;x++){
+        const uint8_t green[4]={0,255,0,255};
+        if(memcmp(bytes+y*16+x*4,green,4))return 45;
+    }
+    if(!all(bytes+12,4,0x6a)||!all(bytes+28,4,0x22))return 46;
+    if(wh_native_timeline_v2(id,&t)||t!=8)return 47;
+    if(wh_native_image_destroy_v2(id,image)||wh_native_image_destroy_v2(id,image)!=-1)return 48;
+    puts("V06G IMAGE PASS persistent_pixels=6 gpu_submissions=2 padding_preserved=1");
     if(wh_native_close_v2(id))return 19;
     t=99;
     if(wh_native_timeline_v2(id,&t)!=-1||t!=99||wh_native_close_v2(id)!=-1)return 20;
