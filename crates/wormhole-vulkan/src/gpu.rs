@@ -260,8 +260,12 @@ fn make_graphics_fragment(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Pa
     make_graphics_state(r,layout,dir,fragment,15)
 }
 fn make_graphics_state(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,fragment:&str,state:u32)->Result<vk::Pipeline> {
-    let vs=r.shader(&read_words(&dir.join("fullscreen.vert.spv"))?)?;
-    let fs=r.shader(&read_words(&dir.join(fragment))?)?;
+    let vs=read_words(&dir.join("fullscreen.vert.spv"))?;
+    let fs=read_words(&dir.join(fragment))?;
+    make_graphics_modules(r,layout,&vs,&fs,state)
+}
+fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32)->Result<vk::Pipeline>{
+    let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
@@ -429,6 +433,15 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
         }else{None};
+        let translated_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageTranslatedDraw{..})){
+            let vs=read_words(&self.shader_dir.join("vs_fixture.spv"))?;
+            let fs=read_words(&self.shader_dir.join("ps_fixture.spv"))?;
+            check_graphics_fixture(self.instance,self.physical,&vs,&fs)?;
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+            let layout=r.layout(&[],&push)?;
+            Some((make_graphics_modules(&mut r,layout,&vs,&fs,15)?,layout))
+        }else{None};
+        let mut translated_views=BTreeMap::new();let mut translated_draws=0usize;
         let states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageStateDraw{state,..}=>Some(*state),_=>None}).collect();
         let mut configured=BTreeMap::new();let mut configured_views=BTreeMap::new();let mut configured_draws=0usize;
         let configured_layout=if states.is_empty(){None}else{
@@ -589,6 +602,21 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
+                Command::ImageTranslatedDraw{sub,rgba,rect}=>{
+                    let (pipeline,layout)=translated_graphics.ok_or("translated graphics pipeline missing")?;
+                    let view=if let Some(&v)=translated_views.get(&sub){v}else{
+                        let v=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
+                        translated_views.insert(sub,v);v
+                    };
+                    let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
+                    let mut push=[0u8;128];
+                    for (i,c) in rgba.to_le_bytes().into_iter().enumerate(){
+                        push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());
+                    }
+                    draw_push_view(d,cb,view,pipeline,layout,width,height,rect,
+                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push);
+                    translated_draws+=1;
+                },
                 Command::ImageStateDraw{sub,rgba,rect,state}=>{
                     let layout=configured_layout.ok_or("configured layout missing")?;
                     let view=if let Some(&v)=configured_views.get(&sub){v}else{
@@ -684,6 +712,9 @@ impl Native<'_> {
         if let Some(s)=&sample{
             println!("V05_SAMPLING draws={sample_draws} source_views={} target_views={} descriptor_sets={} sampler_count=1",
                 s.sets.len(),s.targets.len(),s.sets.len());
+        }
+        if translated_draws>0{
+            println!("V05_TRANSLATED_GRAPHICS draws={translated_draws} pipeline_variants=1 target_views={} pc_bytes=128",translated_views.len());
         }
         if configured_draws>0{
             println!("V05_GRAPHICS_STATE draws={configured_draws} pipeline_variants={} target_views={}",configured.len(),configured_views.len());
@@ -1232,6 +1263,11 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
 }
 fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,clip:DrawRect){
+    let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+    draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color);
+}
+fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
+    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8]){
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
     let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
         extent:vk::Extent2D{width:clip.width,height:clip.height}};
@@ -1239,11 +1275,10 @@ fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk
     let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
     let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
-    let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
     unsafe{
         d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
         d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
-        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&color);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_push_constants(cb,layout,stages,0,push);d.cmd_draw(cb,3,1,0,0);
         d.cmd_end_rendering(cb);
     }
 }
@@ -1309,4 +1344,36 @@ impl Sampling{
         }
         Ok(())
     }
+}
+
+// Strictly bounded fixture shader capabilities; reject subgroup operations,
+// storage, arbitrary descriptors and other unnegotiated SPIR-V features.
+fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32])->Result<()>{
+    let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
+    let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
+    if props.limits.max_push_constants_size<128{return Err("graphics push constant limit".into());}
+    let software=props.device_type==vk::PhysicalDeviceType::CPU;
+    for (words,model) in [(vs,0u32),(fs,4u32)]{
+        let modes=translated_float_modes(words)?;
+        if software{
+            if !modes.is_empty(){return Err("software requires separate endpoint graphics profile".into());}
+        }else if modes!=[(4459,16),(4461,32)] || float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE ||
+            float.shader_denorm_preserve_float16!=vk::TRUE{return Err("strict graphics floating-point profile unsupported".into());}
+        let mut i=5;let mut entries=0;
+        while i<words.len(){
+            let n=(words[i]>>16) as usize;let op=words[i]&65535;
+            if op==17{
+                if n!=2 || !matches!(words[i+1],1|4427|4464|4466){return Err("unsupported translated graphics capability".into());}
+            }
+            if op==15{
+                if n<4 || words[i+1]!=model{return Err("wrong translated graphics execution model".into());}
+                entries+=1;
+            }
+            if op==71 && n>=3 && matches!(words[i+2],33|34){return Err("translated graphics descriptors unsupported".into());}
+            i+=n;
+        }
+        if entries!=1{return Err("expected one graphics entry point".into());}
+    }
+    Ok(())
 }

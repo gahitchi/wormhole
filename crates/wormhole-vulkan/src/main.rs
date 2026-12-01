@@ -98,6 +98,7 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
 
 fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..})));
     let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
     let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0);
     let needs_translated=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
@@ -155,10 +156,12 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
             continue;
         }
         let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
         {
             let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut f11)
                 .push_next(&mut f12)
                 .push_next(&mut f13);
             unsafe { instance.get_physical_device_features2(physical, &mut features) };
@@ -172,6 +175,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
+        if needs_graphics_translation && f11.shader_draw_parameters!=vk::TRUE {continue;}
         if needs_bc && core.texture_compression_bc!=vk::TRUE {continue;}
         if needs_translated && core.shader_int64!=vk::TRUE {continue;}
         if needs_images && (f12.runtime_descriptor_array!=vk::TRUE || f12.descriptor_indexing!=vk::TRUE ||
@@ -230,6 +234,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&priorities)];
+    let mut f11=vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(needs_graphics_translation);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
         .descriptor_indexing(needs_images).runtime_descriptor_array(needs_images);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -238,6 +243,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
     let create = vk::DeviceCreateInfo::default().enabled_features(&core)
         .queue_create_infos(&queues)
+        .push_next(&mut f11)
         .push_next(&mut f12)
         .push_next(&mut f13);
     let device = unsafe { instance.create_device(physical, &create, None)? };

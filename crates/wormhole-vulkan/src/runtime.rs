@@ -19,6 +19,7 @@ pub enum Command {
     ImageUpload { sub:Subresource, src:Span, pitch:u32 },
     ImageDraw { sub:Subresource, rgba:u32, left:bool },
     ImageStateDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect, state:u32 },
+    ImageTranslatedDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -246,6 +247,15 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 crate::texture::validate_draw_state(g)?;
                 commands.push(Command::ImageStateDraw{sub,rgba:d,rect,state:g});
             },
+            30 if reads.is_empty() && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};images.read(sub,State::Color)?;
+                let (w,h)=images.desc(sub)?.extent(sub.mip)?;
+                let rect=crate::texture::DrawRect::parse(e,f,w,h)?;
+                // Exact finite bit patterns for both strict and software profiles.
+                if d.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
+                commands.push(Command::ImageTranslatedDraw{sub,rgba:d,rect});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -337,6 +347,13 @@ impl Backend for Reference {
                         let di=(y*dw+x) as usize*4;
                         let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
+                    }}
+                },
+                Command::ImageTranslatedDraw{sub,rgba,rect}=>{
+                    let (width,_)=plan.images[&sub.id].extent(sub.mip)?;
+                    let image=pixels.get_mut(&sub).unwrap();
+                    for y in rect.y..rect.y+rect.height{for x in rect.x..rect.x+rect.width{
+                        let i=((y*width+x)*4) as usize;image[i..i+4].copy_from_slice(&rgba.to_le_bytes());
                     }}
                 },
                 Command::ImageStateDraw{sub,rgba,rect,state}=>{
