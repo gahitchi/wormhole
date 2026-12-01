@@ -31,7 +31,7 @@ def git(source, *args):
 def binary_exports(path):
     require(path.is_file() and 0 < path.stat().st_size <= 64*1024*1024, "invalid reference provider extent")
     data = path.read_bytes()
-    return hashlib.sha256(data).hexdigest(), exports(data)
+    return hashlib.sha256(data).hexdigest(), exports(data, reference=True)
 
 def reconcile(inventory, xmem, reference, source):
     require(inventory.get("scope") == "static_and_delay_import_metadata_only", "unexpected inventory scope")
