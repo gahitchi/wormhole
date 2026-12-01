@@ -1,0 +1,54 @@
+name: Native Vulkan V01
+on:
+  push:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan.yml'
+  pull_request:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  lavapipe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Vulkan software driver and validation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
+          dpkg-query -W libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
+          echo "WORMHOLE_REQUIRE_CPU=1" >> "$GITHUB_ENV"
+      - name: Toolchain and driver inventory
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          rustc +1.85.1 --version
+          vulkaninfo --summary
+      - name: Resolve dependencies and compile
+        run: |
+          cargo +1.85.1 generate-lockfile
+          cargo +1.85.1 build --locked
+      - name: Capability rejection controls
+        run: cargo +1.85.1 test --locked
+      - name: Real Vulkan queue smoke
+        run: cargo +1.85.1 run --locked
+      - name: Preserve dependency resolution
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v01-cargo-lock
+          path: crates/wormhole-vulkan/Cargo.lock
+          if-no-files-found: warn
