@@ -1844,14 +1844,15 @@ pub(crate) struct PersistentGraphics{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,pub(crate) format:vk::Format,
 }
 impl PersistentGraphics{
-    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],format:vk::Format)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],format:vk::Format,write_mask:u32)->Result<Self>{
+        if write_mask&!15!=0{return Err("invalid color write mask".into());}
         check_graphics_fixture(instance,physical,vs,ps,false,false,false,false)?;
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let mut r=Resources::new(d,props,HeapLimits::new(vec![]),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
         let layout=r.layout(&[],&push)?;
-        let pipeline=make_graphics_format(&mut r,layout,vs,ps,15,false,false,None,None,format)?;
+        let pipeline=make_graphics_format(&mut r,layout,vs,ps,write_mask,false,false,None,None,format)?;
         debug_assert_eq!(r.pipelines.last().copied(),Some(pipeline));
         debug_assert_eq!(r.layouts.last().copied(),Some(layout));
         r.pipelines.pop();r.layouts.pop();
