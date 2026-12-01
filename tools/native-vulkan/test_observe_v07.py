@@ -52,6 +52,14 @@ class ObservationTests(unittest.TestCase):
         self.assertEqual(env,{})
         self.assertFalse((self.root/"diagnostics").exists())
 
+    def test_runtime_diagnostic_precedes_breakpoint(self):
+        log=self.root/"guest.log"
+        rejection="TuxBox xgameruntime: unsupported API class 00000000-0000-0000-0000-000000000001 (interface 00000000-0000-0000-0000-000000000002)"
+        log.write_text("00ec:warn:seh:dispatch_exception "+rejection+"\nUnhandled exception\n")
+        self.assertEqual(sup.first_diagnostic([log]),{"log":"guest.log","line":rejection})
+        log.write_text("Unhandled exception\n"+rejection+"\n")
+        self.assertEqual(sup.first_diagnostic([log])["line"],"Unhandled exception")
+
     def test_log_guard(self):
         from collections import namedtuple
         Usage=namedtuple("Usage","total used free")
