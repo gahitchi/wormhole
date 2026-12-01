@@ -10,7 +10,7 @@ typedef void (WINAPI *Slot)(void);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"V02L sparse guest failed line=%d\n",__LINE__);return 1;}}while(0)
 typedef HRESULT (WINAPI *Factory)(void *,const void *,const GUID *,void **);
 typedef ULONG (WINAPI *Release)(void *);
-typedef HRESULT (WINAPI *HeapCreate)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *WhHeapCreate)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *Reserved)(void *,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef void (WINAPI *Tiling)(void *,void *,UINT *,D3D12_PACKED_MIP_INFO *,D3D12_TILE_SHAPE *,UINT *,UINT,D3D12_SUBRESOURCE_TILING *);
 typedef void (WINAPI *Update)(void *,void *,UINT,const D3D12_TILED_RESOURCE_COORDINATE *,const D3D12_TILE_REGION_SIZE *,void *,UINT,const D3D12_TILE_RANGE_FLAGS *,const UINT *,const UINT *,D3D12_TILE_MAPPING_FLAGS);
@@ -40,7 +40,7 @@ int main(void){
     CHECK(!factory(NULL,params,&IID_ID3D12Device,&dev));
     D3D12_HEAP_DESC hd={0};hd.SizeInBytes=2*PAGE;hd.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;hd.Properties.CreationNodeMask=hd.Properties.VisibleNodeMask=1;hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     void *heap=NULL,*r=NULL,*upload=NULL,*dst=NULL,*queue=NULL,*alloc=NULL,*list=NULL;
-    CHECK(!AT(dev,28,HeapCreate)(dev,&hd,&IID_ID3D12Heap,&heap));
+    CHECK(!AT(dev,28,WhHeapCreate)(dev,&hd,&IID_ID3D12Heap,&heap));
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=3*PAGE;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     CHECK(!AT(dev,30,Reserved)(dev,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&r));
     UINT tiles=0,count=1;D3D12_PACKED_MIP_INFO packed={0};D3D12_TILE_SHAPE shape={0};D3D12_SUBRESOURCE_TILING tiling={0};
