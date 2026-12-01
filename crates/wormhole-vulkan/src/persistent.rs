@@ -119,9 +119,29 @@ impl Store{
         }
         Ok(heap)
     }
+    // Never relocate or evict live resources: the 32-bit console aperture
+    // and GPU addresses must remain stable. Only release an empty arena.
+    fn trim_idle_arena(&mut self)->Result<bool>{
+        if self.arena.is_none()||self.live.values().any(|b|b.arena_slot.is_some()){return Ok(false);}
+        self.drain()?;
+        let a=self.arena.as_ref().ok_or(Error::Backend)?;
+        let allocated=self.allocated.checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
+        let usage=self.heap_usage[a.backing.heap].checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
+        let a=self.arena.take().ok_or(Error::Backend)?;
+        unsafe{self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
+        self.allocated=allocated;self.heap_usage[a.backing.heap]=usage;
+        println!("V02L ARENA_TRIM bytes={} heap={}",a.backing.allocated,a.backing.heap);
+        Ok(true)
+    }
+    fn admit_allocation(&mut self,size:u64,ty:u32)->Result<usize>{
+        match self.check_allocation(size,ty){
+            Err(Error::Limit)=>{if self.trim_idle_arena()?{self.check_allocation(size,ty)}else{Err(Error::Limit)}},
+            result=>result,
+        }
+    }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
-    fn allocate_backing(&self,size:u64,local:bool)->Result<Buffer>{
-        let d=&self.device;
+    fn allocate_backing(&mut self,size:u64,local:bool)->Result<Buffer>{
+        let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
@@ -137,7 +157,7 @@ impl Store{
             let compatible=|i:u32|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(flags);
             let ty=if local{(0..self.props.memory_type_count).find(|&i|compatible(i)&&!self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))}else{None}
                 .or_else(||(0..self.props.memory_type_count).find(|&i|compatible(i))).ok_or(Error::Backend)?;
-            let heap=self.check_allocation(req.size,ty)?;
+            let heap=self.admit_allocation(req.size,ty)?;
             let mut dedicated_info=vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
             let mut alloc=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
             let mut address_flags=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
@@ -174,6 +194,8 @@ impl Store{
         if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let buffer=if local&&self.arena_capacity.is_some(){
+            // Reject a request that cannot fit before reserving the arena.
+            if size>self.arena_capacity.ok_or(Error::Invalid)?.saturating_sub(PLACEMENT_ALIGN){return Err(Error::Limit);}
             self.ensure_arena()?;
             let a=self.arena.as_mut().ok_or(Error::Backend)?;
             let slot=a.ranges.allocate(size,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
@@ -454,7 +476,7 @@ impl Store{
         let logical=u64::from(width)*u64::from(height)*texel;
         if self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
-        let d=&self.device;
+        let d=self.device.clone();
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
             .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST)
@@ -469,7 +491,7 @@ impl Store{
                 out.memory_requirements
             };
             let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).ok_or(Error::Backend)?;
-            let heap=self.check_allocation(req.size,ty)?;
+            let heap=self.admit_allocation(req.size,ty)?;
             let mut dedicated_info=vk::MemoryDedicatedAllocateInfo::default().image(handle);
             let mut alloc=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
             if dedicated.requires_dedicated_allocation==vk::TRUE{alloc=alloc.push_next(&mut dedicated_info);}

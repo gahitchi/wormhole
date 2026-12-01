@@ -104,6 +104,9 @@ jobs:
       - name: V06 scalable resource and transport capacity
         run: |
           python3 ../../tools/native-vulkan/runtime_capacity.py --host target/debug/native-host --shaders "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/runtime-capacity"
+      - name: V02L reclaim idle physical arena under bounded allocation pressure
+        run: |
+          python3 ../../tools/native-vulkan/test_arena_pressure.py --host target/debug/native-host --shaders "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/arena-pressure"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -211,6 +214,7 @@ jobs:
             ${{ runner.temp }}/mutation.log
             ${{ runner.temp }}/native-provider.log
             ${{ runner.temp }}/runtime-capacity/
+            ${{ runner.temp }}/arena-pressure/
             ${{ runner.temp }}/native-provider-mutation.log
             ${{ runner.temp }}/pool-test/
             ${{ runner.temp }}/heap-budget.log
