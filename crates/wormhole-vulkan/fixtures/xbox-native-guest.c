@@ -14,6 +14,12 @@ typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_H
 typedef HRESULT (WINAPI *CreateQueue)(void *,const D3D12_COMMAND_QUEUE_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateList)(void *,const uint32_t *,void *,void *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_DESCRIPTOR_HEAP_DESC *,const GUID *,void **);
+typedef SIZE_T (WINAPI *CpuHandle)(void *);
+typedef void (WINAPI *CreateRtv)(void *,void *,const D3D12_RENDER_TARGET_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *ClearRtv)(void *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const RECT *);
+typedef void (WINAPI *Barrier)(void *,UINT,const D3D12_RESOURCE_BARRIER *);
+typedef void (WINAPI *TextureCopy)(void *,const D3D12_TEXTURE_COPY_LOCATION *,UINT,UINT,UINT,const D3D12_TEXTURE_COPY_LOCATION *,const D3D12_BOX *);
 typedef HRESULT (WINAPI *CreateFence)(void *,uint64_t,D3D12_FENCE_FLAGS,const GUID *,void **);
 typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
 typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
@@ -70,6 +76,46 @@ int main(void){
     if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 23;
     AT(list,15,Copy)(list,dst,0,src,0,68);
     if(AT(list,9,NoArg)(list)!=E_INVALIDARG)return 24;
+    /* Direct queue with persistent native render target and an RTV snapshot.
+       Readback is a separate submission after the clear. */
+    void *image=NULL,*rb=NULL,*rtvheap=NULL,*direct=NULL,*da=NULL,*dl=NULL;
+    heap.Type=D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC im=desc;im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=3;im.Height=2;
+    im.Format=DXGI_FORMAT_R8G8B8A8_UNORM;im.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if(AT(dev,27,CreateRes)(dev,&heap,D3D12_HEAP_FLAG_NONE,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image))return 26;
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Width=512;
+    if(AT(dev,27,CreateRes)(dev,&heap,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&rb))return 27;
+    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=1;
+    if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&rtvheap))return 28;
+    D3D12_CPU_DESCRIPTOR_HANDLE handle={AT(rtvheap,9,CpuHandle)(rtvheap)};
+    AT(dev,20,CreateRtv)(dev,image,NULL,handle);
+    q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;list_desc[0]=D3D12_COMMAND_LIST_TYPE_DIRECT;
+    if(AT(dev,8,CreateQueue)(dev,&q,&IID_ID3D12CommandQueue,&direct)||AT(dev,9,CreateAlloc)(dev,q.Type,&IID_ID3D12CommandAllocator,&da)||
+       AT(dev,73,CreateList)(dev,list_desc,da,NULL,&IID_ID3D12GraphicsCommandList,&dl))return 29;
+    FLOAT color[4]={1,0,1,1};
+    AT(dl,52,ClearRtv)(dl,handle,color,0,NULL);
+    AT(rtvheap,2,Release)(rtvheap); /* Recorded clear keeps its image. */
+    if(AT(dl,9,NoArg)(dl))return 30;
+    void *direct_lists[]={dl};AT(direct,10,Execute)(direct,1,direct_lists);
+    if(AT(da,8,NoArg)(da)||AT(dl,10,ResetList)(dl,da,NULL))return 31;
+    D3D12_RESOURCE_BARRIER barrier={0};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource=(ID3D12Resource *)image;barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+    AT(dl,26,Barrier)(dl,1,&barrier);
+    D3D12_TEXTURE_COPY_LOCATION from={0},to={0};from.pResource=(ID3D12Resource *)image;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    to.pResource=(ID3D12Resource *)rb;to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    to.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,3,2,1,256};
+    AT(dl,16,TextureCopy)(dl,&to,0,0,0,&from,NULL);
+    if(AT(dl,9,NoArg)(dl))return 32;
+    AT(direct,10,Execute)(direct,1,direct_lists);
+    D3D12_RANGE readback={0,512};
+    if(AT(rb,8,Map)(rb,0,&readback,(void **)&mapped)||!mapped)return 33;
+    const uint8_t magenta[4]={255,0,255,255};
+    for(unsigned row=0;row<2;row++)for(unsigned col=0;col<3;col++)if(memcmp(mapped+row*256+col*4,magenta,4))return 34;
+    for(unsigned row=0;row<2;row++)for(unsigned col=12;col<256;col++)if(mapped[row*256+col])return 35;
+    AT(rb,9,Unmap)(rb,0,&empty);
+    AT(dl,2,Release)(dl);AT(da,2,Release)(da);AT(direct,2,Release)(direct);AT(image,2,Release)(image);AT(rb,2,Release)(rb);
+    puts("V06G XBOX RTV PASS pixels=6 persistent_submissions=2");
     /* Children retain the device, and a recorded list retains resources. */
     if(AT(dev,2,Release)(dev)!=6)return 25;
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);

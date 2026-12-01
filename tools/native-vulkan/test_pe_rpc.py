@@ -11,6 +11,7 @@ def main():
     p.add_argument("--marker",default="V06E PE RPC PASS bytes=64 batch_bytes=272 timeline=4 stale_rejected=1")
     p.add_argument("--wine",default="wine")
     p.add_argument("--host-marker",help="Additional required native host log marker")
+    p.add_argument("--guest-marker",help="Additional required PE guest log marker")
     p.add_argument("--require-device",help="Require exact Vulkan vendor:device in host log")
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
@@ -30,6 +31,7 @@ def main():
                 (a.out/"guest.log").write_text(r.stdout+r.stderr)
                 print(r.stdout+r.stderr,end="")
                 assert r.returncode==0 and a.marker in r.stdout
+            if a.guest_marker:assert a.guest_marker in r.stdout
                 assert proc.wait(timeout=15)==0
             finally:
                 if proc.poll() is None:proc.kill();proc.wait()
