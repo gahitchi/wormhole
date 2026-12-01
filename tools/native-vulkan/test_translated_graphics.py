@@ -53,12 +53,15 @@ def main():
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--mode",choices=("device","staged"),default="staged")
     p.add_argument("--software",action="store_true")
+    p.add_argument("--linked",action="store_true")
+    p.add_argument("--unlinked-compiler",type=pathlib.Path)
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
     root=a.compiler.resolve();modules=root/"modules"
     receipt=json.loads((root/"receipt.json").read_text())
     assert receipt["scope"]=="synthetic_binary_graphics" and receipt["upstream_commit"]==PIN and receipt["upstream_tree"]==TREE
-    assert receipt["software"] is a.software
+    assert receipt["software"] is a.software and receipt.get("linked",False) is a.linked
+    assert not a.linked or a.unlinked_compiler is not None
     assert {r["shader"] for r in receipt["records"]}=={"vs_fixture","ps_fixture","ps_wrong"}
     hashes={}
     for r in receipt["records"]:
@@ -66,6 +69,8 @@ def main():
         assert sha(mod)==r["sha256"] and sha(root/"inputs"/(name+".bin"))==r["code_sha256"]
         assert sha(root/"inputs/disasm"/(name+".s"))==meta["src_sha256"]
         assert meta["stage"]==name[:2] and meta["wave64"] is False
+        assert meta.get("inputs",[])==([0] if a.linked and name.startswith("ps") else [])
+        assert meta.get("outputs",[])==([0] if a.linked or name.startswith("ps") else [])
         assert meta["push_constant_bytes"]==128 and meta["bindings"]==[] and not meta.get("pc_tail")
         assert set(meta["capabilities"])<={"Shader","DrawParameters","DenormPreserve","SignedZeroInfNanPreserve"}
         assert set(meta["float_controls"] if "float_controls" in meta else [])==(set() if a.software else
@@ -97,6 +102,7 @@ def main():
         assert r.returncode!=0 and error in r.stdout and "selected=" not in r.stdout,(name,r.stdout)
     r=invoke(["--command-stream",modules,packet],"gpu.log")
     print(r.stdout,end="");assert r.returncode==0
+    assert f"V05_GRAPHICS_LINK locations={int(a.linked)} flat={int(a.linked)}" in r.stdout
     assert "V05_TRANSLATED_GRAPHICS draws=3 pipeline_variants=1 target_views=1 pc_bytes=128" in r.stdout
     assert "V04_QUEUE_SUBMITS batches=2 timeline_start=1 timeline_end=3 host_waits=1 translated_dispatches=0" in r.stdout
     assert re.search(r"^FOUNDATION PASS scope=synthetic readback_bytes=80 commands=13 logical_bytes=208 physical_allocation_bytes=\d+ pipeline_builds=1 .*validation_errors=0$",r.stdout,re.M)
@@ -105,8 +111,21 @@ def main():
     shutil.copyfile(modules/"ps_wrong.spv",mutation/"ps_fixture.spv")
     r=invoke(["--command-stream",mutation,packet],"mutation.log")
     assert r.returncode!=0 and "backend readback mismatch" in r.stdout and "FOUNDATION PASS" not in r.stdout,r.stdout
+    if a.linked:
+        mismatch=a.out/"mismatch";mismatch.mkdir()
+        original=json.loads((a.unlinked_compiler/"receipt.json").read_text())
+        assert original["software"] is a.software and not original.get("linked",False)
+        assert original["upstream_commit"]==PIN and original["upstream_tree"]==TREE
+        vs=a.unlinked_compiler/"modules/vs_fixture.spv"
+        assert sha(vs)==next(r["sha256"] for r in original["records"] if r["shader"]=="vs_fixture")
+        shutil.copyfile(vs,mismatch/"vs_fixture.spv")
+        shutil.copyfile(modules/"ps_fixture.spv",mismatch/"ps_fixture.spv")
+        r=invoke(["--command-stream",mismatch,packet],"mismatch.log")
+        assert r.returncode!=0 and "translated graphics location mismatch" in r.stdout and "FOUNDATION PASS" not in r.stdout,r.stdout
     (a.out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_graphics_execution","software":a.software,
+        "linked":a.linked,"interface_mismatch_rejected":a.linked,
         "checked_bytes":80,"draws":3,"batches":2,"module_sha256":hashes,"negative_controls":len(cases),"mutation_rejected":True,
         "wire_sha256":hashlib.sha256(lower.read_bytes()).hexdigest()},indent=2)+"\n")
     print("V05 TRANSLATED GRAPHICS PASS binary_stages=2 draws=3 batches=2 pc_bytes=128 rejected=5 mutation_rejected=1 software="+str(a.software).lower())
+    if a.linked:print("V05 FLAT LINK PASS varying_locations=1 distinct_vertices=3 mismatch_rejected=1")
 if __name__=="__main__":main()

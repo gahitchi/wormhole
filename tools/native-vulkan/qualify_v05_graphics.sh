@@ -28,6 +28,8 @@ unset WORMHOLE_REQUIRE_CPU VK_DRIVER_FILES VK_ICD_FILENAMES
 unset VK_LAYER_ENABLES WORMHOLE_HEAP_CAP_BYTES WORMHOLE_BUFFER_PLACEMENT
 echo "=== V05E1 STRICT GRAPHICS COMPILER ==="
 python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$SOURCE" --out "$OUT/compiler"
+echo "=== V05E2 LINKED GRAPHICS COMPILER ==="
+python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$SOURCE" --out "$OUT/compiler-linked" --linked
 echo "=== BUILD NATIVE RUNTIME ==="
 cargo build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml
 BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
@@ -36,6 +38,8 @@ echo "=== V05D4 CONFIGURED GRAPHICS STATE ==="
 python3 tools/native-vulkan/test_graphics_state_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/state-test" --mode device
 echo "=== V05E1 TRANSLATED GRAPHICS ==="
 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
+echo "=== V05E2 LINKED GRAPHICS ==="
+python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-linked" --out "$OUT/linked-test" --mode device --linked --unlinked-compiler "$OUT/compiler"
 rm -rf -- "$OUT/target"
-echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1"
+echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1 flat_link=1"
 echo "Receipts: $OUT"

@@ -33,17 +33,41 @@ SOURCES={
 SOURCES['ps_wrong']=list(SOURCES['ps_fixture'])
 SOURCES['ps_wrong'][0]='v_mov_b32 v0, s2'
 
+def linked_sources():
+    # Vertex 0 exports the original SGPR color, vertex 1 flips red,
+    # vertex 2 flips green. The flat pixel input must use vertex 0;
+    # an accidental smooth interface does not reproduce the oracle.
+    vs=SOURCES["vs_fixture"][:-2]+[
+        "v_lshlrev_b32 v5, 31, v0",
+        "v_ashrrev_i32 v5, 31, v5",
+        "v_and_b32 v5, 0x3f800000, v5",
+        "v_xor_b32 v5, s0, v5",
+        "v_lshlrev_b32 v6, 30, v0",
+        "v_ashrrev_i32 v6, 31, v6",
+        "v_and_b32 v6, 0x3f800000, v6",
+        "v_xor_b32 v6, s1, v6",
+        "v_mov_b32 v7, s2","v_mov_b32 v8, s3",
+        "exp param0 v5, v6, v7, v8",
+        "exp pos0 v1, v2, v3, v4 done","s_endpgm",
+    ]
+    ps=[f"v_interp_mov_f32 v{i}, p0, attr0.{c}" for i,c in enumerate("xyzw")]
+    ps+=["exp mrt0 v0, v1, v2, v3 done vm","s_endpgm"]
+    wrong=list(ps);wrong[0]="v_interp_mov_f32 v0, p0, attr0.z"
+    return {"vs_fixture":vs,"ps_fixture":ps,"ps_wrong":wrong}
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--software",action="store_true")
+    p.add_argument("--linked",action="store_true")
     a=p.parse_args();source,out=a.source.resolve(),a.out.resolve()
+    sources=linked_sources() if a.linked else SOURCES
     require(source!=out and source not in out.parents,"output inside source")
     out.mkdir(parents=True,exist_ok=False)
     upstream=out/"upstream";export(source,upstream)
     root=out/"inputs";root.mkdir();listings=root/"disasm";listings.mkdir();(root/"fspx").mkdir()
-    for name,lines in SOURCES.items():
+    for name,lines in sources.items():
         code=root/(name+".bin");assemble_fixture(lines,32,code)
         decode_binary(upstream,code,32,listings/(name+".s"))
         (root/(name+".dxbc")).write_bytes(b"DXBC"+bytes(28))
@@ -53,16 +77,18 @@ def main():
           "--wave64-emulate","--wave64-graphics","error","--assembler","python","--pc-tail-ubo"]
     if a.software:args.append("--no-float-controls")
     run(args,out/"compile.log")
-    index=json.loads((dest/"index.json").read_text());require(set(index)==set(SOURCES),"unexpected module index")
+    index=json.loads((dest/"index.json").read_text());require(set(index)==set(sources),"unexpected module index")
     records=[]
-    for name in SOURCES:
+    for name in sources:
         meta=index[name];mod=dest/(name+".spv");stage=name[:2]
         require("error" not in meta and meta.get("stage")==stage and meta.get("wave64") is False,"incorrect stage or wave")
         require(meta.get("push_constant_bytes")==128 and not meta.get("pc_tail") and meta.get("bindings")==[],"incorrect graphics ABI")
         require(set(meta.get("features",[]))==({"shaderDrawParameters"} if stage=="vs" else set()),"unexpected graphics features")
         allowed={"Shader","DrawParameters","DenormPreserve","SignedZeroInfNanPreserve"}
         require(set(meta["capabilities"])<=allowed,"unexpected graphics capability")
-        require(not meta.get("inputs") and not meta.get("vertex_inputs") and not meta.get("writes_depth"),"unexpected stage interface")
+        require(meta.get("inputs",[])==([0] if a.linked and stage=="ps" else [])
+                and not meta.get("vertex_inputs") and not meta.get("writes_depth"),"unexpected stage interface")
+        require(meta.get("outputs",[])==([0] if stage=="ps" or a.linked else []),"unexpected output locations")
         require(set(meta.get("float_controls",[]))==(set() if a.software else
             {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}),"incorrect float mode")
         require(meta["src_sha256"]==sha(listings/(name+".s")),"listing identity mismatch")
@@ -70,8 +96,12 @@ def main():
         run(["spirv-dis",mod,"-o",dest/(name+".dis")],dest/(name+"-dis.log"))
         dis=(dest/(name+".dis")).read_text()
         require(("BuiltIn Position" if stage=="vs" else "Location 0") in dis,"export missing")
+        if a.linked and stage=="ps":
+            require("OpDecorate %in_attr0 Flat" in dis or any(" Flat" in line and "OpDecorate" in line for line in dis.splitlines()),"flat interpolation missing")
+        if a.linked and stage=="vs":
+            require("Location 0" in dis,"vertex varying missing")
         records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),"metadata":meta})
     (out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_graphics","upstream_commit":PIN,"upstream_tree":TREE,
-        "software":a.software,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
-    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower())
+        "software":a.software,"linked":a.linked,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
+    print("V05 GRAPHICS COMPILER PASS binary_modules=2 mutation_modules=1 abi=128 software="+str(a.software).lower()+" linked="+str(a.linked).lower())
 if __name__=="__main__":main()

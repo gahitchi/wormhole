@@ -1375,5 +1375,49 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
         }
         if entries!=1{return Err("expected one graphics entry point".into());}
     }
+    let (vin,vout,_)=graphics_locations(vs)?;
+    let (fin,fout,flat)=graphics_locations(fs)?;
+    if !vin.is_empty() || vout!=fin || !matches!(vout.len(),0|1) ||
+        vout.iter().any(|&v|v!=0) || fout!=BTreeSet::from([0]) || flat!=fin{
+        return Err("translated graphics location mismatch".into());
+    }
+    println!("V05_GRAPHICS_LINK locations={} flat={}",fin.len(),flat.len());
     Ok(())
+}
+// SPIR-V reflection for the narrow vec4<f32> location contract. Builtins
+// are intentionally excluded. Full arbitrary interfaces remain unsupported.
+fn graphics_locations(words:&[u32])->Result<(BTreeSet<u32>,BTreeSet<u32>,BTreeSet<u32>)>{
+    let mut loc=BTreeMap::new();let mut flats=BTreeSet::new();
+    let mut vars=BTreeMap::new();let mut pointers=BTreeMap::new();
+    let mut vectors=BTreeMap::new();let mut floats=BTreeSet::new();
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;
+        if n==0 || n>words.len()-i{return Err("invalid graphics instruction".into());}
+        let a=&words[i..i+n];
+        match op{
+            71 if n==4 && a[2]==30=>{if loc.insert(a[1],a[3]).is_some(){return Err("duplicate graphics location".into());}},
+            71 if n==3 && a[2]==14=>{flats.insert(a[1]);},
+            59 if n>=4=>{vars.insert(a[2],(a[1],a[3]));},
+            32 if n==4=>{pointers.insert(a[1],(a[2],a[3]));},
+            23 if n==4=>{vectors.insert(a[1],(a[2],a[3]));},
+            22 if n==3 && a[2]==32=>{floats.insert(a[1]);},
+            _=>{},
+        }
+        i+=n;
+    }
+    let mut input=BTreeSet::new();let mut output=BTreeSet::new();let mut flat=BTreeSet::new();
+    for (id,location) in loc{
+        let &(ptr,storage)=vars.get(&id).ok_or("location variable missing")?;
+        let &(class,ty)=pointers.get(&ptr).ok_or("location pointer missing")?;
+        let &(component,count)=vectors.get(&ty).ok_or("location must be vec4")?;
+        if class!=storage || count!=4 || !floats.contains(&component){return Err("location type mismatch".into());}
+        let inserted=match storage{
+            1=>{if flats.contains(&id){flat.insert(location);}input.insert(location)},
+            3=>output.insert(location),
+            _=>return Err("unsupported location storage".into()),
+        };
+        if !inserted{return Err("duplicate stage location".into());}
+    }
+    Ok((input,output,flat))
 }
