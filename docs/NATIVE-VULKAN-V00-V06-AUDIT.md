@@ -1,6 +1,6 @@
 # Native Vulkan V00–V06 evidence audit — 2026-12-01
 
-Branch: experimental/native-vulkan. Reviewed code checkpoint d7008379dac87a3a618813e6ec80008484cf5f1b. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
+Branch: experimental/native-vulkan. Reviewed code checkpoint 3a5583d9be86d328340d275e84273aa906dae70c. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
 
 | Milestone | Established evidence | Still open |
 |---|---|---|
@@ -15,7 +15,14 @@ Branch: experimental/native-vulkan. Reviewed code checkpoint d7008379dac87a3a618
 | V06 I | Persistent pipeline objects, trusted exact root+shader identity lookup, Xbox root/PSO/draw slots; compiler run 46661354006 passed two draws, 64 pixels, unknown shader rejection, exactly one native pipeline creation | Strict hardware; general shader/root/descriptor ABI |
 | V06 J | Device-local DEFAULT buffer heap and placed view creation through Xbox slots 28/29; copy resolution at physical offsets; deferred heap destruction | Foundation 46665165466 and compiler 46665165425 passed; physical qualification and general placement remain open |
 | V06 K | DEFAULT committed buffers and Xbox allocation query, 196608-byte aggregate query, actual 64-byte readback; foundation 46665420946 and compiler 46665420852 passed | Physical qualification, general resource descriptions and UAV |
-| V06 L | PE XMem export lookup, contiguous/scattered backing holds and exact run projection; independent fake-export Wine fixture | Hosted qualification pending; not connected to native GPU allocation or actual XMem |
+| V06 L | PE XMem export lookup, contiguous/scattered backing holds and exact run projection; independent fake-export Wine fixture | Foundation 46665784102 and compiler 46665784120 passed; actual XMem remains unqualified |
+| V06 M | File-backed PE/Linux bulk arena, 1 MiB patterned GPU roundtrip | Foundation 46666334245 and compiler 46666334240 passed; not zero-copy GPU import |
+| V06 N/O | Registered VA, explicit read-only scattered XMem staging, invalidation and retirement | Foundation 46666690805 and compiler 46666690853 passed; synthetic XMem exports only, real writable backing unsupported |
+| V06 P | Strict DXBC/FSPX directory validation, exact full synthetic container PSO identity | Foundation 46667046294 and compiler 46667046257 passed; general shader metadata not implemented |
+| V06 Q | Persistent translated compute root UAV, bounded VA to BDA and native UBO descriptor | Committed; new binary compiler/dispatch gate pending |
+| V06 R | Actual async copy ticket and timeline-backed Xbox fence poll/wait | Foundation 46667470910 and compiler 46667471111 passed; one in-flight copy, not general async queues |
+| V06 S | Native X11 WSI swapchain, Xbox PresentX single plane | Initial validation hazard corrected with binary WSI semaphores; rerun pending |
+| V06 T | Isolated explicit native release package/launcher and hash mutation test | Hosted gate pending; private title launcher not integrated |
 | V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
 
 ## Latest V06I hosted receipt
@@ -33,7 +40,7 @@ Foundation 46665165466: native and Wine jobs passed, log confirms one 131072-byt
 - [V02A pool](NATIVE-VULKAN-V02-RECEIPT.md), [B placement](NATIVE-VULKAN-V02B-RECEIPT.md), [C addresses](NATIVE-VULKAN-V02C-RECEIPT.md), [D recycling](NATIVE-VULKAN-V02D-RECEIPT.md), [E corrected recycling/staging](NATIVE-VULKAN-V02E-RECEIPT.md), [F heaps](NATIVE-VULKAN-V02F-RECEIPT.md).
 - [V03A compiler](NATIVE-VULKAN-V03A-RECEIPT.md), [B execution](NATIVE-VULKAN-V03B-RECEIPT.md), [C image](NATIVE-VULKAN-V03C-RECEIPT.md), [combined V03D/E, V04, V05A hardware](NATIVE-VULKAN-V03-V05-HARDWARE.md).
 - [V05 hardware queue](NATIVE-VULKAN-V05-HARDWARE-QUEUE.md), [B](NATIVE-VULKAN-V05B-RECEIPT.md), [C](NATIVE-VULKAN-V05C-RECEIPT.md), [D1](NATIVE-VULKAN-V05D1-RECEIPT.md), [D2](NATIVE-VULKAN-V05D2-RECEIPT.md), [D3](NATIVE-VULKAN-V05D3-RECEIPT.md).
-- [V06A](NATIVE-VULKAN-V06A-PROVIDER.md), [B](NATIVE-VULKAN-V06B-SESSION.md), [C](NATIVE-VULKAN-V06C-BUFFERS.md), [D](NATIVE-VULKAN-V06D-XBOX-ABI.md), [E](NATIVE-VULKAN-V06E-TRANSPORT.md), [F](NATIVE-VULKAN-V06F-INTEGRATION.md), [G](NATIVE-VULKAN-V06G-IMAGES.md), [H](NATIVE-VULKAN-V06H-RTV.md), [I](NATIVE-VULKAN-V06I-PSO.md), [J](NATIVE-VULKAN-V06J-HEAPS.md), [K](NATIVE-VULKAN-V06K-COMMITTED.md), [L](NATIVE-VULKAN-V06L-XMEM.md).
+- [V06A](NATIVE-VULKAN-V06A-PROVIDER.md), [B](NATIVE-VULKAN-V06B-SESSION.md), [C](NATIVE-VULKAN-V06C-BUFFERS.md), [D](NATIVE-VULKAN-V06D-XBOX-ABI.md), [E](NATIVE-VULKAN-V06E-TRANSPORT.md), [F](NATIVE-VULKAN-V06F-INTEGRATION.md), [G](NATIVE-VULKAN-V06G-IMAGES.md), [H](NATIVE-VULKAN-V06H-RTV.md), [I](NATIVE-VULKAN-V06I-PSO.md), [J](NATIVE-VULKAN-V06J-HEAPS.md), [K](NATIVE-VULKAN-V06K-COMMITTED.md), [L](NATIVE-VULKAN-V06L-XMEM.md), [M](NATIVE-VULKAN-V06M-ARENA.md), [N/O](NATIVE-VULKAN-V06NO-XMEM-SOURCE.md), [P](NATIVE-VULKAN-V06P-CONTAINERS.md), [Q](NATIVE-VULKAN-V06Q-COMPUTE.md), [R](NATIVE-VULKAN-V06R-ASYNC.md), [S](NATIVE-VULKAN-V06S-PRESENT.md), [T](NATIVE-VULKAN-V06T-LAUNCHER.md).
 
 ## Qualification queue
 
@@ -50,10 +57,10 @@ These scripts preserve failure receipts and remove only their own build/prefix o
 ## V06 remaining production exit work, in dependency order
 
 1. Reconcile exact private launcher and provider ABI inventory with pinned sources. Keep backend selection opt-in and separate; no reference provider overwrite.
-2. Extend the V06J/K bounded actual Xbox heap/placed/committed path to general heap types and placement. Connect the V06L PE XMem acquisition helper to real shared backing transport, mapping generation, invalidation and guest VA. A separate Linux process cannot import Wine process pointers directly.
+2. Extend the V06J/K bounded actual Xbox heap/placed/committed path to general heap types and placement. Extend V06M shared staging and V06N/O read-only registered source path to actual writable XMem backing, alias visibility, precise invalidation and shader VA consumers. A separate Linux process cannot import Wine process pointers directly.
 3. Derive and implement the real title shader-container / root-signature and PSO identity contract; route general validated RDNA2 code to SPIR-V, including shader-visible descriptors and stage-dependent root data. The V06I registry is a deliberately bounded prepared-fixture path, not arbitrary title shader support.
-4. Connect remaining command slots, inline packet recording, state transitions and real asynchronous fence/queue semantics; current synchronous copy/direct submission is correct only within its documented profile.
-5. Connect native presentation and actual launcher selection. Require truthful feature negotiation and fail visibly on unimplemented slots. No silent D3D12 fallback.
+4. Connect remaining command slots, inline packet recording, state transitions and real asynchronous fence/queue semantics; V06R covers one in-flight async copy, not general asynchronous graphics, compute, future fence events or multi-queue lifetimes.
+5. Extend V06S fixed X11 single-plane presentation and V06T isolated synthetic launcher to the actual title window, frame pacing, resize, input, and private launcher/provider selection. Require truthful feature negotiation and fail visibly on unimplemented slots. No silent D3D12 fallback.
 6. Verify hardware gates and an integrated non-title launcher/provider smoke before declaring V06 closure. V07 only after a genuine runnable path and explicit private inputs.
 
 No retail title execution, VRAM savings or FPS improvement is asserted. Preserve the existing D3D12/Proton reference backend. Do not equate synthetic completion with production integration.

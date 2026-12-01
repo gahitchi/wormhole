@@ -329,6 +329,18 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-present-guest.c -luuid -o "$RUNNER_TEMP/xbox-present-guest.exe"
           xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-present-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/present-test" --marker "V06S XBOX PRESENT PASS frames=2 tokens=11,12" --host-marker "V06S PRESENT PASS frame=2 token=12"
           grep -F 'V06S PRESENT PASS frame=1 token=11' "$RUNNER_TEMP/present-test/host.log"
+      - name: V06T isolated revision-pinned native launcher bundle
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}"
+          python3 tools/native-vulkan/build_native_bundle.py --revision "$GITHUB_SHA" --out "$RUNNER_TEMP/native-bundle" --cargo-target "$RUNNER_TEMP/native-release-target"
+          python3 tools/native-vulkan/launch_native_bundle.py --backend native-vulkan --bundle "$RUNNER_TEMP/native-bundle" --revision "$GITHUB_SHA" --out "$RUNNER_TEMP/native-launch" --software
+          cp "$RUNNER_TEMP/native-bundle/manifest.json" "$RUNNER_TEMP/native-bundle-manifest.json"
+          # Corrupt an actual staged artifact; launcher must reject before starting host.
+          printf X >> "$RUNNER_TEMP/native-bundle/d3d12_xs_native.dll"
+          if python3 tools/native-vulkan/launch_native_bundle.py --backend native-vulkan --bundle "$RUNNER_TEMP/native-bundle" --revision "$GITHUB_SHA" --out "$RUNNER_TEMP/native-invalid" --software; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/native-invalid"
       - name: Preserve PE transport evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -343,4 +355,7 @@ jobs:
             ${{ runner.temp }}/xmem-source-test/
             ${{ runner.temp }}/async-test/
             ${{ runner.temp }}/present-test/
+            ${{ runner.temp }}/native-bundle-manifest.json
+            ${{ runner.temp }}/native-launch/receipt.json
+            ${{ runner.temp }}/native-launch/execution/
           if-no-files-found: warn
