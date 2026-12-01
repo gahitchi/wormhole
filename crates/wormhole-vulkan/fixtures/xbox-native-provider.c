@@ -22,9 +22,9 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; Resource *va_resources; uint64_t next_va; };
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved; MemoryHeap *tile_refs[64]; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
-struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; Resource *va_resources; uint64_t next_va; };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *tile_refs[64]; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
+struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
 enum { VIEW_EMPTY, VIEW_CBV, VIEW_SRV, VIEW_UAV, VIEW_SAMPLER, VIEW_RTV };
@@ -139,7 +139,7 @@ static ULONG WINAPI release(Obj *o){
     case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
     case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved)for(unsigned i=0;i<64;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
-    case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
+    case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
     case PIPELINE:{Pipeline *p=(Pipeline *)o;uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");release(&p->root->obj);break;}
     case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);release(&l->allocator->obj);break;}
@@ -213,19 +213,32 @@ static void assign_va(Device *d,Resource *r){
     r->va=d->next_va;d->next_va+=(r->desc.Width+65535)&~UINT64_C(65535);
     r->va_next=d->va_resources;d->va_resources=r;
 }
+static unsigned color_texel(DXGI_FORMAT format);
+static int texture_desc(const D3D12_RESOURCE_DESC *desc){
+    return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&!desc->Alignment&&desc->Width&&desc->Width<=16384&&desc->Height&&desc->Height<=16384&&desc->DepthOrArraySize==1&&desc->MipLevels==1&&color_texel(desc->Format)&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc->Flags==D3D12_RESOURCE_FLAG_NONE);
+}
 /* Xbox slot 25 places the aggregate result pointer before the device. */
 static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_ALLOCATION_INFO *out,Device *d,UINT visible,UINT count,const D3D12_RESOURCE_DESC *descs){
     if(!out)return NULL;
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX,0};
     if(visible>1||!count||count>256||!descs)return out;
-    uint64_t total=0;
+    uint64_t total=0,maximum=65536;
     for(UINT i=0;i<count;i++){
-        if(!shader_buffer_desc(d,&descs[i]))return out;
-        uint64_t reserved=(descs[i].Width+65535)&~UINT64_C(65535);
-        if(reserved>UINT64_MAX-total||(!getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")&&reserved>16u*1024u*1024u-total))return out;
+        uint64_t reserved,alignment=65536;
+        if(shader_buffer_desc(d,&descs[i]))reserved=(descs[i].Width+65535)&~UINT64_C(65535);
+        else if(d->texture_heaps&&texture_desc(&descs[i])){
+            uint8_t b[12],result[16];wh_put32(b,(uint32_t)descs[i].Width);wh_put32(b+4,descs[i].Height);wh_put32(b+8,(uint32_t)descs[i].Format);
+            if(wh_rpc_call(&d->rpc,53,b,12,result,16))return out;
+            reserved=wh_get64(result);alignment=wh_get64(result+8);
+        }else return out;
+        if(!alignment||(alignment&(alignment-1))||total>UINT64_MAX-(alignment-1))return out;
+        total=(total+alignment-1)&~(alignment-1);if(alignment>maximum)maximum=alignment;
+        if(reserved>UINT64_MAX-total||(!getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")&&(total>16u*1024u*1024u||reserved>16u*1024u*1024u-total)))return out;
         total+=reserved;
     }
-    *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,65536};return out;
+    if(total>UINT64_MAX-(maximum-1))return out;
+    total=(total+maximum-1)&~(maximum-1);
+    *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};return out;
 }
 static unsigned color_texel(DXGI_FORMAT format){
     switch(format){
@@ -278,13 +291,13 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     uint8_t b[8],result[8];wh_put64(b,desc->Width);
     hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
-    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;*out=r;return S_OK;
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;r->pageable=d->residency_enabled;r->residency=1;*out=r;return S_OK;
 }
 static uint64_t WINAPI gpu_address(Resource *r){if(!r->va)fatal("GPU VA unavailable for resource profile");return r->va;}
 static HRESULT WINAPI map(Resource *r,UINT sub,const D3D12_RANGE *read,void **out){
     if(!out)return E_POINTER;
     *out=NULL;
-    if(sub!=0||r->mapped||r->reserved||r->placed||r->backing||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return E_INVALIDARG;
+    if(sub!=0||r->mapped||(r->pageable&&!r->residency)||r->reserved||r->placed||r->backing||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return E_INVALIDARG;
     SIZE_T begin=read?read->Begin:0,end=read?read->End:(SIZE_T)r->desc.Width;
     if(begin>end||end>r->desc.Width)return E_INVALIDARG;
     uint8_t *bytes=calloc(1,(size_t)r->desc.Width);if(!bytes)return E_OUTOFMEMORY;
@@ -340,18 +353,38 @@ static HRESULT WINAPI reset_allocator(Allocator *a){
     a->generation++;return S_OK;
 }
 static int child(const Obj *o,const Device *d,unsigned kind){return o&&o->kind==kind&&o->parent==d;}
+static int resource_resident(const Resource *r){return !r->pageable||r->residency!=0;}
+static HRESULT change_residency(Device *d,UINT count,Obj *const *objects,int make){
+    if(!count)return S_OK;
+    if(!d->residency_enabled)return E_NOTIMPL;
+    if(count>64||!objects)return E_INVALIDARG;
+    uint8_t b[4+64*8];wh_put32(b,make?1:0);
+    for(UINT i=0;i<count;i++){
+        Obj *o=objects[i];if(!child(o,d,RES))return E_INVALIDARG;
+        Resource *r=(Resource *)o;if(!r->pageable||r->mapped||(!make&&!r->residency)||(make&&r->residency==UINT32_MAX))return E_INVALIDARG;
+        for(UINT j=0;j<i;j++)if(objects[j]==o)return E_INVALIDARG;
+        wh_put64(b+4+8*i,r->id);
+    }
+    HRESULT hr=status(wh_rpc_call(&d->rpc,52,b,4+8*count,NULL,0));
+    if(SUCCEEDED(hr))for(UINT i=0;i<count;i++){Resource *r=(Resource *)objects[i];if(make)r->residency++;else r->residency--;}
+    return hr;
+}
+static HRESULT WINAPI make_resident(Device *d,UINT count,Obj *const *objects){return change_residency(d,count,objects,1);}
+static HRESULT WINAPI evict(Device *d,UINT count,Obj *const *objects){return change_residency(d,count,objects,0);}
 static HRESULT WINAPI create_memory_heap(Device *d,const D3D12_HEAP_DESC *desc,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Heap,out);if(FAILED(hr))return hr;
     if(!desc)return E_INVALIDARG;
     const D3D12_HEAP_PROPERTIES *p=&desc->Properties;
     if(!desc->SizeInBytes||desc->SizeInBytes%65536||desc->SizeInBytes>runtime_resource_limit())return E_INVALIDARG;
-    if((desc->Alignment&&desc->Alignment!=65536)||desc->Flags!=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS||
+    int image_heap=d->texture_heaps&&(desc->Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES||desc->Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
+    if((desc->Alignment&&desc->Alignment!=65536)||(!image_heap&&desc->Flags!=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)||
        p->Type!=D3D12_HEAP_TYPE_DEFAULT||p->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
        p->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||p->CreationNodeMask>1||p->VisibleNodeMask>1)return E_NOTIMPL;
     MemoryHeap *h=calloc(1,sizeof(*h));if(!h)return E_OUTOFMEMORY;
     uint8_t b[16],result[8];wh_put64(b,desc->SizeInBytes);
-    h->tile_pool=d->sparse_guest;
-    if(h->tile_pool){
+    h->image_heap=image_heap;h->tile_pool=d->sparse_guest&&!image_heap;
+    if(h->image_heap)hr=status(wh_rpc_call(&d->rpc,54,b,8,result,8));
+    else if(h->tile_pool){
         wh_put64(b,0);wh_put64(b+8,desc->SizeInBytes);
         hr=status(wh_rpc_call(&d->rpc,48,b,16,result,8));
     }else hr=status(wh_rpc_call(&d->rpc,25,b,8,result,8));
@@ -365,6 +398,16 @@ static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,cons
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!child(h?&h->obj:NULL,d,MEMHEAP)||!desc)return E_INVALIDARG;
     if(h->tile_pool)return E_NOTIMPL;
+    if(h->image_heap){
+        if(!texture_desc(desc))return E_NOTIMPL;
+        int target=desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if(target!=(h->desc.Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES)|| (clear&&(!target||clear->Format!=desc->Format)))return E_INVALIDARG;
+        if(!((target&&state==D3D12_RESOURCE_STATE_RENDER_TARGET)||state==D3D12_RESOURCE_STATE_COPY_DEST||state==D3D12_RESOURCE_STATE_COPY_SOURCE))return E_NOTIMPL;
+        Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+        uint8_t b[28],result[8];wh_put64(b,h->id);wh_put64(b+8,offset);wh_put32(b+16,(uint32_t)desc->Width);wh_put32(b+20,desc->Height);wh_put32(b+24,(uint32_t)desc->Format);
+        hr=status(wh_rpc_call(&d->rpc,56,b,28,result,8));if(FAILED(hr)){free(r);return hr;}
+        init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=h->desc.Properties;r->state=state;*out=r;return S_OK;
+    }
     if(clear||state!=D3D12_RESOURCE_STATE_COMMON||!shader_buffer_desc(d,desc))return E_NOTIMPL;
     if(!can_assign_va(d,desc))return E_OUTOFMEMORY;
     if(!desc->Width||desc->Width%4||offset%65536||offset>h->desc.SizeInBytes||desc->Width>h->desc.SizeInBytes-offset)return E_INVALIDARG;
@@ -683,7 +726,7 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
        (dst->backing&&(!l->obj.parent->xmem_writeback||dst->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(dst)))||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed&&!dst->reserved)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed&&!src->reserved)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
     if(mixed&&(src->backing||dst->backing||src->reserved||dst->reserved)){l->error=E_NOTIMPL;return;}
-    if(!sparse_range(src,so,n)||!sparse_range(dst,doff,n)){l->error=E_INVALIDARG;return;}
+    if(!resource_resident(src)||!resource_resident(dst)||!sparse_range(src,so,n)||!sparse_range(dst,doff,n)){l->error=E_INVALIDARG;return;}
     if(l->ordered_count>=192){l->error=E_INVALIDARG;return;}l->ordered[l->ordered_count++]=(uint8_t)l->count;
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
 }
@@ -1047,7 +1090,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         ImageOp *op=&lists[i]->images[j];size_t k=0;
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
-        if(states[k]!=op->before||(op->buffer&&op->buffer->mapped))fatal("image state or mapping mismatch");
+        if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
         if(op->words[0]==5){
             Resource *src=op->buffer;size_t s=0;while(s<used&&resources[s]!=src)s++;
             if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
@@ -1153,7 +1196,7 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
            l->generation!=l->allocator->generation||l->allocator->type!=queue->type)fatal("unclosed, invalid or stale list");
         for(unsigned j=0;j<l->count;j++){
             Copy *c=&l->copies[j];
-            if(c->src->mapped||c->dst->mapped)fatal("mapped resource in queue submission");
+            if(c->src->mapped||c->dst->mapped||!resource_resident(c->src)||!resource_resident(c->dst))fatal("mapped or nonresident resource in queue submission");
             if(!sparse_range(c->src,c->so,c->n)||!sparse_range(c->dst,c->doff,c->n))fatal("unmapped sparse range in queue submission");
         }
     }
@@ -1274,7 +1317,7 @@ static void common(Slot *t,unsigned n,int child_object){
 static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     (void)once;(void)param;(void)context;
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
-    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,17,create_cbv);SLOT(dev_vt,18,create_srv);SLOT(dev_vt,19,create_uav);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,22,create_sampler);SLOT(dev_vt,23,copy_descriptors);SLOT(dev_vt,24,copy_descriptors_simple);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,67,deserialize_compute);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,30,create_reserved);SLOT(dev_vt,42,resource_tiling);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
+    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,17,create_cbv);SLOT(dev_vt,18,create_srv);SLOT(dev_vt,19,create_uav);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,22,create_sampler);SLOT(dev_vt,23,copy_descriptors);SLOT(dev_vt,24,copy_descriptors_simple);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,67,deserialize_compute);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,30,create_reserved);SLOT(dev_vt,34,make_resident);SLOT(dev_vt,35,evict);SLOT(dev_vt,42,resource_tiling);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
@@ -1298,7 +1341,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(!InitOnceExecuteOnce(&tables_once,init_tables,NULL,NULL))return E_FAIL;
     Device *d=calloc(1,sizeof(*d));if(!d)return E_OUTOFMEMORY;
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
-    uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
+    uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
     init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;*out=d;return S_OK;
 }

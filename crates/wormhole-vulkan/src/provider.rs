@@ -373,3 +373,30 @@ pub extern "C" fn wh_native_tile_pool_destroy_v2(id:u64,pool:u64)->i32{
 pub extern "C" fn wh_native_sparse_tile_batch_v2(id:u64,buffer:u64,offset:u64,pool:u64,index:u64,count:u64)->i32{
     status(||buffer_call(id,|s|s.sparse_tile_batch(buffer,offset,pool,index,count)))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_buffer_residency_v2(id:u64,make:u32,input:*const u8,len:usize)->i32{
+    if make>1||input.is_null()||len==0||len%8!=0||len>64*8{return INVALID;}
+    status(||{let ids:Vec<u64>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(8).map(|p|u64::from_le_bytes(p.try_into().unwrap())).collect();
+        buffer_call(id,|s|s.buffer_residency(&ids,make==1))})
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_requirements_v2(id:u64,width:u32,height:u32,format:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let (size,alignment)=buffer_call(id,|s|s.image_requirements(width,height,format))?;
+        unsafe{out.write_unaligned(size);out.add(1).write_unaligned(alignment);}Ok(())})
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_heap_create_v2(id:u64,bytes:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.image_heap_create(bytes))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_image_heap_destroy_v2(id:u64,heap:u64)->i32{
+    status(||buffer_call(id,|s|s.image_heap_destroy(heap)))
+}
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_placed_create_v2(id:u64,heap:u64,offset:u64,width:u32,height:u32,format:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.image_placed_create(heap,offset,width,height,format))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
