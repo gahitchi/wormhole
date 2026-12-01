@@ -106,6 +106,21 @@ def verify_bundle(bundle, revision, software):
     require(os.access(bundle / "native-host", os.X_OK), "native host not executable")
     return manifest
 
+def capacity_profile(logical, physical, arena, reserve, software):
+    values=(logical,physical,arena)
+    require(all(type(n) is int for n in values),"capacity values must be integer MiB")
+    require(128<=logical<=8192 and 32<=arena<=4095 and arena+64<=physical<=logical,
+            "invalid logical/physical/arena capacity relationship")
+    require(reserve is None if software else type(reserve) is int and 64<=reserve<=1024,
+            "software requires no explicit reserve; hardware requires 64..1024 MiB")
+    profile={"WORMHOLE_NATIVE_MVP_CAPACITY":"1",
+             "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB":str(logical),
+             "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB":str(physical),
+             "WORMHOLE_NATIVE_GPU_ARENA_MIB":str(arena)}
+    if reserve is not None:
+        profile["WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB"]=str(reserve)
+    return profile
+
 def environment(base, out, bundle, source, software, device):
     # No inherited experimental toggles, RPC credentials or DLL overrides.
     env = {k: v for k, v in base.items()
@@ -214,6 +229,12 @@ def launch(a):
     verify_bundle(bundle, a.revision, a.software)
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
+    # Capacity overrides are receipt-scoped, not changes to sealed binaries.
+    requested=(a.logical_mib,a.physical_mib,a.arena_mib,a.reserve_mib)
+    capacity=None
+    if any(n is not None for n in requested):
+        capacity=capacity_profile(*requested,a.software)
+        env.update(capacity)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     guest = bundle / "xbox-compute-guest.exe"
     fixture_hash = None
@@ -245,7 +266,11 @@ def launch(a):
     run(cmd, env=env)
     host = (out / "execution/host.log").read_text()
     for marker in HOST_MARKERS:
+        if capacity and marker.startswith("V06 GPU_ARENA_CREATE bytes="):
+            marker="V06 GPU_ARENA_CREATE bytes="+str(a.arena_mib*1024*1024)
         require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
+    if capacity:
+        require("V06 RUNTIME_BUDGET bytes="+str(a.physical_mib*1024*1024)+" " in host,"capacity not observed")
     require("Vulkan validation ERROR" not in host, "Vulkan validation error")
     verify_bundle(bundle, a.revision, a.software)
     if a.xmem_fixture:
@@ -254,7 +279,8 @@ def launch(a):
         for name in FILES:
             require(sha(stage / name)==sha(bundle / name), "fixture stage changed: "+name)
     receipt = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem" if a.xmem_fixture else "synthetic_consolidated_mvp",
-               "synthetic_xmem_sha256": fixture_hash, "revision": a.revision,
+               "synthetic_xmem_sha256": fixture_hash,
+               "capacity_profile": capacity, "revision": a.revision,
                "backend": "native-vulkan", "software": a.software, "device": a.device,
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
@@ -274,6 +300,8 @@ def main():
     l.add_argument("--bundle", type=pathlib.Path, required=True)
     l.add_argument("--wine", default="wine")
     l.add_argument("--xmem-fixture", action="store_true", help="Run the independent synthetic XMem extension, never a title")
+    for key in ("logical","physical","arena","reserve"):
+        l.add_argument("--"+key+"-mib",type=int,help="Explicit capacity qualification; no title execution")
     g = l.add_mutually_exclusive_group(required=True)
     g.add_argument("--software", action="store_true")
     g.add_argument("--device")
