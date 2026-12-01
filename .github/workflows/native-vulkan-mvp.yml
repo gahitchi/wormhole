@@ -5,6 +5,9 @@ on:
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/mvp_runtime.py'
+      - 'tools/native-vulkan/launch_supervisor.py'
+      - 'tools/native-vulkan/qualify_mvp_local.py'
+      - 'tools/native-vulkan/test_consolidated_launch.py'
       - 'tools/native-vulkan/fetch_mvp_compiler.py'
       - 'tools/native-vulkan/test_mvp_runtime.py'
       - 'tools/native-vulkan/compile_runtime_compute.py'
@@ -18,7 +21,7 @@ on:
       - 'tools/native-vulkan/install_ci_wsi_layer.sh'
       - '.github/workflows/native-vulkan-mvp.yml'
   pull_request:
-    branches: [experimental/native-vulkan]
+    branches: [experimental/native-vulkan, mvp/production-orchestration]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -30,18 +33,36 @@ concurrency:
   group: native-vulkan-mvp-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  portable-readiness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable readiness, not GPU acceptance
+        run: |
+          python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
+          python3 -m compileall -q tools/native-vulkan
+      - name: Record hosted compiler blocker
+        if: github.base_ref == 'mvp/production-orchestration' && vars.WORMHOLE_LEONIDA_SOURCE_URL == ''
+        run: echo "::notice::Full translated GPU gate remains unqualified here; use the exact local compiler or configure an authorized source."
   consolidated:
+    # Do not repeatedly attempt an already blocked anonymous fetch on
+    # the Step 4 PR. Manual and original branch gates remain available.
+    if: github.base_ref != 'mvp/production-orchestration' || vars.WORMHOLE_LEONIDA_SOURCE_URL != ''
+    needs: portable-readiness
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: Portable profile and bundle rejection tests
-        run: python3 -m unittest discover -s tools/native-vulkan -p 'test_mvp_runtime.py' -v
       - name: Install native build and software Vulkan dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers spirv-tools llvm gcc-mingw-w64-x86-64 wine wine64 xvfb xauth libx11-6 libvulkan-dev
-          rustup toolchain install 1.85.1 --profile minimal
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers spirv-tools llvm gcc-mingw-w64-x86-64 wine wine64 xvfb xauth libx11-6 libvulkan-dev
+          for attempt in 1 2 3; do
+            if rustup run 1.85.1 rustc --version || rustup toolchain install 1.85.1 --profile minimal; then break; fi
+            test "$attempt" -lt 3 || exit 1
+            sleep "$((attempt * 3))"
+          done
       - uses: actions/cache@v4
         with:
           path: |
@@ -83,7 +104,7 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           export VK_LAYER_PATH="$RUNNER_TEMP/mvp-wsi/layer"
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-xmem-run" --software --xmem-fixture
+          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-xmem-run" --software --xmem-fixture --dynamic-present --logical-mib 256 --physical-mib 192 --arena-mib 96
           grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/mvp-xmem-run/execution/host.log"
       - name: Reject mutated bundle before launching any process
         run: |
@@ -99,9 +120,12 @@ jobs:
             ${{ runner.temp }}/mvp-run/receipt.json
             ${{ runner.temp }}/mvp-run/execution/host.log
             ${{ runner.temp }}/mvp-run/execution/guest.log
-            ${{ runner.temp }}/mvp-run/wineboot.log
+            ${{ runner.temp }}/mvp-run/execution/wineboot.log
+            ${{ runner.temp }}/mvp-run/execution/supervision.json
             ${{ runner.temp }}/mvp-sync-negative.log
             ${{ runner.temp }}/mvp-xmem-run/receipt.json
             ${{ runner.temp }}/mvp-xmem-run/execution/host.log
             ${{ runner.temp }}/mvp-xmem-run/execution/guest.log
+            ${{ runner.temp }}/mvp-xmem-run/execution/wineboot.log
+            ${{ runner.temp }}/mvp-xmem-run/execution/supervision.json
           if-no-files-found: warn
