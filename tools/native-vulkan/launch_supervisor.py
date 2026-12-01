@@ -78,7 +78,7 @@ def first_diagnostic(paths):
                     "Vulkan validation ERROR","MVP PRODUCTION LOADER failed",
                     "MVP VM failed","MVP SERIALIZER failure",
                     "err:module:import_dll","err:module:LdrInitializeThunk",
-                    "Unhandled exception")):
+                    "Unhandled exception","err:mscoree:","err:mshtml:","err:setupapi:")):
                     return {"log":path.name,"line":line.strip()[:512]}
     return None
 
@@ -98,11 +98,18 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
     # a Wine server belonging to an existing user prefix.
     prefix=out/"wine-prefix"
     env.update(WINEPREFIX=str(prefix),WINEARCH="win64",WINEDEBUG="-all")
+    if observe:
+        # The isolated namespace is offline. Do not start optional .NET or
+        # HTML component download dialogs. Preserve all provider overrides.
+        overrides=env.get("WINEDLLOVERRIDES","").rstrip(";")
+        env["WINEDLLOVERRIDES"]=";".join(filter(None,(overrides,"mscoree=d","mshtml=d")))
+        env["WINEDEBUG"]="-all,err+all"
     started=time.monotonic()
     report={"passed":False,"phase":"wineboot","host_exit":None,"guest_exit":None,
             "title_execution_verified":False,"title_execution_authorized":False}
     if observe:
-        report.update(scope="initialization_observation",guest_started=False,observation_complete=False)
+        report.update(scope="initialization_observation",guest_started=False,observation_complete=False,
+                      optional_wine_components="disabled_for_offline_observation")
     host_proc=guest_proc=aux=None
     prefix_started=False
     def phase(name):
@@ -206,7 +213,7 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                 stop_group(aux)
                 report["wine_cleanup"]="not confirmed; prefix retained"
         report["seconds"]=round(time.monotonic()-started,3)
-        report["diagnostic"]=first_diagnostic([out/"guest.log",out/"host.log"])
+        report["diagnostic"]=first_diagnostic([out/"guest.log",out/"host.log",out/"wineboot.log",out/"winepath-stderr.log"])
         report["logs"]={p.name:digest(p) for p in sorted(out.glob("*.log")) if p.is_file()}
         atomic_json(out/"supervision.json",report)
     return report
