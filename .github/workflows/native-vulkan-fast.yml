@@ -7,7 +7,7 @@ on:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan*.yml'
   pull_request:
-    branches: [experimental/native-vulkan, mvp/consolidation-qualification]
+    branches: [experimental/native-vulkan, mvp/consolidation-qualification, mvp/essential-interfaces]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -119,4 +119,29 @@ jobs:
           for mode in implicit explicit; do
             WORMHOLE_VM_TEST_DEVICE="$mode" python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/vm-pe/xbox-vm-contract-guest.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/vm-device-$mode" --marker "MVP VM DEVICE PASS mode=$mode"
           done
+          timeout 45s wineserver -w
+      - name: Qualify production DLL name and direct Xbox loader imports
+        run: |
+          out="$RUNNER_TEMP/production-pe"
+          mkdir "$out"
+          cp "$RUNNER_TEMP/pe/d3d12_xs_native_ordinal.dll" "$out/d3d12_xs.dll"
+          printf '%s\n' 'LIBRARY d3d12_xs.dll' 'EXPORTS' 'D3D12ConfigureVirtualMemoryX @5' 'D3D12SerializeVersionedRootSignature @11' 'D3D12XboxCreateDevice @13' > "$out/production-imports.def"
+          x86_64-w64-mingw32-dlltool -D d3d12_xs.dll -d "$out/production-imports.def" -l "$out/libproduction.a"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/production-loader.c "$out/libproduction.a" -luuid -o "$out/production-loader.exe"
+          PYTHONPATH=../../tools/native-vulkan python3 - "$out/production-loader.exe" <<'PY'
+          import sys
+          from pathlib import Path
+          from audit_mvp_imports import imports
+          from production_overlay import D3D12
+          entries = imports(Path(sys.argv[1]).read_bytes())
+          assert len(entries)==3
+          assert all(r["dll"]=="d3d12_xs.dll" and not r["delay"] for r in entries)
+          assert {r.get("name") for r in entries}==D3D12
+          PY
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12_xs=n;d3d12=b'
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$out/production-loader.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/production-loader" --marker "MVP PRODUCTION LOADER PASS direct_imports=3 ordinals=3 native_device=1"
           timeout 45s wineserver -w
