@@ -219,12 +219,16 @@ pub unsafe extern "C" fn wh_native_graphics_create_v2(id:u64,input:*const u8,len
 }
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const u8,len:usize,dxgi:u32,out:*mut u64)->i32{
-    if input.is_null()||out.is_null()||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
+    unsafe{graphics_create_state(id,input,len,dxgi,15,out)}
+}
+/// Internal native-host extension; legacy exported ABI retains all-channel writes.
+pub unsafe fn graphics_create_state(id:u64,input:*const u8,len:usize,dxgi:u32,write_mask:u32,out:*mut u64)->i32{
+    if input.is_null()||out.is_null()||write_mask&!15!=0||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
     status(||{
         let data=unsafe{slice::from_raw_parts(input,len)};
         let mut registry=sessions().lock().map_err(|_|PANIC)?;
         let session=registry.live.get_mut(&id).ok_or(INVALID)?;
-        let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data,dxgi))
+        let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data,dxgi,write_mask))
             .map_err(|e|match e{crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
         unsafe{out.write_unaligned(handle)};Ok(())
     })
