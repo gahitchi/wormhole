@@ -209,7 +209,11 @@ impl Context {
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
-        if sparse&&(core.sparse_binding!=vk::TRUE||core.sparse_residency_buffer!=vk::TRUE){continue;}
+        if sparse{
+            let combined=unsafe{instance.get_physical_device_queue_family_properties(physical)}.iter().any(|q|q.queue_count>0&&q.queue_flags.contains(vk::QueueFlags::GRAPHICS|vk::QueueFlags::COMPUTE|vk::QueueFlags::SPARSE_BINDING));
+            println!("V02L SPARSE_CAPS vendor={:04x} device={:04x} binding={} residency={} combined_queue={combined}",props.vendor_id,props.device_id,core.sparse_binding==vk::TRUE,core.sparse_residency_buffer==vk::TRUE);
+            if core.sparse_binding!=vk::TRUE||core.sparse_residency_buffer!=vk::TRUE||!combined{continue;}
+        }
         if needs_mesh{
             let ext=unsafe{instance.enumerate_device_extension_properties(physical)?};
             if !ext.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::mesh_shader::NAME){continue;}
