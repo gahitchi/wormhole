@@ -140,6 +140,9 @@ jobs:
           glslangValidator -V --target-env vulkan1.3 fixtures/indexed.vert -o "$RUNNER_TEMP/shaders/indexed.vert.spv"
           spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/indexed.vert.spv"
           python3 ../../tools/native-vulkan/test_raster_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/raster-test" --mode staged
+      - name: V05 persistent images, mip and layer states across submissions
+        run: |
+          python3 ../../tools/native-vulkan/test_persistent_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/persistent-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -169,6 +172,7 @@ jobs:
             ${{ runner.temp }}/heap-bridge/
             ${{ runner.temp }}/command-test/
             ${{ runner.temp }}/raster-test/
+            ${{ runner.temp }}/persistent-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge
