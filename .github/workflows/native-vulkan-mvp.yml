@@ -5,6 +5,7 @@ on:
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/mvp_runtime.py'
+      - 'tools/native-vulkan/fetch_mvp_compiler.py'
       - 'tools/native-vulkan/test_mvp_runtime.py'
       - 'tools/native-vulkan/compile_runtime_compute.py'
       - 'tools/native-vulkan/compile_rdna2.py'
@@ -48,19 +49,14 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
-      - name: Fetch exact public compiler revision
+      - name: Build release native host independently of compiler access
         run: |
-          git init "$RUNNER_TEMP/leonida"
-          fetched=0
-          for attempt in 1 2 3; do
-            if GIT_TERMINAL_PROMPT=0 timeout 90s git -C "$RUNNER_TEMP/leonida" fetch --no-tags --depth=1 https://git.tuxy.dev/tuxy/Leonida.git 05b8a67a96c16eb026177cc0d9278a9fba4d7a39; then
-              fetched=1
-              break
-            fi
-            sleep 3
-          done
-          test "$fetched" -eq 1
-          test "$(git -C "$RUNNER_TEMP/leonida" rev-parse '05b8a67a96c16eb026177cc0d9278a9fba4d7a39^{tree}')" = 0f038ae6c6fdb4fd2ef765367a7bd4593e05b997
+          cargo +1.85.1 build --locked --release --bin native-host --manifest-path crates/wormhole-vulkan/Cargo.toml --target-dir "$RUNNER_TEMP/mvp-release-target"
+      - name: Fetch exact authorized compiler revision
+        env:
+          WORMHOLE_LEONIDA_SOURCE_URL: ${{ vars.WORMHOLE_LEONIDA_SOURCE_URL }}
+        run: |
+          python3 tools/native-vulkan/fetch_mvp_compiler.py --out "$RUNNER_TEMP/leonida"
       - name: Prepare translated graphics and release runtime bundle
         run: |
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-graphics" --software
