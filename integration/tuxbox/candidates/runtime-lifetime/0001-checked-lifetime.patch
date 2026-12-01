@@ -9,7 +9,7 @@
 +        Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1),
 +    ) {
 +        Ok(n) => n,
-+        Err(_) => return 0x8000ffffu32 as i32, // E_UNEXPECTED: count exhausted.
++        Err(_) => return 0x8000ffffu32 as i32,
 +    };
 +    if previous == 0 {
          unsafe { OutputDebugStringA(c"TuxBox xgameruntime: initialized\n".as_ptr().cast()) };
@@ -29,7 +29,7 @@
  extern "system" fn release(this: &Object) -> u32 {
      // The DLL owns the permanent interface. The external count can reach zero.
 -    this.references.fetch_sub(1, Ordering::Relaxed) - 1
-+    // Saturation is sticky: the true external count may exceed u32::MAX.
++    // Saturation is sticky because the real count may exceed u32::MAX.
 +    match this.references.try_update(Ordering::Relaxed, Ordering::Relaxed,
 +        |n| if n == u32::MAX { None } else { n.checked_sub(1) }) {
 +        Ok(n) => n - 1,
@@ -38,11 +38,10 @@
  }
  
  // Each unmapped method reports its interface and slot once, then returns E_NOTIMPL.
-@@ -267,3 +282,23 @@
-     vtable: &SYSTEM_TABLE,
+@@ -268,3 +283,38 @@
      references: AtomicU32::new(0),
  };
-+
+ 
 +#[cfg(test)]
 +mod lifetime_tests {
 +    use super::*;
@@ -60,5 +59,21 @@
 +        assert_eq!(add_ref(&object), u32::MAX);
 +        assert_eq!(add_ref(&object), u32::MAX);
 +        assert_eq!(release(&object), u32::MAX);
++    }
++
++    #[test]
++    fn strict_thread_query_clears_failed_output() {
++        let object = Object { vtable: &THREAD_TABLE, references: AtomicU32::new(0) };
++        let other = GUID::from_u128(123);
++        let mut out = ptr::dangling_mut::<c_void>();
++        assert_eq!(unsafe { query(&object, &other, &mut out) }, NO_INTERFACE);
++        assert!(out.is_null());
++        assert_eq!(unsafe { query(&object, ptr::null(), &mut out) }, INVALID);
++        assert!(out.is_null());
++        assert_eq!(unsafe { query(&object, &THREADING, ptr::null_mut()) }, POINTER);
++        assert_eq!(object.references.load(Ordering::Relaxed), 0);
++        assert_eq!(unsafe { query(&object, &THREADING, &mut out) }, OK);
++        assert_eq!(out, ptr::from_ref(&object).cast_mut().cast());
++        assert_eq!(release(&object), 0);
 +    }
 +}
