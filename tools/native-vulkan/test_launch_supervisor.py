@@ -41,6 +41,10 @@ class Supervisor(unittest.TestCase):
             import os,pathlib,sys,time
             root=pathlib.Path(os.environ["WINEPREFIX"]).parent
             mode=os.environ["TEST_MODE"]
+            if mode=="offline":
+                assert os.environ["WINEDLLOVERRIDES"]=="d3d12_xs=n;xmem=n;d3d12=b;mscoree=d;mshtml=d"
+                if sys.argv[1]=="wineboot.exe":
+                    assert os.environ["WINEDEBUG"]=="-all,err+all"
             if sys.argv[1]=="wineboot.exe":
                 pathlib.Path(os.environ["WINEPREFIX"]).mkdir()
             elif sys.argv[1]=="winepath.exe":
@@ -76,7 +80,8 @@ class Supervisor(unittest.TestCase):
 
     def execute(self,mode,timeout=3,**options):
         env=dict(os.environ,TEST_MODE=mode,WINEPREFIX="/not-the-test-prefix",
-                 WORMHOLE_NATIVE_TOKEN="inherited-secret",WORMHOLE_NATIVE_PORT="999")
+                 WORMHOLE_NATIVE_TOKEN="inherited-secret",WORMHOLE_NATIVE_PORT="999",
+                 WINEDLLOVERRIDES="d3d12_xs=n;xmem=n;d3d12=b")
         return sup.run_peer(self.host,self.guest,self.shaders,self.out,env,self.wine,self.server,
                             timeout=timeout,**({"marker":"GUEST PASS"}|options))
 
@@ -128,6 +133,12 @@ class Supervisor(unittest.TestCase):
         self.assertTrue(r["observation_complete"])
         self.assertFalse(r["passed"])
         self.assertFalse(r["title_execution_verified"])
+
+    def test_offline_optional_components(self):
+        r=self.execute("offline",marker=None,observe=True)
+        self.assertTrue(r["observation_complete"])
+        self.assertEqual(r["optional_wine_components"],"disabled_for_offline_observation")
+        self.assertFalse(r["passed"])
 
     def test_observation_requires_no_marker(self):
         with self.assertRaisesRegex(sup.LaunchFailure,"observation mode"):
