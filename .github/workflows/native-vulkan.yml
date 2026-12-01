@@ -269,8 +269,8 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
-          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c -lws2_32 -o "$RUNNER_TEMP/d3d12_xs_native.dll"
-          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -o "$RUNNER_TEMP/xbox-native-guest.exe"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$RUNNER_TEMP/xbox-native-guest.exe"
           x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" | tee "$RUNNER_TEMP/xbox-native-imports.log"
           ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/xbox-native-imports.log"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-native-test" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1"
