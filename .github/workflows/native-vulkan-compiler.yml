@@ -5,6 +5,8 @@ on:
     paths:
       - 'tools/native-vulkan/qualify_leonida_compiler.py'
       - 'tools/native-vulkan/test_translated_gpu.py'
+      - 'tools/native-vulkan/qualify_leonida_image.py'
+      - 'tools/native-vulkan/test_translated_image.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -27,6 +29,9 @@ jobs:
       - name: Translate synthetic wave32 and wave64 modules
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler"
+      - name: Translate image-load fixture with real descriptor ABI
+        run: |
+          python3 tools/native-vulkan/qualify_leonida_image.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/image-compiler"
       - name: Translate separate integer-only software profile
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer
@@ -52,4 +57,7 @@ jobs:
             ${{ runner.temp }}/compiler-integer/*-compile.log
             ${{ runner.temp }}/compiler-integer/compiler-receipt.tar.gz
             ${{ runner.temp }}/translated/
+            ${{ runner.temp }}/image-compiler/receipt.json
+            ${{ runner.temp }}/image-compiler/compile.log
+            ${{ runner.temp }}/image-compiler/full/
           if-no-files-found: warn

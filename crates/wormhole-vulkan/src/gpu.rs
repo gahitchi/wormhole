@@ -39,6 +39,7 @@ struct Resources<'a> {
     buffers:Vec<vk::Buffer>,
     images:Vec<vk::Image>,
     views:Vec<vk::ImageView>,
+    samplers:Vec<vk::Sampler>,
     memory:Vec<vk::DeviceMemory>,
     shaders:Vec<vk::ShaderModule>,
     pipelines:Vec<vk::Pipeline>,
@@ -54,7 +55,7 @@ struct Resources<'a> {
 }
 impl<'a> Resources<'a> {
     fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties,heap_limits:HeapLimits,placement_mode:PlacementMode)->Self {
-        Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],memory:vec![],shaders:vec![],
+        Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],samplers:vec![],memory:vec![],shaders:vec![],
             pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),
             command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,heap_limits,placement_mode,submitted:false}
     }
@@ -214,6 +215,7 @@ impl Drop for Resources<'_> {
             for &l in &self.layouts{self.d.destroy_pipeline_layout(l,None);}
             for &l in &self.set_layouts{self.d.destroy_descriptor_set_layout(l,None);}
             for &s in &self.shaders{self.d.destroy_shader_module(s,None);}
+            for &s in &self.samplers{self.d.destroy_sampler(s,None);}
             for &v in &self.views{self.d.destroy_image_view(v,None);}
             for &i in &self.images{self.d.destroy_image(i,None);}
             for &b in &self.buffers{self.d.destroy_buffer(b,None);}
@@ -544,7 +546,7 @@ impl Backend for Native<'_>{
 // V03B executes only trusted, independently generated compiler fixtures.
 // A bounded 1 KiB arena does not implement the title's entire address space.
 pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,family:u32,
-    queue:vk::Queue,timeline:vk::Semaphore,module_path:&Path,wave:u32,tail:bool)->Result<()> {
+    queue:vk::Queue,timeline:vk::Semaphore,module_path:&Path,wave:u32,tail:bool,image:bool)->Result<()> {
     const SIZE:u64=1024; const VA:u32=256; const GUARD:u32=0xdeadbeef;
     let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
@@ -553,6 +555,7 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
         unsafe{instance.get_physical_device_properties2(physical,&mut p);}
         p.properties
     };
+    if image && (wave!=32 || tail){return Err("image fixture requires full wave32 ABI".into());}
     let pc_bytes=if tail{128}else{144};
     if props.limits.max_push_constants_size<pc_bytes{return Err("translated fixture push constant limit".into());}
     if props.limits.max_compute_work_group_invocations<wave || props.limits.max_compute_work_group_size[0]<wave {
@@ -565,7 +568,7 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     // software integer fixture profile may omit the two pinned controls.
     let words=read_words(module_path)?;
     let controls=translated_float_modes(&words)?;
-    let software_integer=controls.is_empty() && props.device_type==vk::PhysicalDeviceType::CPU
+    let software_integer=!image && controls.is_empty() && props.device_type==vk::PhysicalDeviceType::CPU
         && std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some() && wave==64 && tail;
     if !software_integer{
         if controls!=[(4459,16),(4461,32)] {return Err("unexpected translated fixture float-control modes".into());}
@@ -577,20 +580,33 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     let mp=unsafe{instance.get_physical_device_memory_properties(physical)};
     let caps=mp.memory_heaps[..mp.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
     let mut r=Resources::new(d,mp,HeapLimits::new(caps),PlacementMode::Staged);
-    let buffers=r.buffers([(1,SIZE)].into_iter(),props.limits.max_memory_allocation_count.checked_sub(if tail{2}else{1}).ok_or("allocation count limit")?,true)?;
+    // Two distinct synthetic T# identities that deliberately collide in the
+    // low bits of the eight-dword hash. The third key is not registered.
+    let keys=image_keys();
+    let table=if image {
+        Some(wormhole_vulkan::descriptor::Snapshot::build(&[(keys[0],1),(keys[1],2)],3,16)?)
+    }else{None};
+    let table_bytes=table.as_ref().map(|t|t.bytes()).unwrap_or_default();
+    let mut backing=vec![(1,SIZE)];
+    if image{backing.push((2,table_bytes.len() as u64));}
+    let reserve=(if tail{2}else{1})+if image{3}else{0};
+    let buffers=r.buffers(backing.into_iter(),props.limits.max_memory_allocation_count.checked_sub(reserve).ok_or("allocation count limit")?,true)?;
     let arena=buffers[&1];
     let address=arena.address(Span{backing:1,offset:0,size:SIZE})?;
-    let staging=r.staging(SIZE*2)?;
+    let staging_size=SIZE*2+table_bytes.len() as u64;
+    let staging=r.staging(staging_size)?;
     unsafe {
-        let ptr=d.map_memory(staging.memory,0,SIZE*2,vk::MemoryMapFlags::empty())?.cast::<u8>();
+        let ptr=d.map_memory(staging.memory,0,staging_size,vk::MemoryMapFlags::empty())?.cast::<u8>();
         for i in 0..SIZE as usize/4{std::ptr::copy_nonoverlapping(GUARD.to_le_bytes().as_ptr(),ptr.add(i*4),4);}
         std::ptr::write_bytes(ptr.add(SIZE as usize),0,SIZE as usize);
+        if image{std::ptr::copy_nonoverlapping(table_bytes.as_ptr(),ptr.add((SIZE*2) as usize),table_bytes.len());}
         d.unmap_memory(staging.memory);
     }
     let mut push=vec![0u8;pc_bytes as usize];
     push[..4].copy_from_slice(&VA.to_le_bytes());
     let mut tail_data=[0u8;16];tail_data[..8].copy_from_slice(&address.to_le_bytes());
     let mut sets=Vec::new();let mut tail_set=None;
+    let image_set=if image{let (layout,set,images)=make_image_set(&mut r,instance,physical,buffers[&2],table_bytes.len() as u64)?;sets.push(layout);Some((set,images))}else{None};
     if tail {
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};
         r.set_layouts.push(empty);sets.push(empty);
@@ -623,11 +639,28 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
     global_barrier(d,cb);
     unsafe{d.cmd_copy_buffer(cb,staging.handle,arena.handle,&[vk::BufferCopy::default().size(SIZE)]);}
+    if let Some((_,images))=&image_set{
+        unsafe{d.cmd_copy_buffer(cb,staging.handle,buffers[&2].handle,&[vk::BufferCopy::default().src_offset(SIZE*2).size(table_bytes.len() as u64)]);}
+        for (&im,value) in images.iter().zip([0.25f32,1.0,2.0]){
+            clear_sampled_image(d,cb,im,value);
+        }
+    }
     global_barrier(d,cb);
     unsafe{
         d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
         if let Some(set)=tail_set{d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[]);}
-        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);d.cmd_dispatch(cb,1,1,1);
+        if let Some((set,_))=&image_set{
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[*set],&[]);
+            for (i,key) in keys.iter().enumerate(){
+                push[..4].copy_from_slice(&(VA+i as u32*128).to_le_bytes());
+                for (j,word) in key.iter().enumerate(){push[16+j*4..20+j*4].copy_from_slice(&word.to_le_bytes());}
+                d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
+                d.cmd_dispatch(cb,1,1,1);
+                global_barrier(d,cb);
+            }
+        }else{
+            d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);d.cmd_dispatch(cb,1,1,1);
+        }
     }
     global_barrier(d,cb);
     unsafe{d.cmd_copy_buffer(cb,arena.handle,staging.handle,&[vk::BufferCopy::default().dst_offset(SIZE).size(SIZE)]);}
@@ -644,12 +677,22 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add(SIZE as usize),SIZE as usize).to_vec()};
     unsafe{d.unmap_memory(staging.memory);}
     let mut expected=vec![GUARD;SIZE as usize/4];
-    for i in 0..wave as usize{expected[VA as usize/4+i]=if wave==32{i as u32}else{40};}
+    if image {
+        for (i,value) in [1.0f32,2.0,0.25].into_iter().enumerate(){
+            expected[VA as usize/4+i*32..VA as usize/4+(i+1)*32].fill(value.to_bits());
+        }
+    }else{
+        for i in 0..wave as usize{expected[VA as usize/4+i]=if wave==32{i as u32}else{40};}
+    }
     for (i,(bytes,want)) in data.chunks_exact(4).zip(expected).enumerate(){
         let actual=u32::from_le_bytes(bytes.try_into().unwrap());
         if actual!=want{return Err(format!("translated readback mismatch word={i} actual={actual:#x} expected={want:#x}").into());}
     }
-    println!("V03_WAVE_EXEC wave={wave} physical_subgroup={} pc_bytes={pc_bytes} ubo_tail={tail} words={} guard_words={}",subgroup.subgroup_size,wave,SIZE/4-wave as u64);
+    if let Some(t)=table{
+        println!("V03_IMAGE_EXEC physical_subgroup={} table_slots={} table_bytes={} descriptor_count=3 table_device_local=true guard_words=160",subgroup.subgroup_size,t.capacity(),table_bytes.len());
+    }else{
+        println!("V03_WAVE_EXEC wave={wave} physical_subgroup={} pc_bytes={pc_bytes} ubo_tail={tail} words={} guard_words={}",subgroup.subgroup_size,wave,SIZE/4-wave as u64);
+    }
     Ok(())
 }
 
@@ -679,5 +722,94 @@ mod translated_profile_tests{
         assert_eq!(translated_float_modes(&words).unwrap(),[(4459,16),(4461,32)]);
         words.pop();assert!(translated_float_modes(&words).is_err());
         assert!(translated_float_modes(&[0x07230203,0,0,0,0,0]).is_err());
+    }
+}
+
+// Reviewed Leonida set-0 ABI. The fixture uses synthetic keys with the
+// R32_FLOAT format field (22) and deliberately colliding low hash bits.
+// Other T# fields are opaque identities here, not a decoded Xbox image.
+fn image_keys()->[[u32;8];3]{
+    [[0x10,22<<20,0,0,0,0,0,0],[0x20,22<<20,0,0,0,0,0,0],[0x30,22<<20,0,0,0,0,0,0]]
+}
+fn make_image_set(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,
+    table:Buffer,table_size:u64)->Result<(vk::DescriptorSetLayout,vk::DescriptorSet,Vec<vk::Image>)>{
+    let d=r.d;
+    let format=vk::Format::R32_SFLOAT;
+    let features=unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
+    if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::TRANSFER_DST){
+        return Err("fixture sampled image format unsupported".into());
+    }
+    let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+    if limits.max_per_stage_descriptor_sampled_images<3 || limits.max_descriptor_set_sampled_images<3 ||
+        limits.max_per_stage_descriptor_samplers<1 || limits.max_descriptor_set_samplers<1 ||
+        limits.max_per_stage_descriptor_storage_buffers<1 || limits.max_descriptor_set_storage_buffers<1 ||
+        limits.max_per_stage_resources<5 || table_size>limits.max_storage_buffer_range as u64{
+        return Err("fixture descriptor limits unsupported".into());
+    }
+    let mut images=Vec::new();
+    let mut views=Vec::new();
+    for _ in 0..3{
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
+            .extent(vk::Extent3D{width:1,height:1,depth:1}).mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+        let im=unsafe{d.create_image(&info,None)?};r.images.push(im);
+        let req=unsafe{d.get_image_memory_requirements(im)};
+        let ty=r.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let mem=r.allocate(req.size,ty,Some(vk::MemoryDedicatedAllocateInfo::default().image(im)),false)?;
+        unsafe{d.bind_image_memory(im,mem,0)?;}
+        let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(im).view_type(vk::ImageViewType::TYPE_2D)
+            .format(format).subresource_range(color_range()),None)?};
+        r.views.push(view);images.push(im);views.push(view);
+    }
+    let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE).max_lod(0.0),None)?};
+    r.samplers.push(sampler);
+    let bindings=[
+        vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(3).stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+    ];
+    let layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
+    r.set_layouts.push(layout);
+    let sizes=[
+        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(3),
+        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(1),
+        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1),
+    ];
+    r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
+    let ls=[layout];
+    let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&ls))?}[0];
+    let ii:Vec<_>=views.iter().map(|&v|vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
+    let si=[vk::DescriptorImageInfo::default().sampler(sampler)];
+    let bi=[vk::DescriptorBufferInfo::default().buffer(table.handle).offset(0).range(table_size)];
+    let writes=[
+        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii),
+        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(1).descriptor_type(vk::DescriptorType::SAMPLER).image_info(&si),
+        vk::WriteDescriptorSet::default().dst_set(set).dst_binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi),
+    ];
+    unsafe{d.update_descriptor_sets(&writes,&[]);}
+    Ok((layout,set,images))
+}
+fn clear_sampled_image(d:&Device,cb:vk::CommandBuffer,im:vk::Image,value:f32){
+    let range=color_range();
+    let to_clear=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(im).subresource_range(range)];
+    let to_read=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+        .dst_access_mask(vk::AccessFlags2::SHADER_SAMPLED_READ)
+        .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL).new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(im).subresource_range(range)];
+    unsafe{
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_clear));
+        d.cmd_clear_color_image(cb,im,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&vk::ClearColorValue{float32:[value,0.0,0.0,1.0]},&[range]);
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_read));
     }
 }
