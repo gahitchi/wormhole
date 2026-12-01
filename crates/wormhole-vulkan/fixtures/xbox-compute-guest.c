@@ -84,12 +84,13 @@ int main(void){
     if(direct){
         D3D12_RESOURCE_ALLOCATION_INFO ai={0};CHECK(AT(d,25,AllocationInfo)(&ai,d,0,1,&desc)==&ai&&ai.SizeInBytes==65536&&ai.Alignment==65536);
         D3D12_HEAP_DESC hd={0};hd.SizeInBytes=131072;hd.Properties=heap;hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-        void *memory=NULL,*retired=NULL;
+        void *memory=NULL,*memory2=NULL,*retired=NULL;
         CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&memory));
+        CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&memory2));
         CHECK(!AT(d,29,CreatePlaced)(d,memory,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&retired));
-        CHECK(!AT(d,29,CreatePlaced)(d,memory,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
+        CHECK(!AT(d,29,CreatePlaced)(d,memory2,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
         retired_va=AT(retired,11,Address)(retired);CHECK(retired_va&&retired_va!=AT(out,11,Address)(out));
-        AT(retired,2,Release)(retired);AT(memory,2,Release)(memory);
+        AT(retired,2,Release)(retired);AT(memory,2,Release)(memory);AT(memory2,2,Release)(memory2);
     }else CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
     uint64_t va=AT(out,11,Address)(out);CHECK(va!=0);
     heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));

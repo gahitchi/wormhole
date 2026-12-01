@@ -202,6 +202,10 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-direct-execution" --marker "V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128" --guest-marker "V06 MIXED DIRECT dispatches=2 copies=2 image_ops=3 groups=5" --host-marker "V06 MIXED_NATIVE groups=5 dispatches=2 copies=2 image_ops=2 submissions=1"
           test "$(grep -c 'V06 MIXED_NATIVE' "$RUNNER_TEMP/compute-direct-execution/host.log")" -eq 1
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=32 python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-arena-execution" --marker "V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128" --host-marker "V06 GPU_ARENA_CREATE bytes=33554432"
+          test "$(grep -c 'V06 GPU_ARENA_CREATE' "$RUNNER_TEMP/compute-arena-execution/host.log")" -eq 1
+          test "$(grep -c 'V06 GPU_ARENA_SUBALLOC' "$RUNNER_TEMP/compute-arena-execution/host.log")" -eq 2
+          test "$(grep -c 'V06 GPU_ARENA_RETIRE' "$RUNNER_TEMP/compute-arena-execution/host.log")" -eq 2
       - name: Compile previously unseen compute container during Xbox PSO creation
         run: |
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
@@ -366,6 +370,7 @@ jobs:
             ${{ runner.temp }}/compute-multi-execution/
             ${{ runner.temp }}/compute-mixed-execution/
             ${{ runner.temp }}/compute-direct-execution/
+            ${{ runner.temp }}/compute-arena-execution/
             ${{ runner.temp }}/compute-jit-execution/
             ${{ runner.temp }}/compute-jit-warm/
             ${{ runner.temp }}/compute-xdat-jit-execution/

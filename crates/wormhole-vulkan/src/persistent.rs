@@ -17,7 +17,8 @@ fn runtime_budget()->Result<Option<u64>>{
 pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
 impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");match e{vk::Result::ERROR_OUT_OF_DEVICE_MEMORY|vk::Result::ERROR_OUT_OF_HOST_MEMORY|vk::Result::ERROR_TOO_MANY_OBJECTS=>Self::Limit,_=>Self::Backend}}}
-struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64,heap:usize}
+struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64,heap:usize,offset:u64,arena_slot:Option<u64>}
+struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
 struct Heap{open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
@@ -36,13 +37,18 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
         let runtime=runtime_budget()?;
+        let arena_capacity=match std::env::var("WORMHOLE_NATIVE_GPU_ARENA_MIB"){
+            Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|(16..=4095).contains(n)).ok_or(Error::Invalid)?*MIB;
+                if !bda||runtime.is_none_or(|budget|n>=budget){return Err(Error::Invalid);}Some(n)},
+            Err(std::env::VarError::NotPresent)=>None,Err(_)=>return Err(Error::Invalid),
+        };
         let max_count=if runtime.is_some(){physical_limits.max_memory_allocation_count.saturating_sub(64).min(16384)}else{physical_limits.max_memory_allocation_count.min(64)} as usize;
         let logical_limit=runtime.unwrap_or(MAX_BYTES);
         let allocation_limit=runtime.unwrap_or(MAX_ALLOCATED);
@@ -57,7 +63,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,arena_capacity,arena:None})
     }
     fn check_allocation(&self,size:u64,ty:u32)->Result<usize>{
         let heap=self.props.memory_types[ty as usize].heap_index as usize;
@@ -66,10 +72,7 @@ impl Store{
         Ok(heap)
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
-    fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
-        if size==0||size%4!=0{return Err(Error::Invalid);}
-        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
-        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+    fn allocate_backing(&self,size:u64,local:bool)->Result<Buffer>{
         let d=&self.device;
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
@@ -104,8 +107,37 @@ impl Store{
         let (allocated,heap)=match result{Ok(n)=>n,Err(e)=>{unsafe{d.destroy_buffer(handle,None);if memory!=vk::DeviceMemory::null(){d.free_memory(memory,None);}}return Err(e);}};
         let address=if self.bda{unsafe{d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle))}}else{0};
         if self.bda&&address==0{unsafe{d.destroy_buffer(handle,None);d.free_memory(memory,None);}return Err(Error::Backend);}
-        self.live.insert(id,Buffer{handle,memory,size,allocated,address,heap});
-        self.next=next;self.logical+=size;self.allocated+=allocated;self.heap_usage[heap]+=allocated;Ok(id)
+        Ok(Buffer{handle,memory,size,allocated,address,heap,offset:0,arena_slot:None})
+    }
+    fn ensure_arena(&mut self)->Result<()>{
+        if self.arena.is_some(){return Ok(());}
+        let capacity=self.arena_capacity.ok_or(Error::Invalid)?;
+        let mut ranges=crate::recycle::Arena::new(capacity).map_err(|_|Error::Invalid)?;
+        // Offset zero remains reserved for null; keep all exposed root
+        // addresses within the 32-bit console aperture.
+        ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
+        let backing=self.allocate_backing(capacity,true)?;
+        self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
+        println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
+        self.arena=Some(DeviceArena{backing,ranges});Ok(())
+    }
+    fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
+        if size==0||size%4!=0{return Err(Error::Invalid);}
+        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let buffer=if local&&self.arena_capacity.is_some(){
+            self.ensure_arena()?;
+            let a=self.arena.as_mut().ok_or(Error::Backend)?;
+            let slot=a.ranges.allocate(size,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
+            let address=a.backing.address.checked_add(slot.offset).ok_or(Error::Backend)?;
+            println!("V06 GPU_ARENA_SUBALLOC id={id} offset={} bytes={size}",slot.offset);
+            Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id)}
+        }else{
+            let b=self.allocate_backing(size,local)?;
+            self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;b
+        };
+        self.live.insert(id,buffer);
+        self.next=next;self.logical+=size;Ok(id)
     }
     pub(crate) fn heap_create(&mut self,size:u64)->Result<u64>{
         if size==0||size%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
@@ -163,7 +195,8 @@ impl Store{
     fn transfer_range(&self,id:u64,offset:u64,size:u64)->Result<(vk::Buffer,u64)>{
         if let Some(p)=self.placed.get(&id){
             if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
-            return Ok((self.live.get(&p.heap).ok_or(Error::Backend)?.handle,p.offset+offset));
+            let b=self.live.get(&p.heap).ok_or(Error::Backend)?;
+            return Ok((b.handle,b.offset.checked_add(p.offset).and_then(|v|v.checked_add(offset)).ok_or(Error::Backend)?));
         }
         Ok((self.range(id,offset,size)?.handle,offset))
     }
@@ -720,8 +753,17 @@ impl Store{
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
+        let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
+        if let Some(slot)=slot{
+            self.drain()?;
+            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let arena=self.arena.as_mut().ok_or(Error::Backend)?;
+            arena.ranges.retire(slot,done).map_err(|_|Error::Backend)?;
+            arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
+        }
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
-        unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
+        if b.arena_slot.is_none(){unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}}
+        else{println!("V06 GPU_ARENA_RETIRE id={id} offset={}",b.offset);}
         self.logical-=b.size;self.allocated-=b.allocated;self.heap_usage[b.heap]-=b.allocated;Ok(())
     }
 }
@@ -733,7 +775,8 @@ impl Drop for Store{
             self.device.destroy_command_pool(self.pool,None);
             self.compute_handles.clear();self.compute.clear();self.pipelines.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);self.device.free_memory(i.memory,None);}
-            for b in self.live.values(){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
+            for b in self.live.values().filter(|b|b.arena_slot.is_none()){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
+            if let Some(a)=self.arena.take(){self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
         }
     }
 }

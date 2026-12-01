@@ -322,3 +322,19 @@ pretending they initialize memory. The CI path uploads a pitched pattern,
 copies it to a second texture, then checks every pixel and untouched padding.
 This enables real texture ingress but not sampled descriptors, partial
 regions, arrays, mips, depth/compressed formats or placed texture backing.
+
+## Shared persistent device-address arena
+
+An explicit WORMHOLE_NATIVE_GPU_ARENA_MIB=16..4095, smaller than the
+configured runtime budget, enables one device-local BDA buffer for DEFAULT
+buffer heaps and committed buffers. The existing V02 timeline range
+allocator now manages persistent heap suballocations; offset zero is
+reserved, actual allocation bytes are charged once, transfers resolve
+physical backing offsets and retired slices are reclaimed only after
+observed queue completion. Each guest heap retains its view lifetime and
+non-reused guest resource identity. The direct-queue compute gate adds a
+shared-arena run with two independent heaps and a nonzero placed offset.
+This is the foundation for common-base root addressing, not a complete
+console VA mirror: guest VA remapping, 32-bit descriptor heap addresses,
+CPU/XMem alias coherence, sparse residency and actual root packing remain
+open. Arena is opt-in; no allocation fallback that changes its semantics.
