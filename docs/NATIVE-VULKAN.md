@@ -1,11 +1,9 @@
 # Wormhole Native — V00–V08
 
-Status: V01 hardware/CI qualified; V02 core memory mechanisms and narrow heap
-subset qualified; V03 direct compiler, wave and image fixtures qualified,
-sampler/binary execution pending; V04 implementation pass published, mixed
-command replay qualification pending. V00 full source/provenance and
-actual title-facing adapter remain open. No change of roadmap without
-maintainer approval. See milestone-specific receipts and V04 command docs.
+Status: see [V00–V06 consolidated audit](NATIVE-VULKAN-V00-V06-AUDIT.md) for
+current bounded hardware and hosted evidence, and remaining production blockers.
+V06 is not closed; V07 is not authorized by synthetic results. No change of
+roadmap without maintainer approval. Historical milestone receipts are retained.
 
 ## Approved roadmap
 

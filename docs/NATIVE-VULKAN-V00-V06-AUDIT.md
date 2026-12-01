@@ -1,0 +1,48 @@
+# Native Vulkan V00–V06 evidence audit — 2026-12-01
+
+Branch: experimental/native-vulkan. Reviewed code checkpoint e7d800a1532ecbbf45f3bbf506c6e82b5acacc14. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
+
+| Milestone | Established evidence | Still open |
+|---|---|---|
+| V00 | Pinned TuxBox ABI and Leonida compiler/runtime source audit; public archive manifest reviewed; independent Rust native backend and explicit PE boundary | Exact private provider/launcher reconciliation, full reused-source dependency and license inventory |
+| V01 | RTX 4050 receipt 14618833: three independent 768-byte readbacks, zero validation errors; hosted foundation | No baseline rerun unless concrete regression |
+| V02 A–F | Hardware pool (four buffers, one allocation), strict host/local placement and budget rejection, physical device addresses, corrected lifetime recycling, device-only staging, reviewed two-placed-resource heap subset | Actual production COM heap/placement, XMem page holds, guest VA, sparse/residency and multi-queue lifetimes |
+| V03 A–E | Pinned direct translation, binary-origin wave32/64, full/tail user-data ABI, image/sampler key tables; matched physical GPU results | General title containers and binding/SGPR packing, arbitrary shader coverage |
+| V04 | Recorded commands, descriptor copy, split barriers, grouped submissions, actual hardware mixed replay; 23 commands / 1024 checked bytes / 13 negative controls | Production inline Xbox packet semantics, arbitrary state and async queue ownership |
+| V05 | 15 bounded implemented capability groups; A–D3 six hardware-qualified; D4–E5 eight software-executed; E6 mesh translated/lowered but software driver execution blocked | Nine hardware gates D4–E6; general rendering and shader interfaces |
+| V06 A–F | Hosted native provider/session/buffer ABI, Wine PE transport, Xbox copy COM interface, batched GPU transfers; both runs at 61e9f33 passed | Hardware qualification and production runtime integration |
+| V06 G–H | Native persistent RGBA8 images, RTV heaps, direct lists, clear and pitched copy through actual Xbox slots; foundation run 46659570780 passed both jobs | Hardware receipt, other image/descriptor profiles |
+| V06 I | Persistent pipeline objects, trusted exact root+shader identity lookup, Xbox root/PSO/draw slots; independent test of two draws, unknown shader rejection and pipeline retention added | New integrated compiler/foundation receipts pending at audit preparation; strict hardware; general shader/root/descriptor ABI |
+| V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
+
+## Receipt index
+
+- [V00 source audit](NATIVE-VULKAN-V00-LEONIDA-AUDIT.md)
+- [V01 hardware](NATIVE-VULKAN-V01-HARDWARE-RECEIPT.md)
+- [V02A pool](NATIVE-VULKAN-V02-RECEIPT.md), [B placement](NATIVE-VULKAN-V02B-RECEIPT.md), [C addresses](NATIVE-VULKAN-V02C-RECEIPT.md), [D recycling](NATIVE-VULKAN-V02D-RECEIPT.md), [E corrected recycling/staging](NATIVE-VULKAN-V02E-RECEIPT.md), [F heaps](NATIVE-VULKAN-V02F-RECEIPT.md).
+- [V03A compiler](NATIVE-VULKAN-V03A-RECEIPT.md), [B execution](NATIVE-VULKAN-V03B-RECEIPT.md), [C image](NATIVE-VULKAN-V03C-RECEIPT.md), [combined V03D/E, V04, V05A hardware](NATIVE-VULKAN-V03-V05-HARDWARE.md).
+- [V05 hardware queue](NATIVE-VULKAN-V05-HARDWARE-QUEUE.md), [B](NATIVE-VULKAN-V05B-RECEIPT.md), [C](NATIVE-VULKAN-V05C-RECEIPT.md), [D1](NATIVE-VULKAN-V05D1-RECEIPT.md), [D2](NATIVE-VULKAN-V05D2-RECEIPT.md), [D3](NATIVE-VULKAN-V05D3-RECEIPT.md).
+- [V06A](NATIVE-VULKAN-V06A-PROVIDER.md), [B](NATIVE-VULKAN-V06B-SESSION.md), [C](NATIVE-VULKAN-V06C-BUFFERS.md), [D](NATIVE-VULKAN-V06D-XBOX-ABI.md), [E](NATIVE-VULKAN-V06E-TRANSPORT.md), [F](NATIVE-VULKAN-V06F-INTEGRATION.md), [G](NATIVE-VULKAN-V06G-IMAGES.md), [H](NATIVE-VULKAN-V06H-RTV.md), [I](NATIVE-VULKAN-V06I-PSO.md).
+
+## Qualification queue
+
+Reuse accepted evidence. Run V05 nine pending hardware gates using the existing script. V06 base runtime qualification covers A–H and the separate strict PSO script covers I, using the strict V05E1 compiler output (never the software profile). Commands, from a clean pinned checkout:
+
+```sh
+bash tools/native-vulkan/qualify_v05_graphics.sh PINNED_LEONIDA_GIT_REPO PREVIOUS_QUALIFIED_SHADER_DIR
+bash tools/native-vulkan/qualify_v06_runtime.sh FULL_COMMIT NEW_OUTPUT_DIRECTORY
+bash tools/native-vulkan/qualify_v06_pso.sh FULL_COMMIT STRICT_V05E1_COMPILER_RECEIPT_DIR NEW_OUTPUT_DIRECTORY
+```
+
+These scripts preserve failure receipts and remove only their own build/prefix on success. Never run on private title inputs. No package installation.
+
+## V06 remaining production exit work, in dependency order
+
+1. Reconcile exact private launcher and provider ABI inventory with pinned sources. Keep backend selection opt-in and separate; no reference provider overwrite.
+2. Connect real heap and placed resources, XMem contiguous/scattered backing, page holds/invalidation and guest VA to persistent native lifetime objects. Existing fixture heap lowering is not equivalent to actual guest COM integration.
+3. Derive and implement the real title shader-container / root-signature and PSO identity contract; route general validated RDNA2 code to SPIR-V, including shader-visible descriptors and stage-dependent root data. The V06I registry is a deliberately bounded prepared-fixture path, not arbitrary title shader support.
+4. Connect remaining command slots, inline packet recording, state transitions and real asynchronous fence/queue semantics; current synchronous copy/direct submission is correct only within its documented profile.
+5. Connect native presentation and actual launcher selection. Require truthful feature negotiation and fail visibly on unimplemented slots. No silent D3D12 fallback.
+6. Verify hardware gates and an integrated non-title launcher/provider smoke before declaring V06 closure. V07 only after a genuine runnable path and explicit private inputs.
+
+No retail title execution, VRAM savings or FPS improvement is asserted. Preserve the existing D3D12/Proton reference backend. Do not equate synthetic completion with production integration.
