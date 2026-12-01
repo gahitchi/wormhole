@@ -1,0 +1,93 @@
+name: Native Vulkan MVP Consolidation
+on:
+  push:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/mvp_runtime.py'
+      - 'tools/native-vulkan/test_mvp_runtime.py'
+      - 'tools/native-vulkan/compile_runtime_compute.py'
+      - 'tools/native-vulkan/compile_rdna2.py'
+      - 'tools/native-vulkan/qualify_leonida_compiler.py'
+      - 'tools/native-vulkan/qualify_leonida_graphics.py'
+      - 'tools/native-vulkan/prepare_pso_library.py'
+      - 'tools/native-vulkan/prepare_compute_library.py'
+      - 'tools/native-vulkan/binary_input.py'
+      - 'tools/native-vulkan/test_pe_rpc.py'
+      - 'tools/native-vulkan/install_ci_wsi_layer.sh'
+      - '.github/workflows/native-vulkan-mvp.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-mvp-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  consolidated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable profile and bundle rejection tests
+        run: python3 -m unittest discover -s tools/native-vulkan -p 'test_mvp_runtime.py' -v
+      - name: Install native build and software Vulkan dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers spirv-tools llvm gcc-mingw-w64-x86-64 wine wine64 xvfb xauth libx11-6 libvulkan-dev
+          rustup toolchain install 1.85.1 --profile minimal
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
+      - name: Fetch exact public compiler revision
+        run: |
+          git init "$RUNNER_TEMP/leonida"
+          fetched=0
+          for attempt in 1 2 3; do
+            if GIT_TERMINAL_PROMPT=0 timeout 90s git -C "$RUNNER_TEMP/leonida" fetch --no-tags --depth=1 https://git.tuxy.dev/tuxy/Leonida.git 05b8a67a96c16eb026177cc0d9278a9fba4d7a39; then
+              fetched=1
+              break
+            fi
+            sleep 3
+          done
+          test "$fetched" -eq 1
+          test "$(git -C "$RUNNER_TEMP/leonida" rev-parse '05b8a67a96c16eb026177cc0d9278a9fba4d7a39^{tree}')" = 0f038ae6c6fdb4fd2ef765367a7bd4593e05b997
+      - name: Prepare translated graphics and release runtime bundle
+        run: |
+          python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-graphics" --software
+          python3 tools/native-vulkan/mvp_runtime.py build --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --graphics "$RUNNER_TEMP/mvp-graphics" --out "$RUNNER_TEMP/mvp-bundle" --cargo-target "$RUNNER_TEMP/mvp-release-target" --software
+          cp "$RUNNER_TEMP/mvp-bundle/manifest.json" "$RUNNER_TEMP/mvp-manifest.json"
+      - name: Install independently qualified WSI validation layer
+        run: bash tools/native-vulkan/install_ci_wsi_layer.sh "$RUNNER_TEMP/mvp-wsi"
+      - name: Consolidated graphics, compute, memory and presentation
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}"
+          export VK_LAYER_PATH="$RUNNER_TEMP/mvp-wsi/layer"
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          cc -std=c11 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/sync-negative.c -lvulkan -o "$RUNNER_TEMP/mvp-sync-negative"
+          "$RUNNER_TEMP/mvp-sync-negative" 2>&1 | tee "$RUNNER_TEMP/mvp-sync-negative.log"
+          grep -F 'V06S SYNC NEGATIVE PASS overlapping_writes_detected=1 never_submitted=1' "$RUNNER_TEMP/mvp-sync-negative.log"
+          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-run" --software
+          grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/mvp-run/execution/host.log"
+      - name: Reject mutated bundle before launching any process
+        run: |
+          printf X >> "$RUNNER_TEMP/mvp-bundle/d3d12_xs_native.dll"
+          if python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-invalid" --software; then exit 1; fi
+          test ! -e "$RUNNER_TEMP/mvp-invalid"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-vulkan-mvp-receipts
+          path: |
+            ${{ runner.temp }}/mvp-manifest.json
+            ${{ runner.temp }}/mvp-run/receipt.json
+            ${{ runner.temp }}/mvp-run/execution/host.log
+            ${{ runner.temp }}/mvp-run/execution/guest.log
+            ${{ runner.temp }}/mvp-run/wineboot.log
+            ${{ runner.temp }}/mvp-sync-negative.log
+          if-no-files-found: warn
