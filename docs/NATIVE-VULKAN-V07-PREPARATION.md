@@ -132,3 +132,35 @@ explicitly approves initialization of an authorized local application,
 use the accepted local inputs and a fresh output directory with
 observe_v07.py --authorize-initialization. Keep all private application
 files, configuration, loader logs and shader outputs local.
+
+
+## V07E scoped Gaming Runtime control and optional composition
+
+The first observation at 5dcc463 loaded all eight selected providers but
+exited with breakpoint exception 0x80000003. The register value
+0x89240101 is consistent with E_GAMERUNTIME_DLL_NOT_FOUND, not proof of
+the exact failed API. The native host did not report graphics activity.
+The Wine Mono/Gecko prompt fix was accepted in hosted run 46756861819.
+
+The maintainer independently qualified xgameruntime.dll with SHA-256
+3255943209eedbaea71a54fca85166ac5b639c7dbeee6bcd05b9d082f98799ce
+using the existing runtime-control.exe, a fresh Wine prefix and
+TUXBOX_RUNTIME_SERVICES=0 and TUXBOX_RUNTIME_PROBE=0. The native loader
+trace, exact control marker and successful wineserver shutdown were
+reported. See PR #9 comment 7327587946. Acceptance is limited to tested
+initialization, interface and task-queue lifecycle behavior.
+
+An optional --runtime-control directory selects the local tested DLL
+and reads its runtime-control.log. Verify the exact digest, five exports,
+four direct system DLL dependencies, control marker and native load
+trace; reject case-insensitive collisions. The log is corroborating
+local evidence, not an authenticated attestation of the environment.
+Add a single read-only mount to the existing accepted layout. No
+additional engine build or GPU qualification. Keep service emulation
+and probe mode disabled explicitly, including inherited settings.
+Do not modify application binaries or substitute authentication,
+user privileges, entitlement or licensing decisions. If a necessary
+service is unavailable, stop and use an authorized implementation.
+This observation does not qualify the full Gaming Runtime contract or
+prove application initialization, and still requires explicit local
+authorization. The new combined invocation is untested on hardware.
