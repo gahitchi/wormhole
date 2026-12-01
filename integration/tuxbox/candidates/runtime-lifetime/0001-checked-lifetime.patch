@@ -1,0 +1,64 @@
+--- a/runtime/xgameruntime/src/lib.rs
++++ b/runtime/xgameruntime/src/lib.rs
+@@ -38,7 +38,13 @@
+ extern "system" fn InitializeApiImplEx(_build: u32, _revision: u32, _flags: u64) -> i32 {
+     static STORAGE: std::sync::Once = std::sync::Once::new();
+     STORAGE.call_once(title_temp::attach);
+-    if INITIALIZATIONS.fetch_add(1, Ordering::AcqRel) == 0 {
++    let previous = match INITIALIZATIONS.try_update(
++        Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1),
++    ) {
++        Ok(n) => n,
++        Err(_) => return 0x8000ffffu32 as i32, // E_UNEXPECTED: count exhausted.
++    };
++    if previous == 0 {
+         unsafe { OutputDebugStringA(c"TuxBox xgameruntime: initialized\n".as_ptr().cast()) };
+     }
+     OK
+@@ -156,11 +162,20 @@
+ }
+ 
+ extern "system" fn add_ref(this: &Object) -> u32 {
+-    this.references.fetch_add(1, Ordering::Relaxed) + 1
++    match this.references.try_update(Ordering::Relaxed, Ordering::Relaxed,
++        |n| n.checked_add(1)) {
++        Ok(n) => n + 1,
++        Err(n) => n,
++    }
+ }
+ extern "system" fn release(this: &Object) -> u32 {
+     // The DLL owns the permanent interface. The external count can reach zero.
+-    this.references.fetch_sub(1, Ordering::Relaxed) - 1
++    // Saturation is sticky: the true external count may exceed u32::MAX.
++    match this.references.try_update(Ordering::Relaxed, Ordering::Relaxed,
++        |n| if n == u32::MAX { None } else { n.checked_sub(1) }) {
++        Ok(n) => n - 1,
++        Err(n) => n,
++    }
+ }
+ 
+ // Each unmapped method reports its interface and slot once, then returns E_NOTIMPL.
+@@ -267,3 +282,23 @@
+     vtable: &SYSTEM_TABLE,
+     references: AtomicU32::new(0),
+ };
++
++#[cfg(test)]
++mod lifetime_tests {
++    use super::*;
++
++    #[test]
++    fn permanent_object_count_never_wraps() {
++        let object = Object { vtable: &THREAD_TABLE, references: AtomicU32::new(0) };
++        assert_eq!(release(&object), 0);
++        assert_eq!(add_ref(&object), 1);
++        assert_eq!(add_ref(&object), 2);
++        assert_eq!(release(&object), 1);
++        assert_eq!(release(&object), 0);
++        assert_eq!(release(&object), 0);
++        object.references.store(u32::MAX - 1, Ordering::Relaxed);
++        assert_eq!(add_ref(&object), u32::MAX);
++        assert_eq!(add_ref(&object), u32::MAX);
++        assert_eq!(release(&object), u32::MAX);
++    }
++}
