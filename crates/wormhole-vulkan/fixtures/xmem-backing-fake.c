@@ -12,13 +12,14 @@ __declspec(dllexport) void * WINAPI fixture_pages(void){
     return real_pages;
 }
 
-static uint64_t next_cookie=1,live_cookie;
-__declspec(dllexport) void WINAPI fixture_free_pages(void){if(real_pages&&!live_cookie){VirtualFree(real_pages,0,MEM_RELEASE);real_pages=NULL;}}
+static uint64_t next_cookie=1,live_cookie,extra_cookies[8];
+__declspec(dllexport) void WINAPI fixture_free_pages(void){int live=live_cookie!=0;for(unsigned i=0;i<8;i++)live|=extra_cookies[i]!=0;if(real_pages&&!live){VirtualFree(real_pages,0,MEM_RELEASE);real_pages=NULL;}}
 __declspec(dllexport) void WINAPI fixture_configure(unsigned value){mode=value;attempts=0;}
 __declspec(dllexport) unsigned WINAPI fixture_acquired(void){return acquired;}
 __declspec(dllexport) unsigned WINAPI fixture_released(void){return released;}
 __declspec(dllexport) unsigned WINAPI fixture_attempts(void){return attempts;}
 static BOOL hold(uint64_t *cookie){
+    if(mode==7){for(unsigned i=0;i<8;i++)if(!extra_cookies[i]){*cookie=extra_cookies[i]=next_cookie++;acquired++;return TRUE;}SetLastError(ERROR_BUSY);return FALSE;}
     if(live_cookie){SetLastError(ERROR_BUSY);return FALSE;}
     *cookie=live_cookie=next_cookie++;acquired++;return TRUE;
 }
@@ -33,11 +34,12 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t addr
     if(*count<needed){*count=needed;SetLastError(ERROR_MORE_DATA);return FALSE;}
     *count=needed;
     for(uint32_t i=0;i<needed;i++)runs[i]=(WhBackingRun){UINT64_C(0x200000)+i*WH_PAGE*2,WH_PAGE};
-    if(mode==6){if(needed!=2||!real_pages){SetLastError(ERROR_INVALID_ADDRESS);return FALSE;}runs[0]=(WhBackingRun){(uint64_t)(uintptr_t)real_pages,WH_PAGE};runs[1]=(WhBackingRun){(uint64_t)(uintptr_t)(real_pages+2*WH_PAGE),WH_PAGE};}
+    if(mode==6||mode==7){if(needed!=2||!real_pages){SetLastError(ERROR_INVALID_ADDRESS);return FALSE;}runs[0]=(WhBackingRun){(uint64_t)(uintptr_t)real_pages,WH_PAGE};runs[1]=(WhBackingRun){(uint64_t)(uintptr_t)(real_pages+2*WH_PAGE),WH_PAGE};}
     if(mode==2)runs[needed-1].bytes=WH_PAGE-4;
     if(mode==5)*count=needed+1;
     return hold(cookie);
 }
 __declspec(dllexport) void WINAPI TuxBoxReleasePhysicalBacking(uint64_t cookie){
-    if(cookie==live_cookie&&cookie){released++;live_cookie=0;}
+    if(cookie==live_cookie&&cookie){released++;live_cookie=0;return;}
+    for(unsigned i=0;i<8;i++)if(cookie&&extra_cookies[i]==cookie){released++;extra_cookies[i]=0;return;}
 }

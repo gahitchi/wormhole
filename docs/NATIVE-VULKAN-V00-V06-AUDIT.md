@@ -93,3 +93,17 @@ container around independently assembled code, compiles through that container,
 rejects a conflicting wave, and executes the resulting exact guest PSO identity.
 No title-derived data, automatic FSSM/XDAT decode or general runtime descriptor
 binding is claimed. CI pending.
+
+## Ordered XMem copy writeback (V06 follow-up)
+
+Explicit WORMHOLE_NATIVE_XMEM_WRITEBACK=1 supports the bounded slot-44
+COPY_DEST buffer profile. Preflight projected committed writable runs, execute
+copy on Vulkan, read back and publish exact bytes to the held guest backing.
+When any destination uses this path, replay copies in order; an alias source
+imports only after the earlier write is published. Preserve the existing
+batched read-only source and async copy paths otherwise. Fake XMem mode 7
+permits concurrent independent holds for two views of the same scattered
+pages. The new Wine gate compares alias readback and guest CPU bytes, checks
+both guard bytes, and verifies all three holds released. Externally synchronized
+CPU/remap access required; concurrent invalidation is fatal, not atomic rollback.
+Not shader-writable, zero-copy, general aliasing, or actual XMem qualification.

@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 typedef void (WINAPI *Slot)(void);
 #define AT(o,n,T) ((T)((*(Slot **)(o))[n]))
 typedef HRESULT (WINAPI *Factory)(void *,const void *,const GUID *,void **);
@@ -51,7 +52,8 @@ int main(void){
     Counter acquired=(Counter)(Slot)GetProcAddress(xm,"fixture_acquired"),released=(Counter)(Slot)GetProcAddress(xm,"fixture_released");
     Notify invalidate=(Notify)(Slot)GetProcAddress(xm,"fixture_invalidate"),free_pages=(Notify)(Slot)GetProcAddress(xm,"fixture_free_pages");
     CHECK(configure&&pages&&acquired&&released&&invalidate&&free_pages);
-    uint8_t *mem=pages();CHECK(mem);configure(6);
+    const char *flag=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");int writeback=flag&&strcmp(flag,"1")==0;
+    uint8_t *mem=pages();CHECK(mem);configure(writeback?7:6);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};void *dev=NULL;
@@ -75,11 +77,34 @@ int main(void){
         for(unsigned i=0;i<64;i++)CHECK(mapped[i]==(uint8_t)(i^pass^0x51));
         AT(dst,9,Unmap)(dst,0,&empty);
     }
+    if(writeback){
+        void *w=NULL,*upload=NULL;
+        CHECK(!AT(dev,44,VirtualPlace)(dev,0x1ffe0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&w));
+        heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+        CHECK(!AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&upload));
+        CHECK(!AT(upload,8,Map)(upload,0,&empty,(void **)&mapped));
+        for(unsigned i=0;i<64;i++)mapped[i]=(uint8_t)(i^0xa6);
+        AT(upload,9,Unmap)(upload,0,&full);
+        mem[65536-33]=0x9b;mem[2*65536+32]=0x6c;
+        CHECK(!AT(alloc,8,NoArg)(alloc)&&!AT(list,10,ResetList)(list,alloc,NULL));
+        AT(list,15,Copy)(list,w,0,upload,0,64);
+        AT(list,15,Copy)(list,dst,0,src,0,64);
+        CHECK(!AT(list,9,NoArg)(list));AT(queue,10,Execute)(queue,1,lists);
+        CHECK(!AT(dst,8,Map)(dst,0,&full,(void **)&mapped));
+        for(unsigned i=0;i<64;i++){
+            CHECK(mapped[i]==(uint8_t)(i^0xa6));
+            CHECK(mem[i<32?65536-32+i:2*65536+i-32]==(uint8_t)(i^0xa6));
+        }
+        CHECK(mem[65536-33]==0x9b&&mem[2*65536+32]==0x6c);
+        AT(dst,9,Unmap)(dst,0,&empty);
+        AT(w,2,Release)(w);AT(upload,2,Release)(upload);
+        puts("V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1");
+    }
     CHECK(!AT(alloc,8,NoArg)(alloc)&&!AT(list,10,ResetList)(list,alloc,NULL));
     invalidate();AT(list,15,Copy)(list,dst,0,src,0,64);CHECK(AT(list,9,NoArg)(list)==E_INVALIDARG);
     AT(dev,75,Unregister)(dev,pool);void *bad=(void *)1;
     CHECK(AT(dev,44,VirtualPlace)(dev,0x1ffe0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);AT(list,2,Release)(list);AT(alloc,2,Release)(alloc);AT(queue,2,Release)(queue);CHECK(AT(dev,2,Release)(dev)==0);
-    CHECK(acquired()==released()&&released()==2);free_pages();FreeLibrary(m);FreeLibrary(xm);
-    puts("V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2");return 0;
+    CHECK(acquired()==released()&&released()==(writeback?3u:2u));free_pages();FreeLibrary(m);FreeLibrary(xm);
+    if(writeback)puts("V06 XMEM HOLDS PASS released=3");else puts("V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2");return 0;
 }

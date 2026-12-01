@@ -20,7 +20,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled; Resource *va_resources; uint64_t next_va; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback; Resource *va_resources; uint64_t next_va; };
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,epoch,va; Resource *va_next; };
 typedef struct { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; } MemoryHeap;
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
@@ -294,7 +294,7 @@ static void WINAPI unregister_pages(Device *d,SIZE_T token){
 }
 static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
-    if(!default_buffer_desc(desc)||clear||state!=D3D12_RESOURCE_STATE_GENERIC_READ)return E_NOTIMPL;
+    if(!default_buffer_desc(desc)||clear||(state!=D3D12_RESOURCE_STATE_GENERIC_READ&&!(d->xmem_writeback&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
     if(!address||address%4||desc->Width>UINT64_MAX-address)return E_INVALIDARG;
     uint64_t start=address&~(WH_PAGE-1),end=address+desc->Width;
     if(end>UINT64_MAX-(WH_PAGE-1))return E_INVALIDARG;
@@ -309,7 +309,7 @@ static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESO
     uint8_t b[8],result[8];wh_put64(b,desc->Width);
     hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));
     if(FAILED(hr)){wh_backing_release(r->backing);free(r->backing);free(r);return hr;}
-    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->heap.Type=D3D12_HEAP_TYPE_UPLOAD;
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->heap.Type=state==D3D12_RESOURCE_STATE_COPY_DEST?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_UPLOAD;
     r->guest_va=address;r->pool=pool->token;*out=r;return S_OK;
 }
 static HRESULT upload_virtual(Resource *r,uint64_t offset,uint64_t bytes){
@@ -326,6 +326,51 @@ static HRESULT upload_virtual(Resource *r,uint64_t offset,uint64_t bytes){
     if(pos!=bytes+16||!backing_live(r)){free(packet);return E_FAIL;}
     hr=status(wh_rpc_call(&r->obj.parent->rpc,11,packet,pos,NULL,0));free(packet);
     return backing_live(r)?hr:E_FAIL;
+}
+/* Copy-only staged writeback. The XMem hold protects the acquired backing
+ * allocation, not the current guest mapping. The caller must externally
+ * synchronize guest CPU accesses and remapping across this submission.
+ * No writable shader VA, persistent Vulkan alias or zero-copy claim. */
+static int writable_run(uint64_t address,uint64_t bytes){
+    if(!address||bytes>UINT64_MAX-address)return 0;
+    uint64_t end=address+bytes;
+    while(address<end){
+        MEMORY_BASIC_INFORMATION m;
+        if(!VirtualQuery((const void *)(uintptr_t)address,&m,sizeof(m))||m.State!=MEM_COMMIT||
+           (m.Protect&(PAGE_GUARD|PAGE_NOACCESS)))return 0;
+        DWORD protection=m.Protect&0xff;
+        if(protection!=PAGE_READWRITE&&protection!=PAGE_EXECUTE_READWRITE)return 0;
+        uint64_t base=(uint64_t)(uintptr_t)m.BaseAddress;
+        if(base>address||m.RegionSize>UINT64_MAX-base||base+m.RegionSize<=address)return 0;
+        address=base+m.RegionSize;
+    }
+    return 1;
+}
+static HRESULT writable_projection(Resource *r,uint64_t offset,uint64_t bytes,WhBackingRun *runs,uint32_t *count){
+    if(!r->backing||r->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(r)||!range(r,offset,bytes))return E_INVALIDARG;
+    HRESULT hr=wh_backing_project(r->backing,r->guest_va+offset,bytes,runs,count);
+    if(FAILED(hr))return hr;
+    for(uint32_t i=0;i<*count;i++)if(!writable_run(runs[i].address,runs[i].bytes))return E_ACCESSDENIED;
+    return backing_live(r)?S_OK:E_FAIL;
+}
+static HRESULT download_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+    WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
+    HRESULT hr=writable_projection(r,offset,bytes,runs,&count);if(FAILED(hr))return hr;
+    uint8_t *data=malloc((size_t)bytes);if(!data)return E_OUTOFMEMORY;
+    uint8_t packet[20];wh_put64(packet,r->id);wh_put64(packet+8,offset);wh_put32(packet+16,(uint32_t)bytes);
+    hr=status(wh_rpc_call(&r->obj.parent->rpc,12,packet,sizeof(packet),data,(size_t)bytes));
+    if(FAILED(hr)||!backing_live(r)){free(data);return FAILED(hr)?hr:E_FAIL;}
+    // Preflight every projected run before writing any of them. A concurrent
+    // invalidation is fatal; there is no multi-page transactional rollback.
+    for(uint32_t i=0;i<count;i++)if(!writable_run(runs[i].address,runs[i].bytes)){free(data);return E_ACCESSDENIED;}
+    size_t pos=0;
+    for(uint32_t i=0;i<count;i++){
+        SIZE_T written=0;
+        if(!backing_live(r)||!WriteProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)runs[i].address,data+pos,(SIZE_T)runs[i].bytes,&written)||written!=runs[i].bytes){free(data);return E_FAIL;}
+        pos+=(size_t)written;
+    }
+    free(data);
+    return pos==bytes&&backing_live(r)?S_OK:E_FAIL;
 }
 /* One explicit synthetic RTS0 profile: one pixel-visible root constant
  * parameter, b0 space0, four DWORDs. Never infer arbitrary SGPR packing. */
@@ -405,7 +450,7 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
     if(l->phase!=OPEN||FAILED(l->error)){l->error=E_FAIL;return;}
     if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_COPY){l->error=E_NOTIMPL;return;}
     if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||!child(src?&src->obj:NULL,l->obj.parent,RES)||
-       dst->backing||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
+       (dst->backing&&(!l->obj.parent->xmem_writeback||dst->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(dst)))||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
 }
@@ -581,10 +626,37 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         if(count!=1||!lists[0]->dispatched)fatal("unsupported compute batch");List *l=lists[0];uint8_t b[24];wh_put64(b,l->pipeline->id);wh_put64(b+8,l->uav->id);wh_put64(b+16,l->uav_offset);
         if(wh_rpc_call(&q->parent->rpc,36,b,24,NULL,0))fatal("native compute dispatch failed");return;
     }
-    uint64_t epoch=epoch_now();int virtual_used=0;
+    uint64_t epoch=epoch_now();int virtual_used=0,writeback=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];
         if(c->src->backing){virtual_used=1;if(!backing_live(c->src))fatal("retired guest backing");}
+        if(c->dst->backing){
+            virtual_used=writeback=1;
+            WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
+            if(FAILED(writable_projection(c->dst,c->doff,c->n,runs,&n)))fatal("invalid writable guest backing");
+            // D3D12 copy of overlapping memory is outside this profile.
+            if(c->src->backing){
+                WhBackingRun source[WH_MAX_RUNS];uint32_t m=WH_MAX_RUNS;
+                if(FAILED(wh_backing_project(c->src->backing,c->src->guest_va+c->so,c->n,source,&m)))fatal("invalid source backing");
+                for(uint32_t a=0;a<n;a++)for(uint32_t b=0;b<m;b++)
+                    if(runs[a].address<source[b].address+source[b].bytes&&source[b].address<runs[a].address+runs[a].bytes)fatal("overlapping XMem copy");
+            }
+        }
+    }
+    if(writeback){
+        // A following source may alias a prior destination. Preserve copy
+        // order by importing at point of use and publishing after each GPU
+        // completion, never by snapshotting all sources at batch start.
+        if(epoch!=epoch_now())fatal("guest backing invalidated before submit");
+        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+            Copy *c=&lists[i]->copies[j];
+            if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))fatal("guest backing snapshot failed");
+            uint8_t b[40];wh_put64(b,c->src->id);wh_put64(b+8,c->so);wh_put64(b+16,c->dst->id);wh_put64(b+24,c->doff);wh_put64(b+32,c->n);
+            if(wh_rpc_call(&q->parent->rpc,16,b,sizeof(b),NULL,0))fatal("native ordered XMem copy failed");
+            if(c->dst->backing&&FAILED(download_virtual(c->dst,c->doff,c->n)))fatal("guest backing writeback failed");
+            if(epoch!=epoch_now())fatal("guest backing invalidated during submit");
+        }
+        queue->ticket=0;return;
     }
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];
@@ -688,7 +760,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
     uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;d->next_va=UINT64_C(0x100000000);hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
-    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;*out=d;return S_OK;
+    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;*out=d;return S_OK;
 }
 __declspec(dllexport) HRESULT WINAPI D3D12XboxSetProcessDebugFlags(uint32_t flags){
     InterlockedExchange(&debug_flags,(LONG)(flags&0x83f00001u));return S_OK;
