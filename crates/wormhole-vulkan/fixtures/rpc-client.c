@@ -52,6 +52,17 @@ int wh_rpc_connect(WhRpc *rpc){
        setsockopt(rpc->socket,IPPROTO_TCP,TCP_NODELAY,(const char *)&no_delay,sizeof(no_delay)))goto fail;
     struct sockaddr_in addr;memset(&addr,0,sizeof(addr));addr.sin_family=AF_INET;
     addr.sin_port=htons((unsigned short)p);addr.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    const char *arena=getenv("WORMHOLE_NATIVE_ARENA");
+    if(arena&&*arena){
+        HANDLE file=CreateFileA(arena,GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,NULL);
+        if(file==INVALID_HANDLE_VALUE)goto fail;
+        LARGE_INTEGER size;
+        if(!GetFileSizeEx(file,&size)||size.QuadPart!=MAX_BYTES){CloseHandle(file);goto fail;}
+        HANDLE mapping=CreateFileMappingW(file,NULL,PAGE_READWRITE,0,0,NULL);CloseHandle(file);
+        if(!mapping)goto fail;
+        rpc->arena=MapViewOfFile(mapping,FILE_MAP_READ|FILE_MAP_WRITE,0,0,MAX_BYTES);CloseHandle(mapping);
+        if(!rpc->arena)goto fail;
+    }
     if(connect(rpc->socket,(struct sockaddr *)&addr,sizeof(addr))||
        !send_all(rpc->socket,hello,sizeof(hello))||receive(rpc,NULL,0))goto fail;
     return 1;
@@ -60,17 +71,30 @@ fail:
 }
 int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n){
     if(!rpc->ready||n>MAX_BYTES+16||out_n>MAX_BYTES||(!body&&n)||(!out&&out_n))return -1;
-    uint8_t head[8];wh_put32(head,op);wh_put32(head+4,(uint32_t)n);
+    uint8_t head[8],arena_body[20];int shared_read=0;
     EnterCriticalSection(&rpc->lock);
     int32_t status=-3;
     if(rpc->socket!=INVALID_SOCKET){
-        if(send_all(rpc->socket,head,8)&&send_all(rpc->socket,body,n))status=receive(rpc,out,out_n);
-        else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
+        /* Transfer only payload bytes through the file-backed mapping.
+           The control socket serializes access and acknowledges ownership. */
+        if(rpc->arena&&op==11&&n>16&&!out_n){
+            memcpy(arena_body,body,16);wh_put32(arena_body+16,(uint32_t)(n-16));
+            memcpy(rpc->arena,(const uint8_t *)body+16,n-16);
+            MemoryBarrier();body=arena_body;n=20;op=30;
+        }else if(rpc->arena&&op==12&&n==20&&out_n&&get32((const uint8_t *)body+16)==out_n){
+            op=31;shared_read=1;
+        }
+        wh_put32(head,op);wh_put32(head+4,(uint32_t)n);
+        if(send_all(rpc->socket,head,8)&&send_all(rpc->socket,body,n)){
+            status=receive(rpc,shared_read?NULL:out,shared_read?0:out_n);
+            if(!status&&shared_read){MemoryBarrier();memcpy(out,rpc->arena,out_n);}
+        }else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
     }
     LeaveCriticalSection(&rpc->lock);return status;
 }
 void wh_rpc_disconnect(WhRpc *rpc){
     if(!rpc->ready)return;
     if(rpc->socket!=INVALID_SOCKET)closesocket(rpc->socket);
+    if(rpc->arena){UnmapViewOfFile(rpc->arena);rpc->arena=NULL;}
     DeleteCriticalSection(&rpc->lock);WSACleanup();rpc->ready=0;rpc->socket=INVALID_SOCKET;
 }

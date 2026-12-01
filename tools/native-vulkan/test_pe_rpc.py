@@ -26,7 +26,13 @@ def main():
                     time.sleep(.025)
                 port,token=ready.read_text().split()
                 assert ready.stat().st_mode & 0o077 == 0
+                arena=ready.with_suffix(".arena")
+                assert arena.stat().st_mode & 0o077 == 0 and arena.stat().st_size==16*1024*1024
                 env=dict(os.environ,WORMHOLE_NATIVE_PORT=port,WORMHOLE_NATIVE_TOKEN=token,WINEDEBUG="-all")
+                # Resolve the shared file using this Wine prefix, never assume Z:.
+                arena_win=subprocess.check_output([a.wine,"winepath.exe","-w",str(arena)],env=env,text=True,timeout=30).strip()
+                assert arena_win
+                env["WORMHOLE_NATIVE_ARENA"]=arena_win
                 r=subprocess.run([a.wine,str(a.guest.resolve())],env=env,capture_output=True,text=True,timeout=90,cwd=a.guest.resolve().parent)
                 (a.out/"guest.log").write_text(r.stdout+r.stderr)
                 print(r.stdout+r.stderr,end="")

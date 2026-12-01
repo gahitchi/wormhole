@@ -276,6 +276,9 @@ jobs:
           glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/rpc-shaders/solid.frag.spv"
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/rpc-guest.c -lws2_32 -o "$RUNNER_TEMP/rpc-guest.exe"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/rpc-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/rpc-test"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/arena-guest.c -lws2_32 -o "$RUNNER_TEMP/arena-guest.exe"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/arena-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/arena-test" --marker "V06M SHARED ARENA PASS bytes=1048576 invalid_unchanged=1" --host-marker "V06M ARENA UPLOAD bytes=1048576"
+          grep -F 'V06M ARENA READBACK bytes=1048576' "$RUNNER_TEMP/arena-test/host.log"
       - name: V06D reviewed Xbox ABI factory, resource and copy queue
         working-directory: crates/wormhole-vulkan
         run: |
@@ -300,6 +303,7 @@ jobs:
           name: native-pe-rpc-receipts
           path: |
             ${{ runner.temp }}/rpc-test/
+            ${{ runner.temp }}/arena-test/
             ${{ runner.temp }}/xbox-native-test/
             ${{ runner.temp }}/xbox-native-imports.log
             ${{ runner.temp }}/xmem-backing.log

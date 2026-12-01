@@ -1,0 +1,28 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "rpc-client.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#define N (1024u*1024u)
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
+int main(void){
+    WhRpc rpc;CHECK(wh_rpc_connect(&rpc)&&rpc.arena);
+    uint8_t b[40]={0},id[8];
+    CHECK(!wh_rpc_call(&rpc,1,b,4,NULL,0));
+    wh_put64(b,N);CHECK(!wh_rpc_call(&rpc,10,b,8,id,8));uint64_t a=wh_get64(id);
+    CHECK(!wh_rpc_call(&rpc,10,b,8,id,8));uint64_t c=wh_get64(id);
+    uint8_t *upload=malloc(N+16),*out=malloc(N);CHECK(upload&&out);
+    wh_put64(upload,a);wh_put64(upload+8,0);
+    for(unsigned i=0;i<N;i++)upload[i+16]=(uint8_t)((i*17u)^(i>>8));
+    CHECK(!wh_rpc_call(&rpc,11,upload,N+16,NULL,0));
+    wh_put64(b,a);wh_put64(b+8,0);wh_put64(b+16,c);wh_put64(b+24,0);wh_put64(b+32,N);
+    CHECK(!wh_rpc_call(&rpc,14,b,40,NULL,0));
+    wh_put64(b,c);wh_put64(b+8,0);wh_put32(b+16,N);
+    CHECK(!wh_rpc_call(&rpc,12,b,20,out,N)&&!memcmp(out,upload+16,N));
+    wh_put64(b+8,4);memset(out,0xa5,N);
+    CHECK(wh_rpc_call(&rpc,12,b,20,out,N)==-1);
+    for(unsigned i=0;i<N;i++)CHECK(out[i]==0xa5);
+    CHECK(!wh_rpc_call(&rpc,2,NULL,0,NULL,0));wh_rpc_disconnect(&rpc);
+    free(out);free(upload);
+    puts("V06M SHARED ARENA PASS bytes=1048576 invalid_unchanged=1");return 0;
+}

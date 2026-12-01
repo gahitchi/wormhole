@@ -2,7 +2,7 @@
 //! V06E: single authenticated loopback peer, bounded little-endian frames.
 //! All GPU work is performed by the native Linux provider, not Wine D3D12.
 use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},fs::{File,OpenOptions},
-    os::unix::fs::OpenOptionsExt,path::Path,time::{Duration,Instant}};
+    os::unix::fs::{OpenOptionsExt,FileExt},path::Path,time::{Duration,Instant}};
 use wormhole_vulkan::provider as p;
 const MAX:usize=16*1024*1024;
 const INVALID:i32=-1;
@@ -14,7 +14,7 @@ impl Drop for Session{fn drop(&mut self){if let Some(id)=self.id.take(){let _=p:
 fn u64_at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
 fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 fn result(code:i32,data:Vec<u8>)->Reply{if code==0{Ok(data)}else{Err(code)}}
-fn dispatch(s:&mut Session,dir:&[u8],op:u32,b:&[u8])->Reply{
+fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
     if op==1{
         if s.id.is_some()||b.len()!=4{return Err(INVALID);}
         let mut id=0;
@@ -55,6 +55,24 @@ fn dispatch(s:&mut Session,dir:&[u8],op:u32,b:&[u8])->Reply{
         27 if b.len()==24=>{let mut v=0;let code=unsafe{p::wh_native_placed_create_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut v)};result(code,v.to_le_bytes().to_vec())},
         28 if b.len()==8=>result(p::wh_native_placed_destroy_v2(id,u64_at(b,0)),vec![]),
         29 if b.len()==8=>{let mut v=0;let code=unsafe{p::wh_native_committed_create_v2(id,u64_at(b,0),&mut v)};result(code,v.to_le_bytes().to_vec())},
+        // Arena access is serialized by the authenticated request/reply
+        // stream. No addresses from the PE process enter Vulkan.
+        30|31 if b.len()==20=>{
+            let buffer=u64_at(b,0);let offset=u64_at(b,8);let n=u32_at(b,16) as usize;
+            if n==0||n>MAX{return Err(INVALID);}
+            let mut data=vec![0;n];
+            if op==30{
+                arena.read_exact_at(&mut data,0).map_err(|_|BACKEND)?;
+                let code=unsafe{p::wh_native_buffer_write_v2(id,buffer,offset,data.as_ptr(),n)};
+                if code!=0{return Err(code);}
+            }else{
+                let code=unsafe{p::wh_native_buffer_read_v2(id,buffer,offset,data.as_mut_ptr(),n)};
+                if code!=0{return Err(code);}
+                arena.write_all_at(&data,0).map_err(|_|BACKEND)?;
+            }
+            println!("V06M ARENA {} bytes={n}",if op==30{"UPLOAD"}else{"READBACK"});
+            Ok(vec![])
+        },
         _=>Err(INVALID)
     }
 }
@@ -64,7 +82,7 @@ fn reply(stream:&mut TcpStream,r:Reply)->io::Result<()>{
     stream.write_all(&(data.len() as u32).to_le_bytes())?;
     stream.write_all(&data)
 }
-fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8])->io::Result<()>{
+fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<()>{
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.set_nodelay(true)?;
@@ -81,7 +99,7 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8])->io::Result<()>{
         let op=u32_at(&head,0);let n=u32_at(&head,4) as usize;
         if n>MAX+16||requests>=4096{reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
         let mut body=vec![0;n];stream.read_exact(&mut body)?;
-        let r=dispatch(&mut session,dir,op,&body);
+        let r=dispatch(&mut session,dir,arena,op,&body);
         let fatal=matches!(&r,Err(BACKEND|-4));
         reply(&mut stream,r)?;
         requests+=1;
@@ -91,6 +109,8 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8])->io::Result<()>{
     println!("V06E HOST PASS requests={requests}");
     Ok(())
 }
+struct ArenaCleanup(std::path::PathBuf);
+impl Drop for ArenaCleanup{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
 fn run()->std::result::Result<(),Box<dyn std::error::Error>>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR".into());}
@@ -101,12 +121,16 @@ fn run()->std::result::Result<(),Box<dyn std::error::Error>>{
     listener.set_nonblocking(true)?;
     let port=listener.local_addr()?.port();
     let hex:String=token.iter().map(|b|format!("{b:02x}")).collect();
+    let arena_path=Path::new(&args[0]).with_extension("arena");
+    let arena=OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&arena_path)?;
+    arena.set_len(MAX as u64)?;
+    let _arena_cleanup=ArenaCleanup(arena_path);
     let mut ready=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&args[0])?;
     writeln!(ready,"{port} {hex}")?;ready.sync_all()?;drop(ready);
     let start=Instant::now();
     loop{
         match listener.accept(){
-            Ok((stream,_))=>{stream.set_nonblocking(false)?;serve(stream,token,dir.as_bytes())?;break;},
+            Ok((stream,_))=>{stream.set_nonblocking(false)?;serve(stream,token,dir.as_bytes(),&arena)?;break;},
             Err(e) if e.kind()==io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(60)=>std::thread::sleep(Duration::from_millis(20)),
             Err(e)=>return Err(e.into())
         }

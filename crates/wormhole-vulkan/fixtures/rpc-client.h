@@ -5,7 +5,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stddef.h>
-typedef struct { SOCKET socket; CRITICAL_SECTION lock; int ready; } WhRpc;
+typedef struct { SOCKET socket; CRITICAL_SECTION lock; int ready; uint8_t *arena; } WhRpc;
 int wh_rpc_connect(WhRpc *rpc);
 int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n);
 void wh_rpc_disconnect(WhRpc *rpc);
