@@ -68,14 +68,14 @@ mod tests{
     }
 }
 
-pub(crate) struct ComputePackage{root:Vec<u8>,code:Vec<u8>,pub words:Vec<u32>}
+pub(crate) struct ComputePackage{root:Vec<u8>,code:Vec<u8>,pub words:Vec<u32>,pub inline:Option<crate::rootsig::InlineComputeLayout>}
 const MAX_COMPUTE_PACKAGE:usize=3*MAX_BLOB+20;
 impl ComputePackage{
     fn parse(data:&[u8])->Result<Self,String>{
         if data.len()>MAX_COMPUTE_PACKAGE||!data.starts_with(b"WHCPSO1\0"){return Err("invalid compute package magic/size".into());}
         let p=split(&data[8..],3,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
-        Ok(Self{root:p[0].to_vec(),code:p[1].to_vec(),words:ash::util::read_spv(&mut Cursor::new(p[2])).map_err(|e|e.to_string())?})
+        Ok(Self{root:p[0].to_vec(),code:p[1].to_vec(),words:ash::util::read_spv(&mut Cursor::new(p[2])).map_err(|e|e.to_string())?,inline:None})
     }
 }
 /// Trusted prevalidated modules, indexed by a process-local keyed hash.
@@ -150,15 +150,21 @@ impl ComputeLibrary{
 }
 // The existing pipeline layout represents exactly one root UAV and its
 // two SGPR address words. Do not silently drop any additional user data.
-fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool),String>{
+fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool,Option<crate::rootsig::InlineComputeLayout>),String>{
     use crate::rootsig::Binding;
     let r=containers::root_signature(root)?;
-    if r.version!=1||r.flags!=0||!r.static_samplers.is_empty()||r.parameters.len()!=1||
-        r.parameters[0].visibility!=0||r.parameters[0].binding!=(Binding::Address{kind:4,register:0,space:0,flags:0}){
-        return Err("unsupported runtime compute root ABI".into());
-    }
+    let inline=if std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()==Ok("1"){
+        Some(crate::rootsig::inline_compute_layout(&r)?)
+    }else{
+        if r.version!=1||r.flags!=0||!r.static_samplers.is_empty()||r.parameters.len()!=1||
+            r.parameters[0].visibility!=0||r.parameters[0].binding!=(Binding::Address{kind:4,register:0,space:0,flags:0}){
+            return Err("unsupported runtime compute root ABI".into());
+        }
+        None
+    };
     if containers::xdat_compute_profile(code).is_ok(){
-        return Ok((code,true));
+        if inline.is_some(){return Err("XDAT inline user-data metadata unresolved".into());}
+        return Ok((code,true,None));
     }
     let c=containers::compute_container(code)?;
     if c.threads!=[64,1,1]{return Err("unsupported runtime compute workgroup".into());}
@@ -169,19 +175,19 @@ fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool),St
         // Match the documented floating-point mode; scheduling and register
         // allocation hints do not become guest root data.
         let allowed_rsrc1=0x0000_003f|0x000f_f000|(1<<21)|(7<<29);
-        if state.wave!=64||state.rsrc2!=4||config[2]!=0||config[4]!=1||
+        if state.wave!=64||state.rsrc2!=inline.as_ref().map_or(4,|p|p.user_sgprs*2)||config[2]!=0||config[4]!=1||
             state.rsrc1&!allowed_rsrc1!=0||state.rsrc1&0x002f_f000!=0x002c_0000{
             return Err("unsupported FSPX dispatch register profile".into());
         }
-    }else if c.waves!=Some((64,64)){
+    }else if inline.is_some()||c.waves!=Some((64,64)){
         return Err("missing unambiguous wave metadata".into());
     }
     if c.native.code.len()>MAX_BLOB{return Err("runtime code limit".into());}
-    Ok((c.native.code,false))
+    Ok((c.native.code,false,inline))
 }
 fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputePackage,String>{
     use std::{io::Write,process::{Command,Stdio},path::PathBuf};
-    let (raw,xdat)=runtime_compute_code(root,code)?;
+    let (raw,xdat,inline)=runtime_compute_code(root,code)?;
     let script=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").ok_or("runtime compiler not configured")?);
     let source=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE").ok_or("runtime compiler source not configured")?);
     if !script.is_absolute()||!script.is_file()||!source.is_absolute()||!source.is_dir(){
@@ -190,6 +196,7 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
     let mut command=Command::new("python3");
     command.arg("-I").arg(script).arg("--source").arg(source);
     if software{command.arg("--software-integer");}
+    if let Some(p)=&inline{command.arg("--user-sgprs").arg(p.user_sgprs.to_string());}
     if xdat{
         let helper=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_XDAT_HELPER").ok_or("runtime XDAT decoder not configured")?);
         if !helper.is_absolute()||!helper.is_file(){return Err("XDAT decoder path must be absolute".into());}
@@ -201,7 +208,7 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
     let output=child.wait_with_output().map_err(|e|e.to_string())?;
     if !output.status.success()||output.stdout.len()<20||output.stdout.len()>MAX_BLOB{return Err("runtime translation rejected".into());}
     let words=ash::util::read_spv(&mut Cursor::new(output.stdout)).map_err(|e|e.to_string())?;
-    Ok(ComputePackage{root:root.to_vec(),code:code.to_vec(),words})
+    Ok(ComputePackage{root:root.to_vec(),code:code.to_vec(),words,inline})
 }
 #[cfg(test)]
 mod compute_library_tests{
@@ -211,7 +218,7 @@ mod compute_library_tests{
     }
     #[test]fn indexed_exact_identity(){
         let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};
-        for i in 0..1024u32{l.insert(ComputePackage{root:vec![1],code:i.to_le_bytes().to_vec(),words:vec![i]}).unwrap();}
+        for i in 0..1024u32{l.insert(ComputePackage{root:vec![1],code:i.to_le_bytes().to_vec(),words:vec![i],inline:None}).unwrap();}
         let mut identities=std::collections::BTreeSet::new();
         for i in 0..1024u32{
             let request=packet(&[1],&i.to_le_bytes());
@@ -221,6 +228,6 @@ mod compute_library_tests{
         }
         assert!(l.lookup(&packet(&[2],&3u32.to_le_bytes())).unwrap().is_none());
         assert!(l.lookup(&packet(&[1],&1024u32.to_le_bytes())).unwrap().is_none());
-        assert!(l.insert(ComputePackage{root:vec![1],code:3u32.to_le_bytes().to_vec(),words:vec![999]}).is_err());
+        assert!(l.insert(ComputePackage{root:vec![1],code:3u32.to_le_bytes().to_vec(),words:vec![999],inline:None}).is_err());
     }
 }

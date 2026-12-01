@@ -28,7 +28,8 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
-type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32);
+type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
+type RootData=(u64,[u8;128]);
 enum OrderedGroup{
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
 }
@@ -413,6 +414,8 @@ impl Store{
         if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
         let software=unsafe{self.instance.get_physical_device_properties(self.physical)}.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
         let (identity,package)=self.compute_library.as_mut().ok_or(Error::Backend)?.resolve(data,software).map_err(|e|{eprintln!("V06 compute resolution: {e}");Error::Invalid})?.ok_or(Error::Invalid)?;
+        if package.inline.is_some()&&(self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")){return Err(Error::Invalid);}
+        if package.inline.is_none()&&std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()==Ok("1"){return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         // The identity is a keyed bucket plus an exact-match ordinal, never a hash alone.
         // Each guest handle is unique and independently retired. Only the live Vulkan
@@ -422,7 +425,7 @@ impl Store{
             println!("V06 COMPUTE_REUSE id={id} refs={refs}");
         }else{
             if self.compute.len()>=8{return Err(Error::Limit);}
-            let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
+            let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words,package.inline.clone()).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
             self.compute.insert(identity,(pipeline,1));
             println!("V06Q COMPUTE_CREATE id={id}");
         }
@@ -438,35 +441,37 @@ impl Store{
         Ok(())
     }
     pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{self.compute_batch(&[[pipeline,buffer,offset]])}
-    fn plan_compute(&self,items:&[[u64;3]])->Result<Vec<u64>>{
+    fn plan_compute(&self,items:&[[u64;3]])->Result<Vec<RootData>>{
         if items.is_empty()||items.len()>64{return Err(Error::Invalid);}
         let mut addresses=Vec::with_capacity(items.len());
         // Validate every record before updating UBOs or submitting work.
         for &[pipeline,buffer,offset] in items{
             if offset%4!=0||!self.compute_handles.contains_key(&pipeline){return Err(Error::Invalid);}
+            let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+            if self.compute.get(identity).ok_or(Error::Backend)?.0.inline.is_some(){return Err(Error::Invalid);}
             let p=self.placed.get(&buffer).ok_or(Error::Invalid)?;
             if offset.checked_add(256).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
             let address=self.live.get(&p.heap).ok_or(Error::Backend)?.address.checked_add(p.offset)
                 .and_then(|a|a.checked_add(offset)).filter(|&a|a!=0&&a%4==0).ok_or(Error::Invalid)?;
-            addresses.push(address);
+            addresses.push((address,[0;128]));
         }
         Ok(addresses)
     }
-    fn prepare_compute(&self,items:&[[u64;3]],addresses:Vec<u64>,base:usize)->Result<Vec<NativeDispatch>>{
+    fn prepare_compute(&self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
         if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
-        for (i,(&[pipeline,_,_],address)) in items.iter().zip(addresses).enumerate(){
+        for (i,(&[pipeline,_,_],(address,push))) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
             let (compute,_)=self.compute.get(identity).ok_or(Error::Backend)?;
             let dynamic=compute.bind_address((base+i) as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
-            commands.push((compute.pipeline,compute.layout,compute.set,dynamic));
+            commands.push((compute.pipeline,compute.layout,compute.set,dynamic,push));
         }
         Ok(commands)
     }
     fn record_compute(d:&Device,cb:vk::CommandBuffer,commands:&[NativeDispatch]){
         unsafe{
             let mut previous=vk::Pipeline::null();
-            for (i,&(pipe,layout,set,dynamic)) in commands.iter().enumerate(){
+            for (i,&(pipe,layout,set,dynamic,push)) in commands.iter().enumerate(){
                 if i!=0{
                     let barriers=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -476,8 +481,9 @@ impl Store{
                 }
                 if previous!=pipe{
                     d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
-                    d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&[0u8;128]);previous=pipe;
+                    previous=pipe;
                 }
+                d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
                 d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[dynamic]);
                 d.cmd_dispatch(cb,1,1,1);
             }
@@ -646,11 +652,45 @@ impl Store{
     /// One native command buffer for the complete ordered guest submission.
     /// Validate resource ranges and image initialization across the whole
     /// stream before writing root data or recording any Vulkan command.
+    pub(crate) fn inline_layout(&self,data:&[u8])->Result<[u32;32]>{
+        if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1"){return Err(Error::Invalid);}
+        let signature=crate::containers::root_signature(data).map_err(|_|Error::Invalid)?;
+        let layout=crate::rootsig::inline_compute_layout(&signature).map_err(|_|Error::Invalid)?;
+        let mut result=[0u32;32];result[0]=layout.parameters.len() as u32;result[1]=layout.user_sgprs;
+        for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
+        Ok(result)
+    }
+    fn plan_inline(&self,pipeline:u64,args:&[[u64;7]])->Result<RootData>{
+        if args.len()!=32{return Err(Error::Invalid);}
+        let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let layout=self.compute.get(identity).and_then(|p|p.0.inline.as_ref()).ok_or(Error::Invalid)?;
+        let arena=self.arena.as_ref().ok_or(Error::Invalid)?;
+        let mut push=[0u8;128];let mut used=[false;32];
+        for &(kind,start,count) in &layout.parameters{
+            let i=start as usize;used[i..i+count as usize].fill(true);
+            if kind==1{
+                for j in i..i+count as usize{
+                    let a=args[j];if a[1]!=0||a[2]!=0||a[3]>u32::MAX as u64{return Err(Error::Invalid);}
+                    push[j*4..j*4+4].copy_from_slice(&(a[3] as u32).to_le_bytes());
+                }
+            }else{
+                let a=args[i];if a[3]!=0||args[i+1][1..4]!=[0;3]{return Err(Error::Invalid);}
+                let p=self.placed.get(&a[1]).ok_or(Error::Invalid)?;
+                let b=self.live.get(&p.heap).filter(|b|b.arena_slot.is_some()).ok_or(Error::Invalid)?;
+                let align=if kind==2{256}else{4};let minimum=if kind==2{256}else{4};
+                if a[2]%align!=0||a[2].checked_add(minimum).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
+                let va=b.offset.checked_add(p.offset).and_then(|v|v.checked_add(a[2])).filter(|&v|v>0&&v<u32::MAX as u64).ok_or(Error::Invalid)?;
+                push[i*4..i*4+8].copy_from_slice(&va.to_le_bytes());
+            }
+        }
+        for (i,a) in args.iter().enumerate(){if a[0]!=43||a[4..].iter().any(|&v|v!=0)||(!used[i]&&a[1..4]!=[0;3]){return Err(Error::Invalid);}}
+        Ok((arena.backing.address,push))
+    }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
-        if items.is_empty()||items.len()>4416{return Err(Error::Invalid);}
+        if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
         enum Plan{
             Copy(Vec<NativeCopy>),
-            Compute(Vec<[u64;3]>,Vec<u64>,usize),
+            Compute(Vec<[u64;3]>,Vec<RootData>,usize),
             Image(Vec<ImageCommand>),
         }
         let mut plans=Vec::new();
@@ -659,6 +699,12 @@ impl Store{
         let mut start=0;
         while start<items.len(){
             let kind=items[start][0];
+            if kind==42{
+                let head=items[start];let end=start.checked_add(33).filter(|&n|n<=items.len()).ok_or(Error::Invalid)?;
+                if computes>=64||head[2..].iter().any(|&v|v!=0){return Err(Error::Invalid);}
+                let data=self.plan_inline(head[1],&items[start+1..end])?;
+                plans.push(Plan::Compute(vec![[head[1],0,0]],vec![data],computes));computes+=1;start=end;continue;
+            }
             let end=start+items[start..].iter().take_while(|r|r[0]==kind).count();
             let group=&items[start..end];
             match kind{

@@ -24,7 +24,7 @@ MAX = 1024 * 1024
 CACHE_SCHEMA = 1
 
 @contextlib.contextmanager
-def cache_package(raw, software, temporary, source):
+def cache_package(raw, software, temporary, source, user_sgprs):
     configured = os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE")
     if not configured:
         yield temporary / "package", False
@@ -46,7 +46,7 @@ def cache_package(raw, software, temporary, source):
         "schema": CACHE_SCHEMA,
         "pin": PIN, "tree": TREE,
         "code": hashlib.sha256(raw).hexdigest(),
-        "software": software,
+        "software": software, "user_sgprs": user_sgprs,
         "python": sys.version,
         "validator": subprocess.check_output(["spirv-val", "--version"], text=True, timeout=15),
         "bridge": {name: hashlib.sha256((tool_dir / name).read_bytes()).hexdigest()
@@ -77,7 +77,9 @@ def main():
     p.add_argument("--source", type=pathlib.Path, required=True)
     p.add_argument("--software-integer", action="store_true")
     p.add_argument("--xdat-helper", type=pathlib.Path)
+    p.add_argument("--user-sgprs", type=int, default=2)
     a = p.parse_args()
+    require(2 <= a.user_sgprs <= 31, "unsupported user-data size")
     os.umask(0o077)
     raw = sys.stdin.buffer.read(MAX + 1)
     require(0 < len(raw) <= MAX, "invalid runtime input size")
@@ -103,10 +105,10 @@ def main():
         require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime ISA size")
         code = t / "code.bin"
         code.write_bytes(raw)
-        with cache_package(raw, a.software_integer, t, a.source.resolve()) as (out, hit):
+        with cache_package(raw, a.software_integer, t, a.source.resolve(), a.user_sgprs) as (out, hit):
             command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
                        "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
-                       "--threads", "64", "1", "1", "--user-sgprs", "2", "--abi", "tail", "--out", str(out)]
+                       "--threads", "64", "1", "1", "--user-sgprs", str(a.user_sgprs), "--abi", "tail", "--out", str(out)]
             # compile_rdna2 imports its sibling modules; isolated mode requires
             # inserting the trusted script directory explicitly.
             script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
@@ -124,7 +126,7 @@ def main():
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
             require(20 <= len(module) <= MAX and receipt["module_sha256"] == hashlib.sha256(module).hexdigest(), "module identity mismatch")
-            require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == 2 and
+            require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == a.user_sgprs and
                     meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
             require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
             if os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE"):

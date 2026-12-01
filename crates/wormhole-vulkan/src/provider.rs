@@ -314,10 +314,21 @@ pub unsafe extern "C" fn wh_native_compute_batch_v2(id:u64,input:*const u8,len:u
 /// input points to immutable little-endian 56-byte tagged records for len bytes.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_ordered_batch_v2(id:u64,input:*const u8,len:usize)->i32{
-    if input.is_null()||len==0||len%56!=0||len>4416*56{return INVALID;}
+    if input.is_null()||len==0||len%56!=0||len>6464*56{return INVALID;}
     status(||{
         let input=unsafe{slice::from_raw_parts(input,len)};
         let items:Vec<[u64;7]>=input.chunks_exact(56).map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
         buffer_call(id,|s|s.ordered_batch(&items))
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:usize,out:*mut u8)->i32{
+    if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}
+    status(||{
+        let input=unsafe{slice::from_raw_parts(input,len)};
+        let layout=buffer_call(id,|s|s.inline_layout(input))?;
+        for (i,v) in layout.iter().enumerate(){unsafe{std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(),out.add(i*4),4);}}
+        Ok(())
     })
 }

@@ -338,3 +338,23 @@ This is the foundation for common-base root addressing, not a complete
 console VA mirror: guest VA remapping, 32-bit descriptor heap addresses,
 CPU/XMem alias coherence, sparse residency and actual root packing remain
 open. Arena is opt-in; no allocation fallback that changes its semantics.
+
+## Register-resident compute root argument execution
+
+Opt-in WORMHOLE_NATIVE_INLINE_ROOTS=1 with the shared device arena now
+accepts nonspilling, all-visible compute root constants and root CBV/SRV/UAV
+addresses in serialized parameter order starting at s4. The checked RTS0
+parser returns the compact layout to the PE runtime. A configured FSPX PSO
+must declare the matching USER_SGPR count; the JIT and private cache include
+that count. Guest address arguments hold resources; dispatch records snapshot
+constants and references, and the host resolves every address to the common
+arena offset, never the host pointer. The existing native ordered command
+engine accepts expanded root records in a single submission, using distinct
+push-constant data and dynamic tail slices per dispatch. CI exercises two
+root UAVs in independent backing heaps and two constants updated between
+dispatches, with interleaved copies and 256 expected words. Explicitly still
+unsupported: descriptor tables, samplers, spill memory, driver-prefix reads,
+XDAT inline metadata, other workgroups, and nonarena resources. Source basis:
+Leonida docs/d3d12_vulkan.md at c1af3f2d, section 3.5 and 8.2, and pinned
+TuxBox commands.rs slots 37/39/41/43/45. The legacy fixture profile remains
+unchanged when opt-in is absent; the inline compiler is not a GPU sandbox.

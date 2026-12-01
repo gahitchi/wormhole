@@ -1866,10 +1866,10 @@ impl Drop for PersistentGraphics{
 // a checked virtual buffer range, never a Vulkan physical address.
 pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
-    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,ubo_bytes:u64,
+    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,ubo_bytes:u64,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
 }
 impl PersistentCompute{
-    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32])->Result<Self>{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32],inline:Option<crate::rootsig::InlineComputeLayout>)->Result<Self>{
         let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
         let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
         if props.limits.max_push_constants_size<128||props.limits.max_compute_work_group_invocations<64||props.limits.max_compute_work_group_size[0]<64{return Err("compute profile limits".into());}
@@ -1900,7 +1900,7 @@ impl PersistentCompute{
         let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
         let sets=std::mem::take(&mut r.set_layouts);
         r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
-        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,ubo_bytes})
+        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,ubo_bytes,inline})
     }
     pub(crate) fn bind_address(&self,slot:u32,address:u64)->Result<u32>{
         if slot>=64{return Err("compute batch slot".into());}

@@ -66,7 +66,8 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         35 if (10..=2*1024*1024+8).contains(&b.len())=>{let mut pso=0;let code=unsafe{p::wh_native_compute_create_v2(id,b.as_ptr(),b.len(),&mut pso)};result(code,pso.to_le_bytes().to_vec())},
         36 if b.len()==24=>result(p::wh_native_compute_dispatch_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16)),vec![]),
         37 if b.len()==8=>result(p::wh_native_compute_destroy_v2(id,u64_at(b,0)),vec![]),
-        40 if !b.is_empty()&&b.len()%56==0&&b.len()<=4416*56=>result(unsafe{p::wh_native_ordered_batch_v2(id,b.as_ptr(),b.len())},vec![]),
+        41 if !b.is_empty()&&b.len()<=1024*1024=>{let mut layout=vec![0u8;128];let code=unsafe{p::wh_native_inline_layout_v2(id,b.as_ptr(),b.len(),layout.as_mut_ptr())};result(code,layout)},
+        40 if !b.is_empty()&&b.len()%56==0&&b.len()<=6464*56=>result(unsafe{p::wh_native_ordered_batch_v2(id,b.as_ptr(),b.len())},vec![]),
         38 if !b.is_empty()&&b.len()%24==0&&b.len()<=64*24=>result(unsafe{p::wh_native_compute_batch_v2(id,b.as_ptr(),b.len())},vec![]),
         // Arena access is serialized by the authenticated request/reply
         // stream. No addresses from the PE process enter Vulkan.

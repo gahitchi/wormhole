@@ -41,11 +41,47 @@ typedef HRESULT (WINAPI *CreateRoot)(void *,UINT,const void *,SIZE_T,const GUID 
 typedef HRESULT (WINAPI *CreatePso)(void *,const D3D12_COMPUTE_PIPELINE_STATE_DESC *,UINT,const void *,const GUID *,void **);
 typedef void (WINAPI *Bind)(void *,void *);
 typedef void (WINAPI *BindUav)(void *,UINT,uint64_t);
+typedef void (WINAPI *Constants)(void *,UINT,UINT,const void *,UINT);
 typedef void (WINAPI *Dispatch)(void *,UINT,UINT,UINT);
 typedef uint64_t (WINAPI *Address)(void *);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
 static size_t read_file(const char *name,uint8_t *b,size_t max){FILE *f=fopen(name,"rb");if(!f)return 0;size_t n=fread(b,1,max,f);int ok=feof(f)&&!ferror(f);fclose(f);return ok?n:0;}
+static int inline_compute(void){
+    static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
+    HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
+    Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};void *d=NULL,*root=NULL,*pso=NULL;
+    CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
+    CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
+    CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
+    D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=256;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+    void *x=NULL,*y=NULL,*readback=NULL,*q=NULL,*a=NULL,*l=NULL;
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&y));
+    uint64_t vx=AT(x,11,Address)(x),vy=AT(y,11,Address)(y);CHECK(vx&&vy&&vx!=vy);
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;desc.Width=1024;
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
+    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={2,0,1,0};
+    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
+    AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,45,BindUav)(l,1,vx);
+    AT(l,14,Dispatch)(l,1,1,1);CHECK(AT(l,9,NoArg)(l)==E_INVALIDARG);
+    CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
+    AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,45,BindUav)(l,1,vx);AT(l,45,BindUav)(l,2,vy);
+    uint32_t c[2]={17,29};AT(l,39,Constants)(l,0,2,c,0);AT(l,14,Dispatch)(l,1,1,1);
+    AT(l,15,Copy)(l,readback,0,x,0,256);AT(l,15,Copy)(l,readback,256,y,0,256);
+    c[0]=41;c[1]=57;AT(l,39,Constants)(l,0,2,c,0);AT(l,14,Dispatch)(l,1,1,1);
+    AT(l,15,Copy)(l,readback,512,x,0,256);AT(l,15,Copy)(l,readback,768,y,0,256);
+    CHECK(!AT(l,9,NoArg)(l));AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(x,2,Release)(x);AT(y,2,Release)(y);
+    void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    D3D12_RANGE full={0,1024},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));
+    uint32_t expected[4]={17,29,41,57};for(unsigned i=0;i<256;i++)CHECK(mapped[i]==expected[i/64]);
+    AT(readback,9,Unmap)(readback,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
+    CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);puts("V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1");return 0;
+}
 int main(void){
+    if(getenv("WORMHOLE_NATIVE_INLINE_ROOTS"))return inline_compute();
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
     const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
     const char *direct_flag=getenv("WORMHOLE_NATIVE_COMPUTE_DIRECT");int direct=direct_flag&&strcmp(direct_flag,"1")==0;CHECK(!direct||mixed);

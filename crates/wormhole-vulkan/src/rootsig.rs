@@ -101,6 +101,27 @@ pub fn table_spans(ranges:&[Range])->Result<Vec<TableSpan>,String>{
     }
     Ok(spans)
 }
+/// Register-resident compute arguments, starting after the four driver
+/// SGPRs. Reject any ABI that needs spill memory or descriptor-table backing.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct InlineComputeLayout{pub parameters:Vec<(u32,u32,u32)>,pub user_sgprs:u32}
+pub fn inline_compute_layout(signature:&Signature)->Result<InlineComputeLayout,String>{
+    if signature.flags!=0||!signature.static_samplers.is_empty()||signature.parameters.is_empty(){
+        return Err("unsupported inline compute signature flags/samplers".into());
+    }
+    let mut at=4u32;let mut parameters=Vec::new();
+    for p in &signature.parameters{
+        if p.visibility!=0{return Err("non-compute visibility".into());}
+        let (kind,n)=match p.binding{
+            Binding::Constants{words,..} if words>0=>(1,words),
+            Binding::Address{kind,flags:0,..} if (2..=4).contains(&kind)=>(kind,2),
+            _=>return Err("descriptor table, flags or spill ABI unsupported".into()),
+        };
+        let end=at.checked_add(n).filter(|&v|v<=31).ok_or("inline compute SGPR overflow")?;
+        parameters.push((kind,at,n));at=end;
+    }
+    Ok(InlineComputeLayout{parameters,user_sgprs:at})
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -124,6 +145,16 @@ mod tests{
         r[1].offset=20;assert_eq!(table_spans(&r).unwrap()[0].count,None);
         r[1].offset=u32::MAX-1;assert!(table_spans(&r).is_err());
         let mut bad=b.clone();bad[36..40].copy_from_slice(&u32::MAX.to_le_bytes());assert!(parse(&bad).is_err());
+    }
+    #[test]fn inline_compute_layout_order_and_spill(){
+        let mut s=Signature{version:1,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:2}},
+            Parameter{visibility:0,binding:Binding::Address{kind:4,register:0,space:0,flags:0}},
+            Parameter{visibility:0,binding:Binding::Address{kind:4,register:1,space:0,flags:0}},
+        ]};
+        assert_eq!(inline_compute_layout(&s).unwrap(),InlineComputeLayout{parameters:vec![(1,4,2),(4,6,2),(4,8,2)],user_sgprs:10});
+        s.parameters[0].binding=Binding::Constants{register:0,space:0,words:24};
+        assert!(inline_compute_layout(&s).is_err());
     }
     #[test]fn static_sampler_raw_words(){
         let mut w=vec![2,0,0,1,24,7];w.extend(0..13);
