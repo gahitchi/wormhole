@@ -23,6 +23,7 @@ pub enum Command {
     ImageVertexDraw { sub:Subresource, vertices:Span, rgba:u32 },
     ImageBindlessDraw { src:Subresource, dst:Subresource, mode:u32 },
     ImageMeshDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect },
+    ImageDepthDraw { color:Subresource, depth:Subresource, rgba:u32, z:u32, rect:crate::texture::DrawRect, state:u32 },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -286,6 +287,16 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if d.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
                 commands.push(Command::ImageMeshDraw{sub,rgba:d,rect});
             },
+            34 if reads.is_empty() && g<=15=>{
+                frozen=true;
+                let color=Subresource{id:a,mip:0,layer:0};let depth=Subresource{id:b,mip:0,layer:0};
+                images.read(color,State::Color)?;images.read(depth,State::Depth)?;
+                let (w,h)=images.desc(color)?.extent(0)?;
+                if images.desc(depth)?.extent(0)?!=(w,h){return Err("color/depth extent mismatch".into());}
+                let rect=crate::texture::DrawRect::parse(e,f,w,h)?;
+                crate::texture::depth_value(d)?;
+                commands.push(Command::ImageDepthDraw{color,depth,rgba:c,z:d,rect,state:g});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -378,6 +389,21 @@ impl Backend for Reference {
                         let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
                     }}
+                },
+                Command::ImageDepthDraw{color,depth,rgba,z,rect,state}=>{
+                    let (w,_)=plan.images[&color.id].extent(0)?;
+                    let mut db=pixels.remove(&depth).ok_or("missing depth image")?;
+                    let cb=pixels.get_mut(&color).ok_or("missing color image")?;
+                    let new=crate::texture::depth_value(z)?;
+                    for y in rect.y..rect.y+rect.height{for x in rect.x..rect.x+rect.width{
+                        let i=((y*w+x)*4) as usize;
+                        let old=crate::texture::depth_value(u32::from_le_bytes(db[i..i+4].try_into().unwrap()))?;
+                        if crate::texture::depth_pass(state,new,old){
+                            cb[i..i+4].copy_from_slice(&rgba.to_le_bytes());
+                            if state&8!=0{db[i..i+4].copy_from_slice(&z.to_le_bytes());}
+                        }
+                    }}
+                    pixels.insert(depth,db);
                 },
                 Command::ImageMeshDraw{sub,rgba,rect}=>{
                     let (width,_)=plan.images[&sub.id].extent(sub.mip)?;

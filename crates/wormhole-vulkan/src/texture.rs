@@ -7,10 +7,10 @@ pub struct Subresource{pub id:u32,pub mip:u32,pub layer:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ImageDesc{pub width:u32,pub height:u32,pub mips:u32,pub layers:u32,pub format:Format}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Format{Rgba8,Bgra8,Bc1,Bc3}
-impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),2=>Ok(Self::Bc1),3=>Ok(Self::Bc3),_=>Err("unsupported image format".into())}}}
+pub enum Format{Rgba8,Bgra8,Bc1,Bc3,Depth32}
+impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),2=>Ok(Self::Bc1),3=>Ok(Self::Bc3),4=>Ok(Self::Depth32),_=>Err("unsupported image format".into())}}}
 impl Format{
-    pub fn block(self)->(u32,u32){match self{Self::Rgba8|Self::Bgra8=>(1,4),Self::Bc1=>(4,8),Self::Bc3=>(4,16)}}
+    pub fn block(self)->(u32,u32){match self{Self::Rgba8|Self::Bgra8|Self::Depth32=>(1,4),Self::Bc1=>(4,8),Self::Bc3=>(4,16)}}
     pub fn compressed(self)->bool{matches!(self,Self::Bc1|Self::Bc3)}
 }
 impl ImageDesc{
@@ -46,8 +46,8 @@ impl ImageDesc{
     }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum State{Undefined,TransferDst,Color,TransferSrc,Sampled}
-impl State{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Undefined),1=>Ok(Self::TransferDst),2=>Ok(Self::Color),3=>Ok(Self::TransferSrc),4=>Ok(Self::Sampled),_=>Err("unknown image state".into())}}}
+pub enum State{Undefined,TransferDst,Color,TransferSrc,Sampled,Depth}
+impl State{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Undefined),1=>Ok(Self::TransferDst),2=>Ok(Self::Color),3=>Ok(Self::TransferSrc),4=>Ok(Self::Sampled),5=>Ok(Self::Depth),_=>Err("unknown image state".into())}}}
 #[derive(Default)]
 pub struct Tracker{
     descs:BTreeMap<u32,ImageDesc>,states:BTreeMap<Subresource,(State,bool)>,bytes:u64,
@@ -69,6 +69,8 @@ impl Tracker{
     pub fn transition(&mut self,s:Subresource,before:State,after:State)->Result<()>{
         let desc=self.desc(s)?;
         if after==State::Color && desc.format!=Format::Rgba8{return Err("format is not a supported render target".into());}
+        if after==State::Depth && desc.format!=Format::Depth32{return Err("format is not a supported depth target".into());}
+        if after==State::Sampled && desc.format==Format::Depth32{return Err("depth sampling unsupported".into());}
         let v=self.states.get_mut(&s).unwrap();
         if v.0!=before || before==after || after==State::Undefined{return Err("image transition state mismatch".into());}
         if after!=State::TransferDst && !v.1{return Err("image subresource uninitialized".into());}
@@ -240,5 +242,25 @@ mod vertex_oracle_tests{
         let v:Vec<u8>=[0f32,-1.,0.,1.,4.,-1.,0.,1.,0.,3.,0.,1.].into_iter().flat_map(f32::to_le_bytes).collect();
         let mut p=vec![0;64];raster_triangle(&v,&mut p,4,4,0xff00ff00).unwrap();
         assert_eq!(p,[0,0,0,0,0,0,0,0,0,255,0,255,0,255,0,255].repeat(4));
+    }
+}
+
+// D32 float attachment compare/write state. Bits 0..2 are the native
+// compare operation, bit 3 enables writes on successful depth tests.
+pub fn depth_value(bits:u32)->Result<f32>{
+    let z=f32::from_bits(bits);
+    if !z.is_finite() || !(0.0..=1.0).contains(&z){return Err("invalid normalized depth".into());}
+    Ok(z)
+}
+pub fn depth_pass(state:u32,new:f32,old:f32)->bool{
+    match state&7{0=>false,1=>new<old,2=>new==old,3=>new<=old,4=>new>old,
+        5=>new!=old,6=>new>=old,_=>true}
+}
+#[cfg(test)]
+mod depth_tests{
+    use super::*;
+    #[test]fn compare_ops(){
+        for (i,p) in [false,true,false,true,false,true,false,true].into_iter().enumerate(){assert_eq!(depth_pass(i as u32,0.25,0.5),p);}
+        assert!(depth_pass(2,0.5,0.5));assert!(depth_value(f32::NAN.to_bits()).is_err());
     }
 }

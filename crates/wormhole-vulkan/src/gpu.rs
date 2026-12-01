@@ -265,9 +265,9 @@ fn make_graphics_state(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,
     make_graphics_modules(r,layout,&vs,&fs,state,false)
 }
 fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool)->Result<vk::Pipeline>{
-    make_graphics_stages(r,layout,vs,fs,state,fetch,false)
+    make_graphics_stages(r,layout,vs,fs,state,fetch,false,None)
 }
-fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool)->Result<vk::Pipeline>{
+fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool,depth:Option<u32>)->Result<vk::Pipeline>{
     let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(if mesh{vk::ShaderStageFlags::MESH_EXT}else{vk::ShaderStageFlags::VERTEX}).module(vs).name(c"main"),
@@ -291,10 +291,14 @@ fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32]
     let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
     let formats=[FORMAT];
     let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth.is_some())
+        .depth_write_enable(depth.is_some_and(|s|s&8!=0)).depth_compare_op(vk::CompareOp::from_raw((depth.unwrap_or(7)&7) as i32));
+    if depth.is_some(){rendering=rendering.depth_attachment_format(vk::Format::D32_SFLOAT);}
     let mut info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).viewport_state(&viewport).rasterization_state(&raster)
         .multisample_state(&samples).color_blend_state(&blend).dynamic_state(&dynamic)
         .layout(layout).push_next(&mut rendering);
     if !mesh{info=info.vertex_input_state(&vertex).input_assembly_state(&assembly);}
+    if depth.is_some(){info=info.depth_stencil_state(&depth_state);}
     let result=unsafe{r.d.create_graphics_pipelines(r.cache,&[info],None)};
     r.save_pipeline(result)
 }
@@ -473,8 +477,18 @@ impl Native<'_> {
             check_graphics_fixture(self.instance,self.physical,&ms,&ps,false,false,false,true)?;
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::MESH_EXT|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
             let layout=r.layout(&[],&push)?;
-            Some((make_graphics_stages(&mut r,layout,&ms,&ps,15,false,true)?,layout,ash::ext::mesh_shader::Device::new(self.instance,d)))
+            Some((make_graphics_stages(&mut r,layout,&ms,&ps,15,false,true,None)?,layout,ash::ext::mesh_shader::Device::new(self.instance,d)))
         }else{None};
+        let depth_states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageDepthDraw{state,..}=>Some(*state),_=>None}).collect();
+        let mut depth_pipelines=BTreeMap::new();let mut depth_views=BTreeMap::new();let mut depth_draws=0usize;
+        let depth_layout=if depth_states.is_empty(){None}else{
+            let vs=read_words(&self.shader_dir.join("depth.vert.spv"))?;
+            let fs=read_words(&self.shader_dir.join("solid.frag.spv"))?;
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(20)];
+            let layout=r.layout(&[],&push)?;
+            for state in depth_states{depth_pipelines.insert(state,make_graphics_stages(&mut r,layout,&vs,&fs,15,false,false,Some(state))?);}
+            Some(layout)
+        };
         let mut mesh_draws=0usize;
         let mut vertex_draws=0usize;
         let mut translated_views=BTreeMap::new();let mut translated_draws=0usize;
@@ -616,7 +630,7 @@ impl Native<'_> {
                         sub.id,sub.mip,sub.layer,copy.layout,copy.source_bytes,copy.linear_bytes,regions.len());
                 },
                 Command::ImageTransition{sub,before,after}=>{
-                    transition_subresource(d,cb,persistent[&sub.id],sub,before,after);
+                    transition_image(d,cb,persistent[&sub.id],sub,before,after,plan.images()[&sub.id].format);
                 },
                 Command::ImageUpload{sub,src,pitch}=>{
                     let region=image_region(plan.images()[&sub.id],sub,src.offset,pitch)?;
@@ -628,7 +642,8 @@ impl Native<'_> {
                 },
                 Command::ImageCopy{src,dst}=>{
                     let (width,height)=plan.images()[&src.id].extent(src.mip)?;
-                    let region=vk::ImageCopy::default().src_subresource(sub_layers(src)).dst_subresource(sub_layers(dst))
+                    let aspect=image_aspect(plan.images()[&src.id].format);
+                    let region=vk::ImageCopy::default().src_subresource(sub_layers(src).aspect_mask(aspect)).dst_subresource(sub_layers(dst).aspect_mask(aspect))
                         .extent(vk::Extent3D{width,height,depth:1});
                     unsafe{d.cmd_copy_image(cb,persistent[&src.id],vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                         persistent[&dst.id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[region]);}
@@ -638,6 +653,21 @@ impl Native<'_> {
                     let (width,height)=plan.images()[&dst.id].extent(dst.mip)?;
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
+                },
+                Command::ImageDepthDraw{color,depth,rgba,z,rect,state}=>{
+                    let layout=depth_layout.ok_or("depth graphics layout missing")?;
+                    for sub in [color,depth]{
+                        if !depth_views.contains_key(&sub){
+                            let view=persistent_view(&mut r,persistent[&sub.id],sub,plan.images()[&sub.id].format)?;
+                            depth_views.insert(sub,view);
+                        }
+                    }
+                    let (width,height)=plan.images()[&color.id].extent(0)?;
+                    let mut push:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+                    push.extend(z.to_ne_bytes());
+                    draw_push_depth_view(d,cb,depth_views[&color],depth_pipelines[&state],layout,width,height,rect,
+                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None,Some(depth_views[&depth]));
+                    depth_draws+=1;
                 },
                 Command::ImageMeshDraw{sub,rgba,rect}=>{
                     let (pipeline,layout,loader)=mesh_graphics.as_ref().ok_or("mesh graphics pipeline missing")?;
@@ -786,6 +816,7 @@ impl Native<'_> {
         if let Some(b)=&bindless{
             println!("V05_BINDLESS_GRAPHICS draws={bindless_draws} source_sets={} target_views={} samplers=2 table=1",b.sets.len(),b.targets.len());
         }
+        if depth_draws>0{println!("V05_DEPTH_STATE draws={depth_draws} pipeline_variants={} target_views={}",depth_pipelines.len(),depth_views.len());}
         if mesh_draws>0{println!("V05_MESH_GRAPHICS draws={mesh_draws} groups_per_draw=1 local_size=64 max_vertices=3 max_primitives=1");}
         if vertex_draws>0{println!("V05_VERTEX_FETCH draws={vertex_draws} stride=16 vertices_per_draw=3");}
         if translated_draws>0{
@@ -1280,6 +1311,7 @@ fn make_persistent_images(r:&mut Resources<'_>,instance:&Instance,physical:vk::P
         let format=image_format(desc.format);
         let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
         if desc.format==Format::Rgba8{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;}
+        if desc.format==Format::Depth32{usage|=vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;}
         if sampled.contains(&id){usage|=vk::ImageUsageFlags::SAMPLED;}
         let caps=unsafe{instance.get_physical_device_image_format_properties(physical,format,vk::ImageType::TYPE_2D,
             vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
@@ -1308,24 +1340,32 @@ fn state_vk(s:State)->(vk::ImageLayout,vk::PipelineStageFlags2,vk::AccessFlags2)
         State::TransferDst=>(vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_WRITE),
         State::TransferSrc=>(vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_READ),
         State::Sampled=>(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,vk::PipelineStageFlags2::FRAGMENT_SHADER,vk::AccessFlags2::SHADER_SAMPLED_READ),
+        State::Depth=>(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS|vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS,
+            vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ|vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE),
         State::Color=>(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
             vk::AccessFlags2::COLOR_ATTACHMENT_READ|vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
     }
 }
 fn transition_subresource(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subresource,before:State,after:State){
+    transition_image(d,cb,im,sub,before,after,Format::Rgba8);
+}
+fn image_aspect(format:Format)->vk::ImageAspectFlags{
+    if format==Format::Depth32{vk::ImageAspectFlags::DEPTH}else{vk::ImageAspectFlags::COLOR}
+}
+fn transition_image(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subresource,before:State,after:State,format:Format){
     let (old,src_stage,src_access)=state_vk(before);let (new,dst_stage,dst_access)=state_vk(after);
     let barriers=[vk::ImageMemoryBarrier2::default().old_layout(old).new_layout(new)
         .src_stage_mask(src_stage).src_access_mask(src_access).dst_stage_mask(dst_stage).dst_access_mask(dst_access)
         .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-        .image(im).subresource_range(sub_range(sub))];
+        .image(im).subresource_range(sub_range(sub).aspect_mask(image_aspect(format)))];
     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
 }
-fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM,Format::Bc1=>vk::Format::BC1_RGBA_UNORM_BLOCK,Format::Bc3=>vk::Format::BC3_UNORM_BLOCK}}
+fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM,Format::Bc1=>vk::Format::BC1_RGBA_UNORM_BLOCK,Format::Bc3=>vk::Format::BC3_UNORM_BLOCK,Format::Depth32=>vk::Format::D32_SFLOAT}}
 fn image_region(desc:ImageDesc,sub:Subresource,offset:u64,pitch:u32)->Result<vk::BufferImageCopy>{
     let (width,height)=desc.extent(sub.mip)?;
     let (block,bytes)=desc.format.block();
     let (row,_,_)=desc.transfer(sub.mip,pitch)?;
-    Ok(vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(if pitch==row{0}else{pitch/bytes*block}).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
+    Ok(vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(if pitch==row{0}else{pitch/bytes*block}).image_subresource(sub_layers(sub).aspect_mask(image_aspect(desc.format))).image_extent(vk::Extent3D{width,height,depth:1}))
 }
 fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub:Subresource,
     pipeline:vk::Pipeline,layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,left:bool)->Result<()>{
@@ -1343,13 +1383,21 @@ fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk
 }
 fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>,mesh:Option<&ash::ext::mesh_shader::Device>){
+    draw_push_depth_view(d,cb,view,pipeline,layout,width,height,clip,stages,push,vertex,mesh,None);
+}
+fn draw_push_depth_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
+    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],
+    vertex:Option<(vk::Buffer,u64)>,mesh:Option<&ash::ext::mesh_shader::Device>,depth:Option<vk::ImageView>){
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
     let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
         extent:vk::Extent2D{width:clip.width,height:clip.height}};
     let vp=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
     let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
         .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
-    let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+    let depth_attachment=vk::RenderingAttachmentInfo::default().image_view(depth.unwrap_or(vk::ImageView::null()))
+        .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+    let mut info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+    if depth.is_some(){info=info.depth_attachment(&depth_attachment);}
     unsafe{
         d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
         d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
@@ -1368,7 +1416,7 @@ struct Sampling{
 }
 fn persistent_view(r:&mut Resources<'_>,image:vk::Image,sub:Subresource,format:Format)->Result<vk::ImageView>{
     let view=unsafe{r.d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
-        .view_type(vk::ImageViewType::TYPE_2D).format(image_format(format)).subresource_range(sub_range(sub)),None)?};
+        .view_type(vk::ImageViewType::TYPE_2D).format(image_format(format)).subresource_range(sub_range(sub).aspect_mask(image_aspect(format))),None)?};
     r.views.push(view);Ok(view)
 }
 impl Sampling{

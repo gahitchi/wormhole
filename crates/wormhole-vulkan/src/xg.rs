@@ -7,7 +7,7 @@ pub const MAX_TOTAL_RUNS:usize=262144;
 const MAX_RUNS:usize=65536;
 pub fn plane(desc:ImageDesc,layout:u32)->Result<Plane>{
     if !matches!(layout,256|261){return Err("unsupported XG layout".into());}
-    let format=match desc.format{Format::Rgba8=>28,Format::Bgra8=>87,Format::Bc1=>71,Format::Bc3=>77};
+    let format=match desc.format{Format::Rgba8=>28,Format::Bgra8=>87,Format::Bc1=>71,Format::Bc3=>77,Format::Depth32=>return Err("XG depth layout unsupported".into())};
     let d=Desc{dimension:3,alignment:0,width:desc.width as u64,height:desc.height,
         slices:desc.layers as u16,mips:desc.mips as u16,format,samples:1,quality:0,layout,flags:0};
     let p=Plane::compute(&d).map_err(|e|format!("XG plane unsupported HRESULT={e:#x}"))?;
