@@ -52,10 +52,12 @@ def main():
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--mode",choices=("device","staged"),default="device")
     p.add_argument("--lower-only",action="store_true")
+    p.add_argument("--software",action="store_true")
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False)
     root=a.compiler.resolve();modules=root/"modules"
     receipt=json.loads((root/"receipt.json").read_text())
     assert receipt["scope"]=="synthetic_binary_bindless_graphics" and receipt["upstream_commit"]==PIN and receipt["upstream_tree"]==TREE
+    assert receipt.get("software",False) is a.software
     assert {r["shader"] for r in receipt["records"]}=={"vs_bindless","ps_bindless","ps_wrong"}
     hashes={}
     for r in receipt["records"]:
@@ -64,7 +66,7 @@ def main():
         assert sha(root/"inputs/disasm"/(name+".s"))==meta["src_sha256"]
         assert meta["stage"]==name[:2] and meta["wave64"] is False
         assert meta["push_constant_bytes"]==128 and meta["bindings"]==([0,1,2] if name.startswith("ps") else []) and not meta.get("pc_tail")
-        assert set(meta.get("float_controls",[]))=={"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}
+        assert set(meta.get("float_controls",[]))==(set() if a.software else {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"})
         subprocess.run(["spirv-val","--target-env","vulkan1.3",str(mod)],check=True)
         hashes[name]=r["sha256"]
     events,labels=fixture()
@@ -94,7 +96,7 @@ def main():
         path=a.out/(name+".bin");path.write_bytes(pack(0x5748434c,bad))
         r=invoke(["--command-stream",modules,path],name+".log")
         assert r.returncode!=0 and error in r.stdout and "selected=" not in r.stdout,(name,r.stdout)
-    result={"scope":"synthetic_binary_bindless_graphics_execution","module_sha256":hashes,"negative_controls":len(cases),
+    result={"scope":"synthetic_binary_bindless_graphics_execution","software":a.software,"module_sha256":hashes,"negative_controls":len(cases),
             "wire_sha256":hashlib.sha256(data).hexdigest(),"gpu_execution_verified":False}
     if not a.lower_only:
         r=invoke(["--command-stream",modules,packet],"gpu.log")

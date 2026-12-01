@@ -33,7 +33,9 @@ def main():
     p.add_argument("--mode",choices=("device","staged"),default="device")
     p.add_argument("--lower-only",action="store_true")
     p.add_argument("--software",action="store_true")
+    p.add_argument("--allow-known-llvmpipe-abort",action="store_true")
     a=p.parse_args();a.out.mkdir(parents=True,exist_ok=False)
+    assert not a.allow_known_llvmpipe_abort or a.software
     root=a.compiler.resolve();modules=root/"modules"
     receipt=json.loads((root/"receipt.json").read_text())
     assert receipt["scope"]=="synthetic_binary_mesh_graphics" and receipt["upstream_commit"]==PIN and receipt["upstream_tree"]==TREE
@@ -81,7 +83,17 @@ def main():
             "wire_sha256":hashlib.sha256(lower.read_bytes()).hexdigest(),"gpu_execution_verified":False}
     if not a.lower_only:
         r=invoke(["--command-stream",modules,packet],"gpu.log")
-        print(r.stdout,end="");assert r.returncode==0
+        print(r.stdout,end="")
+        if (a.allow_known_llvmpipe_abort and r.returncode==-6 and
+            "selected=llvmpipe (LLVM 20.1.2" in r.stdout and
+            "LLVM ERROR: Cannot emit physreg copy instruction" in r.stdout and
+            "V05_MESH_LIMITS" in r.stdout and "V05_GRAPHICS_LINK" in r.stdout and
+            "FOUNDATION PASS" not in r.stdout):
+            result.update(status="blocked",blocker="llvmpipe LLVM 20.1.2 pipeline compiler abort",returncode=r.returncode)
+            (a.out/"receipt.json").write_text(json.dumps(result,indent=2)+"\n")
+            print("V05 MESH GPU BLOCKED driver=llvmpipe-LLVM-20.1.2 gpu_execution_verified=false")
+            return
+        assert r.returncode==0
         assert "V05_MESH_GRAPHICS draws=3 groups_per_draw=1 local_size=64 max_vertices=3 max_primitives=1" in r.stdout
         assert "V04_QUEUE_SUBMITS batches=2 timeline_start=1 timeline_end=3 host_waits=1 translated_dispatches=0" in r.stdout
         assert re.search(r"^FOUNDATION PASS scope=synthetic readback_bytes=80 commands=13 logical_bytes=208 physical_allocation_bytes=\d+ pipeline_builds=1 .*validation_errors=0$",r.stdout,re.M)

@@ -100,11 +100,25 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           vulkaninfo > "$RUNNER_TEMP/graphics-mesh-features.log" 2>&1
+          ulimit -c 0
           if grep -Eq 'meshShader[[:space:]]*=[[:space:]]*true' "$RUNNER_TEMP/graphics-mesh-features.log"; then
             python3 tools/native-vulkan/qualify_leonida_mesh.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-mesh-software" --software
-            python3 tools/native-vulkan/test_mesh_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-mesh-software" --out "$RUNNER_TEMP/graphics-mesh-test" --mode staged --software
+            python3 tools/native-vulkan/test_mesh_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-mesh-software" --out "$RUNNER_TEMP/graphics-mesh-test" --mode staged --software --allow-known-llvmpipe-abort
           else
             echo "V05 MESH GPU NOT RUN: software device does not advertise meshShader"
+          fi
+      - name: Execute bindless graphics on software only when required features exist
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          info="$RUNNER_TEMP/graphics-mesh-features.log"
+          if grep -Eq 'runtimeDescriptorArray[[:space:]]*=[[:space:]]*true' "$info" && grep -Eq 'descriptorIndexing[[:space:]]*=[[:space:]]*true' "$info" && grep -Eq 'shaderSampledImageArrayDynamicIndexing[[:space:]]*=[[:space:]]*true' "$info"; then
+            python3 tools/native-vulkan/qualify_leonida_bindless_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-bindless-software" --software
+            python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless-software" --out "$RUNNER_TEMP/graphics-bindless-test" --mode staged --software
+          else
+            echo "V05 BINDLESS GPU NOT RUN: required descriptor features unavailable"
           fi
       - name: Preserve compiler receipts
         if: always()
@@ -164,6 +178,10 @@ jobs:
             ${{ runner.temp }}/graphics-bindless/modules/
             ${{ runner.temp }}/graphics-bindless/inputs/
             ${{ runner.temp }}/graphics-bindless-lower/
+            ${{ runner.temp }}/graphics-bindless-software/receipt.json
+            ${{ runner.temp }}/graphics-bindless-software/modules/
+            ${{ runner.temp }}/graphics-bindless-software/inputs/
+            ${{ runner.temp }}/graphics-bindless-test/
             ${{ runner.temp }}/graphics-mesh/receipt.json
             ${{ runner.temp }}/graphics-mesh/compile.log
             ${{ runner.temp }}/graphics-mesh/modules/
