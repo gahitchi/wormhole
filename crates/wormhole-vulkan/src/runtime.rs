@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! V04/V06: bounded, versioned synthetic wire decoder and backend contract.
+//! No host pointer, Xbox COM object, or D3D12 dependency is exposed.
+use crate::{memory::{AddressSpace,Span},shader::{self,ScalarAdd},Result};
+use std::collections::BTreeMap;
+pub const MAGIC:u32=0x57484f4c;
+pub const VERSION:u32=1;
+pub const BUDGET:u64=16*1024*1024;
+const MAX_RECORDS:usize=256;
+#[derive(Clone,Copy,Debug)]
+pub enum Command {
+    Fill { dst:Span, value:u32 },
+    Copy { src:Span, dst:Span },
+    Dispatch { dst:Span, shader:ScalarAdd },
+    Draw { dst:Span, width:u32, height:u32, rgba:u32 },
+}
+pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span> }
+impl Plan {
+    pub fn memory(&self)->&AddressSpace { &self.memory }
+    pub fn commands(&self)->&[Command] { &self.commands }
+    pub fn reads(&self)->&[Span] { &self.reads }
+}
+#[derive(Debug)]
+pub struct Receipt {
+    pub outputs:Vec<Vec<u8>>,
+    pub elapsed_ns:u128,
+    pub logical_resident_bytes:u64,
+    pub physical_allocation_bytes:Option<u64>,
+    pub commands:usize,
+    pub pipeline_builds:usize,
+}
+pub trait Backend { fn execute(&mut self, plan:&Plan)->Result<Receipt>; }
+
+pub fn encode(records:&[[u32;8]])->Vec<u8> {
+    let mut words=vec![MAGIC,VERSION,records.len() as u32];
+    for record in records { words.extend_from_slice(record); }
+    shader::bytes(&words)
+}
+pub fn decode(bytes:&[u8])->Result<Plan> {
+    if bytes.len()<12 || bytes.len()>12+MAX_RECORDS*32 || bytes.len()%4!=0 { return Err("invalid wire size".into()); }
+    let w:Vec<u32>=bytes.chunks_exact(4).map(|x|u32::from_le_bytes(x.try_into().unwrap())).collect();
+    if w[0]!=MAGIC || w[1]!=VERSION || w[2] as usize != (w.len()-3)/8 || (w.len()-3)%8!=0 {
+        return Err("invalid wire header".into());
+    }
+    let mut memory=AddressSpace::new(BUDGET);
+    let mut handles=BTreeMap::<u32,u64>::new();
+    let mut commands=Vec::new();
+    let mut reads=Vec::new();
+    let mut frozen=false;
+    let mut read_bytes=0u64;
+    let address=|handles:&BTreeMap<u32,u64>,h:u32,o:u32|->Result<u64>{
+        handles.get(&h).ok_or_else(||"unknown handle".to_string())?.checked_add(o as u64).ok_or("address overflow".into())
+    };
+    // Guard against offset accidentally reaching another mapping.
+    let mut sizes=BTreeMap::<u32,u32>::new();
+    for r in w[3..].chunks_exact(8) {
+        let (op,a,b,c,d,e,f,g)=(r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7]);
+        let span=|h:u32,o:u32,n:u32|->Result<Span>{
+            if n==0 || o%4!=0 || n%4!=0 || o.checked_add(n).ok_or("offset overflow")?>*sizes.get(&h).ok_or("unknown handle")? {
+                return Err("unaligned or out-of-range span".into());
+            }
+            memory.resolve(address(&handles,h,o)?,n as u64)
+        };
+        match op {
+            1 if !frozen && c==0 && d==0 && e==0 && f==0 && g==0 => {
+                if a==0 || handles.contains_key(&a) || b%4!=0 { return Err("invalid allocation handle/size".into()); }
+                handles.insert(a,memory.allocate(b as u64)?); sizes.insert(a,b);
+            }
+            2 if !frozen && e==0 && f==0 && g==0 => {
+                if a==0 || handles.contains_key(&a) { return Err("invalid alias handle".into()); }
+                let s=span(b,c,d)?;
+                if s.offset%4!=0 { return Err("unaligned alias".into()); }
+                handles.insert(a,memory.alias(address(&handles,b,c)?,d as u64)?); sizes.insert(a,d);
+            }
+            3 if !frozen && b<=1 && c==0 && d==0 && e==0 && f==0 && g==0 => {
+                memory.set_resident(address(&handles,a,0)?,b==1)?;
+            }
+            4 if !frozen && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
+                memory.unmap(address(&handles,a,0)?)?; handles.remove(&a); sizes.remove(&a);
+            }
+            10 if reads.is_empty() && e==0 && f==0 && g==0 => {
+                frozen=true; commands.push(Command::Fill{dst:span(a,b,c)?,value:d});
+            }
+            11 if reads.is_empty() && f==0 && g==0 => {
+                frozen=true; let src=span(a,b,e)?; let dst=span(c,d,e)?;
+                if src.backing==dst.backing && src.offset<dst.offset+dst.size && dst.offset<src.offset+src.size {
+                    return Err("overlapping buffer copy".into());
+                }
+                commands.push(Command::Copy{src,dst});
+            }
+            12 if reads.is_empty() && f==0 && g==0 => {
+                frozen=true;
+                if c/4>65535 { return Err("dispatch exceeds portable group count".into()); }
+                commands.push(Command::Dispatch{dst:span(a,b,c)?,shader:ScalarAdd::decode(&[d,e])?});
+            }
+            13 if reads.is_empty() && f==0 && g==0 => {
+                frozen=true;
+                if c==0 || d==0 || c>2048 || d>2048 { return Err("invalid draw dimensions".into()); }
+                commands.push(Command::Draw{dst:span(a,b,c*d*4)?,width:c,height:d,rgba:e});
+            }
+            20 if d==0 && e==0 && f==0 && g==0 => {
+                frozen=true; read_bytes+=c as u64;
+                if read_bytes>BUDGET { return Err("readback budget exceeded".into()); }
+                reads.push(span(a,b,c)?);
+            }
+            _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
+        }
+    }
+    if commands.is_empty() || reads.is_empty() { return Err("empty execution/readback".into()); }
+    Ok(Plan{memory,commands,reads})
+}
+
+pub fn fixture()->Vec<u8> {
+    encode(&[
+        [1,1,256,0,0,0,0,0], [2,2,1,0,256,0,0,0],
+        [1,3,256,0,0,0,0,0], [1,4,256,0,0,0,0,0],
+        [10,1,0,256,0xffff_fffe,0,0,0],
+        [12,2,0,256,0x80008500,shader::END,0,0],
+        [11,2,0,3,0,256,0,0],
+        [12,3,0,256,0x8000c100,shader::END,0,0],
+        [13,4,0,8,8,0xff00ff00,0,0],
+        [20,1,0,256,0,0,0,0], [20,3,0,256,0,0,0,0], [20,4,0,256,0,0,0,0],
+    ])
+}
+pub struct Reference;
+impl Backend for Reference {
+    fn execute(&mut self,plan:&Plan)->Result<Receipt>{
+        let start=std::time::Instant::now();
+        let mut storage:BTreeMap<u64,Vec<u8>>=plan.memory.resident_backings().map(|(id,size)|(id,vec![0;size as usize])).collect();
+        fn read(storage:&BTreeMap<u64,Vec<u8>>,s:Span)->&[u8] {
+            &storage[&s.backing][s.offset as usize..(s.offset+s.size) as usize]
+        }
+        fn write(storage:&mut BTreeMap<u64,Vec<u8>>,s:Span)->&mut [u8] {
+            &mut storage.get_mut(&s.backing).unwrap()[s.offset as usize..(s.offset+s.size) as usize]
+        }
+        for &c in plan.commands() {
+            match c {
+                Command::Fill{dst,value}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&value.to_le_bytes())},
+                Command::Copy{src,dst}=>{let data=read(&storage,src).to_vec();write(&mut storage,dst).copy_from_slice(&data);},
+                Command::Dispatch{dst,shader}=>for x in write(&mut storage,dst).chunks_exact_mut(4){
+                    let old=u32::from_le_bytes(x.try_into().unwrap()); x.copy_from_slice(&shader.evaluate(old).to_le_bytes());
+                },
+                Command::Draw{dst,rgba,..}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&rgba.to_le_bytes())},
+            }
+        }
+        Ok(Receipt{outputs:plan.reads.iter().map(|&s|read(&storage,s).to_vec()).collect(),elapsed_ns:start.elapsed().as_nanos(),
+            logical_resident_bytes:plan.memory.resident_bytes(),physical_allocation_bytes:None,commands:plan.commands.len(),pipeline_builds:0})
+    }
+}
+pub fn compare(expected:&Receipt,actual:&Receipt)->Result<()> {
+    if expected.outputs!=actual.outputs { return Err("backend readback mismatch".into()); }
+    if expected.commands!=actual.commands || expected.logical_resident_bytes!=actual.logical_resident_bytes {
+        return Err("backend accounting mismatch".into());
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn fixture_oracle() {
+        let p=decode(&fixture()).unwrap();
+        let r=Reference.execute(&p).unwrap();
+        assert_eq!(r.outputs,vec![[3,0,0,0].repeat(64),[2,0,0,0].repeat(64),[0,255,0,255].repeat(64)]);
+        assert_eq!(r.logical_resident_bytes,768);
+        assert_eq!(r.commands,5);
+    }
+    #[test] fn invalid_packets() {
+        let base=[1,1,64,0,0,0,0,0];
+        for bad in [[10,1,0,68,0,0,0,0],[11,1,0,1,4,16,0,0],[12,1,0,4,0,0,0,0],[13,1,0,0,4,0,0,0],[99,0,0,0,0,0,0,0]] {
+            assert!(decode(&encode(&[base,bad,[20,1,0,4,0,0,0,0]])).is_err());
+        }
+        let mut bad=fixture();bad[4]=2;assert!(decode(&bad).is_err());
+        assert!(decode(&fixture()[..11]).is_err());
+        assert!(decode(&encode(&[base,[3,1,0,0,0,0,0,0],[10,1,0,4,0,0,0,0],[20,1,0,4,0,0,0,0]])).is_err());
+    }
+}
