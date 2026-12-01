@@ -4,7 +4,7 @@ extern crate self as wormhole_vulkan;
 mod gpu;
 mod recycle_gpu;
 pub mod host;
-mod provider;
+pub mod provider;
 mod persistent;
 pub mod memory;
 pub mod suballoc;

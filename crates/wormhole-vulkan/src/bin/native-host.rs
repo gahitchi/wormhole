@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! V06E: single authenticated loopback peer, bounded little-endian frames.
+//! All GPU work is performed by the native Linux provider, not Wine D3D12.
+use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},fs::{File,OpenOptions},
+    os::unix::fs::OpenOptionsExt,path::Path,time::{Duration,Instant}};
+use wormhole_vulkan::provider as p;
+const MAX:usize=16*1024*1024;
+const INVALID:i32=-1;
+const BACKEND:i32=-3;
+type Reply=std::result::Result<Vec<u8>,i32>;
+
+struct Session{ id:Option<u64> }
+impl Drop for Session{fn drop(&mut self){if let Some(id)=self.id.take(){let _=p::wh_native_close_v2(id);}}}
+fn u64_at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
+fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
+fn result(code:i32,data:Vec<u8>)->Reply{if code==0{Ok(data)}else{Err(code)}}
+fn dispatch(s:&mut Session,dir:&[u8],op:u32,b:&[u8])->Reply{
+    if op==1{
+        if s.id.is_some()||b.len()!=4{return Err(INVALID);}
+        let mut id=0;
+        let code=unsafe{p::wh_native_open_v2(dir.as_ptr(),dir.len(),u32_at(b,0),&mut id)};
+        if code==0{s.id=Some(id);}
+        return result(code,vec![]);
+    }
+    let id=s.id.ok_or(INVALID)?;
+    match op{
+        2 if b.is_empty()=>{s.id=None;result(p::wh_native_close_v2(id),vec![])},
+        3 if (16..=4+wormhole_vulkan::commands::MAX_INPUT).contains(&b.len())=>{
+            let n=u32_at(b,0) as usize;if n==0||n>MAX{return Err(INVALID);}
+            let mut out=vec![0;n];
+            let code=unsafe{p::wh_native_submit_v2(id,b[4..].as_ptr(),b.len()-4,out.as_mut_ptr(),n)};
+            result(code,out)
+        },
+        4 if b.is_empty()=>{let mut t=0;let code=unsafe{p::wh_native_timeline_v2(id,&mut t)};result(code,t.to_le_bytes().to_vec())},
+        10 if b.len()==8=>{let mut buf=0;let code=unsafe{p::wh_native_buffer_create_v2(id,u64_at(b,0),&mut buf)};result(code,buf.to_le_bytes().to_vec())},
+        11 if (17..=16+MAX).contains(&b.len())=>result(unsafe{p::wh_native_buffer_write_v2(id,u64_at(b,0),u64_at(b,8),b[16..].as_ptr(),b.len()-16)},vec![]),
+        12 if b.len()==20=>{
+            let n=u32_at(b,16) as usize;if n==0||n>MAX{return Err(INVALID);}
+            let mut out=vec![0;n];
+            let code=unsafe{p::wh_native_buffer_read_v2(id,u64_at(b,0),u64_at(b,8),out.as_mut_ptr(),n)};
+            result(code,out)
+        },
+        13 if b.len()==28=>result(p::wh_native_buffer_fill_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u32_at(b,24)),vec![]),
+        14 if b.len()==40=>result(p::wh_native_buffer_copy_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),u64_at(b,32)),vec![]),
+        15 if b.len()==8=>result(p::wh_native_buffer_destroy_v2(id,u64_at(b,0)),vec![]),
+        _=>Err(INVALID)
+    }
+}
+fn reply(stream:&mut TcpStream,r:Reply)->io::Result<()>{
+    let (status,data)=match r{Ok(data)=>(0,data),Err(code)=>(code,vec![])};
+    stream.write_all(&status.to_le_bytes())?;
+    stream.write_all(&(data.len() as u32).to_le_bytes())?;
+    stream.write_all(&data)
+}
+fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8])->io::Result<()>{
+    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
+    stream.set_nodelay(true)?;
+    let mut hello=[0;36];stream.read_exact(&mut hello)?;
+    let mut diff=0u8;for (a,b) in hello[4..].iter().zip(token){diff|=*a^b;}
+    if &hello[..4]!=b"WHR2"||diff!=0{reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("authentication rejected"));}
+    reply(&mut stream,Ok(vec![]))?;
+    let mut session=Session{id:None};
+    let mut requests=0u64;
+    loop{
+        let mut head=[0;8];
+        match stream.read(&mut head[..1])?{0=>break,1=>{},_=>unreachable!()}
+        stream.read_exact(&mut head[1..])?;
+        let op=u32_at(&head,0);let n=u32_at(&head,4) as usize;
+        if n>MAX+16||requests>=4096{reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
+        let mut body=vec![0;n];stream.read_exact(&mut body)?;
+        let r=dispatch(&mut session,dir,op,&body);
+        let fatal=matches!(&r,Err(BACKEND|-4));
+        reply(&mut stream,r)?;
+        requests+=1;
+        if fatal{return Err(io::Error::other("provider failure"));}
+    }
+    if session.id.is_some(){return Err(io::Error::other("peer disconnected with live session"));}
+    println!("V06E HOST PASS requests={requests}");
+    Ok(())
+}
+fn run()->std::result::Result<(),Box<dyn std::error::Error>>{
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR".into());}
+    let path=Path::new(&args[1]);let dir=path.to_str().ok_or("shader directory must be UTF-8")?;
+    if !path.is_absolute()||!path.is_dir(){return Err("invalid shader directory".into());}
+    let mut token=[0;32];File::open("/dev/urandom")?.read_exact(&mut token)?;
+    let listener=TcpListener::bind(("127.0.0.1",0))?;
+    listener.set_nonblocking(true)?;
+    let port=listener.local_addr()?.port();
+    let hex:String=token.iter().map(|b|format!("{b:02x}")).collect();
+    let mut ready=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&args[0])?;
+    writeln!(ready,"{port} {hex}")?;ready.sync_all()?;drop(ready);
+    let start=Instant::now();
+    loop{
+        match listener.accept(){
+            Ok((stream,_))=>{stream.set_nonblocking(false)?;serve(stream,token,dir.as_bytes())?;break;},
+            Err(e) if e.kind()==io::ErrorKind::WouldBlock&&start.elapsed()<Duration::from_secs(60)=>std::thread::sleep(Duration::from_millis(20)),
+            Err(e)=>return Err(e.into())
+        }
+    }
+    Ok(())
+}
+fn main(){if let Err(e)=run(){eprintln!("V06E HOST FAIL: {e}");std::process::exit(1);}}

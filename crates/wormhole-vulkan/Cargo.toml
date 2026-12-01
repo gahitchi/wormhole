@@ -6,6 +6,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "GPL-3.0-only"
 publish = false
+default-run = "wormhole-vulkan"
 
 [lib]
 crate-type = ["rlib", "cdylib"]
