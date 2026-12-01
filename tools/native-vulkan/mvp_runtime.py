@@ -215,13 +215,31 @@ def launch(a):
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    guest = bundle / "xbox-compute-guest.exe"
+    fixture_hash = None
+    if a.xmem_fixture:
+        # Only the repository-owned fake provider may be used here. Preserve
+        # the sealed bundle and keep fixture DLLs away from production staging.
+        check_revision(a.revision)
+        stage = out / "synthetic-xmem-stage"
+        shutil.copytree(bundle, stage)
+        verify_bundle(stage, a.revision, a.software)
+        fake = stage / "xmem.dll"
+        run(["x86_64-w64-mingw32-gcc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+             "-shared", ROOT / "crates/wormhole-vulkan/fixtures/xmem-backing-fake.c", "-o", fake])
+        fixture_hash = sha(fake)
+        guest = stage / "xbox-compute-guest.exe"
+        env.update(WORMHOLE_NATIVE_MVP_XMEM="1", WORMHOLE_NATIVE_XMEM_ACCESS="1",
+                   WORMHOLE_NATIVE_XMEM_WRITEBACK="1", WINEDLLOVERRIDES="xmem=n;d3d12_xs_native=n;d3d12=b")
     # Initialize the isolated prefix before opening the host's 60s accept window.
     with (out / "wineboot.log").open("w") as log:
         run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
     cmd = [sys.executable, "-E", "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
-           "--guest", bundle / "xbox-compute-guest.exe", "--shaders", bundle,
+           "--guest", guest, "--shaders", bundle,
            "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
             "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
+    if a.xmem_fixture:
+        cmd.extend(["--guest-marker", "MVP XMEM DATAFLOW PASS compute_words=16 cross_page_bytes=64 writes=2 guards=2 leases_balanced=1"])
     if not a.software:
         cmd.extend(["--require-device", a.device])
     run(cmd, env=env)
@@ -230,7 +248,13 @@ def launch(a):
         require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
     require("Vulkan validation ERROR" not in host, "Vulkan validation error")
     verify_bundle(bundle, a.revision, a.software)
-    receipt = {"passed": True, "scope": "synthetic_consolidated_mvp", "revision": a.revision,
+    if a.xmem_fixture:
+        require(host.count("MVP XMEM PROFILE accepted staged_copy_only=1")==1, "combined profile not observed")
+        require(sha(fake)==fixture_hash, "fixture DLL changed")
+        for name in FILES:
+            require(sha(stage / name)==sha(bundle / name), "fixture stage changed: "+name)
+    receipt = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem" if a.xmem_fixture else "synthetic_consolidated_mvp",
+               "synthetic_xmem_sha256": fixture_hash, "revision": a.revision,
                "backend": "native-vulkan", "software": a.software, "device": a.device,
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
@@ -249,6 +273,7 @@ def main():
     l = sub.add_parser("launch")
     l.add_argument("--bundle", type=pathlib.Path, required=True)
     l.add_argument("--wine", default="wine")
+    l.add_argument("--xmem-fixture", action="store_true", help="Run the independent synthetic XMem extension, never a title")
     g = l.add_mutually_exclusive_group(required=True)
     g.add_argument("--software", action="store_true")
     g.add_argument("--device")
