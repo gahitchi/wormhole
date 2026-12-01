@@ -99,8 +99,22 @@ def main():
                 regions((66*page,pool,64,2))
                 verify(reserved,66*page,0x1234abcd)
                 verify(reserved,67*page,0xfedc5678)
+                # Replace a bound virtual tile with a new physical tile.
+                # A rejected late alias must leave both old mappings intact.
+                alternate=new_id(48,reserved,2*page)
+                regions((66*page,alternate,0,1),(67*page,alternate,0,1),expected=-1)
+                verify(reserved,66*page,0x1234abcd)
+                verify(reserved,67*page,0xfedc5678)
+                regions((66*page,alternate,0,1))
+                fill(0x99887766);copy(staging,0,reserved,66*page)
+                regions((66*page,alternate,0,1)) # no-op, no new submission
+                verify(reserved,66*page,0x99887766)
+                regions((64*page,pool,64,1))
+                verify(reserved,64*page,0x1234abcd)
+                assert call(50,struct.pack("<Q",alternate),-1)==b""
                 assert call(47,struct.pack("<Q",reserved))==b""
                 assert call(50,struct.pack("<Q",pool))==b""
+                assert call(50,struct.pack("<Q",alternate))==b""
                 assert call(15,struct.pack("<Q",staging))==b""
                 assert call(2) == b""
             assert proc.wait(timeout=15) == 0
@@ -116,10 +130,12 @@ def main():
     assert "V02L SPARSE_BUFFERS enabled=true" in host
     assert host.count("V02L TILE_REGIONS ")==3
     assert host.count("V02L TILE_VIEW_CREATE ")==1
-    assert host.count("V02L TILE_POOL_FREE ")==2
-    assert host.count("V02L TILE_BATCH ")==3
+    assert host.count("V02L TILE_POOL_FREE ")==3
+    assert host.count("V02L TILE_BATCH ")==5
+    assert host.count("V02L TILE_REPLACE ")==1
+    assert host.count("V02L TILE_NOOP ")==1
     assert "bytes=4456448" in host and "bytes=4325376" in host
-    (a.out / "receipt.txt").write_text("V02L REGIONS HOST PASS batches=3 bytes=384 preflight_rejected=3 overlap_rejected=1 retained=1\nV02L LARGE SPARSE HOST PASS virtual_tiles=68 pool_tiles=66 remap_bytes=128 hole_rejected=1\n")
+    (a.out / "receipt.txt").write_text("V02L REGIONS HOST PASS batches=3 bytes=384 preflight_rejected=3 overlap_rejected=1 retained=1\nV02L LARGE SPARSE HOST PASS virtual_tiles=68 pool_tiles=66 remap_bytes=128 hole_rejected=1\nV02L REPLACEMENT HOST PASS replacement=1 retained=1 noop=1 late_alias_rejected=1\n")
     print((a.out / "receipt.txt").read_text(), end="")
 
 if __name__ == "__main__":
