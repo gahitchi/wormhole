@@ -31,7 +31,7 @@ struct Allocator{generation:u64,open:Option<u32>,last_submit:u64}
 struct Fence{signals:BTreeMap<u64,u64>,last:u64}
 #[derive(Clone,Debug)]
 enum Record{
-    Transition(u32,u32,u32),Uav(u32),Alias(u32,u32),
+    Transition(u32,u32,u32),SplitBegin(u32,u32,u32),SplitEnd(u32,u32,u32),Uav(u32),Alias(u32,u32),
     Fill(u32,u32,u32,u32),Upload(u32,u32,u32,u32),Copy(u32,u32,u32,u32,u32),
     AddressAdd(u32,u32,u32,u32,u32,u32),
     Dispatch{pipeline:Pipeline,heap:u32,slot:u32,groups:u32},
@@ -66,6 +66,7 @@ pub struct Lowered{pub wire:Vec<u8>,pub stats:Stats}
 #[derive(Default)]
 struct Stream{
     resources:BTreeMap<u32,Resource>,active:BTreeSet<u32>,
+    pending:BTreeMap<u32,(u32,u32)>,descriptor_uses:BTreeMap<(u32,u32),u64>,
     heaps:BTreeMap<u32,Heap>,pipelines:BTreeMap<u32,Pipeline>,allocators:BTreeMap<u32,Allocator>,
     lists:BTreeMap<u32,List>,fences:BTreeMap<u32,Fence>,
     wire:Vec<Words>,reads:Vec<Words>,submitted:u64,completed:u64,stats:Stats,
@@ -88,6 +89,7 @@ impl Stream{
     }
     fn activate(&mut self,id:u32)->Result<()>{
         let r=self.resource(id)?;
+        for &pending in self.pending.keys(){if Self::overlaps(r,self.resource(pending)?){return Err("resource has pending split transition".into());}}
         for &other in &self.active{
             if other!=id && Self::overlaps(r,self.resource(other)?){
                 return Err("overlapping alias requires alias barrier".into());
@@ -145,6 +147,14 @@ impl Stream{
         if slot>=h.count{return Err("descriptor slot out of range".into());}
         h.views.get(&slot).copied().ok_or_else(||"uninitialized descriptor".into())
     }
+    fn write_view(&mut self,heap:u32,slot:u32,view:View)->Result<()>{
+        if self.descriptor_uses.get(&(heap,slot)).copied().unwrap_or(0)>self.completed{
+            return Err("shader-visible descriptor is in flight".into());
+        }
+        let h=self.heaps.get_mut(&heap).ok_or("unknown descriptor heap")?;
+        if slot>=h.count{return Err("descriptor slot out of range".into());}
+        h.views.insert(slot,view);Ok(())
+    }
     fn barrier(&mut self,id:u32)->Result<()>{
         let size=self.resource(id)?.size;
         self.work([16,id,0,size,0,0,0,0])
@@ -160,6 +170,23 @@ impl Stream{
                 self.resources.get_mut(&id).unwrap().state=after;
                 self.barrier(id)?;
             },
+            Record::SplitBegin(id,before,after)=>{
+                let r=self.resource(id)?;
+                if r.state!=before || before==after || !state_ok(before) || !state_ok(after){
+                    return Err("invalid split transition before/after state".into());
+                }
+                self.activate(id)?;
+                self.pending.insert(id,(before,after));
+                // Conservative full dependency at both halves, with no accesses
+                // to the affected backing while the transition is pending.
+                self.barrier(id)?;
+            },
+            Record::SplitEnd(id,before,after)=>{
+                if self.pending.get(&id)!=Some(&(before,after)){return Err("unmatched split transition end".into());}
+                self.pending.remove(&id);
+                self.resources.get_mut(&id).ok_or("unknown resource")?.state=after;
+                self.barrier(id)?;
+            },
             Record::Uav(id)=>{
                 let r=self.resource(id)?;
                 self.access(id,0,r.size,UAV)?;
@@ -170,6 +197,7 @@ impl Stream{
                 if old==new || a.state!=COMMON || b.state!=COMMON || !Self::overlaps(a,b) || !self.active.contains(&old){
                     return Err("invalid alias transition".into());
                 }
+                self.activate(old)?;
                 self.active.remove(&old);self.activate(new)?;
                 self.barrier(new)?;self.stats.alias_barriers+=1;
             },
@@ -202,6 +230,7 @@ impl Stream{
                     },
                     Pipeline::Solid=>return Err("graphics pipeline used for dispatch".into()),
                 }
+                self.descriptor_uses.insert((heap,slot),self.submitted+1);
                 self.stats.gpu_resolves+=1;
             },
             Record::Draw{view,color}=>{
@@ -211,17 +240,26 @@ impl Stream{
         }
         Ok(())
     }
-    fn execute(&mut self,id:u32)->Result<()>{
-        let l=self.lists.get(&id).filter(|l|!l.open).ok_or("cannot execute open or unknown command list")?;
-        if l.last_submit>self.completed{return Err("command list already in flight".into());}
-        let a=self.allocators.get(&l.allocator).ok_or("missing command allocator")?;
-        if a.generation!=l.generation{return Err("command list allocator generation stale".into());}
-        let records=l.records.clone();let allocator=l.allocator;
-        for rec in records{self.replay(rec)?;}
+    fn execute(&mut self,id:u32)->Result<()>{self.execute_group(&[id])}
+    fn execute_group(&mut self,ids:&[u32])->Result<()>{
+        if ids.is_empty() || ids.iter().copied().collect::<BTreeSet<_>>().len()!=ids.len(){
+            return Err("empty or duplicate command list group".into());
+        }
+        let mut batch=Vec::new();
+        for &id in ids{
+            let l=self.lists.get(&id).filter(|l|!l.open).ok_or("cannot execute open or unknown command list")?;
+            if l.last_submit>self.completed{return Err("command list already in flight".into());}
+            let a=self.allocators.get(&l.allocator).ok_or("missing command allocator")?;
+            if a.generation!=l.generation{return Err("command list allocator generation stale".into());}
+            batch.push((id,l.allocator,l.records.clone()));
+        }
+        for (_,_,records) in &batch{for rec in records{self.replay(rec.clone())?;}}
         self.append([17,0,0,0,0,0,0,0])?;
         self.submitted+=1;self.stats.submissions+=1;
-        self.lists.get_mut(&id).unwrap().last_submit=self.submitted;
-        self.allocators.get_mut(&allocator).unwrap().last_submit=self.submitted;
+        for (id,allocator,_) in batch{
+            self.lists.get_mut(&id).unwrap().last_submit=self.submitted;
+            self.allocators.get_mut(&allocator).unwrap().last_submit=self.submitted;
+        }
         Ok(())
     }
     fn fence_serial(&self,id:u32,value:u64)->Result<u64>{
@@ -273,7 +311,7 @@ impl Stream{
                     f>0 && g>0 && f<=2048 && g<=2048 && f.checked_mul(g).and_then(|n|n.checked_mul(4))==Some(e)
                 };
                 if !good{return Err("invalid descriptor shape".into());}
-                h.views.insert(b,View{resource:c,offset:d,size:e,width:f,height:g});
+                self.write_view(a,b,View{resource:c,offset:d,size:e,width:f,height:g})?;
             },
             8 if zero(2)=>{fresh(&self.fences,a)?;self.fences.insert(a,Fence::default());},
             9 if zero(3) && matches!(b,1|2)=>{
@@ -298,6 +336,25 @@ impl Stream{
             14 if zero(3)=>{
                 let l=self.list(a)?;if l.root!=2{return Err("graphics root signature required".into());}l.color=Some(b);
             },
+            15 if zero(6)=>{
+                // Copy a contiguous descriptor range. Snapshot source first so
+                // overlapping CPU copies have deterministic memmove semantics.
+                let src=self.heaps.get(&a).ok_or("unknown source descriptor heap")?;
+                let dst=self.heaps.get(&c).ok_or("unknown destination descriptor heap")?;
+                if src.kind!=dst.kind || e==0 || b.checked_add(e).ok_or("descriptor range overflow")?>src.count ||
+                    d.checked_add(e).ok_or("descriptor range overflow")?>dst.count{
+                    return Err("descriptor copy range or heap kind mismatch".into());
+                }
+                let views=(0..e).map(|i|self.view(a,b+i,src.kind)).collect::<Result<Vec<_>>>()?;
+                for i in 0..e{
+                    if self.descriptor_uses.get(&(c,d+i)).copied().unwrap_or(0)>self.completed{
+                        return Err("shader-visible descriptor is in flight".into());
+                    }
+                }
+                for (i,v) in views.into_iter().enumerate(){self.write_view(c,d+i as u32,v)?;}
+            },
+            16 if zero(5)=>{self.resource(b)?;self.record(a,Record::SplitBegin(b,c,d))?;},
+            17 if zero(5)=>{self.resource(b)?;self.record(a,Record::SplitEnd(b,c,d))?;},
             20 if zero(5)=>{self.resource(b)?;self.record(a,Record::Transition(b,c,d))?;},
             21 if zero(3)=>{self.resource(b)?;self.record(a,Record::Uav(b))?;},
             22 if zero(4)=>{self.resource(b)?;self.resource(c)?;self.record(a,Record::Alias(b,c))?;},
@@ -343,6 +400,7 @@ impl Stream{
             },
             35 if zero(2)=>self.reset_allocator(a)?,
             36 if zero(3)=>self.open_list(a,b,true)?,
+            37 if (1..=6).contains(&a) && zero(2+a as usize)=>self.execute_group(&r[2..2+a as usize])?,
             40 if zero(4)=>{
                 if self.submitted==0{return Err("readback before submission".into());}
                 self.range(a,b,c)?;self.activate(a)?;
@@ -372,6 +430,7 @@ pub fn lower(input:&[u8])->Result<Lowered>{
         s.event(e.try_into().unwrap()).map_err(|e|format!("event {i}: {e}"))?;
     }
     if s.lists.values().any(|l|l.open){return Err("unfinished command list".into());}
+    if !s.pending.is_empty(){return Err("unfinished split transition".into());}
     if s.submitted==0 || s.reads.is_empty() || s.wire.len()+s.reads.len()>256{
         return Err("empty or oversized execution/readback".into());
     }
@@ -398,6 +457,21 @@ mod tests{
         s.event([34,1,7,0,0,0,0,0]).unwrap();s.reset_allocator(1).unwrap();
         assert!(s.execute(1).is_err());
         s.open_list(1,1,true).unwrap();assert!(s.reset_allocator(1).is_err());
+    }
+    #[test]fn split_and_descriptor_lifetime(){
+        let mut s=Stream::default();
+        for r in [[1,1,16,0,0,0,0,0],[1,2,16,0,0,0,0,0],[5,1,1,2,0,0,0,0],[7,1,0,1,0,16,0,0],
+            [15,1,0,1,1,1,0,0]]{s.event(r).unwrap();}
+        assert_eq!(s.view(1,1,1).unwrap().resource,1);
+        s.replay(Record::SplitBegin(1,COMMON,UAV)).unwrap();
+        assert!(s.replay(Record::Fill(1,0,16,0)).is_err());
+        assert!(s.replay(Record::SplitEnd(1,COMMON,SRV)).is_err());
+        s.replay(Record::SplitEnd(1,COMMON,UAV)).unwrap();
+        s.replay(Record::Dispatch{pipeline:Pipeline::Scalar(0x80008500,0xbf810000),heap:1,slot:1,groups:4}).unwrap();
+        assert!(s.event([7,1,1,2,0,16,0,0]).is_err());
+        assert!(s.event([15,1,0,1,1,1,0,0]).is_err());
+        s.completed=1;s.event([7,1,1,2,0,16,0,0]).unwrap();
+        assert_eq!(s.view(1,1,1).unwrap().resource,2);
     }
     #[test]fn descriptors_and_snapshot(){
         let e=[
