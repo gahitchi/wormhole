@@ -1874,7 +1874,8 @@ impl PersistentCompute{
         let software=controls.is_empty()&&props.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
         if !software&&(controls!=[(4459,16),(4461,32)]||float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE||float.shader_denorm_preserve_float16!=vk::TRUE){return Err("compute float profile".into());}
         let mp=unsafe{instance.get_physical_device_memory_properties(physical)};
-        let mut r=Resources::new(d,mp,HeapLimits::new(vec![]),PlacementMode::Default);
+        let caps=mp.memory_heaps[..mp.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
+        let mut r=Resources::new(d,mp,HeapLimits::new(caps),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
         let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
