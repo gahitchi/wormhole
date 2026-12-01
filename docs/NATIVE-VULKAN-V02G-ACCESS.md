@@ -21,3 +21,22 @@ release. Existing V06L and GPU copy controls remain intact. CI pending.
 Actual XMem access behavior, per-copy short leases, write notifications,
 precise remap validation, sparse pages, allocation/residency and full
 hardware acceptance remain open. No title execution.
+
+## V02H — temporary staged copy leases (follow-up)
+
+WORMHOLE_NATIVE_XMEM_ACCESS=1 selects temporary dense access for virtual
+buffer creation probes, read staging and writeback. Resource metadata
+retains the guest interval, not the acquired host addresses. Copy preflight
+uses checked projections and compares simultaneous held source/destination
+runs for overlap. CPU upload releases its short lease before sending RPC;
+GPU readback completes before obtaining a write lease. Every reported written
+byte is notified using its guest VA through TuxBoxNotePhysicalWrite while the
+lease is still held; the writeback path refuses an absent notification export.
+Legacy resource-lifetime backing remains available for baseline comparison.
+The existing global epoch and external CPU/remap synchronization requirement
+remain conservative limitations. No general sparse, shader-write, atomic
+rollback, async XMem or remap-while-recorded support claimed.
+New CI gate checks balanced short leases after each read, cross-page write
+notifications, unchanged guards and alias visibility through the actual
+native copy path with synthetic XMem. Physical/actual provider acceptance
+and V02G/H CI pending.

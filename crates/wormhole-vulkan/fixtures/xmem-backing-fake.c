@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Independent synthetic XMem export fixture. Never install with a title. */
 #include "xmem-backing.h"
-static unsigned mode,acquired,released,attempts,access_attempts;
+static unsigned mode,acquired,released,attempts,access_attempts,notes,note_bytes,note_invalid;
 static uint8_t *real_pages;
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 static Invalidate callback;
@@ -40,6 +40,13 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t addr
     return hold(cookie);
 }
 __declspec(dllexport) unsigned WINAPI fixture_access_attempts(void){return access_attempts;}
+__declspec(dllexport) unsigned WINAPI fixture_notes(void){return notes;}
+__declspec(dllexport) unsigned WINAPI fixture_note_bytes(void){return note_bytes;}
+__declspec(dllexport) unsigned WINAPI fixture_note_invalid(void){return note_invalid;}
+__declspec(dllexport) void WINAPI TuxBoxNotePhysicalWrite(uint64_t address,uint64_t bytes){
+    if(address!=UINT64_C(0x1ffe0)+note_bytes||!bytes||bytes>64-note_bytes||acquired==released)note_invalid++;
+    notes++;note_bytes+=(unsigned)bytes;
+}
 __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalAccess(uint64_t address,uint64_t bytes,WhBackingRun *runs,uint32_t *count,uint64_t *cookie){
     access_attempts++;
     BOOL ok=TuxBoxAcquirePhysicalBackingRuns(address,bytes,runs,count,cookie);

@@ -53,6 +53,10 @@ int main(void){
     Notify invalidate=(Notify)(Slot)GetProcAddress(xm,"fixture_invalidate"),free_pages=(Notify)(Slot)GetProcAddress(xm,"fixture_free_pages");
     CHECK(configure&&pages&&acquired&&released&&invalidate&&free_pages);
     const char *flag=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");int writeback=flag&&strcmp(flag,"1")==0;
+    const char *access_flag=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");int access=access_flag&&strcmp(access_flag,"1")==0;
+    Counter accesses=(Counter)(Slot)GetProcAddress(xm,"fixture_access_attempts"),notes=(Counter)(Slot)GetProcAddress(xm,"fixture_notes"),
+        note_bytes=(Counter)(Slot)GetProcAddress(xm,"fixture_note_bytes"),note_invalid=(Counter)(Slot)GetProcAddress(xm,"fixture_note_invalid");
+    CHECK(!access||(accesses&&notes&&note_bytes&&note_invalid));
     uint8_t *mem=pages();CHECK(mem);configure(writeback?7:6);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -63,7 +67,7 @@ int main(void){
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=64;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     void *src=NULL,*dst=NULL,*queue=NULL,*alloc=NULL,*list=NULL;
     CHECK(!AT(dev,44,VirtualPlace)(dev,0x1ffe0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&src));
-    CHECK(acquired()==2&&released()==1);
+    CHECK(acquired()==2&&released()==(access?2u:1u));
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_READBACK;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     CHECK(!AT(dev,27,CreateRes)(dev,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst));
     D3D12_COMMAND_QUEUE_DESC q={0};q.Type=D3D12_COMMAND_LIST_TYPE_COPY;uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COPY,0,1,0};
@@ -76,6 +80,7 @@ int main(void){
         CHECK(!AT(dst,8,Map)(dst,0,&full,(void **)&mapped));
         for(unsigned i=0;i<64;i++)CHECK(mapped[i]==(uint8_t)(i^pass^0x51));
         AT(dst,9,Unmap)(dst,0,&empty);
+        if(access)CHECK(acquired()==released());
     }
     if(writeback){
         void *w=NULL,*upload=NULL;
@@ -98,6 +103,7 @@ int main(void){
         CHECK(mem[65536-33]==0x9b&&mem[2*65536+32]==0x6c);
         AT(dst,9,Unmap)(dst,0,&empty);
         AT(w,2,Release)(w);AT(upload,2,Release)(upload);
+        if(access)CHECK(notes()==2&&note_bytes()==64&&note_invalid()==0&&acquired()==released());
         puts("V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1");
     }
     CHECK(!AT(alloc,8,NoArg)(alloc)&&!AT(list,10,ResetList)(list,alloc,NULL));
@@ -105,6 +111,8 @@ int main(void){
     AT(dev,75,Unregister)(dev,pool);void *bad=(void *)1;
     CHECK(AT(dev,44,VirtualPlace)(dev,0x1ffe0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);AT(list,2,Release)(list);AT(alloc,2,Release)(alloc);AT(queue,2,Release)(queue);CHECK(AT(dev,2,Release)(dev)==0);
-    CHECK(acquired()==released()&&released()==(writeback?3u:2u));free_pages();FreeLibrary(m);FreeLibrary(xm);
-    if(writeback)puts("V06 XMEM HOLDS PASS released=3");else puts("V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2");return 0;
+    CHECK(acquired()==released()&&released()==(access?(writeback?8u:4u):(writeback?3u:2u)));
+    if(access){CHECK(accesses()==released());puts(writeback?"V02H XMEM ACCESS PASS leases=8 writes=2 bytes=64 balanced=1":"V02H XMEM READ PASS leases=4 balanced=1");}
+    else if(writeback)puts("V06 XMEM HOLDS PASS released=3");else puts("V06NO XMEM SOURCE PASS scattered=2 snapshots=2 bytes=128 retired=1 holds_released=2");
+    free_pages();FreeLibrary(m);FreeLibrary(xm);return 0;
 }

@@ -328,6 +328,16 @@ jobs:
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-writeback-test" --marker "V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1" --guest-marker "V06 XMEM HOLDS PASS released=3" --host-marker "V06M ARENA READBACK bytes=64"
+      - name: V02H temporary XMem copy access and tracked writeback
+        working-directory: crates/wormhole-vulkan
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_XMEM_ACCESS=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-access-read-test" --marker "V02H XMEM READ PASS leases=4 balanced=1" --host-marker "V06M ARENA UPLOAD bytes=64"
+          WORMHOLE_NATIVE_XMEM_WRITEBACK=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-access-write-test" --marker "V02H XMEM ACCESS PASS leases=8 writes=2 bytes=64 balanced=1" --guest-marker "V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1" --host-marker "V06M ARENA READBACK bytes=64"
       - name: V06R actual timeline-backed asynchronous Xbox copy
         working-directory: crates/wormhole-vulkan
         run: |
