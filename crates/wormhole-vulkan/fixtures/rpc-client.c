@@ -21,7 +21,14 @@ static int32_t receive(WhRpc *rpc,void *out,size_t n){
     if(!recv_all(rpc->socket,head,8))goto broken;
     int32_t status=(int32_t)get32(head);uint32_t length=get32(head+4);
     if(status){if(length!=0)goto broken;return status;}
-    if(length!=n||!recv_all(rpc->socket,out,n))goto broken;
+    if(length!=n)goto broken;
+    if(n){
+        /* Commit caller memory only after the entire response arrives. */
+        void *tmp=malloc(n);if(!tmp)goto broken;
+        int ok=recv_all(rpc->socket,tmp,n);
+        if(ok)memcpy(out,tmp,n);
+        free(tmp);if(!ok)goto broken;
+    }
     return 0;
 broken:
     closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;return -3;

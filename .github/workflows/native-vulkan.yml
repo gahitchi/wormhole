@@ -248,7 +248,7 @@ jobs:
       - name: V06E actual PE to native Vulkan RPC
         working-directory: crates/wormhole-vulkan
         run: |
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
           test "${#icds[@]}" -eq 1
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
@@ -257,6 +257,8 @@ jobs:
           rustup toolchain install 1.85.1 --profile minimal
           cargo +1.85.1 build --locked
           mkdir "$RUNNER_TEMP/rpc-shaders"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$RUNNER_TEMP/rpc-shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/rpc-shaders/solid.frag.spv"
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/rpc-guest.c -lws2_32 -o "$RUNNER_TEMP/rpc-guest.exe"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/rpc-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/rpc-test"
       - name: V06D reviewed Xbox ABI factory, resource and copy queue
