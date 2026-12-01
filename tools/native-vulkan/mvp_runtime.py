@@ -26,7 +26,7 @@ BRIDGES = ("compile_runtime_compute.py", "compile_rdna2.py", "binary_input.py",
 FILES = frozenset(("native-host", "d3d12_xs_native.dll", "xbox-compute-guest.exe",
                    "root.guest", "graphics-root.guest", "vs.guest", "ps.guest",
                    "cs.guest", "pso-library/fixture.whpso", "graphics-receipt.json",
-                   "pe-imports.txt", *("bridge/" + n for n in BRIDGES)))
+                   "pe-imports.txt", "build-inventory.json", *("bridge/" + n for n in BRIDGES)))
 PROFILE = {
     "WORMHOLE_NATIVE_MVP": "1",
     "WORMHOLE_NATIVE_GRAPHICS": "1",
@@ -43,6 +43,8 @@ GUEST_MARKER = "MVP CONSOLIDATED PASS devices=1 lists=1 dispatches=2 draws=2 wor
 HOST_MARKERS = (
     "MVP PROFILE accepted mask=18 backend=native-vulkan",
     "V02M IMAGE_PLACE ",
+    "V02M IMAGE_HEAP_CLOSE ",
+    "V02M IMAGE_HEAP_FREE ",
     "V06 COMPUTE_JIT_COMPILE packages=1",
     "V06 COMPUTE_DISK_CACHE hit=0",
     "V06 TABLE_BATCH_UPLOAD snapshots=2 bytes=64 extra_submissions=0",
@@ -108,7 +110,7 @@ def environment(base, out, bundle, source, software, device):
     env = {k: v for k, v in base.items()
            if not k.startswith("WORMHOLE_") and k not in
            ("WINEDLLOVERRIDES", "WINEDLLPATH", "WINEPREFIX", "WINEARCH", "WINEDEBUG",
-            "PYTHONPATH", "PYTHONHOME")}
+            "PYTHONPATH", "PYTHONHOME", "PYTHONOPTIMIZE")}
     env.update(PROFILE)
     env.update(WINEPREFIX=str(out / "wine-prefix"), WINEARCH="win64", WINEDEBUG="-all",
                PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
@@ -138,8 +140,21 @@ def build(a):
         stage = tmp / "bundle"
         stage.mkdir(mode=0o700)
         target = a.cargo_target.resolve() if a.cargo_target else tmp / "target"
+        build_env = {k: v for k, v in os.environ.items()
+                     if k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC",
+                                  "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_TARGET")}
+        build_env["CARGO_TARGET_DIR"] = str(target)
         run(["cargo", "+1.85.1", "build", "--locked", "--release", "--bin", "native-host"],
-            cwd=crate, env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+            cwd=crate, env=build_env)
+        commands = {"cargo": ["cargo", "+1.85.1", "--version"],
+                    "rustc": ["rustc", "+1.85.1", "--version"],
+                    "mingw": ["x86_64-w64-mingw32-gcc", "--version"],
+                    "llvm": ["llvm-mc", "--version"], "spirv_val": ["spirv-val", "--version"]}
+        inventory = {name: subprocess.check_output(args, text=True, timeout=30, env=build_env).splitlines()[0]
+                     for name, args in commands.items()}
+        inventory["python"] = sys.version
+        inventory["cargo_profile"] = "release"
+        (stage / "build-inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
         copy_file(target / "release/native-host", stage / "native-host")
         cc = "x86_64-w64-mingw32-gcc"
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
@@ -156,7 +171,7 @@ def build(a):
         for name in BRIDGES:
             copy_file(pathlib.Path(__file__).with_name(name), stage / "bridge" / name)
         graphics = tmp / "graphics"
-        cmd = [sys.executable, pathlib.Path(__file__).with_name("prepare_pso_library.py"),
+        cmd = [sys.executable, "-E", "-B", pathlib.Path(__file__).with_name("prepare_pso_library.py"),
                "--compiler", a.graphics.resolve(), "--out", graphics]
         if a.software:
             cmd.append("--software")
@@ -201,7 +216,7 @@ def launch(a):
     # Initialize the isolated prefix before opening the host's 60s accept window.
     with (out / "wineboot.log").open("w") as log:
         run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-    cmd = [sys.executable, "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
+    cmd = [sys.executable, "-E", "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
            "--guest", bundle / "xbox-compute-guest.exe", "--shaders", bundle,
            "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
             "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
