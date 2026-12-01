@@ -55,7 +55,7 @@ jobs:
           python3 tools/native-vulkan/qualify_leonida_sampler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/sampler-compiler"
       - name: Translate separate integer-only software profile
         run: |
-          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer
+          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer --binary
       - name: Compile strict and software endpoint graphics profiles
         run: |
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-strict"
@@ -107,6 +107,18 @@ jobs:
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/pso-test" --out "$RUNNER_TEMP/pso-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --host-marker "V06I PIPELINE_CREATE"
           test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/pso-execution/host.log")" -eq 1
           grep -F 'V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1' "$RUNNER_TEMP/pso-execution/guest.log"
+      - name: Execute Xbox compute root UAV through native BDA and Vulkan UBO binding
+        run: |
+          python3 tools/native-vulkan/prepare_compute_library.py --compiler "$RUNNER_TEMP/compiler-integer" --out "$RUNNER_TEMP/compute-test" --software
+          cp "$RUNNER_TEMP/pso-test/d3d12_xs_native.dll" "$RUNNER_TEMP/compute-test/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" crates/wormhole-vulkan/fixtures/xbox-compute-guest.c -luuid
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-execution" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06Q DISPATCH words=64 offset=256"
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -212,4 +224,6 @@ jobs:
             ${{ runner.temp }}/graphics-mesh-test/
             ${{ runner.temp }}/pso-test/receipt.json
             ${{ runner.temp }}/pso-execution/
+            ${{ runner.temp }}/compute-test/receipt.json
+            ${{ runner.temp }}/compute-execution/
           if-no-files-found: warn

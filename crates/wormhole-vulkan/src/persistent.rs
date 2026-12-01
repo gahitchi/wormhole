@@ -9,7 +9,7 @@ const MAX_ALLOCATED:u64=64*1024*1024;
 pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
 impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");Self::Backend}}
-struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64}
+struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64}
 struct Heap{open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
@@ -19,20 +19,20 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputePackage>,compute:BTreeMap<u64,crate::gpu::PersistentCompute>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let max_count=unsafe{instance.get_physical_device_properties(physical)}.limits.max_memory_allocation_count.min(64) as usize;
         let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),None)?};
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
@@ -40,7 +40,9 @@ impl Store{
         if size>MAX_BYTES||self.logical.checked_add(size).ok_or(Error::Limit)?>MAX_BYTES||self.live.len()+self.images.len()>=self.max_count{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=&self.device;
-        let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
+        let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
+        if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
+        let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
         let mut memory=vk::DeviceMemory::null();
         let result=(||->Result<u64>{
             let mut dedicated=vk::MemoryDedicatedRequirements::default();
@@ -56,6 +58,8 @@ impl Store{
                 .or_else(||(0..self.props.memory_type_count).find(|&i|compatible(i))).ok_or(Error::Backend)?;
             let mut dedicated_info=vk::MemoryDedicatedAllocateInfo::default().buffer(handle);
             let mut alloc=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty);
+            let mut address_flags=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+            if self.bda{alloc=alloc.push_next(&mut address_flags);}
             if dedicated.requires_dedicated_allocation==vk::TRUE{alloc=alloc.push_next(&mut dedicated_info);}
             memory=unsafe{d.allocate_memory(&alloc,None)?};
             unsafe{
@@ -67,7 +71,9 @@ impl Store{
             Ok(req.size)
         })();
         let allocated=match result{Ok(n)=>n,Err(e)=>{unsafe{d.destroy_buffer(handle,None);if memory!=vk::DeviceMemory::null(){d.free_memory(memory,None);}}return Err(e);}};
-        self.live.insert(id,Buffer{handle,memory,size,allocated});
+        let address=if self.bda{unsafe{d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle))}}else{0};
+        if self.bda&&address==0{unsafe{d.destroy_buffer(handle,None);d.free_memory(memory,None);}return Err(Error::Backend);}
+        self.live.insert(id,Buffer{handle,memory,size,allocated,address});
         self.next=next;self.logical+=size;self.allocated+=allocated;Ok(id)
     }
     pub(crate) fn heap_create(&mut self,size:u64)->Result<u64>{
@@ -292,6 +298,33 @@ impl Store{
         self.images.insert(id,Image{handle,view,memory,width,height,allocated,initialized:false});
         self.next=next;self.logical+=logical;self.allocated+=allocated;Ok(id)
     }
+    pub(crate) fn compute_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
+        if !self.translated||!self.bda{return Err(Error::Invalid);}
+        if self.compute.len()>=8{return Err(Error::Limit);}
+        if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputePackage::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
+        let package=self.compute_library.as_ref().ok_or(Error::Backend)?;
+        if !package.matches(data).map_err(|_|Error::Invalid)?{return Err(Error::Invalid);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
+        self.compute.insert(id,pipeline);self.next=next;println!("V06Q COMPUTE_CREATE id={id}");Ok(id)
+    }
+    pub(crate) fn compute_destroy(&mut self,id:u64)->Result<()>{self.compute.remove(&id).ok_or(Error::Invalid)?;Ok(())}
+    pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{
+        if offset%4!=0{return Err(Error::Invalid);}
+        let p=self.placed.get(&buffer).ok_or(Error::Invalid)?;
+        if offset.checked_add(256).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
+        let address=self.live.get(&p.heap).ok_or(Error::Backend)?.address.checked_add(p.offset).and_then(|a|a.checked_add(offset)).filter(|&a|a!=0&&a%4==0).ok_or(Error::Invalid)?;
+        let compute=self.compute.get(&pipeline).ok_or(Error::Invalid)?;
+        compute.bind_address(address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
+        let (pipe,layout,set)=(compute.pipeline,compute.layout,compute.set);
+        self.submit(|d,cb|unsafe{
+            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[]);
+            d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&[0u8;128]);
+            d.cmd_dispatch(cb,1,1,1);
+        })?;
+        println!("V06Q DISPATCH words=64 offset={offset}");Ok(())
+    }
     pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
         if !self.graphics{return Err(Error::Invalid);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
@@ -452,7 +485,7 @@ impl Drop for Store{
             let _=self.device.device_wait_idle();
             self.presenter.take();
             self.device.destroy_command_pool(self.pool,None);
-            self.pipelines.clear();
+            self.compute.clear();self.pipelines.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);self.device.free_memory(i.memory,None);}
             for b in self.live.values(){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
         }

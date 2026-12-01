@@ -1858,3 +1858,53 @@ impl PersistentGraphics{
 impl Drop for PersistentGraphics{
     fn drop(&mut self){unsafe{self.device.destroy_pipeline(self.pipeline,None);self.device.destroy_pipeline_layout(self.layout,None);}}
 }
+
+// V06Q: persistent split-user-data compute pipeline. The guest supplies
+// a checked virtual buffer range, never a Vulkan physical address.
+pub(crate) struct PersistentCompute{
+    device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
+    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,
+}
+impl PersistentCompute{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32])->Result<Self>{
+        let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
+        let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
+        if props.limits.max_push_constants_size<128||props.limits.max_compute_work_group_invocations<64||props.limits.max_compute_work_group_size[0]<64{return Err("compute profile limits".into());}
+        let controls=translated_float_modes(words)?;
+        let software=controls.is_empty()&&props.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+        if !software&&(controls!=[(4459,16),(4461,32)]||float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE||float.shader_denorm_preserve_float16!=vk::TRUE){return Err("compute float profile".into());}
+        let mp=unsafe{instance.get_physical_device_memory_properties(physical)};
+        let mut r=Resources::new(d,mp,HeapLimits::new(vec![]),PlacementMode::Default);
+        if let Some(cache)=cache{r.cache=cache;}
+        let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
+        let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};r.set_layouts.push(set_layout);
+        let ubo=r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1)];
+        r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
+        let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&[set_layout]))?}[0];
+        let info=[vk::DescriptorBufferInfo::default().buffer(ubo.handle).offset(0).range(16)];
+        unsafe{d.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)],&[]);}
+        let ranges=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(128)];
+        let layout=r.layout(&[empty,set_layout],&ranges)?;
+        let module=r.shader(words)?;
+        let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(r.cache,&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None)})?;
+        let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
+        let sets=std::mem::take(&mut r.set_layouts);
+        r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
+        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory})
+    }
+    pub(crate) fn bind_address(&self,address:u64)->Result<()>{
+        let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
+        unsafe{let ptr=self.device.map_memory(self.memory,0,16,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>(),16);self.device.unmap_memory(self.memory);}
+        Ok(())
+    }
+}
+impl Drop for PersistentCompute{fn drop(&mut self){unsafe{
+    self.device.destroy_pipeline(self.pipeline,None);self.device.destroy_pipeline_layout(self.layout,None);
+    self.device.destroy_descriptor_pool(self.pool,None);
+    for &layout in &self.sets{self.device.destroy_descriptor_set_layout(layout,None);}
+    self.device.destroy_buffer(self.ubo,None);self.device.free_memory(self.memory,None);
+}}}

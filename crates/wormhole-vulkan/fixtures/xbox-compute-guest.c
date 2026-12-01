@@ -1,0 +1,77 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include <windows.h>
+#include <initguid.h>
+#include <d3d12.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef void (WINAPI *Slot)(void);
+#define AT(o,n,T) ((T)((*(Slot **)(o))[n]))
+typedef HRESULT (WINAPI *Factory)(void *,const void *,const GUID *,void **);
+typedef HRESULT (WINAPI *Query)(void *,const GUID *,void **);
+typedef ULONG (WINAPI *Release)(void *);
+typedef D3D12_RESOURCE_ALLOCATION_INFO *(WINAPI *AllocationInfo)(D3D12_RESOURCE_ALLOCATION_INFO *,void *,UINT,UINT,const D3D12_RESOURCE_DESC *);
+typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,uint64_t,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef D3D12_HEAP_DESC *(WINAPI *HeapDesc)(void *,D3D12_HEAP_DESC *);
+typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_HEAP_FLAGS,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateQueue)(void *,const D3D12_COMMAND_QUEUE_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateList)(void *,const uint32_t *,void *,void *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_DESCRIPTOR_HEAP_DESC *,const GUID *,void **);
+typedef SIZE_T (WINAPI *CpuHandle)(void *);
+typedef void (WINAPI *CreateRtv)(void *,void *,const D3D12_RENDER_TARGET_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *ClearRtv)(void *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const RECT *);
+typedef void (WINAPI *Barrier)(void *,UINT,const D3D12_RESOURCE_BARRIER *);
+typedef void (WINAPI *TextureCopy)(void *,const D3D12_TEXTURE_COPY_LOCATION *,UINT,UINT,UINT,const D3D12_TEXTURE_COPY_LOCATION *,const D3D12_BOX *);
+typedef HRESULT (WINAPI *CreateFence)(void *,uint64_t,D3D12_FENCE_FLAGS,const GUID *,void **);
+typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
+typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
+typedef HRESULT (WINAPI *NoArg)(void *);
+typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
+typedef void (WINAPI *Copy)(void *,void *,uint64_t,void *,uint64_t,uint64_t);
+typedef void (WINAPI *Execute)(void *,UINT,void *const *);
+typedef HRESULT (WINAPI *QueueFence)(void *,void *,uint64_t);
+typedef uint64_t (WINAPI *Completed)(void *);
+typedef HRESULT (WINAPI *Event)(void *,uint64_t,HANDLE);
+typedef D3D12_RESOURCE_DESC *(WINAPI *Desc)(void *,D3D12_RESOURCE_DESC *);
+
+typedef HRESULT (WINAPI *CreateRoot)(void *,UINT,const void *,SIZE_T,const GUID *,void **);
+typedef HRESULT (WINAPI *CreatePso)(void *,const D3D12_COMPUTE_PIPELINE_STATE_DESC *,UINT,const void *,const GUID *,void **);
+typedef void (WINAPI *Bind)(void *,void *);
+typedef void (WINAPI *BindUav)(void *,UINT,uint64_t);
+typedef void (WINAPI *Dispatch)(void *,UINT,UINT,UINT);
+typedef uint64_t (WINAPI *Address)(void *);
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
+static size_t read_file(const char *name,uint8_t *b,size_t max){FILE *f=fopen(name,"rb");if(!f)return 0;size_t n=fread(b,1,max,f);int ok=feof(f)&&!ferror(f);fclose(f);return ok?n:0;}
+int main(void){
+    static uint8_t rb[128],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr==88&&nc);
+    HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
+    Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};void *d=NULL,*root=NULL,*pso=NULL;
+    CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
+    CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
+    CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
+    D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=512;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+    void *out=NULL,*readback=NULL,*cq=NULL,*ca=NULL,*cl=NULL,*q=NULL,*a=NULL,*l=NULL;
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
+    uint64_t va=AT(out,11,Address)(out);CHECK(va!=0);
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
+    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COMPUTE,0,1,0};
+    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&cq)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&ca)&&!AT(d,73,CreateList)(d,ld,ca,NULL,&IID_ID3D12GraphicsCommandList,&cl));
+    AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+260);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+    for(unsigned i=0;i<2;i++){
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+i*256);
+        AT(cl,14,Dispatch)(cl,1,1,1);CHECK(!AT(cl,9,NoArg)(cl));void *lists[]={cl};AT(cq,10,Execute)(cq,1,lists);
+    }
+    AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(cl,2,Release)(cl);AT(ca,2,Release)(ca);AT(cq,2,Release)(cq);
+    qd.Type=D3D12_COMMAND_LIST_TYPE_COPY;ld[0]=D3D12_COMMAND_LIST_TYPE_COPY;
+    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
+    AT(l,15,Copy)(l,readback,0,out,0,512);CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));for(unsigned i=0;i<128;i++)CHECK(mapped[i]==40);AT(readback,9,Unmap)(readback,0,&empty);
+    AT(out,2,Release)(out);AT(readback,2,Release)(readback);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+    puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
+}

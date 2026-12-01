@@ -66,3 +66,21 @@ mod tests{
         packet.push(0);assert!(request(&packet).is_err());
     }
 }
+
+pub(crate) struct ComputePackage{root:Vec<u8>,code:Vec<u8>,pub words:Vec<u32>}
+impl ComputePackage{
+    pub(crate) fn load(dir:&Path)->Result<Self,String>{
+        let path=dir.join("compute.whcso");let meta=fs::symlink_metadata(&path).map_err(|e|e.to_string())?;
+        if !meta.file_type().is_file(){return Err("invalid compute package".into());}
+        let mut data=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((3*MAX_BLOB+21) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
+        if !data.starts_with(b"WHCPSO1\0"){return Err("invalid compute package magic".into());}
+        let p=split(&data[8..],3,MAX_BLOB)?;
+        containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
+        Ok(Self{root:p[0].to_vec(),code:p[1].to_vec(),words:ash::util::read_spv(&mut Cursor::new(p[2])).map_err(|e|e.to_string())?})
+    }
+    pub(crate) fn matches(&self,data:&[u8])->Result<bool,String>{
+        let p=split(data,2,MAX_BLOB)?;
+        containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
+        Ok(self.root==p[0]&&self.code==p[1])
+    }
+}
