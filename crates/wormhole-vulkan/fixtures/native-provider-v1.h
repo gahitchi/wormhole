@@ -69,6 +69,13 @@ int32_t wh_native_committed_create_v2(uint64_t id,uint64_t size,uint64_t *out);
  * drain pending work before touching GPU objects; wait_ticket is explicit. */
 int32_t wh_native_buffer_copy_async_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *ticket);
 int32_t wh_native_wait_ticket_v2(uint64_t id,uint64_t ticket);
+/* V06Q: exact registered compute root+CS identity, one bounded wave64
+ * dispatch into a checked 256-byte guest buffer range. */
+int32_t wh_native_compute_create_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *out);
+int32_t wh_native_compute_destroy_v2(uint64_t id,uint64_t pipeline);
+int32_t wh_native_compute_dispatch_v2(uint64_t id,uint64_t pipeline,uint64_t buffer,uint64_t offset);
+/* V06S: opt-in fixed-extent single-plane native X11 presentation. */
+int32_t wh_native_present_v2(uint64_t id,uint64_t image,uint64_t token);
 #ifdef __cplusplus
 }
 #endif
