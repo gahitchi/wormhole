@@ -1359,7 +1359,7 @@ impl Store{
             let dynamic=std::env::var("WORMHOLE_NATIVE_DYNAMIC_PRESENT").as_deref()==Ok("1");
             if !dynamic&&(presenter.width!=width||presenter.height!=height){return Err(Error::Invalid);}
             for _ in 0..2{
-            presenter.prepare(width,height).map_err(|e|{eprintln!("MVP WSI prepare: {e}");Error::Backend})?;
+            if !presenter.prepare(width,height).map_err(|e|{eprintln!("MVP WSI prepare: {e}");Error::Backend})?{return Err(Error::Invalid);}
             let (index,dest,old,acquired,finished)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
             // Acquire may have rebuilt the chain. Read the actual destination
             // extent afterwards; source extent remains unchanged.
