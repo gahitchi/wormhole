@@ -70,7 +70,7 @@ def main():
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
     events,labels=fixture()
-    packet=a.out/"state.bin";packet.write_bytes(pack(0x5748434c,events))
+    packet=a.out/"depth-state.bin";packet.write_bytes(pack(0x5748434c,events))
     env=dict(os.environ,WORMHOLE_BUFFER_PLACEMENT=a.mode);env.pop("WORMHOLE_HEAP_CAP_BYTES",None)
     exe=str(a.binary.resolve())
     def invoke(args,log):
@@ -87,7 +87,7 @@ def main():
         ("format","depth_image",words(41,2,4,4,1,1),"format is not a supported depth target"),
         ("layout","state2",words(42,1,2,0,0,1,3),"image access state mismatch"),
         ("scissor","cyan",words(54,1,1,2,0xffffff00,0x3e800000,pair(3,3),pair(2,2)),"scissor rectangle out of bounds"),
-        ("state","pipeline1",words(6,1,12,16),"unsupported pipeline definition"),
+        ("invalid_state","pipeline1",words(6,1,12,16),"unsupported pipeline definition"),
         ("pipeline","pipeline1",words(6,1,4),"depth graphics pipeline/root required"),
     ]
     for name,label,replacement,error in cases:

@@ -55,7 +55,7 @@ def main():
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
     events,labels=fixture()
-    packet=a.out/"state.bin";packet.write_bytes(pack(0x5748434c,events))
+    packet=a.out/"msaa-stencil.bin";packet.write_bytes(pack(0x5748434c,events))
     env=dict(os.environ,WORMHOLE_BUFFER_PLACEMENT=a.mode);env.pop("WORMHOLE_HEAP_CAP_BYTES",None)
     exe=str(a.binary.resolve())
     def invoke(args,log):
