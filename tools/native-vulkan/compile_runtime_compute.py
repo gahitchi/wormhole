@@ -8,6 +8,10 @@ No game data is published; temporary input and outputs are removed.
 import argparse
 import hashlib
 import json
+import os
+import stat
+import fcntl
+import contextlib
 import pathlib
 import subprocess
 import sys
@@ -17,6 +21,56 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from qualify_leonida_compiler import PIN, TREE, require
 
 MAX = 1024 * 1024
+CACHE_SCHEMA = 1
+
+@contextlib.contextmanager
+def cache_package(raw, software, temporary, source):
+    configured = os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE")
+    if not configured:
+        yield temporary / "package", False
+        return
+    root = pathlib.Path(configured)
+    require(root.is_absolute(), "shader cache must be absolute")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    metadata = root.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid == os.getuid() and
+            not metadata.st_mode & 0o077, "shader cache must be a private owned directory")
+    # Include the exact tool implementation and compiler/validator identity.
+    # The existing compile_rdna2 cache independently rechecks its receipt.
+    from qualify_leonida_compiler import git, TRANSLATOR
+    require(git(source, "rev-parse", PIN + "^{tree}").decode().strip() == TREE and
+            git(source, "rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
+            "compiler source identity mismatch")
+    tool_dir = pathlib.Path(__file__).resolve().parent
+    key = {
+        "schema": CACHE_SCHEMA,
+        "pin": PIN, "tree": TREE,
+        "code": hashlib.sha256(raw).hexdigest(),
+        "software": software,
+        "python": sys.version,
+        "validator": subprocess.check_output(["spirv-val", "--version"], text=True, timeout=15),
+        "bridge": {name: hashlib.sha256((tool_dir / name).read_bytes()).hexdigest()
+                   for name in ("compile_runtime_compute.py", "compile_rdna2.py", "binary_input.py",
+                                "qualify_leonida_compiler.py")},
+    }
+    identity = hashlib.sha256(json.dumps(key, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    package = root / identity
+    lock_path = root / (identity + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "rb+") as lock:
+        info = os.fstat(lock.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
+                not info.st_mode & 0o077, "unsafe shader cache lock")
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        hit = package.exists()
+        if hit:
+            require(package.is_dir() and not package.is_symlink(), "invalid shader cache entry")
+            # Refuse symlinks inside cached data. A hit is never used without
+            # the compiler receipt, module hash and SPIR-V validator checks.
+            for name in ("receipt.json", "shader.spv", "shader.s"):
+                p = package / name
+                require(p.is_file() and not p.is_symlink(), "invalid shader cache file")
+        yield package, hit
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -24,6 +78,7 @@ def main():
     p.add_argument("--software-integer", action="store_true")
     p.add_argument("--xdat-helper", type=pathlib.Path)
     a = p.parse_args()
+    os.umask(0o077)
     raw = sys.stdin.buffer.read(MAX + 1)
     require(0 < len(raw) <= MAX, "invalid runtime input size")
     with tempfile.TemporaryDirectory(prefix="wormhole-runtime-compile-") as tmp:
@@ -46,32 +101,35 @@ def main():
             raw = (decoded / "0.isa.bin").read_bytes()
             require(len(raw) == v["isa_bytes"], "XDAT decoded extent mismatch")
         require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime ISA size")
-        code, out = t / "code.bin", t / "package"
+        code = t / "code.bin"
         code.write_bytes(raw)
-        command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
-                   "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
-                   "--threads", "64", "1", "1", "--user-sgprs", "2", "--abi", "tail", "--out", str(out)]
-        # compile_rdna2 imports its sibling modules; isolated mode requires
-        # inserting the trusted script directory explicitly.
-        script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
-        command = [sys.executable, "-I", "-c",
-                   "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
-                   str(script)] + command[3:]
-        if a.software_integer:
-            command.append("--software-integer")
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, check=False)
-        if result.returncode:
-            sys.stderr.buffer.write(result.stdout[-4096:])
-            raise RuntimeError("runtime compiler failed")
-        receipt = json.loads((out / "receipt.json").read_text())
-        module = (out / "shader.spv").read_bytes()
-        meta, key = receipt["metadata"], receipt["key"]
-        require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
-        require(20 <= len(module) <= MAX and receipt["module_sha256"] == hashlib.sha256(module).hexdigest(), "module identity mismatch")
-        require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == 2 and
-                meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
-        require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
-        sys.stdout.buffer.write(module)
+        with cache_package(raw, a.software_integer, t, a.source.resolve()) as (out, hit):
+            command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
+                       "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
+                       "--threads", "64", "1", "1", "--user-sgprs", "2", "--abi", "tail", "--out", str(out)]
+            # compile_rdna2 imports its sibling modules; isolated mode requires
+            # inserting the trusted script directory explicitly.
+            script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
+            command = [sys.executable, "-I", "-c",
+                       "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
+                       str(script)] + command[3:]
+            if a.software_integer:
+                command.append("--software-integer")
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, check=False)
+            if result.returncode:
+                sys.stderr.buffer.write(result.stdout[-4096:])
+                raise RuntimeError("runtime compiler failed")
+            receipt = json.loads((out / "receipt.json").read_text())
+            module = (out / "shader.spv").read_bytes()
+            meta, key = receipt["metadata"], receipt["key"]
+            require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
+            require(20 <= len(module) <= MAX and receipt["module_sha256"] == hashlib.sha256(module).hexdigest(), "module identity mismatch")
+            require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == 2 and
+                    meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
+            require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
+            if os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE"):
+                print(f"V06 COMPUTE_DISK_CACHE hit={int(hit)}", file=sys.stderr, flush=True)
+            sys.stdout.buffer.write(module)
 
 if __name__ == "__main__":
     main()

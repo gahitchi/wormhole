@@ -219,10 +219,14 @@ jobs:
           (d/"cs.guest").write_bytes(fspx_container((d/"new.bin").read_bytes(),configured=True))
           assert not (d/"compute.whcso").exists() and not (d/"compute-library").exists()
           PY
+          export WORMHOLE_NATIVE_SHADER_CACHE="$RUNNER_TEMP/runtime-shader-cache"
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-jit/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-jit" --out "$RUNNER_TEMP/compute-jit-execution" --guest-timeout 300 --marker "V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0" --host-marker "V06 COMPUTE_JIT_COMPILE packages=1"
           test "$(grep -c 'V06 COMPUTE_JIT_COMPILE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 2
           test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
+          grep -F 'V06 COMPUTE_DISK_CACHE hit=0' "$RUNNER_TEMP/compute-jit-execution/host.log"
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-jit/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-jit" --out "$RUNNER_TEMP/compute-jit-warm" --guest-timeout 300 --marker "V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0" --host-marker "V06 COMPUTE_DISK_CACHE hit=1"
+          test "$(find "$WORMHOLE_NATIVE_SHADER_CACHE" -mindepth 1 -maxdepth 1 -type d | wc -l)" -eq 1
       - name: Compile XDAT compute from the actual PSO request
         run: |
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
@@ -359,5 +363,6 @@ jobs:
             ${{ runner.temp }}/compute-mixed-execution/
             ${{ runner.temp }}/compute-direct-execution/
             ${{ runner.temp }}/compute-jit-execution/
+            ${{ runner.temp }}/compute-jit-warm/
             ${{ runner.temp }}/compute-xdat-jit-execution/
           if-no-files-found: warn

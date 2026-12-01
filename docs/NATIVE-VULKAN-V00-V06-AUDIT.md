@@ -265,3 +265,18 @@ ISA data are required before translating. The single-UAV two-SGPR profile
 remains an explicit limitation, not an inferred general FSSM binding ABI.
 CI uses an independent XDAT container without prepared packages. Ambiguous
 variants or missing wave metadata are rejected rather than guessed.
+
+## Private persistent shader module cache
+
+WORMHOLE_NATIVE_SHADER_CACHE optionally points to an absolute, private,
+user-owned directory. A content address includes the extracted ISA, pinned
+compiler tree, software/strict mode, Python and validator version, and
+bridge/tool fingerprints. Per-entry advisory locks serialize publication;
+compile_rdna2 validates existing module hashes, receipts and SPIR-V before
+reuse. The cache stores local compiled packages (including disassembly)
+and must not be published or shared. The existing validated compiler
+atomic publication is retained. CI now runs the same native PE workload in
+separate host processes and requires an initial miss and subsequent hit.
+This caches shader modules, not driver-native pipeline binaries; eviction,
+byte quotas and full production shader coverage remain open. No private
+cache contents are included in GitHub CI artifacts.
