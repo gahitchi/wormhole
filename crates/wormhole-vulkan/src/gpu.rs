@@ -561,9 +561,19 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     if wave==32 && (subgroup.subgroup_size!=32 || !subgroup.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)){
         return Err("translated wave32 requires a native 32-lane compute subgroup".into());
     }
-    if float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE || float.shader_denorm_preserve_float16!=vk::TRUE{
-        return Err("translated fixture float-control property unavailable".into());
+    // Inspect the actual module's declared execution modes. Only the exact
+    // software integer fixture profile may omit the two pinned controls.
+    let words=read_words(module_path)?;
+    let controls=translated_float_modes(&words)?;
+    let software_integer=controls.is_empty() && props.device_type==vk::PhysicalDeviceType::CPU
+        && std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some() && wave==64 && tail;
+    if !software_integer{
+        if controls!=[(4459,16),(4461,32)] {return Err("unexpected translated fixture float-control modes".into());}
+        if float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE || float.shader_denorm_preserve_float16!=vk::TRUE{
+            return Err("translated fixture float-control property unavailable".into());
+        }
     }
+    println!("V03_FLOAT_PROFILE software_integer={software_integer}");
     let mp=unsafe{instance.get_physical_device_memory_properties(physical)};
     let caps=mp.memory_heaps[..mp.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
     let mut r=Resources::new(d,mp,HeapLimits::new(caps),PlacementMode::Staged);
@@ -603,7 +613,7 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     }else{push[128..144].copy_from_slice(&tail_data);}
     let ranges=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(pc_bytes)];
     let layout=r.layout(&sets,&ranges)?;
-    let module=r.shader(&read_words(module_path)?)?;
+    let module=r.shader(&words)?;
     let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
     let infos=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
     let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(vk::PipelineCache::null(),&infos,None)})?;
@@ -641,4 +651,33 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     }
     println!("V03_WAVE_EXEC wave={wave} physical_subgroup={} pc_bytes={pc_bytes} ubo_tail={tail} words={} guard_words={}",subgroup.subgroup_size,wave,SIZE/4-wave as u64);
     Ok(())
+}
+
+// SPIR-V OpExecutionMode (16): entry point, mode, literal width.
+// Never strip requested execution modes or infer their absence from metadata.
+fn translated_float_modes(words:&[u32])->Result<Vec<(u32,u32)>>{
+    if words.len()<5 || words[0]!=0x07230203{return Err("invalid SPIR-V header".into());}
+    let mut modes=Vec::new();
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;
+        let op=words[i]&0xffff;
+        if n==0 || n>words.len()-i{return Err("invalid SPIR-V instruction length".into());}
+        if op==16 && n>=3 && (4459..=4463).contains(&words[i+2]){
+            if n!=4{return Err("invalid SPIR-V float mode".into());}
+            modes.push((words[i+2],words[i+3]));
+        }
+        i+=n;
+    }
+    modes.sort_unstable();Ok(modes)
+}
+#[cfg(test)]
+mod translated_profile_tests{
+    use super::*;
+    #[test] fn mode_words_are_checked(){
+        let mut words=vec![0x07230203,0x00010400,0,8,0,(4<<16)|16,1,4461,32,(4<<16)|16,1,4459,16];
+        assert_eq!(translated_float_modes(&words).unwrap(),[(4459,16),(4461,32)]);
+        words.pop();assert!(translated_float_modes(&words).is_err());
+        assert!(translated_float_modes(&[0x07230203,0,0,0,0,0]).is_err());
+    }
 }

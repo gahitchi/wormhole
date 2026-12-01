@@ -86,6 +86,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", type=pathlib.Path, required=True)
     p.add_argument("--out", type=pathlib.Path, required=True)
+    p.add_argument("--software-integer", action="store_true", help="Separate integer-only profile for software Vulkan")
     a = p.parse_args()
     source, out = a.source.resolve(), a.out.resolve()
     require(source != out and source not in out.parents, "output must be outside source checkout")
@@ -101,6 +102,8 @@ def main():
         dest = out / mode
         args = [sys.executable, "-I", compiler, listings, "--out", dest,
                 "--wave64-emulate", "--wave64-graphics", "error", "--assembler", "python"]
+        if a.software_integer:
+            args += ["--no-float-controls"]
         if mode == "tail":
             args += ["--pc-tail-ubo"]
         run(args, out / (mode + "-compile.log"))
@@ -121,6 +124,10 @@ def main():
             require("PhysicalStorageBufferAddresses" in meta.get("capabilities", []),
                     f"{name}: physical addressing not declared")
             require(meta.get("bindings") == [], f"{name}: unexpected set-0 descriptors")
+            controls = set(meta.get("float_controls", []))
+            require(controls == (set() if a.software_integer else
+                    {"shaderSignedZeroInfNanPreserveFloat32", "shaderDenormPreserveFloat16"}),
+                    f"{name}: wrong float-control profile")
             require(meta.get("push_constant_bytes") == (144 if mode == "full" else 128),
                     f"{name}: unexpected push constant size")
             if mode == "tail":
@@ -137,7 +144,7 @@ def main():
                 dest / (name + "-dis.log"))
             records.append({"mode": mode, "shader": name, "sha256": sha(module),
                             "metadata": meta, "expected_words": list(range(32)) if wave == 32 else [40]*64})
-    receipt = {"scope": "synthetic_listing_translation_only", "upstream_commit": PIN,
+    receipt = {"scope": "synthetic_listing_translation_only", "software_integer": a.software_integer, "upstream_commit": PIN,
                "upstream_tree": TREE, "translator_sha256": sha(compiler),
                "gpu_execution_verified": False, "records": records}
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")

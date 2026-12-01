@@ -18,6 +18,7 @@ def main():
     a.out.mkdir(parents=True,exist_ok=False)
     r=json.loads((a.compiler/"receipt.json").read_text())
     assert r["scope"]=="synthetic_listing_translation_only"
+    assert r.get("software_integer",False) is a.software
     assert r["upstream_commit"]=="05b8a67a96c16eb026177cc0d9278a9fba4d7a39"
     assert r["upstream_tree"]=="0f038ae6c6fdb4fd2ef765367a7bd4593e05b997"
     rows={(x["mode"],x["shader"]):x for x in r["records"]}
@@ -32,7 +33,14 @@ def main():
         assert meta["local_size"]==[wave,1,1] and meta["user_sgprs"]==2 and meta["bindings"]==[]
         assert set(meta["features"])<= {"bufferDeviceAddress","shaderInt64"}
         assert meta["push_constant_bytes"]==(128 if mode=="tail" else 144)
-        assert set(meta["float_controls"])=={"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}
+        assert set(meta.get("float_controls",[]))==(set() if a.software else
+            {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"})
+        if a.software:
+            # This profile is reserved for the exact independent integer listing.
+            assert (a.compiler/"inputs/disasm/cs_wave64.s").read_text()==(
+                "; cs_wave64\n\tv_lshlrev_b32 v1, 2, v0\n"
+                "\tv_readlane_b32 s2, v0, 40\n\tv_mov_b32 v2, s2\n"
+                "\tglobal_store_dword v1, v2, s[0:1]\n\ts_endpgm\n")
         if mode=="tail":assert meta["pc_tail"]=={"set":1,"binding":0,"bytes":16}
         if wave==64:assert meta["wave64_exchange"]=="workgroup" and meta["subgroup_size"] is None
         else:assert meta["subgroup_size"]==32
@@ -45,7 +53,7 @@ def main():
         assert run.returncode==0
         assert f"V03 TRANSLATED PASS wave={wave} abi={mode} guest_va=256 checked_bytes=1024 validation_errors=0" in run.stdout
         results.append({"wave":wave,"mode":mode,"module_sha256":row["sha256"],"checked_bytes":1024})
-    (a.out/"receipt.json").write_text(json.dumps({"scope":"synthetic_translated_compute","software_only":a.software,"binary_sha256":sha(a.binary),"results":results},indent=2)+"\n")
+    (a.out/"receipt.json").write_text(json.dumps({"scope":"synthetic_translated_compute","software_only":a.software,"software_integer":a.software,"binary_sha256":sha(a.binary),"results":results},indent=2)+"\n")
     print(f"V03 TRANSLATED GPU PASS modules={len(results)} software_only={str(a.software).lower()}")
 if __name__=="__main__":
     main()
