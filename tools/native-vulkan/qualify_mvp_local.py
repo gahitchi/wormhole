@@ -26,6 +26,7 @@ def main():
     p.add_argument("--graphics", type=pathlib.Path, help="Reuse a matching strict/software compiler receipt")
     p.add_argument("--wine", default="wine")
     p.add_argument("--keep-prefix", action="store_true")
+    p.add_argument("--xmem-fixture", action="store_true", help="Qualify synthetic cross-queue XMem dataflow")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--device")
     g.add_argument("--software", action="store_true")
@@ -50,6 +51,8 @@ def main():
     tools = pathlib.Path(__file__).resolve().parent
     mode = ["--software"] if a.software else []
     selector = ["--software"] if a.software else ["--device", a.device]
+    if a.xmem_fixture:
+        selector.append("--xmem-fixture")
     graphics = a.graphics.resolve(strict=True) if a.graphics else out / "graphics"
     def stage(name, args):
         started = time.monotonic()
@@ -93,7 +96,7 @@ def main():
             shutil.rmtree(prefix)
         except (subprocess.SubprocessError, OSError):
             print("Wine prefix retained: could not safely confirm server exit", flush=True)
-    summary = {"passed": True, "scope": "synthetic_consolidated_mvp_local",
+    summary = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local",
                "revision": a.revision, "software": a.software, "device": a.device,
                "title_execution_verified": False, "title_execution_authorized": False,
                "receipt_sha256": digest(out / "execution/receipt.json")}
