@@ -43,6 +43,8 @@ GUEST_MARKER = "MVP CONSOLIDATED PASS devices=1 lists=1 dispatches=2 draws=2 wor
 HOST_MARKERS = (
     "MVP PROFILE accepted mask=18 backend=native-vulkan",
     "V02M IMAGE_PLACE ",
+    "V02M IMAGE_HEAP_CLOSE ",
+    "V02M IMAGE_HEAP_FREE ",
     "V06 COMPUTE_JIT_COMPILE packages=1",
     "V06 COMPUTE_DISK_CACHE hit=0",
     "V06 TABLE_BATCH_UPLOAD snapshots=2 bytes=64 extra_submissions=0",
