@@ -73,6 +73,11 @@ def first_diagnostic(paths):
         if not path.is_file():continue
         with path.open(errors="replace") as f:
             for line in f:
+                # Report a rejected runtime interface before its downstream
+                # exception when the chronological log establishes that order.
+                rejected=re.search(r"TuxBox xgameruntime: unsupported API class ([0-9a-fA-F-]{36}) \\(interface ([0-9a-fA-F-]{36})\\)",line)
+                if rejected:
+                    return {"log":path.name,"line":rejected.group(0)}
                 if any(marker in line for marker in (
                     "WORMHOLE_NATIVE_UNSUPPORTED","MVP RPC FATAL","V06E HOST FAIL",
                     "Vulkan validation ERROR","MVP PRODUCTION LOADER failed",
