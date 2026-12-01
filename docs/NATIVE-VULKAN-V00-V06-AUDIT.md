@@ -12,8 +12,12 @@ Branch: experimental/native-vulkan. Reviewed code checkpoint e7d800a1532ecbbf45f
 | V05 | 15 bounded implemented capability groups; A–D3 six hardware-qualified; D4–E5 eight software-executed; E6 mesh translated/lowered but software driver execution blocked | Nine hardware gates D4–E6; general rendering and shader interfaces |
 | V06 A–F | Hosted native provider/session/buffer ABI, Wine PE transport, Xbox copy COM interface, batched GPU transfers; both runs at 61e9f33 passed | Hardware qualification and production runtime integration |
 | V06 G–H | Native persistent RGBA8 images, RTV heaps, direct lists, clear and pitched copy through actual Xbox slots; foundation run 46659570780 passed both jobs | Hardware receipt, other image/descriptor profiles |
-| V06 I | Persistent pipeline objects, trusted exact root+shader identity lookup, Xbox root/PSO/draw slots; independent test of two draws, unknown shader rejection and pipeline retention added | New integrated compiler/foundation receipts pending at audit preparation; strict hardware; general shader/root/descriptor ABI |
+| V06 I | Persistent pipeline objects, trusted exact root+shader identity lookup, Xbox root/PSO/draw slots; compiler run 46661354006 passed two draws, 64 pixels, unknown shader rejection, exactly one native pipeline creation | Strict hardware; general shader/root/descriptor ABI |
 | V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
+
+## Latest V06I hosted receipt
+
+Compiler workflow 46661354006 at e7d800a1 passed. Actual logs report `V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1`, `V06I PIPELINE_CREATE id=1 live=1` (exactly one), and `V06E HOST PASS requests=12`. Device type CPU (Lavapipe), not RTX 4050. Synchronization validation enabled; the runner rejected any validation error. Foundation 46661354119: Lavapipe passed; Wine regression still in progress at review.
 
 ## Receipt index
 
