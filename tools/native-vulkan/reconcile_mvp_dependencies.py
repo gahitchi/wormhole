@@ -57,6 +57,7 @@ def reconcile(inventory, xmem, reference, source):
     # This includes declarations/definitions, without dumping whole modules.
     match = subprocess.run(["git","-C",str(source),"grep","-n","-C","24","-e",
                             "D3D12ConfigureVirtualMemoryX","-e","D3D12SerializeVersionedRootSignature",
+                            "-e","configure_virtual_memory","-e","serialize_versioned_root_signature",
                             PIN,"--","runtime/d3d12"],capture_output=True,text=True,timeout=60)
     require(match.returncode==0 and match.stdout.strip(),"required reference declarations not found")
     require(len(match.stdout)<=160000,"reference excerpt unexpectedly large")
