@@ -100,6 +100,12 @@ fn single<'a>(parts:&[Part<'a>],tag:[u8;4])->Result<&'a [u8],String>{
 /// Only a single FSPX compute program with explicit PSV0 thread metadata.
 /// Unknown native variants or missing stage metadata are not guessed.
 pub fn compute_container(data:&[u8])->Result<Compute<'_>,String>{
+    // Slot 67 supplies the native state and code directly, without PSV0.
+    if data.starts_with(b"FSPX"){
+        let native=parse_fspx(data)?;
+        let state=ComputeState::from_config(native.config.ok_or("bare FSPX missing dispatch state")?)?;
+        return Ok(Compute{native,threads:state.threads,waves:Some((state.wave,state.wave))});
+    }
     let parts=parts(data)?;
     let psv=single(&parts,*b"PSV0")?;
     let size=word(psv,0)?;
@@ -179,6 +185,7 @@ mod tests{
         let mut d=bytes(&[0x43425844,0,0,0,0,1,size as u32,2,40,(48+fspx.len()) as u32]);
         d.extend(b"ACCC");d.extend((fspx.len() as u32).to_le_bytes());d.extend(&fspx);
         d.extend(b"PSV0");d.extend((psv.len() as u32).to_le_bytes());let at=d.len();d.extend(&psv);
+        let bare=compute_container(&fspx).unwrap();assert_eq!(bare.threads,[64,1,1]);assert_eq!(bare.waves,Some((64,64)));
         let c=compute_container(&d).unwrap();
         assert_eq!(c.native.config,Some(state));assert_eq!(c.waves,None);
         assert_eq!(ComputeState::from_config(state).unwrap(),ComputeState{threads:[64,1,1],wave:64,rsrc1:0x402c0000,rsrc2:4});

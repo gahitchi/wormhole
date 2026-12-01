@@ -358,3 +358,16 @@ XDAT inline metadata, other workgroups, and nonarena resources. Source basis:
 Leonida docs/d3d12_vulkan.md at c1af3f2d, section 3.5 and 8.2, and pinned
 TuxBox commands.rs slots 37/39/41/43/45. The legacy fixture profile remains
 unchanged when opt-in is absent; the inline compiler is not a GPU sandbox.
+
+## Native compute deserialization
+
+Xbox device slot 67 now accepts the measured 72-byte descriptor (root
+plus kind 0/1/6/7 pointer-size pairs), validates the mandatory state and
+code, preserves optional sections in the exact reconstructed FSPX identity,
+and routes to the same persistent PSO creation path as slot 62. Bare FSPX
+uses its explicit dispatch state rather than invented PSV0 metadata. The
+existing inline compute gate also runs through slot 67 and checks malformed
+pointer-size rejection. References: Leonida docs/fspx.md and
+D3D12 command objects section 3.5a at 7fefdb1e. Real hash prologues,
+PC-relative data, scratch-query slot 11, and additional state profiles
+remain outstanding; no claim that the actual FSR DLL executes.

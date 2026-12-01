@@ -42,6 +42,9 @@ typedef HRESULT (WINAPI *CreatePso)(void *,const D3D12_COMPUTE_PIPELINE_STATE_DE
 typedef void (WINAPI *Bind)(void *,void *);
 typedef void (WINAPI *BindUav)(void *,UINT,uint64_t);
 typedef void (WINAPI *Constants)(void *,UINT,UINT,const void *,UINT);
+typedef struct { const void *data; uint64_t bytes; } NativePart;
+typedef struct { void *root; NativePart parts[4]; } NativeComputeDesc;
+typedef HRESULT (WINAPI *DeserializeCompute)(void *,const NativeComputeDesc *,const GUID *,void **);
 typedef void (WINAPI *Dispatch)(void *,UINT,UINT,UINT);
 typedef uint64_t (WINAPI *Address)(void *);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
@@ -54,7 +57,15 @@ static int inline_compute(void){
     CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
     CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
     D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
-    CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
+    int slot67=getenv("WORMHOLE_NATIVE_TEST_SLOT67")!=NULL;
+    if(slot67){
+        static uint8_t code[1048577];size_t n=read_file("new.bin",code,sizeof(code));CHECK(n&&n%4==0);
+        uint32_t state[7]={0,0,0,0x00010040,1,0x402c0000,20},unknown[5]={1,2,3,4,5};
+        NativeComputeDesc native={root,{{state,sizeof(state)},{unknown,sizeof(unknown)},{code,n},{NULL,0}}};
+        void *bad=(void *)1;
+        native.parts[3].bytes=4;CHECK(AT(d,67,DeserializeCompute)(d,&native,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);native.parts[3].bytes=0;
+        CHECK(!AT(d,67,DeserializeCompute)(d,&native,&IID_ID3D12PipelineState,&pso)&&pso);
+    }else CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=256;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     void *x=NULL,*y=NULL,*readback=NULL,*q=NULL,*a=NULL,*l=NULL;
@@ -78,7 +89,7 @@ static int inline_compute(void){
     D3D12_RANGE full={0,1024},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));
     uint32_t expected[4]={17,29,41,57};for(unsigned i=0;i<256;i++)CHECK(mapped[i]==expected[i/64]);
     AT(readback,9,Unmap)(readback,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
-    CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);puts("V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1");return 0;
+    CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);if(slot67)puts("V06 DESERIALIZE COMPUTE PASS slot=67 malformed_rejected=1");puts("V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1");return 0;
 }
 int main(void){
     if(getenv("WORMHOLE_NATIVE_INLINE_ROOTS"))return inline_compute();

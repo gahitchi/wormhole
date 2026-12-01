@@ -283,6 +283,7 @@ jobs:
           (d/"cs.guest").write_bytes(blob)
           PY
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-inline/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-inline" --out "$RUNNER_TEMP/compute-inline-execution" --guest-timeout 330 --marker "V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1" --host-marker "V06 MIXED_NATIVE groups=4 dispatches=2 copies=4 image_ops=0 submissions=1"
+          WORMHOLE_NATIVE_TEST_SLOT67=1 python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-inline/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-inline" --out "$RUNNER_TEMP/compute-slot67-execution" --guest-timeout 330 --marker "V06 DESERIALIZE COMPUTE PASS slot=67 malformed_rejected=1" --guest-marker "V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1" --host-marker "V06 MIXED_NATIVE groups=4 dispatches=2 copies=4 image_ops=0 submissions=1"
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -399,6 +400,7 @@ jobs:
             ${{ runner.temp }}/compute-direct-execution/
             ${{ runner.temp }}/compute-arena-execution/
             ${{ runner.temp }}/compute-inline-execution/
+            ${{ runner.temp }}/compute-slot67-execution/
             ${{ runner.temp }}/compute-jit-execution/
             ${{ runner.temp }}/compute-jit-warm/
             ${{ runner.temp }}/compute-xdat-jit-execution/

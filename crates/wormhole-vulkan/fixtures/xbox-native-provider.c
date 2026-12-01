@@ -1,3 +1,4 @@
+#include <stddef.h>
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Experimental Xbox base-interface transfer subset, independently implemented.
  * Slot/signature facts reviewed against pinned TuxBox; see V06D document.
@@ -509,6 +510,36 @@ static HRESULT WINAPI create_compute_pipeline(Device *d,const D3D12_COMPUTE_PIPE
     hr=status(wh_rpc_call(&d->rpc,35,b,n,result,8));free(b);if(FAILED(hr)){free(o);return hr;}
     init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->compute=1;o->id=wh_get64(result);o->root=r;addref(&r->obj);*out=o;return S_OK;
 }
+// Measured Xbox slot 67: root followed by four (pointer,size) pairs.
+// Build one exact native identity, including optional unknown sections.
+typedef struct { const void *data; uint64_t bytes; } NativePart;
+typedef struct { Root *root; NativePart parts[4]; } NativeComputeDesc;
+_Static_assert(sizeof(NativePart)==16,"native part ABI");
+_Static_assert(offsetof(NativeComputeDesc,parts)==8&&sizeof(NativeComputeDesc)==72,"native compute ABI");
+static HRESULT WINAPI deserialize_compute(Device *d,const NativeComputeDesc *desc,const GUID *iid,void **out){
+    HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return hr;
+    if(!d->compute_enabled||!desc||!child(desc->root?&desc->root->obj:NULL,d,ROOT)||!desc->root->compute)return E_INVALIDARG;
+    if(desc->parts[0].bytes!=28||!desc->parts[2].bytes||desc->parts[2].bytes%4)return E_INVALIDARG;
+    static const uint32_t kinds[]={0,1,6,7};
+    size_t count=0,total=16;
+    for(unsigned i=0;i<4;i++){
+        const NativePart *p=&desc->parts[i];
+        if((p->data==NULL)!=(p->bytes==0)||p->bytes>1048576||
+           (p->bytes&&(total>1048576-16||p->bytes>1048576-total-16)))return E_INVALIDARG;
+        if(p->bytes){count++;total+=16+(size_t)p->bytes;}
+    }
+    uint8_t *b=calloc(1,total);if(!b)return E_OUTOFMEMORY;
+    memcpy(b,"FSPX",4);wh_put32(b+4,1);wh_put32(b+8,(uint32_t)count);wh_put32(b+12,(uint32_t)total);
+    size_t at=16,offset=16+count*16;
+    for(unsigned i=0;i<4;i++){
+        const NativePart *p=&desc->parts[i];if(!p->bytes)continue;
+        wh_put32(b+at,kinds[i]);wh_put32(b+at+4,(uint32_t)offset);wh_put32(b+at+8,(uint32_t)p->bytes);
+        memcpy(b+offset,p->data,(size_t)p->bytes);offset+=(size_t)p->bytes;at+=16;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};
+    p.pRootSignature=(ID3D12RootSignature *)desc->root;p.CS=(D3D12_SHADER_BYTECODE){b,total};
+    hr=create_compute_pipeline(d,&p,0,NULL,iid,out);free(b);return hr;
+}
 static HRESULT WINAPI create_list(Device *d,const uint32_t *desc,Allocator *a,void *initial,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12GraphicsCommandList,out);if(FAILED(hr))return hr;
     if(!desc||!child(a?&a->obj:NULL,d,ALLOC))return E_INVALIDARG;
@@ -962,7 +993,7 @@ static void common(Slot *t,unsigned n,int child_object){
 static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     (void)once;(void)param;(void)context;
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
-    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
+    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,67,deserialize_compute);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
