@@ -60,9 +60,19 @@ impl Drop for Guard<'_>{
         }
     }
 }
-fn record(d:&Device,cb:vk::CommandBuffer,items:&[(vk::Buffer,u32)])->Result<()>{
+fn record(d:&Device,cb:vk::CommandBuffer,items:&[(vk::Buffer,u32)],reuse:bool)->Result<()>{
     unsafe{
         d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        if reuse{
+            // The new VkBuffer aliases previously written VkDeviceMemory.
+            // Use a global memory dependency, not a buffer barrier on the new handle.
+            let alias=[vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&alias));
+        }
         for &(b,value) in items{d.cmd_fill_buffer(cb,b,0,SIZE,value);}
         let barriers=[vk::MemoryBarrier2::default()
             .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
@@ -119,7 +129,7 @@ pub fn run(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,family:u32,q
     let initial=unsafe{d.get_semaphore_counter_value(timeline)?};
     let first=initial.checked_add(1).ok_or("timeline overflow")?;
     let second=first.checked_add(1).ok_or("timeline overflow")?;
-    record(d,cb[0],&[(a,0x11111111),(b,0x22222222)])?;
+    record(d,cb[0],&[(a,0x11111111),(b,0x22222222)],false)?;
     submit(d,queue,cb[0],g.gate,1,timeline,first)?;
     g.blocked=true;g.submitted=true;
     arena.retire(aa.id,first)?;
@@ -141,7 +151,7 @@ pub fn run(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,family:u32,q
         return Err("reuse generation, offset or compatibility failure".into());
     }
     unsafe{d.bind_buffer_memory(c,g.memory,cc.offset)?;}
-    record(d,cb[1],&[(c,0x33333333)])?;
+    record(d,cb[1],&[(c,0x33333333)],true)?;
     submit(d,queue,cb[1],timeline,first,timeline,second)?;
     if wait(d,timeline,second)?!=second{return Err("unexpected final timeline".into());}
     let ptr=unsafe{d.map_memory(g.memory,0,bytes,vk::MemoryMapFlags::empty())?};

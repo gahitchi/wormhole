@@ -9,8 +9,13 @@ NVIDIA RTX 4050 (10de:28e1), driver 620.73.04, Vulkan 1.4.357.
   checked_bytes=512 early_reuse_rejected=1 stale_handle_rejected=1
   validation_errors=0 block_bytes=512.
 
-Accepted hardware proof of single-queue range retirement, not proof of
-persistent allocator integration or multi-queue lifetimes.
+Hardware proof of single-queue range retirement on NVIDIA. However, the
+Lavapipe CI run 46619709079 subsequently reported SYNC-HAZARD-WRITE-AFTER-WRITE
+on the aliased memory in the second submit. The correction inserts an explicit
+global transfer-write to transfer-write memory dependency before reuse, not a
+barrier scoped to the new buffer handle. Cross-driver qualification requires
+a passing corrected CI run and focused hardware regression. This is not
+proof of persistent allocator integration or multi-queue lifetimes.
 
 ## V02E
 
