@@ -22,7 +22,7 @@ typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
 struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; Resource *va_resources; uint64_t next_va; };
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,epoch,va; Resource *va_next; };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
 typedef struct { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; } MemoryHeap;
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
@@ -47,15 +47,26 @@ typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
 static volatile LONG debug_flags;
-static volatile LONG64 backing_epoch=1;
-static void WINAPI invalidate_backing(uint64_t address,uint64_t bytes){(void)address;(void)bytes;InterlockedIncrement64(&backing_epoch);}
-static uint64_t epoch_now(void){return (uint64_t)InterlockedCompareExchange64(&backing_epoch,0,0);}
+/* XMem exposes one process-wide callback. Keep it registered until the
+ * last participating device is destroyed. Callback uses a separate lock. */
+static SRWLOCK subscription_lock=SRWLOCK_INIT;
+static unsigned subscriptions;
+static void subscribe_backing(Device *d){
+    AcquireSRWLockExclusive(&subscription_lock);
+    if(!subscriptions++)d->set_invalidation(wh_mapping_invalidate);
+    ReleaseSRWLockExclusive(&subscription_lock);
+}
+static void unsubscribe_backing(Device *d){
+    AcquireSRWLockExclusive(&subscription_lock);
+    if(subscriptions&&!--subscriptions)d->set_invalidation(NULL);
+    ReleaseSRWLockExclusive(&subscription_lock);
+}
 static int pool_live(Device *d,uint64_t token){
     for(unsigned i=0;i<64;i++)if(d->pools[i].token==token)return 1;
     return 0;
 }
 static int backing_live(Resource *r){
-    return !r->backing||(r->epoch==epoch_now()&&pool_live(r->obj.parent,r->pool));
+    return !r->backing||(wh_mapping_live(&r->mapping)&&pool_live(r->obj.parent,r->pool));
 }
 static int equal(const GUID *a,const GUID *b){return a&&b&&memcmp(a,b,sizeof(*a))==0;}
 static void fatal(const char *msg){
@@ -124,8 +135,8 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){d->set_invalidation(NULL);FreeLibrary(d->xmem);}break;}
-    case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_backing_release(r->backing);free(r->backing);}break;}
+    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
+    case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
@@ -371,11 +382,13 @@ static HRESULT WINAPI register_pages(Device *d,uint64_t base,UINT count,SIZE_T *
         if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))return E_NOTIMPL;
         d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
         if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;return E_NOTIMPL;}
-        d->set_invalidation(invalidate_backing);
+        subscribe_backing(d);
     }
-    WhBacking probe={0};uint64_t epoch=epoch_now();
-    HRESULT hr=wh_access_acquire(base,bytes,&probe);if(FAILED(hr))return hr;
-    wh_backing_release(&probe);if(epoch!=epoch_now())return E_FAIL;
+    WhBacking probe={0};WhMapping guard={0};
+    HRESULT hr=wh_mapping_attach(&guard,base,bytes);if(FAILED(hr))return hr;
+    hr=wh_access_acquire(base,bytes,&probe);
+    wh_backing_release(&probe);int live=wh_mapping_live(&guard);wh_mapping_detach(&guard);
+    if(FAILED(hr)||!live)return FAILED(hr)?hr:E_FAIL;
     uint64_t token=++d->next_pool;
     d->pools[free_slot]=(PagePool){base,bytes,token};*out=(SIZE_T)token;return S_OK;
 }
@@ -394,15 +407,16 @@ static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESO
     if(!pool)return E_INVALIDARG;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     r->backing=calloc(1,sizeof(*r->backing));if(!r->backing){free(r);return E_OUTOFMEMORY;}
-    r->epoch=epoch_now();hr=d->xmem_access?wh_access_acquire(start,bytes,r->backing):wh_backing_acquire(start,bytes,r->backing);
-    if(FAILED(hr)||r->epoch!=epoch_now()){wh_backing_release(r->backing);free(r->backing);free(r);return FAILED(hr)?hr:E_FAIL;}
+    hr=wh_mapping_attach(&r->mapping,start,bytes);
+    if(SUCCEEDED(hr))hr=d->xmem_access?wh_access_acquire(start,bytes,r->backing):wh_backing_acquire(start,bytes,r->backing);
+    if(FAILED(hr)||!wh_mapping_live(&r->mapping)){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);free(r);return FAILED(hr)?hr:E_FAIL;}
     if(d->xmem_access){
         // Keep only the aligned guest interval, not host addresses or a hold.
         wh_backing_release(r->backing);r->backing->base=start;r->backing->bytes=bytes;
     }
     uint8_t b[8],result[8];wh_put64(b,desc->Width);
     hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));
-    if(FAILED(hr)){wh_backing_release(r->backing);free(r->backing);free(r);return hr;}
+    if(FAILED(hr)){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->heap.Type=state==D3D12_RESOURCE_STATE_COPY_DEST?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_UPLOAD;
     r->guest_va=address;r->pool=pool->token;*out=r;return S_OK;
 }
@@ -1061,6 +1075,13 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     if(total_dispatch&&queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
     queue->ticket=0;
 }
+static int virtual_batch_live(UINT count,List *const *lists){
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+        Copy *c=&lists[i]->copies[j];
+        if(!backing_live(c->src)||!backing_live(c->dst))return 0;
+    }
+    return 1;
+}
 static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     Obj *q=&queue->obj;
     if(count==0)return;
@@ -1073,7 +1094,7 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     }
     if(queue->type!=D3D12_COMMAND_LIST_TYPE_COPY){execute_ordered(queue,count,lists);return;}
     for(UINT i=0;i<count;i++)if(lists[i]->image_count){execute_ordered(queue,count,lists);return;}
-    uint64_t epoch=epoch_now();int virtual_used=0,writeback=0;
+    int virtual_used=0,writeback=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];
         if(c->src->backing){virtual_used=1;if(!backing_live(c->src))fatal("retired guest backing");}
@@ -1099,22 +1120,23 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         // A following source may alias a prior destination. Preserve copy
         // order by importing at point of use and publishing after each GPU
         // completion, never by snapshotting all sources at batch start.
-        if(epoch!=epoch_now())fatal("guest backing invalidated before submit");
+        if(!virtual_batch_live(count,lists))fatal("guest backing invalidated before submit");
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
             Copy *c=&lists[i]->copies[j];
             if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))fatal("guest backing snapshot failed");
             uint8_t b[40];wh_put64(b,c->src->id);wh_put64(b+8,c->so);wh_put64(b+16,c->dst->id);wh_put64(b+24,c->doff);wh_put64(b+32,c->n);
             if(wh_rpc_call(&q->parent->rpc,16,b,sizeof(b),NULL,0))fatal("native ordered XMem copy failed");
             if(c->dst->backing&&FAILED(download_virtual(c->dst,c->doff,c->n)))fatal("guest backing writeback failed");
-            if(epoch!=epoch_now())fatal("guest backing invalidated during submit");
+            if(!backing_live(c->src)||!backing_live(c->dst))fatal("guest backing invalidated during submit");
         }
+        if(!virtual_batch_live(count,lists))fatal("guest backing invalidated during submit");
         queue->ticket=0;return;
     }
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];
         if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))fatal("guest backing snapshot failed");
     }
-    if(virtual_used&&epoch!=epoch_now())fatal("guest backing invalidated before submit");
+    if(virtual_used&&!virtual_batch_live(count,lists))fatal("guest backing invalidated before submit");
     size_t total=0;for(UINT i=0;i<count;i++)total+=lists[i]->count;
     if(!total)return;
     uint8_t *batch=malloc(total*40);if(!batch)fatal("copy batch allocation");
@@ -1129,7 +1151,7 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         if(!rc)queue->ticket=wh_get64(result);
     }else{rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);queue->ticket=0;}
     free(batch);if(rc)fatal("native GPU copy batch failed");
-    if(virtual_used&&epoch!=epoch_now())fatal("guest backing invalidated during submit");
+    if(virtual_used&&!virtual_batch_live(count,lists))fatal("guest backing invalidated during submit");
 }
 static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Fence,out);if(FAILED(hr))return hr;

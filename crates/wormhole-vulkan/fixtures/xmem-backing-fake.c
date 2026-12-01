@@ -7,6 +7,7 @@ typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 static Invalidate callback;
 __declspec(dllexport) void WINAPI TuxBoxSetBackingInvalidationCallback(Invalidate cb){callback=cb;}
 __declspec(dllexport) void WINAPI fixture_invalidate(void){if(callback)callback(0x10000,65536);}
+__declspec(dllexport) void WINAPI fixture_invalidate_disjoint(void){if(callback)callback(0x30000,65536);}
 __declspec(dllexport) void * WINAPI fixture_pages(void){
     if(!real_pages)real_pages=VirtualAlloc(NULL,3*65536,MEM_COMMIT|MEM_RESERVE,PAGE_READWRITE);
     return real_pages;

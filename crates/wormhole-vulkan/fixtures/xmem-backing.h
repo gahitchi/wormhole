@@ -26,4 +26,17 @@ void wh_backing_release(WhBacking *backing);
 /* Map a guest interval to host pieces in guest order. Transactional:
  * required count is returned on insufficient capacity, no pieces written. */
 HRESULT wh_backing_project(const WhBacking *b,uint64_t address,uint64_t bytes,WhBackingRun *out,uint32_t *count);
+/* Intrusive interval watch. Zero initialize; attach before acquiring any
+ * mapping; detach before the owner can be freed. A retired watch never
+ * becomes live again. Callback path allocates no memory and calls no XMem. */
+typedef struct WhMapping {
+    struct WhMapping *next;
+    uint64_t base,bytes;
+    volatile LONG retired;
+    int linked;
+} WhMapping;
+HRESULT wh_mapping_attach(WhMapping *watch,uint64_t base,uint64_t bytes);
+void wh_mapping_detach(WhMapping *watch);
+int wh_mapping_live(WhMapping *watch);
+void WINAPI wh_mapping_invalidate(uint64_t base,uint64_t bytes);
 #endif

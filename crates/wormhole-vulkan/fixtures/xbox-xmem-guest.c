@@ -51,7 +51,8 @@ int main(void){
     Pages pages=(Pages)(Slot)GetProcAddress(xm,"fixture_pages");
     Counter acquired=(Counter)(Slot)GetProcAddress(xm,"fixture_acquired"),released=(Counter)(Slot)GetProcAddress(xm,"fixture_released");
     Notify invalidate=(Notify)(Slot)GetProcAddress(xm,"fixture_invalidate"),free_pages=(Notify)(Slot)GetProcAddress(xm,"fixture_free_pages");
-    CHECK(configure&&pages&&acquired&&released&&invalidate&&free_pages);
+    Notify disjoint=(Notify)(Slot)GetProcAddress(xm,"fixture_invalidate_disjoint");
+    CHECK(configure&&pages&&acquired&&released&&invalidate&&free_pages&&disjoint);
     const char *flag=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");int writeback=flag&&strcmp(flag,"1")==0;
     const char *access_flag=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");int access=access_flag&&strcmp(access_flag,"1")==0;
     Counter accesses=(Counter)(Slot)GetProcAddress(xm,"fixture_access_attempts"),notes=(Counter)(Slot)GetProcAddress(xm,"fixture_notes"),
@@ -74,6 +75,7 @@ int main(void){
     CHECK(!AT(dev,8,CreateQueue)(dev,&q,&IID_ID3D12CommandQueue,&queue)&&!AT(dev,9,CreateAlloc)(dev,q.Type,&IID_ID3D12CommandAllocator,&alloc)&&!AT(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list));
     AT(list,15,Copy)(list,dst,0,src,0,64);CHECK(!AT(list,9,NoArg)(list));
     void *lists[]={list};D3D12_RANGE full={0,64},empty={0,0};uint8_t *mapped=NULL;
+    disjoint(); // Adjacent page notification must not retire the recorded resource.
     for(unsigned pass=0;pass<2;pass++){
         for(unsigned i=0;i<32;i++){mem[65536-32+i]=(uint8_t)(i^pass^0x51);mem[2*65536+i]=(uint8_t)((i+32)^pass^0x51);}
         AT(queue,10,Execute)(queue,1,lists);
@@ -108,6 +110,7 @@ int main(void){
     }
     CHECK(!AT(alloc,8,NoArg)(alloc)&&!AT(list,10,ResetList)(list,alloc,NULL));
     invalidate();AT(list,15,Copy)(list,dst,0,src,0,64);CHECK(AT(list,9,NoArg)(list)==E_INVALIDARG);
+    puts("V02I SELECTIVE PASS disjoint=1 affected_rejected=1");
     AT(dev,75,Unregister)(dev,pool);void *bad=(void *)1;
     CHECK(AT(dev,44,VirtualPlace)(dev,0x1ffe0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);AT(list,2,Release)(list);AT(alloc,2,Release)(alloc);AT(queue,2,Release)(queue);CHECK(AT(dev,2,Release)(dev)==0);

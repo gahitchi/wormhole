@@ -265,6 +265,7 @@ jobs:
           wine ./hold-test.exe | tee "$RUNNER_TEMP/xmem-backing.log"
           grep -F 'V06L XMEM HOLD PASS contiguous=1 scattered=10 retry=1 holds_released=5' "$RUNNER_TEMP/xmem-backing.log"
           grep -F 'V02G XMEM ACCESS PASS dense=10 hole_rejected=1 malformed_rejected=1 holds_released=3' "$RUNNER_TEMP/xmem-backing.log"
+          grep -F 'V02I MAPPING PASS disjoint=1 overlap=2 adjacent=1 fresh=1 malformed=1' "$RUNNER_TEMP/xmem-backing.log"
       - name: V06E actual PE to native Vulkan RPC
         working-directory: crates/wormhole-vulkan
         run: |
@@ -336,7 +337,7 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_XMEM_ACCESS=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
-          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-access-read-test" --marker "V02H XMEM READ PASS leases=4 balanced=1" --host-marker "V06M ARENA UPLOAD bytes=64"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-access-read-test" --marker "V02H XMEM READ PASS leases=4 balanced=1" --guest-marker "V02I SELECTIVE PASS disjoint=1 affected_rejected=1" --host-marker "V06M ARENA UPLOAD bytes=64"
           WORMHOLE_NATIVE_XMEM_WRITEBACK=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xmem-backing/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xmem-access-write-test" --marker "V02H XMEM ACCESS PASS leases=8 writes=2 bytes=64 balanced=1" --guest-marker "V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1" --host-marker "V06M ARENA READBACK bytes=64"
       - name: V06R actual timeline-backed asynchronous Xbox copy
         working-directory: crates/wormhole-vulkan

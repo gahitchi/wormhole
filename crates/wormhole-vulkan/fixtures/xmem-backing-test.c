@@ -38,5 +38,21 @@ int main(void){
     configure(8);CHECK(wh_access_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&accesses()==2&&released()==7);
     configure(2);CHECK(wh_access_acquire(base,WH_PAGE*2,&b)==E_INVALIDARG&&!b.module&&released()==8);
     CHECK(acquired()==released());
-    FreeLibrary(m);puts("V02G XMEM ACCESS PASS dense=10 hole_rejected=1 malformed_rejected=1 holds_released=3");return 0;
+    FreeLibrary(m);puts("V02G XMEM ACCESS PASS dense=10 hole_rejected=1 malformed_rejected=1 holds_released=3");
+    WhMapping first={0},alias={0},adjacent={0},fresh={0};
+    CHECK(!wh_mapping_attach(&first,base,2*WH_PAGE));
+    CHECK(!wh_mapping_attach(&alias,base+WH_PAGE,WH_PAGE));
+    CHECK(!wh_mapping_attach(&adjacent,base+2*WH_PAGE,WH_PAGE));
+    CHECK(wh_mapping_attach(&first,base,WH_PAGE)==E_INVALIDARG);
+    wh_mapping_invalidate(base+3*WH_PAGE,WH_PAGE);
+    CHECK(wh_mapping_live(&first)&&wh_mapping_live(&alias)&&wh_mapping_live(&adjacent));
+    wh_mapping_invalidate(base+WH_PAGE,WH_PAGE);
+    CHECK(!wh_mapping_live(&first)&&!wh_mapping_live(&alias)&&wh_mapping_live(&adjacent));
+    wh_mapping_detach(&first);wh_mapping_detach(&first);wh_mapping_detach(&alias);
+    CHECK(!wh_mapping_attach(&fresh,base,WH_PAGE)&&wh_mapping_live(&fresh));
+    wh_mapping_invalidate(UINT64_MAX,2);
+    CHECK(!wh_mapping_live(&fresh)&&!wh_mapping_live(&adjacent));
+    wh_mapping_detach(&fresh);wh_mapping_detach(&adjacent);
+    CHECK(!wh_mapping_live(&fresh)&&!wh_mapping_live(&adjacent));
+    puts("V02I MAPPING PASS disjoint=1 overlap=2 adjacent=1 fresh=1 malformed=1");return 0;
 }

@@ -90,3 +90,43 @@ HRESULT wh_backing_project(const WhBacking *b,uint64_t address,uint64_t bytes,Wh
     if(!out||*count<used){*count=used;return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);}
     memcpy(out,tmp,used*sizeof(*tmp));*count=used;return S_OK;
 }
+
+/* The guest process owns these nodes. The lock protects list topology and
+ * the callback's access to their lifetime, not the underlying page mappings.
+ * Never call XMem, COM or RPC while holding it. */
+static SRWLOCK mapping_lock=SRWLOCK_INIT;
+static WhMapping *mapping_head;
+HRESULT wh_mapping_attach(WhMapping *w,uint64_t base,uint64_t bytes){
+    if(!w||!base||base%WH_PAGE||!bytes||bytes%WH_PAGE||bytes>UINT64_MAX-base)return E_INVALIDARG;
+    AcquireSRWLockExclusive(&mapping_lock);
+    if(w->linked){ReleaseSRWLockExclusive(&mapping_lock);return E_INVALIDARG;}
+    w->base=base;w->bytes=bytes;InterlockedExchange(&w->retired,0);
+    w->next=mapping_head;mapping_head=w;w->linked=1;
+    ReleaseSRWLockExclusive(&mapping_lock);return S_OK;
+}
+void wh_mapping_detach(WhMapping *w){
+    if(!w)return;
+    AcquireSRWLockExclusive(&mapping_lock);
+    if(w->linked){
+        WhMapping **link=&mapping_head;
+        while(*link&&*link!=w)link=&(*link)->next;
+        if(*link==w)*link=w->next;
+        w->next=NULL;w->linked=0;InterlockedExchange(&w->retired,1);
+    }
+    ReleaseSRWLockExclusive(&mapping_lock);
+}
+int wh_mapping_live(WhMapping *w){
+    if(!w)return 0;
+    AcquireSRWLockShared(&mapping_lock);
+    int live=w->linked&&!InterlockedCompareExchange(&w->retired,0,0);
+    ReleaseSRWLockShared(&mapping_lock);return live;
+}
+void WINAPI wh_mapping_invalidate(uint64_t base,uint64_t bytes){
+    // Invalid notifications must not be interpreted as a harmless interval.
+    int malformed=!base||!bytes||bytes>UINT64_MAX-base;
+    uint64_t end=malformed?0:base+bytes;
+    AcquireSRWLockExclusive(&mapping_lock);
+    for(WhMapping *w=mapping_head;w;w=w->next)
+        if(malformed||(base<w->base+w->bytes&&w->base<end))InterlockedExchange(&w->retired,1);
+    ReleaseSRWLockExclusive(&mapping_lock);
+}
