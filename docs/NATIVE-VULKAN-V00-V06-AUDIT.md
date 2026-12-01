@@ -158,3 +158,11 @@ command buffer or a general resource state/barrier implementation. CI adds a
 write/copy/overwrite/copy gate using two independently translated shader
 containers and the same output address, requiring both exact 64-word snapshots.
 Direct graphics/compute mixing, XMem and hardware acceptance remain open.
+
+## Fail-fast slot diagnostics
+
+Unimplemented PE COM vtable entries now report the interface class and exact
+slot before terminating, rather than a generic fatal message. No unsupported
+call is treated as successful. The mixed-command CI marker is emitted on
+stdout to match the existing runner contract. Hosted build pending; private
+launch and physical hardware are not authorized by this change.
