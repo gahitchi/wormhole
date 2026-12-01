@@ -9,7 +9,9 @@ import json
 import pathlib
 import struct
 
-EXPECTED = {"D3D12SerializeVersionedRootSignature": 11,
+EXPECTED = {"GetFrameBufferPreserveMemorySizeBytes": 2,
+            "D3D12ConfigureVirtualMemoryX": 5,
+            "D3D12SerializeVersionedRootSignature": 11,
             "D3D12XboxCreateDevice": 13,
             "D3D12XboxGetProcessDebugFlags": 15,
             "D3D12XboxSetProcessDebugFlags": 16}
