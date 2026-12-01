@@ -431,3 +431,11 @@ pretending opaque handles are console VAs. The 32-byte handle increment is
 provisional. Raw game-written descriptors, native V#/T#/S# encoding,
 arena-backed GPU descriptors, shader-table snapshots, static samplers and
 bindless set-0 dispatch remain next. CI pending; no title execution claimed.
+
+Compiler run 46709934737 at 82cf8d27 passed the foundation independently
+but rejected the legacy reflection opcode check before GPU dispatch.
+Canonicalize only the explicit _e32/_e64 decoder mnemonic suffixes, retain
+exact byte coverage and all root checks, and report a rejected mnemonic
+rather than silently allowing unknown instructions. Add positive and
+negative suffix controls. This is a proposed format fix pending actual
+decoder evidence; the known physical receipt is not a blanket authorization.

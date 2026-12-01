@@ -21,6 +21,16 @@ class Reflection(unittest.TestCase):
         self.meta["uses_code_base"] = False
         self.check()
 
+    def test_decoder_encoding_suffixes(self):
+        for suffix in (b"_e32", b"_e64"):
+            self.listing = b"\tv_mov_b32" + suffix + b" v2, s4 ; encoding: [0x01,0x02,0x03,0x04]\n"
+            self.meta["src_sha256"] = hashlib.sha256(self.listing).hexdigest()
+            self.check()
+        for opcode in (b"s_getpc_b64_e32", b"v_mov_b32_dpp", b"v_mov_b32_e32_e64"):
+            self.listing = b"\t" + opcode + b" v2, s4 ; encoding: [0x01,0x02,0x03,0x04]\n"
+            self.meta["src_sha256"] = hashlib.sha256(self.listing).hexdigest()
+            with self.assertRaises(RuntimeError): self.check()
+
     def test_explicit_codebase(self):
         self.meta["uses_code_base"] = True
         with self.assertRaises(RuntimeError): self.check()

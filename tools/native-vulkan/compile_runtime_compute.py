@@ -95,8 +95,12 @@ def validate_pc_free_legacy(meta, listing, raw):
         # Match the single decoded mnemonic, not register names, addresses,
         # or trailing comments. Unknown encodings/instructions reject.
         ops = re.findall(r"\b(?:[sv]_|global_|flat_|buffer_|image_|ds_)[a-z0-9_]+\b", before)
-        require(len(ops) == 1 and ops[0] in PC_FREE_OPS,
-                "legacy reflection: opcode not reviewed for PC-free execution")
+        # LLVM-style encodings are explicit variants of the same mnemonic,
+        # not additional opcode families. Never strip arbitrary suffixes.
+        canonical = re.sub(r"_(?:e32|e64)$", "", ops[0]) if len(ops) == 1 else ""
+        require(canonical in PC_FREE_OPS,
+                "legacy reflection: opcode not reviewed for PC-free execution: " +
+                (ops[0] if len(ops) == 1 else "ambiguous mnemonic"))
         match = re.match(r"\s*\[([^]]+)\]", after)
         require(match is not None, "missing decoded instruction encoding")
         tokens = [x.strip() for x in match.group(1).split(",")]
