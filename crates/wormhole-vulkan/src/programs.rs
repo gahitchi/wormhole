@@ -194,7 +194,7 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
         return Err("runtime compiler paths must be absolute and available".into());
     }
     let mut command=Command::new("python3");
-    command.arg("-I").arg(script).arg("--source").arg(source);
+    command.arg("-I").arg("-B").arg(script).arg("--source").arg(source);
     if software{command.arg("--software-integer");}
     if let Some(p)=&inline{
         let mut kinds=vec![b'-';p.user_sgprs as usize];
