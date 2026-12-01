@@ -364,7 +364,13 @@ impl Store{
     // removed. This profile rejects simultaneous aliases rather than
     // assuming sparseResidencyAliased support or alias synchronization.
     pub(crate) fn tile_pool_create(&mut self,compatible:u64,bytes:u64)->Result<u64>{
-        let ty=self.sparse.get(&compatible).ok_or(Error::Invalid)?.ty;
+        // Heap creation can precede reserved resource creation. Probe the
+        // same bounded transfer-only sparse buffer profile for memory type.
+        let ty=if compatible==0{
+            let probe=self.sparse_create(PLACEMENT_ALIGN)?;
+            let ty=self.sparse.get(&probe).ok_or(Error::Backend)?.ty;
+            self.sparse_destroy(probe)?;ty
+        }else{self.sparse.get(&compatible).ok_or(Error::Invalid)?.ty};
         if bytes==0||bytes%PLACEMENT_ALIGN!=0||bytes>4*MIB{return Err(Error::Invalid);}
         let total=self.tile_pools.values().map(|p|p.bytes).sum::<u64>();
         if self.tile_pools.len()>=8||total+bytes>4*MIB||self.allocation_slots()>=self.max_count||

@@ -22,3 +22,12 @@ a qualification requirement, not an accepted result. No full guest
 MakeResident/Evict, UpdateTileMappings, heap aliasing, sparse texture,
 shader or title claim. This is a prerequisite for the reviewed Xbox
 reserved-resource/queue tile-mapping ABI. Bounded test only.
+
+## Physical tile-pool acceptance (2026-12-01 maintainer receipt)
+
+48fbae0c3a33bd9b88d3c96b6f773b2ae56543ad, 10de:28e1, exit 0.
+Four maps/releases, 192 retained bytes, 128 KiB backing pool, exclusive
+mapping and mapped-free rejection, stale pool rejection. Host SHA-256
+6d33774308d5fdbebe8cc51fe7d8630cf97590f7019640f64e58f92377b927e4;
+host log 811c428726302a70497455f981de7433d4bb0fb9516da07ab31c8cfd21ff7094.
+Accepted for exclusive native transfer-only tile pools. No title or Xbox ABI.
