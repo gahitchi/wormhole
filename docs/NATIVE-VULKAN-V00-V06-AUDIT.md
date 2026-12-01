@@ -413,3 +413,21 @@ PC-free opcode allowlist. It still rejects unknown root reads and missing or
 wrong pointer-pair reflection. This is a restricted compatibility path,
 not general shader authorization; CI for the correction is pending.
 No title executed and no actual XMem provider acceptance is claimed.
+
+## Descriptor heap metadata and copying (V06)
+
+Opt-in WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 extends the existing PE provider
+with dynamically allocated typed resource/sampler heap slots, a per-device
+slot budget, CPU and opaque shader-visible handles, checked default-buffer
+CBV/raw and structured SRV/UAV metadata and a restricted point/linear sampler
+profile. Device slots 17/18/19/22/23/24 and list slot 32 follow pinned TuxBox
+ABI signatures. Range copies preflight bounds and take independent resource
+references before replacement; RTV copies share the actual render-target
+path. Command lists retain currently bound heap objects. The new PE gate
+creates 4096-slot heaps, copies three buffer views and a sampler, verifies
+resource lifetime and requires actual six-pixel rendering through a copied
+RTV. It explicitly rejects root-table execution (slots 35/36) rather than
+pretending opaque handles are console VAs. The 32-byte handle increment is
+provisional. Raw game-written descriptors, native V#/T#/S# encoding,
+arena-backed GPU descriptors, shader-table snapshots, static samplers and
+bindless set-0 dispatch remain next. CI pending; no title execution claimed.

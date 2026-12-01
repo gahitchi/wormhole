@@ -21,6 +21,17 @@ typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID 
 typedef HRESULT (WINAPI *CreateList)(void *,const uint32_t *,void *,void *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_DESCRIPTOR_HEAP_DESC *,const GUID *,void **);
 typedef SIZE_T (WINAPI *CpuHandle)(void *);
+typedef UINT64 (WINAPI *GpuHandle)(void *);
+typedef UINT (WINAPI *Increment)(void *,D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef UINT64 (WINAPI *Address)(void *);
+typedef void (WINAPI *CreateCbv)(void *,const D3D12_CONSTANT_BUFFER_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *CreateSrv)(void *,void *,const D3D12_SHADER_RESOURCE_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *CreateUav)(void *,void *,void *,const D3D12_UNORDERED_ACCESS_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *CreateSampler)(void *,const D3D12_SAMPLER_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *CopyDescriptors)(void *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,UINT,const D3D12_CPU_DESCRIPTOR_HANDLE *,const UINT *,D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *CopySimple)(void *,UINT,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *BindHeaps)(void *,UINT,void *const *);
+typedef void (WINAPI *BindTable)(void *,UINT,D3D12_GPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *CreateRtv)(void *,void *,const D3D12_RENDER_TARGET_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
 typedef void (WINAPI *ClearRtv)(void *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const RECT *);
 typedef void (WINAPI *Barrier)(void *,UINT,const D3D12_RESOURCE_BARRIER *);
@@ -36,6 +47,45 @@ typedef HRESULT (WINAPI *QueueFence)(void *,void *,uint64_t);
 typedef uint64_t (WINAPI *Completed)(void *);
 typedef HRESULT (WINAPI *Event)(void *,uint64_t,HANDLE);
 typedef D3D12_RESOURCE_DESC *(WINAPI *Desc)(void *,D3D12_RESOURCE_DESC *);
+/* Real PE descriptor methods; no shader-table execution claimed here. */
+static int descriptor_metadata(void *dev){
+    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=4096;
+    void *cpu=NULL,*gpu=NULL,*sampler=NULL,*buffer=NULL,*alloc=NULL,*list=NULL;
+    if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&cpu))return 1;
+    hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&gpu))return 2;
+    hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;hd.NumDescriptors=2;
+    if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&sampler))return 3;
+    UINT stride=AT(dev,15,Increment)(dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if(stride!=32||AT(cpu,10,GpuHandle)(cpu)||!AT(gpu,10,GpuHandle)(gpu)||AT(gpu,10,GpuHandle)(gpu)==AT(gpu,9,CpuHandle)(gpu))return 4;
+    D3D12_RESOURCE_DESC rd={0};rd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;rd.Width=1024;rd.Height=1;rd.DepthOrArraySize=rd.MipLevels=1;rd.SampleDesc.Count=1;rd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;rd.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES hp={0};hp.Type=D3D12_HEAP_TYPE_DEFAULT;hp.CreationNodeMask=hp.VisibleNodeMask=1;
+    if(AT(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&buffer))return 5;
+    D3D12_CPU_DESCRIPTOR_HANDLE base={AT(cpu,9,CpuHandle)(cpu)},dest={AT(gpu,9,CpuHandle)(gpu)+4093*stride};
+    D3D12_CPU_DESCRIPTOR_HANDLE entries[3]={{base.ptr},{base.ptr+stride},{base.ptr+2*stride}};
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cb={AT(buffer,11,Address)(buffer),256};if(!cb.BufferLocation)return 6;
+    AT(dev,17,CreateCbv)(dev,&cb,entries[0]);
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv={0};srv.Format=DXGI_FORMAT_R32_TYPELESS;srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;srv.Buffer.FirstElement=64;srv.Buffer.NumElements=64;srv.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
+    AT(dev,18,CreateSrv)(dev,buffer,&srv,entries[1]);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav={0};uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.FirstElement=16;uav.Buffer.NumElements=16;uav.Buffer.StructureByteStride=16;
+    AT(dev,19,CreateUav)(dev,buffer,NULL,&uav,entries[2]);
+    UINT three=3;
+    AT(dev,23,CopyDescriptors)(dev,1,&dest,&three,3,entries,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CPU_DESCRIPTOR_HANDLE s={AT(sampler,9,CpuHandle)(sampler)},s2={s.ptr+AT(dev,15,Increment)(dev,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)};
+    D3D12_SAMPLER_DESC sd={0};sd.Filter=D3D12_FILTER_MIN_MAG_MIP_POINT;sd.AddressU=sd.AddressV=sd.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;sd.MaxAnisotropy=1;sd.ComparisonFunc=D3D12_COMPARISON_FUNC_ALWAYS;sd.MaxLOD=1;
+    AT(dev,22,CreateSampler)(dev,&sd,s);AT(dev,24,CopySimple)(dev,1,s2,s,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    if(AT(cpu,2,Release)(cpu)!=0||AT(buffer,2,Release)(buffer)!=3)return 7;
+    uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COMPUTE,0,1,0};
+    if(AT(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_COMPUTE,&IID_ID3D12CommandAllocator,&alloc)||AT(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list))return 8;
+    void *both[]={gpu,sampler};AT(list,32,BindHeaps)(list,2,both);
+    D3D12_GPU_DESCRIPTOR_HANDLE table={AT(gpu,10,GpuHandle)(gpu)+4093*stride};
+    AT(list,35,BindTable)(list,0,table);
+    if(AT(list,9,NoArg)(list)!=E_NOTIMPL)return 9;
+    if(AT(gpu,2,Release)(gpu)!=1||AT(sampler,2,Release)(sampler)!=1)return 10;
+    if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 11;
+    if(AT(list,9,NoArg)(list)||AT(list,2,Release)(list)!=0||AT(alloc,2,Release)(alloc)!=0)return 12;
+    puts("V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1");return 0;
+}
 int main(void){
     HMODULE module=LoadLibraryA("d3d12_xs_native.dll");if(!module)return 1;
     Factory factory=(Factory)(Slot)GetProcAddress(module,"D3D12XboxCreateDevice");if(!factory)return 2;
@@ -43,6 +93,7 @@ int main(void){
     void *dev=(void *)1;
     if(factory(NULL,params,&IID_ID3D12Resource,&dev)!=E_NOINTERFACE||dev)return 3;
     if(factory(NULL,params,&IID_ID3D12Device,&dev)||!dev)return 4;
+    if(getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS")){int result=descriptor_metadata(dev);if(result){fprintf(stderr,"descriptor metadata failure %d\n",result);return 100+result;}}
     void *identity=NULL;
     if(AT(dev,0,Query)(dev,&IID_IUnknown,&identity)||identity!=dev||AT(identity,2,Release)(identity)!=1)return 5;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
@@ -94,6 +145,11 @@ int main(void){
     if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&rtvheap))return 28;
     D3D12_CPU_DESCRIPTOR_HANDLE handle={AT(rtvheap,9,CpuHandle)(rtvheap)};
     AT(dev,20,CreateRtv)(dev,image,NULL,handle);
+    if(getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS")){
+        void *copyheap=NULL;if(AT(dev,14,CreateHeap)(dev,&hd,&IID_ID3D12DescriptorHeap,&copyheap))return 114;
+        D3D12_CPU_DESCRIPTOR_HANDLE copy={AT(copyheap,9,CpuHandle)(copyheap)};AT(dev,24,CopySimple)(dev,1,copy,handle,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        AT(rtvheap,2,Release)(rtvheap);rtvheap=copyheap;handle=copy;
+    }
     q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;list_desc[0]=D3D12_COMMAND_LIST_TYPE_DIRECT;
     if(AT(dev,8,CreateQueue)(dev,&q,&IID_ID3D12CommandQueue,&direct)||AT(dev,9,CreateAlloc)(dev,q.Type,&IID_ID3D12CommandAllocator,&da)||
        AT(dev,73,CreateList)(dev,list_desc,da,NULL,&IID_ID3D12GraphicsCommandList,&dl))return 29;
@@ -121,6 +177,7 @@ int main(void){
     AT(rb,9,Unmap)(rb,0,&empty);
     AT(dl,2,Release)(dl);AT(da,2,Release)(da);AT(direct,2,Release)(direct);AT(image,2,Release)(image);AT(rb,2,Release)(rb);
     puts("V06G XBOX RTV PASS pixels=6 persistent_submissions=2");
+    if(getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS"))puts("V06 DESCRIPTOR RTV COPY PASS pixels=6");
     /* Upload from a pitched buffer, image-to-image copy and readback on the
        actual Xbox COPY queue. Padding must never be treated as pixels. */
     void *upload=NULL,*first=NULL,*second=NULL,*texture_rb=NULL;

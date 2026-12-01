@@ -306,6 +306,7 @@ jobs:
           grep -F 'V06M ARENA READBACK bytes=4194304' "$RUNNER_TEMP/runtime-pe-capacity/host.log"
           grep -F 'V06J HEAP_CLOSE' "$RUNNER_TEMP/xbox-native-test/host.log" | grep -F 'retained_views=2'
           grep -F 'V06J HEAP_FREE' "$RUNNER_TEMP/xbox-native-test/host.log"
+          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_COMPUTE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/descriptor-metadata-test" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR RTV COPY PASS pixels=6" --host-marker "V06E HOST PASS"
       - name: V06N/O registered guest VA and staged XMem source under Wine
         working-directory: crates/wormhole-vulkan
         run: |
