@@ -214,7 +214,21 @@ impl Store{
                 waits.push(vk::SemaphoreSubmitInfo::default().semaphore(acquired).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
                 signals.push(vk::SemaphoreSubmitInfo::default().semaphore(finished).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
             }
-            d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
+            if let Some((acquired,finished))=wsi{
+                // Keep the WSI handoff in one queue-ordered chain. The legacy
+                // submit signal scope covers the whole batch, including layout transitions.
+                let wait_handles=[self.timeline,acquired];
+                let signal_handles=[self.timeline,finished];
+                let wait_values=[current,0];let signal_values=[next,0];
+                let stages=[vk::PipelineStageFlags::ALL_COMMANDS,vk::PipelineStageFlags::ALL_COMMANDS];
+                let buffers=[cb];
+                let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wait_values).signal_semaphore_values(&signal_values);
+                let submit=vk::SubmitInfo::default().wait_semaphores(&wait_handles).wait_dst_stage_mask(&stages)
+                    .command_buffers(&buffers).signal_semaphores(&signal_handles).push_next(&mut timeline);
+                d.queue_submit(self.queue,&[submit],vk::Fence::null())?;
+            }else{
+                d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
+            }
             self.pending=Some(next);
             Ok(next)
         }
@@ -468,8 +482,9 @@ impl Store{
                 transition(source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL,transfer,vk::AccessFlags2::TRANSFER_READ,all,access);
                 transition(dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::PRESENT_SRC_KHR,transfer,vk::AccessFlags2::TRANSFER_WRITE,none,na);
             },Some((acquired,finished)))?;
+            let presented=presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend});
             self.drain()?;
-            presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend})
+            presented
         })();
         self.presenter=Some(presenter);result
     }
