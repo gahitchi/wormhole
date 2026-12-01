@@ -349,7 +349,7 @@ impl Native<'_> {
         println!("V02_BUDGET source={} placement={}",if has_budget{"extension_snapshot"}else{"heap_size"},mode.label());
         for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
-        let image_count=plan.commands().iter().filter(|c|matches!(c,Command::Draw{..})).count() as u32;
+        let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,_=>0}).sum::<u32>();
         // One zero source can initialize each backing; uploads and readbacks
         // use distinct packed regions, all sizes and offsets are four-aligned.
         let zero_bytes=if mode.staged(){plan.memory().resident_backings().map(|(_,n)|n).max().unwrap_or(0)}else{0};
@@ -407,6 +407,17 @@ impl Native<'_> {
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
+        }else{None};
+        let raster=if plan.commands().iter().any(|c|matches!(c,Command::Raster{..})){
+            let depth=unsafe{self.instance.get_physical_device_format_properties(self.physical,vk::Format::D32_SFLOAT)}.optimal_tiling_features;
+            let color=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
+            if !depth.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) ||
+                !color.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND|vk::FormatFeatureFlags::TRANSFER_SRC){
+                return Err("V05 required depth/color format features unavailable".into());
+            }
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(20)];
+            let layout=r.layout(&[],&push)?;
+            Some((make_indexed_graphics(&mut r,layout,self.shader_dir,false)?,make_indexed_graphics(&mut r,layout,self.shader_dir,true)?,layout))
         }else{None};
         let address_compute=if plan.commands().iter().any(|c|matches!(c,Command::AddressAdd{..})) {
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(20)];
@@ -512,6 +523,15 @@ impl Native<'_> {
                         d.cmd_dispatch(cb,1,1,1);
                     }
                     translated_dispatches+=1;
+                },
+                Command::Raster{dst,width,height}=>{
+                    if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
+                        width>limits.max_framebuffer_width || height>limits.max_framebuffer_height ||
+                        width>limits.max_viewport_dimensions[0] || height>limits.max_viewport_dimensions[1]{
+                        return Err("V05 raster extent exceeds device limits".into());
+                    }
+                    let (opaque,blend,layout)=raster.ok_or("raster resources missing")?;
+                    draw_indexed_fixture(&mut r,cb,opaque,blend,layout,buffers[&dst.backing].handle,dst,width,height)?;
                 },
                 Command::Draw{dst,width,height,rgba}=>{
                     if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
@@ -916,4 +936,131 @@ fn make_translated_compute(r:&mut Resources<'_>,instance:&Instance,physical:vk::
     let info=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
     let result=unsafe{r.d.create_compute_pipelines(r.cache,&info,None)};
     r.save_pipeline(result)
+}
+
+// V05A: actual vertex/index/indirect buffers, dynamic scissor, depth attachment
+// and blend-state pipeline variants. Deliberately a bounded independent fixture.
+fn depth_range()->vk::ImageSubresourceRange{
+    vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH).level_count(1).layer_count(1)
+}
+fn make_depth(r:&mut Resources<'_>,width:u32,height:u32)->Result<(vk::Image,vk::ImageView)>{
+    let d=r.d;let format=vk::Format::D32_SFLOAT;
+    let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
+        .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
+        .usage(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT).sharing_mode(vk::SharingMode::EXCLUSIVE)
+        .initial_layout(vk::ImageLayout::UNDEFINED);
+    let im=unsafe{d.create_image(&info,None)?};r.images.push(im);
+    let req=unsafe{d.get_image_memory_requirements(im)};
+    let ty=r.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+    let memory=r.allocate(req.size,ty,Some(vk::MemoryDedicatedAllocateInfo::default().image(im)),false)?;
+    unsafe{d.bind_image_memory(im,memory,0)?;}
+    let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(im).view_type(vk::ImageViewType::TYPE_2D)
+        .format(format).subresource_range(depth_range()),None)?};
+    r.views.push(view);Ok((im,view))
+}
+fn make_indexed_graphics(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,additive:bool)->Result<vk::Pipeline>{
+    let vs=r.shader(&read_words(&dir.join("indexed.vert.spv"))?)?;
+    let fs=r.shader(&read_words(&dir.join("solid.frag.spv"))?)?;
+    let stages=[
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+    ];
+    let bindings=[vk::VertexInputBindingDescription::default().binding(0).stride(8).input_rate(vk::VertexInputRate::VERTEX)];
+    let attributes=[vk::VertexInputAttributeDescription::default().location(0).binding(0).format(vk::Format::R32G32_SFLOAT).offset(0)];
+    let vertex=vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+    let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+    let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let depth=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true)
+        .depth_compare_op(vk::CompareOp::LESS);
+    let attachment=[vk::PipelineColorBlendAttachmentState::default().blend_enable(additive)
+        .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE).dst_alpha_blend_factor(vk::BlendFactor::ZERO).alpha_blend_op(vk::BlendOp::ADD)
+        .color_write_mask(vk::ColorComponentFlags::R|vk::ColorComponentFlags::G|vk::ColorComponentFlags::B|vk::ColorComponentFlags::A)];
+    let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
+    let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
+    let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
+    let formats=[FORMAT];
+    let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats).depth_attachment_format(vk::Format::D32_SFLOAT);
+    let info=[vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex)
+        .input_assembly_state(&assembly).viewport_state(&viewport).rasterization_state(&raster)
+        .multisample_state(&samples).depth_stencil_state(&depth).color_blend_state(&blend).dynamic_state(&dynamic)
+        .layout(layout).push_next(&mut rendering)];
+    let result=unsafe{r.d.create_graphics_pipelines(r.cache,&info,None)};
+    r.save_pipeline(result)
+}
+fn draw_indexed_fixture(r:&mut Resources<'_>,cb:vk::CommandBuffer,opaque:vk::Pipeline,blend:vk::Pipeline,
+    layout:vk::PipelineLayout,output:vk::Buffer,span:Span,width:u32,height:u32)->Result<()>{
+    let (color,cv)=r.color_image(width,height)?;
+    let (depth,dv)=make_depth(r,width,height)?;
+    // Vertex bytes 0..24, three uint32 indices 24..36, one 20-byte indirect
+    // command 36..56. Nontrivial indices address the actual vertex input.
+    let geo=r.staging_usage(56,vk::BufferUsageFlags::VERTEX_BUFFER|vk::BufferUsageFlags::INDEX_BUFFER|vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+    let mut data=Vec::new();
+    for x in [-1.0f32,-1.0,3.0,-1.0,-1.0,3.0]{data.extend(x.to_ne_bytes());}
+    for x in [2u32,0,1,3,1,0,0,0]{data.extend(x.to_ne_bytes());}
+    let d=r.d;
+    unsafe{
+        let ptr=d.map_memory(geo.memory,0,56,vk::MemoryMapFlags::empty())?;
+        std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>(),56);
+        d.unmap_memory(geo.memory);
+    }
+    global_barrier(d,cb);
+    let transition=[
+        vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT).dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(color).subresource_range(color_range()),
+        vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::NONE)
+            .dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS|vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ|vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(depth).subresource_range(depth_range()),
+    ];
+    let full=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let left=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width:width/2,height}};
+    let color_info=[vk::RenderingAttachmentInfo::default().image_view(cv).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:[0.0,0.0,0.0,1.0]}})];
+    let depth_info=vk::RenderingAttachmentInfo::default().image_view(dv).image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue{depth_stencil:vk::ClearDepthStencilValue{depth:1.0,stencil:0}});
+    let info=vk::RenderingInfo::default().render_area(full).layer_count(1).color_attachments(&color_info).depth_attachment(&depth_info);
+    let vp=[vk::Viewport{x:0.0,y:0.0,width:width as f32,height:height as f32,min_depth:0.0,max_depth:1.0}];
+    let stages=vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT;
+    let push=|rgba:[f32;4],z:f32|->Vec<u8>{rgba.into_iter().chain([z]).flat_map(f32::to_ne_bytes).collect()};
+    unsafe{
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&transition));
+        d.cmd_begin_rendering(cb,&info);
+        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,opaque);
+        d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[full]);
+        d.cmd_bind_vertex_buffers(cb,0,&[geo.handle],&[0]);
+        d.cmd_bind_index_buffer(cb,geo.handle,24,vk::IndexType::UINT32);
+        d.cmd_push_constants(cb,layout,stages,0,&push([0.0,0.0,1.0,1.0],0.5));
+        d.cmd_draw_indexed(cb,3,1,0,0,0);
+        // Red lies behind blue and must fail depth testing.
+        d.cmd_push_constants(cb,layout,stages,0,&push([1.0,0.0,0.0,1.0],0.75));
+        d.cmd_draw_indexed_indirect(cb,geo.handle,36,1,20);
+        // Green lies in front but only in the left half, additive cyan.
+        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,blend);
+        d.cmd_set_scissor(cb,0,&[left]);
+        d.cmd_push_constants(cb,layout,stages,0,&push([0.0,1.0,0.0,1.0],0.25));
+        d.cmd_draw_indexed_indirect(cb,geo.handle,36,1,20);
+        d.cmd_end_rendering(cb);
+        let copy_barrier=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(color).subresource_range(color_range())];
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&copy_barrier));
+        let copy=[vk::BufferImageCopy::default().buffer_offset(span.offset)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D{width,height,depth:1})];
+        d.cmd_copy_image_to_buffer(cb,color,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,output,&copy);
+    }
+    println!("V05_RASTER recorded indexed=1 indirect=2 depth=1 blend=1 scissor=1 width={width} height={height}");
+    Ok(())
 }

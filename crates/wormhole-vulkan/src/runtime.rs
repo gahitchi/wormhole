@@ -13,6 +13,7 @@ pub enum Command {
     Copy { src:Span, dst:Span },
     Dispatch { dst:Span, shader:ScalarAdd },
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
+    Raster { dst:Span, width:u32, height:u32 },
     AddressAdd { src:Span, dst:Span, delta:u32 },
     Upload { dst:Span, seed:u32 },
     Barrier { span:Span },
@@ -141,6 +142,11 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if read_bytes>BUDGET { return Err("readback budget exceeded".into()); }
                 reads.push(span(a,b,c)?);
             }
+            21 if reads.is_empty() && e==0 && f==0 && g==0 => {
+                frozen=true;
+                if c<2 || c%2!=0 || d==0 || c>2048 || d>2048{return Err("invalid raster fixture extent".into());}
+                commands.push(Command::Raster{dst:span(a,b,c*d*4)?,width:c,height:d});
+            }
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -194,6 +200,11 @@ impl Backend for Reference {
                 Command::Translated{dst,wave}=>for (i,x) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
                     let value=if wave==32{i as u32}else{40};
                     x.copy_from_slice(&value.to_le_bytes());
+                },
+                Command::Raster{dst,width,height:_}=>{
+                    for (i,pixel) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
+                        pixel.copy_from_slice(if i%(width as usize)<width as usize/2{&[0,255,255,255]}else{&[0,0,255,255]});
+                    }
                 },
                 Command::Draw{dst,rgba,..}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&rgba.to_le_bytes())},
             }

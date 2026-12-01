@@ -22,7 +22,7 @@ struct Resource{backing:u32,offset:u32,size:u32,state:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct View{resource:u32,offset:u32,size:u32,width:u32,height:u32}
 #[derive(Clone,Copy,Debug)]
-enum Pipeline{Scalar(u32,u32),Translated(u32),Solid}
+enum Pipeline{Scalar(u32,u32),Translated(u32),Solid,Raster}
 #[derive(Debug)]
 struct Heap{kind:u32,count:u32,views:BTreeMap<u32,View>}
 #[derive(Debug,Default)]
@@ -36,6 +36,7 @@ enum Record{
     AddressAdd(u32,u32,u32,u32,u32,u32),
     Dispatch{pipeline:Pipeline,heap:u32,slot:u32,groups:u32},
     Draw{view:View,color:u32},
+    Raster{view:View},
 }
 #[derive(Debug,Default)]
 struct List{
@@ -228,10 +229,14 @@ impl Stream{
                         self.work([19,v.resource,v.offset,wave,0,0,0,0])?;
                         self.stats.translated+=1;
                     },
-                    Pipeline::Solid=>return Err("graphics pipeline used for dispatch".into()),
+                    Pipeline::Solid|Pipeline::Raster=>return Err("graphics pipeline used for dispatch".into()),
                 }
                 self.descriptor_uses.insert((heap,slot),self.submitted+1);
                 self.stats.gpu_resolves+=1;
+            },
+            Record::Raster{view}=>{
+                self.access(view.resource,view.offset,view.size,RTV)?;
+                self.work([21,view.resource,view.offset,view.width,view.height,0,0,0])?;
             },
             Record::Draw{view,color}=>{
                 self.access(view.resource,view.offset,view.size,RTV)?;
@@ -299,6 +304,7 @@ impl Stream{
                     2 if c==0 && d==0=>Pipeline::Translated(32),
                     3 if c==0 && d==0=>Pipeline::Translated(64),
                     4 if c==0 && d==0=>Pipeline::Solid,
+                    5 if c==0 && d==0=>Pipeline::Raster,
                     _=>return Err("unsupported pipeline definition".into()),
                 };
                 self.pipelines.insert(a,p);
@@ -364,7 +370,7 @@ impl Stream{
                 let l=self.list(a)?;
                 if l.root!=1{return Err("compute root signature required".into());}
                 let p=l.pipeline.ok_or("compute pipeline not bound")?;
-                if matches!(p,Pipeline::Solid){return Err("graphics pipeline used for dispatch".into());}
+                if matches!(p,Pipeline::Solid|Pipeline::Raster){return Err("graphics pipeline used for dispatch".into());}
                 let heap=l.heap.ok_or("descriptor heap not bound")?;let slot=l.table.ok_or("root table not bound")?;
                 self.record(a,Record::Dispatch{pipeline:p,heap,slot,groups:b})?;
             },
@@ -376,6 +382,12 @@ impl Stream{
             },
             27 if zero(6)=>{self.range(b,c,d)?;self.record(a,Record::Upload(b,c,d,e))?;},
             28=>{self.range(b,c,f)?;self.range(d,e,f)?;self.record(a,Record::AddressAdd(b,c,d,e,f,g))?;},
+            29 if zero(2)=>{
+                let l=self.list(a)?;
+                if l.root!=2 || !matches!(l.pipeline,Some(Pipeline::Raster)){return Err("raster pipeline/root not bound".into());}
+                let view=l.rtv.ok_or("render target not bound")?;
+                self.record(a,Record::Raster{view})?;
+            },
             30 if zero(2)=>self.close(a)?,
             31 if zero(2)=>self.execute(a)?,
             32 if zero(4)=>{
