@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from mvp_runtime import ROOT, compiler_identity, check_revision
+from mvp_runtime import ROOT, compiler_identity, check_revision, capacity_profile
 
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -27,10 +27,14 @@ def main():
     p.add_argument("--wine", default="wine")
     p.add_argument("--keep-prefix", action="store_true")
     p.add_argument("--xmem-fixture", action="store_true", help="Qualify synthetic cross-queue XMem dataflow")
+    for key in ("logical","physical","arena","reserve"):
+        p.add_argument("--"+key+"-mib",type=int,help="Explicit capacity qualification; no title execution")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--device")
     g.add_argument("--software", action="store_true")
     a = p.parse_args()
+    requested=(a.logical_mib,a.physical_mib,a.arena_mib,a.reserve_mib)
+    capacity=capacity_profile(*requested,a.software) if any(n is not None for n in requested) else None
     check_revision(a.revision)
     source = a.source.resolve(strict=True)
     compiler_identity(source)
@@ -53,6 +57,11 @@ def main():
     selector = ["--software"] if a.software else ["--device", a.device]
     if a.xmem_fixture:
         selector.append("--xmem-fixture")
+    if capacity:
+        for key in ("logical","physical","arena","reserve"):
+            value=getattr(a,key+"_mib")
+            if value is not None:
+                selector.extend(["--"+key+"-mib",str(value)])
     graphics = a.graphics.resolve(strict=True) if a.graphics else out / "graphics"
     def stage(name, args):
         started = time.monotonic()
@@ -84,7 +93,7 @@ def main():
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)
     receipt = json.loads((out / "execution/receipt.json").read_text())
-    if receipt.get("passed") is not True or receipt.get("revision") != a.revision:
+    if receipt.get("passed") is not True or receipt.get("revision") != a.revision or receipt.get("capacity_profile") != capacity:
         raise RuntimeError("Missing or mismatched integrated receipt")
     # Keep receipts and exact bundle. Remove only the new Wine prefix,
     # after its own server has exited; no global wineserver kill.
@@ -98,6 +107,7 @@ def main():
             print("Wine prefix retained: could not safely confirm server exit", flush=True)
     summary = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local",
                "revision": a.revision, "software": a.software, "device": a.device,
+               "capacity_profile": capacity,
                "title_execution_verified": False, "title_execution_authorized": False,
                "receipt_sha256": digest(out / "execution/receipt.json")}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
