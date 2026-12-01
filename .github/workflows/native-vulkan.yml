@@ -89,6 +89,11 @@ jobs:
           "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.wh"
           target/debug/wormhole-vulkan --write-fixture "$RUNNER_TEMP/rust.wh"
           cmp "$RUNNER_TEMP/guest.wh" "$RUNNER_TEMP/rust.wh"
+      - name: V06A in-process C host provider ABI
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror fixtures/native-provider-guest.c -Ltarget/debug -lwormhole_vulkan -o "$RUNNER_TEMP/native-provider-guest"
+          LD_LIBRARY_PATH="$PWD/target/debug" "$RUNNER_TEMP/native-provider-guest" "$RUNNER_TEMP/shaders" | tee "$RUNNER_TEMP/native-provider.log"
+          grep -F 'V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3' "$RUNNER_TEMP/native-provider.log"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -182,6 +187,8 @@ jobs:
           fi
           grep -F 'backend readback mismatch' "$RUNNER_TEMP/mutation.log"
           ! grep -F 'FOUNDATION PASS' "$RUNNER_TEMP/mutation.log"
+          LD_LIBRARY_PATH="$PWD/target/debug" "$RUNNER_TEMP/native-provider-guest" "$RUNNER_TEMP/mutation" negative | tee "$RUNNER_TEMP/native-provider-mutation.log"
+          grep -F 'V06A MUTATION PASS unchanged=272' "$RUNNER_TEMP/native-provider-mutation.log"
       - name: Preserve synthetic evidence only
         if: always()
         uses: actions/upload-artifact@v4

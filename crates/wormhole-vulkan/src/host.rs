@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! V01 standalone foundation smoke, not an Xbox device or renderer.
+use crate::{gpu,recycle_gpu};
+use ash::{vk, Device, Entry, Instance};
+use std::path::Path;
+use wormhole_vulkan::{runtime::{self,Backend,Reference},shader};
+use std::error::Error;
+use std::ffi::{c_void, CStr};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const TIMEOUT_NS: u64 = 5_000_000_000;
+
+unsafe extern "system" fn validation_callback(
+    severity: vk::DebugUtilsMessageSeverityFlagsEXT,
+    _kind: vk::DebugUtilsMessageTypeFlagsEXT,
+    data: *const vk::DebugUtilsMessengerCallbackDataEXT<'_>,
+    user: *mut c_void,
+) -> vk::Bool32 {
+    if severity.contains(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR) {
+        if let Some(errors) = unsafe { user.cast::<AtomicUsize>().as_ref() } {
+            errors.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    if let Some(data) = unsafe { data.as_ref() } {
+        if !data.p_message.is_null() {
+            let msg = unsafe { CStr::from_ptr(data.p_message) };
+            eprintln!("Vulkan validation {severity:?}: {}", msg.to_string_lossy());
+        }
+    }
+    vk::FALSE
+}
+
+struct InstanceGuard {
+    instance: Instance,
+    debug: ash::ext::debug_utils::Instance,
+    messenger: Option<vk::DebugUtilsMessengerEXT>,
+}
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(messenger) = self.messenger {
+                self.debug.destroy_debug_utils_messenger(messenger, None);
+            }
+            self.instance.destroy_instance(None);
+        }
+    }
+}
+
+struct DeviceGuard {
+    device: Device,
+    semaphore: Option<vk::Semaphore>,
+}
+
+impl Drop for DeviceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            // Complete any submitted work before destroying its synchronization objects.
+            let _ = self.device.device_wait_idle();
+            if let Some(semaphore) = self.semaphore {
+                self.device.destroy_semaphore(semaphore, None);
+            }
+            self.device.destroy_device(None);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RequiredFeatures {
+    api_version: u32,
+    timeline: bool,
+    synchronization2: bool,
+    dynamic_rendering: bool,
+}
+
+impl RequiredFeatures {
+    fn supported(self) -> bool {
+        self.api_version >= vk::API_VERSION_1_3
+            && self.timeline
+            && self.synchronization2
+            && self.dynamic_rendering
+    }
+}
+
+// Vulkan vendor/device IDs, not a physical PCI bus address.
+fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
+    let (vendor,device)=raw.split_once(':').ok_or("expected vendor:device")?;
+    fn hex(s:&str)->Result<u32>{
+        if s.len()!=4 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("device ID fields must contain exactly four hex digits".into());
+        }
+        Ok(u32::from_str_radix(s,16)?)
+    }
+    Ok((hex(vendor)?,hex(device)?))
+}
+
+fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<Option<runtime::Receipt>> {
+    let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let needs_mesh=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageMeshDraw{..})));
+    let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..}|runtime::Command::ImageBindlessDraw{..})));
+    let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
+    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0) || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageBindlessDraw{..})));
+    let needs_translated=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
+    let needs_bda=needs_translated || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
+    let errors = AtomicUsize::new(0);
+    // The callback's user pointer remains valid until after instance destruction.
+    let entry = unsafe { Entry::load()? };
+    let version = unsafe { entry.try_enumerate_instance_version()? }
+        .unwrap_or(vk::API_VERSION_1_0);
+    if version < vk::API_VERSION_1_3 {
+        return Err("Vulkan loader does not support 1.3".into());
+    }
+    let layer = c"VK_LAYER_KHRONOS_validation";
+    let layers = unsafe { entry.enumerate_instance_layer_properties()? };
+    if !layers.iter().any(|p| unsafe { CStr::from_ptr(p.layer_name.as_ptr()) } == layer) {
+        return Err("Khronos validation layer is required, not optional".into());
+    }
+    let layer_names = [layer.as_ptr()];
+    let extensions = [ash::ext::debug_utils::NAME.as_ptr()];
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"Wormhole V01")
+        .api_version(vk::API_VERSION_1_3);
+    let mut debug_info = vk::DebugUtilsMessengerCreateInfoEXT::default()
+        .message_severity(vk::DebugUtilsMessageSeverityFlagsEXT::ERROR
+            | vk::DebugUtilsMessageSeverityFlagsEXT::WARNING)
+        .message_type(vk::DebugUtilsMessageTypeFlagsEXT::GENERAL
+            | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
+            | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
+        .pfn_user_callback(Some(validation_callback))
+        .user_data(std::ptr::from_ref(&errors).cast_mut().cast());
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_layer_names(&layer_names)
+        .enabled_extension_names(&extensions)
+        .push_next(&mut debug_info);
+    let instance = unsafe { entry.create_instance(&info, None)? };
+    let debug = ash::ext::debug_utils::Instance::new(&entry, &instance);
+    let mut guard = InstanceGuard { instance, debug, messenger: None };
+    guard.messenger = Some(unsafe { guard.debug.create_debug_utils_messenger(&debug_info, None)? });
+    let instance = &guard.instance;
+
+    let require_cpu = std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+    let required_id=match std::env::var("WORMHOLE_REQUIRE_DEVICE_ID") {
+        Ok(value)=>Some(parse_device_id(&value)?),
+        Err(std::env::VarError::NotPresent)=>None,
+        Err(error)=>return Err(error.into()),
+    };
+    if require_cpu && required_id.is_some() {
+        return Err("CPU-only and explicit hardware selection cannot be combined".into());
+    }
+    let mut candidates = Vec::new();
+    for physical in unsafe { instance.enumerate_physical_devices()? } {
+        let props = unsafe { instance.get_physical_device_properties(physical) };
+        if props.api_version < vk::API_VERSION_1_3 {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(props.device_name.as_ptr()) }.to_string_lossy();
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        {
+            let mut features = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut f11)
+                .push_next(&mut f12)
+                .push_next(&mut f13);
+            unsafe { instance.get_physical_device_features2(physical, &mut features) };
+        }
+        let required = RequiredFeatures {
+            api_version: props.api_version,
+            timeline: f12.timeline_semaphore == vk::TRUE,
+            synchronization2: f13.synchronization2 == vk::TRUE,
+            dynamic_rendering: f13.dynamic_rendering == vk::TRUE,
+        };
+        println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
+            props.device_type, props.vendor_id, props.device_id);
+        let core=unsafe{instance.get_physical_device_features(physical)};
+        if needs_mesh{
+            let ext=unsafe{instance.enumerate_device_extension_properties(physical)?};
+            if !ext.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::mesh_shader::NAME){continue;}
+            let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+            let mut features=vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh);
+            unsafe{instance.get_physical_device_features2(physical,&mut features);}
+            if mesh.mesh_shader!=vk::TRUE{continue;}
+        }
+        if needs_graphics_translation && f11.shader_draw_parameters!=vk::TRUE {continue;}
+        if needs_bc && core.texture_compression_bc!=vk::TRUE {continue;}
+        if needs_translated && core.shader_int64!=vk::TRUE {continue;}
+        if needs_images && (f12.runtime_descriptor_array!=vk::TRUE || f12.descriptor_indexing!=vk::TRUE ||
+            core.shader_sampled_image_array_dynamic_indexing!=vk::TRUE){continue;}
+        if !required.supported() || (needs_bda && f12.buffer_device_address!=vk::TRUE) || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU)
+            || required_id.is_some_and(|id| id != (props.vendor_id,props.device_id)
+                || props.device_type == vk::PhysicalDeviceType::CPU) {
+            continue;
+        }
+        let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
+        if let Some(family) = families.iter().position(|q| q.queue_count > 0
+            && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)) {
+            let priority = match props.device_type {
+                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
+                _ => 2,
+            };
+            candidates.push((priority, physical, family as u32, name.into_owned()));
+        }
+    }
+    candidates.sort_by_key(|c| c.0);
+    if required_id.is_some() && candidates.len()!=1 {
+        return Err(format!("explicit device selector matched {} compatible non-CPU adapters; expected exactly one",candidates.len()).into());
+    }
+    let (_, physical, family, name) = candidates.into_iter().next()
+        .ok_or("no compatible Vulkan 1.3 graphics/compute queue and device")?;
+    println!("selected={name} queue_family={family}");
+    let selected=unsafe{instance.get_physical_device_properties(physical)};
+    println!("selected_identity vendor={:04x} device={:04x} type={:?} driver_version_raw={} api_version_raw={}",
+        selected.vendor_id,selected.device_id,selected.device_type,selected.driver_version,selected.api_version);
+    let mut f12_inventory=vk::PhysicalDeviceVulkan12Features::default();
+    let mut f13_inventory=vk::PhysicalDeviceVulkan13Features::default();
+    {
+        let mut f=vk::PhysicalDeviceFeatures2::default().push_next(&mut f12_inventory).push_next(&mut f13_inventory);
+        unsafe{instance.get_physical_device_features2(physical,&mut f)};
+    }
+    let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
+    let mut subgroup_control=vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+    {
+        let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup).push_next(&mut subgroup_control);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p)};
+    }
+    println!("capabilities_available bda={} descriptor_indexing={} runtime_descriptor_array={} subgroup_size_control={} subgroup_size={} min_subgroup_size={} max_subgroup_size={} required_subgroup_stages={:?}",
+        f12_inventory.buffer_device_address==vk::TRUE,f12_inventory.descriptor_indexing==vk::TRUE,
+        f12_inventory.runtime_descriptor_array==vk::TRUE,f13_inventory.subgroup_size_control==vk::TRUE,
+        subgroup.subgroup_size,subgroup_control.min_subgroup_size,subgroup_control.max_subgroup_size,
+        subgroup_control.required_subgroup_size_stages);
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    for (i,heap) in memory.memory_heaps[..memory.memory_heap_count as usize].iter().enumerate() {
+        println!("memory_heap index={i} bytes={} flags={:?}",heap.size,heap.flags);
+    }
+    for (i,ty) in memory.memory_types[..memory.memory_type_count as usize].iter().enumerate() {
+        println!("memory_type index={i} heap={} flags={:?}",ty.heap_index,ty.property_flags);
+    }
+    let priorities = [1.0];
+    let queues = [vk::DeviceQueueCreateInfo::default()
+        .queue_family_index(family)
+        .queue_priorities(&priorities)];
+    let mut f11=vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(needs_graphics_translation);
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
+        .descriptor_indexing(needs_images).runtime_descriptor_array(needs_images);
+    let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
+        .synchronization2(true).dynamic_rendering(true);
+    let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
+        .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
+    let extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
+    let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
+    let mut create = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extension_names)
+        .queue_create_infos(&queues)
+        .push_next(&mut f11)
+        .push_next(&mut f12)
+        .push_next(&mut f13);
+    if needs_mesh{create=create.push_next(&mut mesh);}
+    let device = unsafe { instance.create_device(physical, &create, None)? };
+    let mut device_guard = DeviceGuard { device, semaphore: None };
+    let device = &device_guard.device;
+    let queue = unsafe { device.get_device_queue(family, 0) };
+    let mut timeline = vk::SemaphoreTypeCreateInfo::default()
+        .semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+    let create = vk::SemaphoreCreateInfo::default().push_next(&mut timeline);
+    let semaphore = unsafe { device.create_semaphore(&create, None)? };
+    device_guard.semaphore = Some(semaphore);
+    let before = unsafe { device.get_semaphore_counter_value(semaphore)? };
+    if before != 0 {
+        return Err(format!("initial timeline value was {before}, expected 0").into());
+    }
+    let signal = [vk::SemaphoreSubmitInfo::default()
+        .semaphore(semaphore).value(1)
+        .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+    let submit = [vk::SubmitInfo2::default().signal_semaphore_infos(&signal)];
+    unsafe { device.queue_submit2(queue, &submit, vk::Fence::null())? };
+    let semaphores = [semaphore];
+    let values = [1];
+    let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+    unsafe { device.wait_semaphores(&wait, TIMEOUT_NS)? };
+    let after = unsafe { device.get_semaphore_counter_value(semaphore)? };
+    if after != 1 {
+        return Err(format!("timeline value was {after}, expected 1").into());
+    }
+    let receipt = if let (Some((shader_dir,_)),Some(plan)) = (foundation,plan) {
+        let expected = Reference.execute(&plan)?;
+        let mut backend = gpu::Native {
+            instance, device, physical, family, queue, semaphore, shader_dir, bda:needs_bda,
+        };
+        let actual = backend.execute(&plan)?;
+        runtime::compare(&expected,&actual)?;
+        Some(actual)
+    } else { None };
+    let recycled=if recycle {
+        Some(recycle_gpu::run(instance,device,physical,family,queue,semaphore)?)
+    }else{None};
+    if let Some((module,wave,tail,image))=translated {
+        gpu::run_translated(instance,device,physical,family,queue,semaphore,module,wave,tail,image)?;
+    }
+    drop(device_guard);
+    drop(guard);
+    let validation_errors = errors.load(Ordering::Relaxed);
+    if validation_errors != 0 {
+        return Err(format!("{validation_errors} Vulkan validation errors").into());
+    }
+    println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
+    if let Some((_,wave,tail,image))=translated{
+        if image==2{
+            println!("V03 SAMPLER PASS registered=2 fallback=1 checked_bytes=1024 validation_errors=0");
+        }else if image==1{
+            println!("V03 IMAGE PASS hits=2 collision=1 miss=1 checked_bytes=1024 validation_errors=0");
+        }else{
+            println!("V03 TRANSLATED PASS wave={wave} abi={} guest_va=256 checked_bytes=1024 validation_errors=0",if tail{"tail"}else{"full"});
+        }
+    }
+    if let Some(r)=recycled{
+        println!("V02 RECYCLE PASS gpu_submissions=2 allocations=1 reused_offset={} checked_bytes=512 early_reuse_rejected=1 stale_handle_rejected=1 validation_errors=0 block_bytes={}",r.offset,r.bytes);
+    }
+    if let Some(r) = &receipt {
+        let bytes:usize=r.outputs.iter().map(Vec::len).sum();
+        println!("FOUNDATION PASS scope=synthetic readback_bytes={bytes} commands={} logical_bytes={} physical_allocation_bytes={} pipeline_builds={} elapsed_ns={} validation_errors=0",
+            r.commands,r.logical_resident_bytes,r.physical_allocation_bytes.ok_or("missing Vulkan accounting")?,
+            r.pipeline_builds,r.elapsed_ns);
+    }
+    Ok(receipt)
+}
+
+fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
+    probe_receipt(foundation,recycle,translated).map(|_| ())
+}
+
+/// Execute a single validated fixture batch, returning actual Vulkan readback
+/// only after oracle comparison, teardown and validation-layer checks.
+pub(crate) fn execute_batch(shader_dir:&Path, wire:&[u8])->Result<runtime::Receipt>{
+    probe_receipt(Some((shader_dir,wire)),false,None)?.ok_or_else(||"missing native receipt".into())
+}
+
+fn read_command_stream(path:&Path)->Result<Vec<u8>>{
+    use std::io::Read;
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+fn run() -> Result<()> {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        []=>probe(None,false,None),
+        [flag] if flag=="--recycle"=>probe(None,true,None),
+        [flag,module] if flag=="--translated-sampler"=>{
+            probe(None,false,Some((Path::new(module),32,false,2)))
+        },
+        [flag,module] if flag=="--translated-image"=>{
+            probe(None,false,Some((Path::new(module),32,false,1)))
+        },
+        [flag,module,wave,abi] if flag=="--translated-wave"=>{
+            let wave=match wave.to_str(){Some("32")=>32,Some("64")=>64,_=>return Err("expected wave 32 or 64".into())};
+            let tail=match abi.to_str(){Some("full")=>false,Some("tail")=>true,_=>return Err("expected full or tail ABI".into())};
+            probe(None,false,Some((Path::new(module),wave,tail,0)))
+        },
+        [flag,dir] if flag=="--emit-spirv"=>{
+            let dir=Path::new(dir); std::fs::create_dir_all(dir)?;
+            for (name,word) in [("add5",0x80008500),("sub1",0x8000c100)] {
+                let program=shader::ScalarAdd::decode(&[word,shader::END])?;
+                std::fs::write(dir.join(format!("{name}.spv")),shader::bytes(&program.spirv()))?;
+            }
+            Ok(())
+        },
+        [flag,path] if flag=="--write-fixture"=>{std::fs::write(path,runtime::fixture())?;Ok(())},
+        [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture())),false,None),
+        [flag,input,output] if flag=="--lower-command-stream"=>{
+            let input=read_command_stream(Path::new(input))?;
+            let lowered=wormhole_vulkan::commands::lower(&input)?;
+            std::fs::write(output,&lowered.wire)?;
+            println!("V04 LOWER PASS {}",lowered.stats);
+            Ok(())
+        },
+        [flag,dir,path] if flag=="--command-stream"=>{
+            let input=read_command_stream(Path::new(path))?;
+            let lowered=wormhole_vulkan::commands::lower(&input)?;
+            probe(Some((Path::new(dir),&lowered.wire)),false,None)?;
+            println!("V04 COMMAND PASS {}",lowered.stats);
+            Ok(())
+        },
+        [flag,dir,path] if flag=="--heap-bridge"=>{
+            use std::io::Read;
+            let mut input=Vec::new();
+            std::fs::File::open(path)?.take((wormhole_vulkan::heap_bridge::MAX_INPUT+1) as u64).read_to_end(&mut input)?;
+            let wire=wormhole_vulkan::heap_bridge::lower(&input)?;
+            probe(Some((Path::new(dir),&wire)),false,None)?;
+            println!("V02 HEAP BRIDGE PASS scope=reviewed_default_buffer_subset");
+            Ok(())
+        },
+        [flag,dir,path] if flag=="--foundation"=>{
+            if std::fs::metadata(path)?.len()>8204 { return Err("wire fixture exceeds size limit".into()); }
+            let wire=std::fs::read(path)?;
+            probe(Some((Path::new(dir),&wire)),false,None)
+        },
+        _=>Err("usage: wormhole-vulkan [--command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+    }
+}
+pub fn cli_main() {
+    if let Err(error) = run() {
+        eprintln!("V01 FAIL: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn exact_hardware_selector_syntax() {
+        assert_eq!(parse_device_id("10de:28e1").unwrap(),(0x10de,0x28e1));
+        assert_eq!(parse_device_id("10DE:28E1").unwrap(),(0x10de,0x28e1));
+        for s in ["", "10de", "0x10de:28e1", "10de:28e1:0000", "10de:28e", "zzzz:0001"] {
+            assert!(parse_device_id(s).is_err());
+        }
+    }
+    #[test]
+    fn rejects_missing_required_capabilities() {
+        let supported = RequiredFeatures {
+            api_version: vk::API_VERSION_1_3,
+            timeline: true,
+            synchronization2: true,
+            dynamic_rendering: true,
+        };
+        assert!(supported.supported());
+        assert!(!RequiredFeatures { api_version: vk::API_VERSION_1_2, ..supported }.supported());
+        assert!(!RequiredFeatures { timeline: false, ..supported }.supported());
+        assert!(!RequiredFeatures { synchronization2: false, ..supported }.supported());
+        assert!(!RequiredFeatures { dynamic_rendering: false, ..supported }.supported());
+    }
+}

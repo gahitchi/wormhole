@@ -1,0 +1,58 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+#include "native-provider-v1.h"
+#include <stdio.h>
+#include <string.h>
+
+static void le32(uint8_t *p, uint32_t v) {
+    for (unsigned i=0;i<4;i++) p[i]=(uint8_t)(v>>(8*i));
+}
+static int all(const uint8_t *p,size_t n,uint8_t v) {
+    for(size_t i=0;i<n;i++) if(p[i]!=v) return 0;
+    return 1;
+}
+int main(int argc,char **argv) {
+    if(argc!=2 && argc!=3) return 1;
+    const uint8_t *dir=(const uint8_t *)argv[1];
+    size_t dn=strlen(argv[1]);
+    uint32_t r[][8]={
+        {1,1,16},{1,2,256},{3,1},{4,1,1},{5,2,2,1},{6,3,4},
+        {7,2,0,2,0,256,8,8},
+        {20,1,1,0,1024},{23,1,1,0,16,0x11223344},
+        {20,1,2,0,4},{9,1,2},{10,1,3},{13,1,2,0},
+        {14,1,0xff00ff00},{26,1},{30,1},{31,1},
+        {40,1,0,16},{40,2,0,256}
+    };
+    enum { N=sizeof(r)/sizeof(r[0]) };
+    uint8_t wire[12+N*32],out[272];
+    le32(wire,0x5748434c);le32(wire+4,1);le32(wire+8,N);
+    for(size_t i=0;i<N;i++)for(size_t j=0;j<8;j++)
+        le32(wire+12+i*32+j*4,r[i][j]);
+    if(wh_native_abi_version()!=1)return 2;
+    memset(out,0xa5,sizeof(out));
+    if(wh_native_execute_v1(wire,sizeof(wire),dir,dn,out,sizeof(out)-1)!=-2
+       || !all(out,sizeof(out),0xa5))return 3;
+    uint8_t saved=wire[0];wire[0]=0;
+    if(wh_native_execute_v1(wire,sizeof(wire),dir,dn,out,sizeof(out))!=-1
+       || !all(out,sizeof(out),0xa5))return 4;
+    wire[0]=saved;
+    if(wh_native_execute_v1(NULL,sizeof(wire),dir,dn,out,sizeof(out))!=-1
+       || !all(out,sizeof(out),0xa5))return 5;
+    if(argc==3){
+        if(wh_native_execute_v1(wire,sizeof(wire),dir,dn,out,sizeof(out))!=-3
+           || !all(out,sizeof(out),0xa5))return 6;
+        puts("V06A MUTATION PASS unchanged=272");
+        return 0;
+    }
+    for(unsigned run=0;run<2;run++){
+        uint32_t v=run?0x88776655:0x11223344;
+        le32(wire+12+8*32+5*4,v);
+        memset(out,0xa5,sizeof(out));
+        if(wh_native_execute_v1(wire,sizeof(wire),dir,dn,out,sizeof(out)))return 7;
+        uint8_t expected[4];le32(expected,v);
+        for(unsigned i=0;i<16;i+=4)if(memcmp(out+i,expected,4))return 8;
+        const uint8_t green[4]={0,255,0,255};
+        for(unsigned i=16;i<sizeof(out);i+=4)if(memcmp(out+i,green,4))return 9;
+    }
+    puts("V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3");
+    return 0;
+}
