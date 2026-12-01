@@ -25,3 +25,11 @@ handling of existing allocations and residency remain open for V02L.
 CPU unit cases cover stale-low usage, exhausted budgets, reserve and
 overflow boundaries. Hosted compilation and physical qualification pending.
 No game launch or large pressure workload authorized.
+
+## Physical acceptance (maintainer receipt, 2026-12-01)
+
+Revision b9e7cdb2aef82dda3c81946e9288dc53dce1e0ef on 10de:28e1:
+budget arithmetic 1/1; extension_live reserve=67108864. Physical live
+budget source verified; actual live-budget rejection not verified.
+The controlled runtime cap exercised static admission and arena pressure.
+Do not exhaust physical memory to obtain a receipt. No title execution.

@@ -354,3 +354,17 @@ pub extern "C" fn wh_native_sparse_set_v2(id:u64,buffer:u64,offset:u64,resident:
 pub extern "C" fn wh_native_sparse_destroy_v2(id:u64,buffer:u64)->i32{
     status(||buffer_call(id,|s|s.sparse_destroy(buffer)))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_tile_pool_create_v2(id:u64,compatible:u64,bytes:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.tile_pool_create(compatible,bytes))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_sparse_map_tile_v2(id:u64,buffer:u64,offset:u64,pool:u64,index:u64)->i32{
+    status(||buffer_call(id,|s|s.sparse_map_tile(buffer,offset,pool,index)))
+}
+#[no_mangle]
+pub extern "C" fn wh_native_tile_pool_destroy_v2(id:u64,pool:u64)->i32{
+    status(||buffer_call(id,|s|s.tile_pool_destroy(pool)))
+}

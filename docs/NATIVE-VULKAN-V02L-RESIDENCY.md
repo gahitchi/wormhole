@@ -23,3 +23,12 @@ This is safe reclamation of unused physical capacity, not full residency.
 Guest MakeResident/Evict semantics, sparse page mappings, live resource
 migration, and true physical alias coherence remain open; do not report
 V02L complete based on this gate. No title execution.
+
+## Physical acceptance (maintainer receipt, 2026-12-01)
+
+Revision b9e7cdb2aef82dda3c81946e9288dc53dce1e0ef on 10de:28e1.
+V02L ARENA PRESSURE PASS live_rejected=2 trim=1 recreated=1
+stale_rejected=1 bytes=128, exit 0. Freed 33554432 bytes.
+Host log SHA-256 b83ad2dae17face13a6dadab4447a5fd6227394d295dd6d1a1809904ea06ae23.
+Accepted for idle arena trim under bounded static capacity, not full
+residency or actual driver memory exhaustion.

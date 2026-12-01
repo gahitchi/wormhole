@@ -20,3 +20,15 @@ References: Vulkan sparse memory chapter, VkSparseMemoryBind and
 vkQueueBindSparse. Pinned TuxBox device.rs and device/reserved.rs confirm
 slots 30 (reserved), 34/35 (resident/evict), 42 (tiling); distinct
 operations. No guest slot exposed by this commit. No title execution.
+
+## Physical acceptance (maintainer receipt, 2026-12-01)
+
+Revision b9e7cdb2aef82dda3c81946e9288dc53dce1e0ef; RTX 4050 10de:28e1.
+Native host SHA-256 fe6fb609191546b23406d345d75fc30001d39f611379f54f0aa62c47a6738d5f.
+Exit 0. Both adapters advertised sparse binding/residency and a combined
+queue; only NVIDIA was selected and exercised. Native alignment 65536,
+three virtual pages, three bindings, one unbind, 192 verified bytes,
+three hole rejections and one stale rejection. Host log SHA-256
+bc8790f8317fa69db4295c926cc867eb5835cda20c3db5392567385aa105f62f.
+Accepted for independent-page native transfer profile only. No Xbox ABI,
+sparse shader accesses, or title acceptance.
