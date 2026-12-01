@@ -37,6 +37,7 @@ enum Record{
     Dispatch{pipeline:Pipeline,heap:u32,slot:u32,groups:u32},
     Draw{view:View,color:u32},
     Raster{view:View},
+    Image(Words),
 }
 #[derive(Debug,Default)]
 struct List{
@@ -67,6 +68,7 @@ pub struct Lowered{pub wire:Vec<u8>,pub stats:Stats}
 #[derive(Default)]
 struct Stream{
     resources:BTreeMap<u32,Resource>,active:BTreeSet<u32>,
+    images:BTreeMap<u32,crate::texture::ImageDesc>,
     pending:BTreeMap<u32,(u32,u32)>,descriptor_uses:BTreeMap<(u32,u32),u64>,
     heaps:BTreeMap<u32,Heap>,pipelines:BTreeMap<u32,Pipeline>,allocators:BTreeMap<u32,Allocator>,
     lists:BTreeMap<u32,List>,fences:BTreeMap<u32,Fence>,
@@ -233,6 +235,15 @@ impl Stream{
                 }
                 self.descriptor_uses.insert((heap,slot),self.submitted+1);
                 self.stats.gpu_resolves+=1;
+            },
+            Record::Image(r)=>{
+                // Image state/layout and initialization are validated by the
+                // native wire decoder after ordered list replay.
+                if matches!(r[0],23|25){
+                    let size=self.images.get(&r[1]).ok_or("unknown image")?.bytes(r[2])?;
+                    self.access(r[4],r[5],size,if r[0]==23{COPY_SRC}else{COPY_DST})?;
+                }
+                self.work(r)?;
             },
             Record::Raster{view}=>{
                 self.access(view.resource,view.offset,view.size,RTV)?;
@@ -413,6 +424,21 @@ impl Stream{
             35 if zero(2)=>self.reset_allocator(a)?,
             36 if zero(3)=>self.open_list(a,b,true)?,
             37 if (1..=6).contains(&a) && zero(2+a as usize)=>self.execute_group(&r[2..2+a as usize])?,
+            41 if zero(6)=>{
+                if self.submitted!=0{return Err("allocation topology frozen".into());}
+                fresh(&self.images,a)?;
+                self.images.insert(a,crate::texture::ImageDesc::new(b,c,d,e)?);
+                self.append([5,a,b,c,d,e,0,0])?;
+            },
+            42 if zero(7)=>self.record(a,Record::Image([22,b,c,d,e,f,0,0]))?,
+            43 if zero(7)=>self.record(a,Record::Image([23,b,c,d,e,f,0,0]))?,
+            44 if zero(7)=>{
+                let l=self.list(a)?;
+                if l.root!=2 || !matches!(l.pipeline,Some(Pipeline::Solid)){return Err("image draw requires solid graphics pipeline/root".into());}
+                self.record(a,Record::Image([24,b,c,d,e,f,0,0]))?;
+            },
+            45 if zero(7)=>self.record(a,Record::Image([25,b,c,d,e,f,0,0]))?,
+            46=>self.record(a,Record::Image([26,b,c,d,e,f,g,0]))?,
             40 if zero(4)=>{
                 if self.submitted==0{return Err("readback before submission".into());}
                 self.range(a,b,c)?;self.activate(a)?;

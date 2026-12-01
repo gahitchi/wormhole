@@ -3,6 +3,7 @@
 //! barriers, coherent memory and immutable descriptor sets are deliberate V01-V06
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
+use wormhole_vulkan::texture::{ImageDesc,Subresource,State};
 use std::{collections::{BTreeMap,HashMap},error::Error,path::Path};
 use wormhole_vulkan::{placement::{PlacementMode,HeapLimits,MemoryKind},suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
@@ -349,7 +350,7 @@ impl Native<'_> {
         println!("V02_BUDGET source={} placement={}",if has_budget{"extension_snapshot"}else{"heap_size"},mode.label());
         for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
-        let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,_=>0}).sum::<u32>();
+        let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,_=>0}).sum::<u32>()+plan.images().len() as u32;
         // One zero source can initialize each backing; uploads and readbacks
         // use distinct packed regions, all sizes and offsets are four-aligned.
         let zero_bytes=if mode.staged(){plan.memory().resident_backings().map(|(_,n)|n).max().unwrap_or(0)}else{0};
@@ -399,7 +400,8 @@ impl Native<'_> {
                 .max_sets(dispatches).pool_sizes(&sizes),None)?};
             Some((set,layout))
         }else{None};
-        let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..})){
+        let persistent=make_persistent_images(&mut r,self.instance,self.physical,plan.images())?;
+        let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..}|Command::ImageDraw{..})){
             let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
             if !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC){
                 return Err("offscreen RGBA8 format unsupported".into());
@@ -524,6 +526,29 @@ impl Native<'_> {
                     }
                     translated_dispatches+=1;
                 },
+                Command::ImageTransition{sub,before,after}=>{
+                    transition_subresource(d,cb,persistent[&sub.id],sub,before,after);
+                },
+                Command::ImageUpload{sub,src}=>{
+                    let region=image_region(plan.images()[&sub.id],sub,src.offset)?;
+                    unsafe{d.cmd_copy_buffer_to_image(cb,buffers[&src.backing].handle,persistent[&sub.id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[region]);}
+                },
+                Command::ImageRead{sub,dst}=>{
+                    let region=image_region(plan.images()[&sub.id],sub,dst.offset)?;
+                    unsafe{d.cmd_copy_image_to_buffer(cb,persistent[&sub.id],vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffers[&dst.backing].handle,&[region]);}
+                },
+                Command::ImageCopy{src,dst}=>{
+                    let (width,height)=plan.images()[&src.id].extent(src.mip)?;
+                    let region=vk::ImageCopy::default().src_subresource(sub_layers(src)).dst_subresource(sub_layers(dst))
+                        .extent(vk::Extent3D{width,height,depth:1});
+                    unsafe{d.cmd_copy_image(cb,persistent[&src.id],vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                        persistent[&dst.id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[region]);}
+                },
+                Command::ImageDraw{sub,rgba,left}=>{
+                    let (pipeline,layout)=graphics.ok_or("persistent graphics pipeline missing")?;
+                    let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
+                    draw_persistent(&mut r,cb,persistent[&sub.id],sub,pipeline,layout,width,height,rgba,left)?;
+                },
                 Command::Raster{dst,width,height}=>{
                     if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
                         width>limits.max_framebuffer_width || height>limits.max_framebuffer_height ||
@@ -601,9 +626,14 @@ impl Native<'_> {
             let zero_copied=if mode.staged(){plan.memory().resident_bytes()}else{0};
             println!("V02_STAGING mode={} zero_copied={} upload_bytes={} readback_bytes={} staging_buffer_bytes={}",mode.label(),zero_copied,upload_bytes,readback_bytes,staging_size);
         }
+        if !persistent.is_empty(){
+            println!("V05_PERSISTENT images={} subresources={} batches={} image_bytes={}",persistent.len(),
+                plan.images().values().map(|x|x.mips*x.layers).sum::<u32>(),command_buffers.len(),
+                plan.logical_bytes()-plan.memory().resident_bytes());
+        }
         if self.bda {println!("V02_ADDRESS dispatches={} addressed_buffers={}",address_dispatches,buffers.len());}
         for (i,used) in r.heap_limits.used().iter().enumerate(){println!("V02_HEAP_USED heap={i} bytes={used}");}
-        Ok(Receipt{outputs,elapsed_ns:start.elapsed().as_nanos(),logical_resident_bytes:plan.memory().resident_bytes(),
+        Ok(Receipt{outputs,elapsed_ns:start.elapsed().as_nanos(),logical_resident_bytes:plan.logical_bytes(),
             physical_allocation_bytes:Some(r.allocated),commands:plan.commands().len(),pipeline_builds:r.pipelines.len()})
     }
 }
@@ -1062,5 +1092,84 @@ fn draw_indexed_fixture(r:&mut Resources<'_>,cb:vk::CommandBuffer,opaque:vk::Pip
         d.cmd_copy_image_to_buffer(cb,color,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,output,&copy);
     }
     println!("V05_RASTER recorded indexed=1 indirect=2 depth=1 blend=1 scissor=1 width={width} height={height}");
+    Ok(())
+}
+
+// V05B persistent for the lifetime of a replay, across all queue batches.
+// Subresource layout state is checked before submission by runtime::decode.
+fn sub_range(s:Subresource)->vk::ImageSubresourceRange{
+    color_range().base_mip_level(s.mip).base_array_layer(s.layer)
+}
+fn sub_layers(s:Subresource)->vk::ImageSubresourceLayers{
+    vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(s.mip).base_array_layer(s.layer).layer_count(1)
+}
+fn make_persistent_images(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,
+    descs:&BTreeMap<u32,ImageDesc>)->Result<BTreeMap<u32,vk::Image>>{
+    let mut out=BTreeMap::new();
+    if descs.is_empty(){return Ok(out);}
+    let usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::COLOR_ATTACHMENT;
+    let caps=unsafe{instance.get_physical_device_image_format_properties(physical,FORMAT,vk::ImageType::TYPE_2D,
+        vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
+    let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+    for (&id,desc) in descs{
+        if desc.width>caps.max_extent.width || desc.height>caps.max_extent.height || desc.mips>caps.max_mip_levels ||
+            desc.layers>caps.max_array_layers || !caps.sample_counts.contains(vk::SampleCountFlags::TYPE_1) ||
+            desc.width>limits.max_framebuffer_width || desc.height>limits.max_framebuffer_height ||
+            desc.width>limits.max_viewport_dimensions[0] || desc.height>limits.max_viewport_dimensions[1]{
+            return Err("persistent image exceeds device limits".into());
+        }
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(FORMAT)
+            .extent(vk::Extent3D{width:desc.width,height:desc.height,depth:1}).mip_levels(desc.mips).array_layers(desc.layers)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+        let image=unsafe{r.d.create_image(&info,None)?};r.images.push(image);
+        let req=unsafe{r.d.get_image_memory_requirements(image)};
+        let ty=r.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let mem=r.allocate(req.size,ty,Some(vk::MemoryDedicatedAllocateInfo::default().image(image)),false)?;
+        unsafe{r.d.bind_image_memory(image,mem,0)?;}
+        out.insert(id,image);
+    }
+    Ok(out)
+}
+fn state_vk(s:State)->(vk::ImageLayout,vk::PipelineStageFlags2,vk::AccessFlags2){
+    match s{
+        State::Undefined=>(vk::ImageLayout::UNDEFINED,vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE),
+        State::TransferDst=>(vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_WRITE),
+        State::TransferSrc=>(vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::PipelineStageFlags2::ALL_TRANSFER,vk::AccessFlags2::TRANSFER_READ),
+        State::Color=>(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
+            vk::AccessFlags2::COLOR_ATTACHMENT_READ|vk::AccessFlags2::COLOR_ATTACHMENT_WRITE),
+    }
+}
+fn transition_subresource(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subresource,before:State,after:State){
+    let (old,src_stage,src_access)=state_vk(before);let (new,dst_stage,dst_access)=state_vk(after);
+    let barriers=[vk::ImageMemoryBarrier2::default().old_layout(old).new_layout(new)
+        .src_stage_mask(src_stage).src_access_mask(src_access).dst_stage_mask(dst_stage).dst_access_mask(dst_access)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(im).subresource_range(sub_range(sub))];
+    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+}
+fn image_region(desc:ImageDesc,sub:Subresource,offset:u64)->Result<vk::BufferImageCopy>{
+    let (width,height)=desc.extent(sub.mip)?;
+    Ok(vk::BufferImageCopy::default().buffer_offset(offset).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
+}
+fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub:Subresource,
+    pipeline:vk::Pipeline,layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,left:bool)->Result<()>{
+    let d=r.d;
+    let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
+        .view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(sub_range(sub)),None)?};
+    r.views.push(view);
+    let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let scissor=vk::Rect2D{extent:vk::Extent2D{width:if left{width/2}else{width},height},..rect};
+    let vp=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
+    let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+    let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+    let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+    unsafe{
+        d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
+        d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
+        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&color);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_end_rendering(cb);
+    }
     Ok(())
 }

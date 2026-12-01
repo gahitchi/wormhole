@@ -9,4 +9,5 @@ pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
 pub mod commands;
+pub mod texture;
 pub type Result<T> = std::result::Result<T, String>;

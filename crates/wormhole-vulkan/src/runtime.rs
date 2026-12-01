@@ -3,6 +3,7 @@
 //! No host pointer, Xbox COM object, or D3D12 dependency is exposed.
 use crate::{memory::{AddressSpace,Span},shader::{self,ScalarAdd},Result};
 use std::collections::BTreeMap;
+use crate::texture::{ImageDesc,Subresource,State,Tracker};
 pub const MAGIC:u32=0x57484f4c;
 pub const VERSION:u32=1;
 pub const BUDGET:u64=16*1024*1024;
@@ -14,14 +15,21 @@ pub enum Command {
     Dispatch { dst:Span, shader:ScalarAdd },
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
     Raster { dst:Span, width:u32, height:u32 },
+    ImageTransition { sub:Subresource, before:State, after:State },
+    ImageUpload { sub:Subresource, src:Span },
+    ImageDraw { sub:Subresource, rgba:u32, left:bool },
+    ImageRead { sub:Subresource, dst:Span },
+    ImageCopy { src:Subresource, dst:Subresource },
     AddressAdd { src:Span, dst:Span, delta:u32 },
     Upload { dst:Span, seed:u32 },
     Barrier { span:Span },
     Translated { dst:Span, wave:u32 },
 }
-pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span>, submissions:Vec<(usize,bool)> }
+pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span>, submissions:Vec<(usize,bool)>, images:BTreeMap<u32,ImageDesc>, image_bytes:u64 }
 impl Plan {
     pub fn memory(&self)->&AddressSpace { &self.memory }
+    pub fn images(&self)->&BTreeMap<u32,ImageDesc>{&self.images}
+    pub fn logical_bytes(&self)->u64{self.memory.resident_bytes()+self.image_bytes}
     pub fn commands(&self)->&[Command] { &self.commands }
     pub fn reads(&self)->&[Span] { &self.reads }
     /// End-command index and host-wait requirement, in submission order.
@@ -55,6 +63,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
     let mut reads=Vec::new();
     let mut submissions:Vec<(usize,bool)>=Vec::new();
     let mut frozen=false;
+    let mut images=Tracker::default();
     let mut read_bytes=0u64;
     let mut upload_bytes=0u64;
     let address=|handles:&BTreeMap<u32,u64>,h:u32,o:u32|->Result<u64>{
@@ -86,6 +95,9 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
             }
             4 if !frozen && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
                 memory.unmap(address(&handles,a,0)?)?; handles.remove(&a); sizes.remove(&a);
+            }
+            5 if !frozen && f==0 && g==0 => {
+                images.create(a,ImageDesc::new(b,c,d,e)?)?;
             }
             10 if reads.is_empty() && e==0 && f==0 && g==0 => {
                 frozen=true; commands.push(Command::Fill{dst:span(a,b,c)?,value:d});
@@ -147,12 +159,51 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if c<2 || c%2!=0 || d==0 || c>2048 || d>2048{return Err("invalid raster fixture extent".into());}
                 commands.push(Command::Raster{dst:span(a,b,c*d*4)?,width:c,height:d});
             }
+            22 if reads.is_empty() && f==0 && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};let before=State::parse(d)?;let after=State::parse(e)?;
+                images.transition(sub,before,after)?;
+                commands.push(Command::ImageTransition{sub,before,after});
+            },
+            23 if reads.is_empty() && f==0 && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};
+                let src=span(d,e,images.desc(sub)?.bytes(sub.mip)?)?;
+                images.write(sub,State::TransferDst)?;
+                commands.push(Command::ImageUpload{sub,src});
+            },
+            24 if reads.is_empty() && e<=1 && f==0 && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};
+                images.read(sub,State::Color)?;
+                if e==1 && images.desc(sub)?.extent(sub.mip)?.0<2{return Err("left draw requires width >= 2".into());}
+                commands.push(Command::ImageDraw{sub,rgba:d,left:e==1});
+            },
+            25 if reads.is_empty() && f==0 && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};
+                images.read(sub,State::TransferSrc)?;
+                let dst=span(d,e,images.desc(sub)?.bytes(sub.mip)?)?;
+                commands.push(Command::ImageRead{sub,dst});
+            },
+            26 if reads.is_empty() && g==0=>{
+                frozen=true;
+                let src=Subresource{id:a,mip:b,layer:c};let dst=Subresource{id:d,mip:e,layer:f};
+                images.read(src,State::TransferSrc)?;
+                if src==dst || images.desc(src)?.extent(src.mip)?!=images.desc(dst)?.extent(dst.mip)?{
+                    return Err("image copy extent or identity mismatch".into());
+                }
+                images.write(dst,State::TransferDst)?;
+                commands.push(Command::ImageCopy{src,dst});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
     if commands.is_empty() || reads.is_empty() { return Err("empty execution/readback".into()); }
     if submissions.last().map_or(0,|x|x.0)<commands.len(){submissions.push((commands.len(),false));}
-    Ok(Plan{memory,commands,reads,submissions})
+    let image_bytes=images.bytes();
+    if memory.resident_bytes().checked_add(image_bytes).ok_or("logical budget overflow")?>BUDGET{return Err("combined image/buffer budget exceeded".into());}
+    Ok(Plan{memory,commands,reads,submissions,images:images.into_descs(),image_bytes})
 }
 
 pub fn fixture()->Vec<u8> {
@@ -179,6 +230,12 @@ impl Backend for Reference {
         fn write(storage:&mut BTreeMap<u64,Vec<u8>>,s:Span)->&mut [u8] {
             &mut storage.get_mut(&s.backing).unwrap()[s.offset as usize..(s.offset+s.size) as usize]
         }
+        let mut pixels=BTreeMap::<Subresource,Vec<u8>>::new();
+        for (&id,desc) in plan.images(){
+            for mip in 0..desc.mips{for layer in 0..desc.layers{
+                pixels.insert(Subresource{id,mip,layer},vec![0;desc.bytes(mip)? as usize]);
+            }}
+        }
         for &c in plan.commands() {
             match c {
                 Command::Fill{dst,value}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&value.to_le_bytes())},
@@ -201,6 +258,16 @@ impl Backend for Reference {
                     let value=if wave==32{i as u32}else{40};
                     x.copy_from_slice(&value.to_le_bytes());
                 },
+                Command::ImageTransition{..}=>{},
+                Command::ImageUpload{sub,src}=>pixels.get_mut(&sub).unwrap().copy_from_slice(read(&storage,src)),
+                Command::ImageRead{sub,dst}=>write(&mut storage,dst).copy_from_slice(&pixels[&sub]),
+                Command::ImageCopy{src,dst}=>{let data=pixels[&src].clone();pixels.get_mut(&dst).unwrap().copy_from_slice(&data);},
+                Command::ImageDraw{sub,rgba,left}=>{
+                    let (width,_)=plan.images[&sub.id].extent(sub.mip)?;
+                    for (i,pixel) in pixels.get_mut(&sub).unwrap().chunks_exact_mut(4).enumerate(){
+                        if !left || i%(width as usize)<(width/2) as usize{pixel.copy_from_slice(&rgba.to_le_bytes());}
+                    }
+                },
                 Command::Raster{dst,width,height:_}=>{
                     for (i,pixel) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
                         pixel.copy_from_slice(if i%(width as usize)<width as usize/2{&[0,255,255,255]}else{&[0,0,255,255]});
@@ -210,7 +277,7 @@ impl Backend for Reference {
             }
         }
         Ok(Receipt{outputs:plan.reads.iter().map(|&s|read(&storage,s).to_vec()).collect(),elapsed_ns:start.elapsed().as_nanos(),
-            logical_resident_bytes:plan.memory.resident_bytes(),physical_allocation_bytes:None,commands:plan.commands.len(),pipeline_builds:0})
+            logical_resident_bytes:plan.logical_bytes(),physical_allocation_bytes:None,commands:plan.commands.len(),pipeline_builds:0})
     }
 }
 pub fn compare(expected:&Receipt,actual:&Receipt)->Result<()> {
