@@ -49,6 +49,7 @@ int main(void){
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
     const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
     const char *direct_flag=getenv("WORMHOLE_NATIVE_COMPUTE_DIRECT");int direct=direct_flag&&strcmp(direct_flag,"1")==0;CHECK(!direct||mixed);
+    int jit=getenv("WORMHOLE_NATIVE_COMPUTE_JIT_TEST")!=NULL;CHECK(!jit||!multi);
     static uint8_t rb[128],cs[1048577],cs2[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr==88&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -56,10 +57,17 @@ int main(void){
     CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
     CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
     D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
+    if(jit){
+        // Unsupported container must fail before compiling or creating a PSO.
+        uint8_t saved=cs[0];cs[0]=0;void *bad=(void *)1;
+        CHECK(AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&bad)==E_INVALIDARG&&!bad);
+        cs[0]=saved;
+    }
     CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
     // Independently created COM objects must retain a shared native pipeline.
     void *duplicate=NULL;CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&duplicate));
     CHECK(duplicate&&duplicate!=pso);CHECK(AT(pso,2,Release)(pso)==0);pso=duplicate;
+    if(jit){CHECK(AT(pso,2,Release)(pso)==0);pso=NULL;CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));}
     if(multi){
         size_t n=read_file("cs2.guest",cs2,sizeof(cs2));CHECK(n);
         p.CS=(D3D12_SHADER_BYTECODE){cs2,n};
@@ -136,8 +144,8 @@ int main(void){
         CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
         AT(l,15,Copy)(l,readback,0,out,0,512);CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
     }
-    D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(multi&&i>=64?41u:40u));AT(readback,9,Unmap)(readback,0,&empty);
+    D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(jit?57u:multi&&i>=64?41u:40u));AT(readback,9,Unmap)(readback,0,&empty);
     if(direct){CHECK(!AT(image_read,8,Map)(image_read,0,&full,(void **)&mapped));for(unsigned i=0;i<4;i++)CHECK(mapped[i]==0xff00ff00u);AT(image_read,9,Unmap)(image_read,0,&empty);AT(rtv,2,Release)(rtv);AT(image,2,Release)(image);AT(image_read,2,Release)(image_read);}
     AT(out,2,Release)(out);AT(readback,2,Release)(readback);if(!mixed){AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);}CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
-    if(direct)puts("V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128");else if(mixed)puts("V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1");else if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
+    if(jit)puts("V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0");else if(direct)puts("V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128");else if(mixed)puts("V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1");else if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
 }

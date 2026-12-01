@@ -10,6 +10,7 @@ def main():
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--marker",default="V06E PE RPC PASS bytes=64 batch_bytes=272 timeline=4 stale_rejected=1")
     p.add_argument("--wine",default="wine")
+    p.add_argument("--guest-timeout",type=int,default=90)
     p.add_argument("--host-marker",help="Additional required native host log marker")
     p.add_argument("--guest-marker",help="Additional required PE guest log marker")
     p.add_argument("--require-device",help="Require exact Vulkan vendor:device in host log")
@@ -33,7 +34,7 @@ def main():
                 arena_win=subprocess.check_output([a.wine,"winepath.exe","-w",str(arena)],env=env,text=True,timeout=30).strip()
                 assert arena_win
                 env["WORMHOLE_NATIVE_ARENA"]=arena_win
-                r=subprocess.run([a.wine,str(a.guest.resolve())],env=env,capture_output=True,text=True,timeout=90,cwd=a.guest.resolve().parent)
+                r=subprocess.run([a.wine,str(a.guest.resolve())],env=env,capture_output=True,text=True,timeout=a.guest_timeout,cwd=a.guest.resolve().parent)
                 (a.out/"guest.log").write_text(r.stdout+r.stderr)
                 print(r.stdout+r.stderr,end="")
                 assert r.returncode==0 and a.marker in r.stdout

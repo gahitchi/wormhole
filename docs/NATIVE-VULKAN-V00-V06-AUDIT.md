@@ -215,3 +215,26 @@ queue CI case uses a placed UAV at nonzero heap offset, closes the heap while
 the view remains live, rejects the retired sibling address and verifies GPU
 writes through the surviving view. Other descriptor kinds, arbitrary shader
 access and real XMem shader backing remain outstanding.
+
+## On-demand FSPX translation in the persistent compute runtime
+
+An exact library miss can now opt into local compilation through the pinned
+Leonida toolchain, configured by absolute WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT
+and WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE paths. The actual Xbox PSO call passes
+the checked FSPX code to the compiler, validates its module and ABI metadata,
+and caches the resulting exact guest identity within the existing bounded
+library. A second handle reuses the live pipeline; after final release a new
+pipeline uses the cached module without recompiling. Software mode is derived
+from the selected CPU device and explicit software selector. No network or
+persistent game-data export is added. Only the synchronous PSO creation call
+has an extended transport reply deadline.
+
+This path explicitly accepts trusted local shader inputs only: physical GPU
+addresses are not a security sandbox. Currently supported configuration is
+single root UAV, wave64, 64x1x1, two SGPR address words, no set-0 descriptors,
+no native config interpretation. FSPX with config, XDAT JIT, other layouts,
+stages, workgroups, resource types and persistent disk caching remain open.
+The CI gate uses a new binary-origin shader producing 57, with no prepared
+packages present, checks 128 words, unknown container rejection, one compile,
+two native pipeline creations and one live reuse. Hosted and hardware
+acceptance pending; no claim of general title shader compatibility.

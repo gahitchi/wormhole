@@ -7,6 +7,7 @@ on:
       - 'tools/native-vulkan/binary_input.py'
       - 'tools/native-vulkan/compile_rdna2.py'
       - 'tools/native-vulkan/compile_fspx.py'
+      - 'tools/native-vulkan/compile_runtime_compute.py'
       - 'tools/native-vulkan/build_xdat_helper.py'
       - 'tools/native-vulkan/test_xdat_helper.py'
       - 'tools/native-vulkan/xdat-helper/**'
@@ -199,6 +200,29 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-direct-execution" --marker "V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128" --guest-marker "V06 MIXED DIRECT dispatches=2 copies=2 image_ops=3 groups=5" --host-marker "V06 COMPUTE_BATCH dispatches=1 submissions=1"
           test "$(grep -c 'V06 COMPUTE_BATCH dispatches=1 submissions=1' "$RUNNER_TEMP/compute-direct-execution/host.log")" -eq 2
+      - name: Compile previously unseen compute container during Xbox PSO creation
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT="$PWD/tools/native-vulkan/compile_runtime_compute.py" WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/leonida" WORMHOLE_NATIVE_COMPUTE_JIT_TEST=1
+          mkdir "$RUNNER_TEMP/compute-jit"
+          cp "$RUNNER_TEMP/compute-test/"{root.guest,d3d12_xs_native.dll,xbox-compute-guest.exe} "$RUNNER_TEMP/compute-jit/"
+          PYTHONPATH="$PWD/tools/native-vulkan" python3 - "$RUNNER_TEMP/compute-jit" <<'PY'
+          import pathlib,sys
+          from binary_input import assemble_fixture
+          from prepare_compute_library import fspx_container
+          d=pathlib.Path(sys.argv[1])
+          assemble_fixture(["v_lshlrev_b32 v1, 2, v0","v_readlane_b32 s2, v0, 57","v_mov_b32 v2, s2","global_store_dword v1, v2, s[0:1]","s_endpgm"],64,d/"new.bin")
+          (d/"cs.guest").write_bytes(fspx_container((d/"new.bin").read_bytes()))
+          assert not (d/"compute.whcso").exists() and not (d/"compute-library").exists()
+          PY
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-jit/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-jit" --out "$RUNNER_TEMP/compute-jit-execution" --guest-timeout 300 --marker "V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0" --host-marker "V06 COMPUTE_JIT_COMPILE packages=1"
+          test "$(grep -c 'V06 COMPUTE_JIT_COMPILE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 2
+          test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -311,4 +335,5 @@ jobs:
             ${{ runner.temp }}/compute-multi-execution/
             ${{ runner.temp }}/compute-mixed-execution/
             ${{ runner.temp }}/compute-direct-execution/
+            ${{ runner.temp }}/compute-jit-execution/
           if-no-files-found: warn

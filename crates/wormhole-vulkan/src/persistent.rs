@@ -346,7 +346,8 @@ impl Store{
         if !self.translated||!self.bda{return Err(Error::Invalid);}
         if self.compute_handles.len()>=128{return Err(Error::Limit);}
         if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
-        let (identity,package)=self.compute_library.as_ref().ok_or(Error::Backend)?.lookup(data).map_err(|_|Error::Invalid)?.ok_or(Error::Invalid)?;
+        let software=unsafe{self.instance.get_physical_device_properties(self.physical)}.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+        let (identity,package)=self.compute_library.as_mut().ok_or(Error::Backend)?.resolve(data,software).map_err(|e|{eprintln!("V06 compute resolution: {e}");Error::Invalid})?.ok_or(Error::Invalid)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         // The identity is a keyed bucket plus an exact-match ordinal, never a hash alone.
         // Each guest handle is unique and independently retired. Only the live Vulkan

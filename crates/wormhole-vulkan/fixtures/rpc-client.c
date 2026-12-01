@@ -84,11 +84,19 @@ int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,s
         }else if(rpc->arena&&op==12&&n==20&&out_n&&get32((const uint8_t *)body+16)==out_n){
             op=31;shared_read=1;
         }
+        // On-demand compilation is synchronous; only the pipeline-create
+        // reply may use the longer deadline. Other RPCs retain 30 seconds.
+        int compiler_wait=op==35&&getenv("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT")!=NULL;
+        DWORD timeout=300000;
+        if(compiler_wait&&setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){
+            closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;LeaveCriticalSection(&rpc->lock);return -3;
+        }
         wh_put32(head,op);wh_put32(head+4,(uint32_t)n);
         if(send_all(rpc->socket,head,8)&&send_all(rpc->socket,body,n)){
             status=receive(rpc,shared_read?NULL:out,shared_read?0:out_n);
             if(!status&&shared_read){MemoryBarrier();memcpy(out,rpc->arena,out_n);}
         }else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
+        if(compiler_wait&&rpc->socket!=INVALID_SOCKET){timeout=30000;if(setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;status=-3;}}
     }
     LeaveCriticalSection(&rpc->lock);return status;
 }

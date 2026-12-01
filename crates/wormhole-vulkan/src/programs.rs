@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Trusted, prevalidated local native shader library. Exact guest bytecode and
-//! root bytes select the module pair; no shader-name or approximate fallback.
+//! Exact guest bytecode and root identities select validated modules.
+//! Opt-in local compute compilation supports a reviewed root-data ABI;
+//! no shader-name or approximate fallback.
 use std::{fs,io::{Read,Cursor},path::Path,collections::HashMap,hash::{BuildHasher,RandomState}};
 use crate::containers;
 const MAX_BLOB:usize=1024*1024;
@@ -81,7 +82,7 @@ impl ComputePackage{
 /// Exact full guest bytes are always compared, including on hash collision.
 pub(crate) type ComputeIdentity=(u64,usize);
 pub(crate) struct ComputeLibrary{
-    hasher:RandomState,entries:HashMap<u64,Vec<ComputePackage>>,
+    hasher:RandomState,entries:HashMap<u64,Vec<ComputePackage>>,count:usize,bytes:usize,
 }
 impl ComputeLibrary{
     fn key(&self,root:&[u8],code:&[u8])->u64{self.hasher.hash_one((root,code))}
@@ -89,7 +90,10 @@ impl ComputeLibrary{
         let key=self.key(&package.root,&package.code);
         let bucket=self.entries.entry(key).or_default();
         if bucket.iter().any(|p|p.root==package.root&&p.code==package.code){return Err("duplicate compute pipeline identity".into());}
-        bucket.push(package);Ok(())
+        let size=package.root.len().checked_add(package.code.len()).and_then(|n|n.checked_add(package.words.len().checked_mul(4)?)).ok_or("compute package overflow")?;
+        let bytes=self.bytes.checked_add(size).filter(|&n|n<=MAX_LIBRARY).ok_or("compute library byte budget")?;
+        if self.count>=1024{return Err("compute library count budget".into());}
+        bucket.push(package);self.bytes=bytes;self.count+=1;Ok(())
     }
     pub(crate) fn load(dir:&Path)->Result<Self,String>{
         let mut files=Vec::new();
@@ -115,7 +119,7 @@ impl ComputeLibrary{
             Err(e)=>return Err(e.to_string()),
         }
         files.sort_unstable();
-        let mut result=Self{hasher:RandomState::new(),entries:HashMap::new()};
+        let mut result=Self{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};
         let mut total=0usize;
         for path in files{
             let mut data=Vec::new();
@@ -125,6 +129,17 @@ impl ComputeLibrary{
         }
         Ok(result)
     }
+    pub(crate) fn resolve(&mut self,data:&[u8],software:bool)->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
+        if self.lookup(data)?.is_none(){
+            if std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").is_none(){return Ok(None);}
+            if self.count>=1024{return Err("compute library count budget".into());}
+            let p=split(data,2,MAX_BLOB)?;
+            let package=compile_runtime_compute(p[0],p[1],software)?;
+            self.insert(package)?;
+            println!("V06 COMPUTE_JIT_COMPILE packages={}",self.count);
+        }
+        self.lookup(data)
+    }
     pub(crate) fn lookup(&self,data:&[u8])->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
         let p=split(data,2,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
@@ -133,6 +148,41 @@ impl ComputeLibrary{
             .find(|(_,e)|e.root==p[0]&&e.code==p[1]).map(|(index,e)|((key,index),e))))
     }
 }
+// The existing pipeline layout represents exactly one root UAV and its
+// two SGPR address words. Do not silently drop any additional user data.
+fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<&'a [u8],String>{
+    use crate::rootsig::Binding;
+    let r=containers::root_signature(root)?;
+    if r.version!=1||r.flags!=0||!r.static_samplers.is_empty()||r.parameters.len()!=1||
+        r.parameters[0].visibility!=0||r.parameters[0].binding!=(Binding::Address{kind:4,register:0,space:0,flags:0}){
+        return Err("unsupported runtime compute root ABI".into());
+    }
+    let c=containers::compute_container(code)?;
+    if c.threads!=[64,1,1]||c.waves!=Some((64,64))||c.native.config.is_some(){
+        return Err("unsupported runtime compute configuration".into());
+    }
+    if c.native.code.len()>MAX_BLOB{return Err("runtime code limit".into());}
+    Ok(c.native.code)
+}
+fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputePackage,String>{
+    use std::{io::Write,process::{Command,Stdio},path::PathBuf};
+    let raw=runtime_compute_code(root,code)?;
+    let script=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").ok_or("runtime compiler not configured")?);
+    let source=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE").ok_or("runtime compiler source not configured")?);
+    if !script.is_absolute()||!script.is_file()||!source.is_absolute()||!source.is_dir(){
+        return Err("runtime compiler paths must be absolute and available".into());
+    }
+    let mut command=Command::new("python3");
+    command.arg("-I").arg(script).arg("--source").arg(source);
+    if software{command.arg("--software-integer");}
+    let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e|e.to_string())?;
+    let written=child.stdin.take().ok_or("compiler stdin")?.write_all(raw);
+    if let Err(e)=written{let _=child.kill();let _=child.wait();return Err(e.to_string());}
+    let output=child.wait_with_output().map_err(|e|e.to_string())?;
+    if !output.status.success()||output.stdout.len()<20||output.stdout.len()>MAX_BLOB{return Err("runtime translation rejected".into());}
+    let words=ash::util::read_spv(&mut Cursor::new(output.stdout)).map_err(|e|e.to_string())?;
+    Ok(ComputePackage{root:root.to_vec(),code:code.to_vec(),words})
+}
 #[cfg(test)]
 mod compute_library_tests{
     use super::*;
@@ -140,7 +190,7 @@ mod compute_library_tests{
         let mut p=Vec::new();p.extend((root.len() as u32).to_le_bytes());p.extend((code.len() as u32).to_le_bytes());p.extend(root);p.extend(code);p
     }
     #[test]fn indexed_exact_identity(){
-        let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new()};
+        let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};
         for i in 0..1024u32{l.insert(ComputePackage{root:vec![1],code:i.to_le_bytes().to_vec(),words:vec![i]}).unwrap();}
         let mut identities=std::collections::BTreeSet::new();
         for i in 0..1024u32{

@@ -45,6 +45,9 @@ fn parts(data:&[u8])->Result<Vec<Part<'_>>,String>{
     Ok(result)
 }
 pub(crate) fn validate_dxbc(data:&[u8])->Result<(),String>{parts(data).map(|_|())}
+pub(crate) fn root_signature(data:&[u8])->Result<crate::rootsig::Signature,String>{
+    let p=parts(data)?;crate::rootsig::parse(single(&p,*b"RTS0")?)
+}
 #[derive(Debug)]
 pub struct Fspx<'a>{pub code:&'a [u8],pub config:Option<[u32;7]>}
 fn validate_fspx(data:&[u8])->Result<(),String>{parse_fspx(data).map(|_|())}
