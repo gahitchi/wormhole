@@ -7,7 +7,7 @@ on:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan*.yml'
   pull_request:
-    branches: [experimental/native-vulkan]
+    branches: [experimental/native-vulkan, mvp/consolidation-qualification]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -66,6 +66,8 @@ jobs:
           mkdir "$out"
           cc=x86_64-w64-mingw32-gcc
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$out/d3d12_xs_native_ordinal.dll"
+          python3 ../../tools/native-vulkan/check_mvp_exports.py "$out/d3d12_xs_native_ordinal.dll"
           for src in fixtures/xbox-*-guest.c; do
             "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$src" -luuid -o "$out/$(basename "$src" .c).exe"
           done
