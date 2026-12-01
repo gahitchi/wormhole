@@ -5,12 +5,21 @@ import argparse,hashlib,json,pathlib,struct,subprocess,sys,tempfile
 from qualify_leonida_compiler import PIN,TREE
 from prepare_pso_library import container
 
-def fspx_container(code):
-    # Synthetic payloads in the documented FSPX and PSV0 layouts.
-    fspx=b"FSPX"+struct.pack("<7I",1,1,32+len(code),6,32,len(code),0)+code
-    runtime=bytearray(48);struct.pack_into("<2I",runtime,16,64,64);runtime[24]=5;struct.pack_into("<3I",runtime,36,64,1,1)
+def fspx_container(code, *, configured=False):
+    # Synthetic bytes in the documented native layouts; configured mode uses
+    # the real ACCC part spelling and a kind-0 state record.
+    if configured:
+        state=struct.pack("<7I",0,0,0,0x00010040,1,0x402c0000,4)
+        fspx=b"FSPX"+struct.pack("<11I",1,2,76+len(code),0,48,len(state),0,6,76,len(code),0)+state+code
+        tag=b"ACCC"
+    else:
+        fspx=b"FSPX"+struct.pack("<7I",1,1,32+len(code),6,32,len(code),0)+code
+        tag=b"FSPX"
+    runtime=bytearray(48)
+    if not configured:struct.pack_into("<2I",runtime,16,64,64)
+    runtime[24]=5;struct.pack_into("<3I",runtime,36,64,1,1)
     psv=struct.pack("<I",len(runtime))+runtime
-    parts=[b"FSPX"+struct.pack("<I",len(fspx))+fspx,b"PSV0"+struct.pack("<I",len(psv))+psv]
+    parts=[tag+struct.pack("<I",len(fspx))+fspx,b"PSV0"+struct.pack("<I",len(psv))+psv]
     return b"DXBC"+bytes(16)+struct.pack("<5I",1,40+sum(map(len,parts)),2,40,40+len(parts[0]))+b"".join(parts)
 
 def main():

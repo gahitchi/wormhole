@@ -216,7 +216,7 @@ jobs:
           from prepare_compute_library import fspx_container
           d=pathlib.Path(sys.argv[1])
           assemble_fixture(["v_lshlrev_b32 v1, 2, v0","v_readlane_b32 s2, v0, 57","v_mov_b32 v2, s2","global_store_dword v1, v2, s[0:1]","s_endpgm"],64,d/"new.bin")
-          (d/"cs.guest").write_bytes(fspx_container((d/"new.bin").read_bytes()))
+          (d/"cs.guest").write_bytes(fspx_container((d/"new.bin").read_bytes(),configured=True))
           assert not (d/"compute.whcso").exists() and not (d/"compute-library").exists()
           PY
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-jit/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-jit" --out "$RUNNER_TEMP/compute-jit-execution" --guest-timeout 300 --marker "V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0" --host-marker "V06 COMPUTE_JIT_COMPILE packages=1"

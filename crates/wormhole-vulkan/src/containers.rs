@@ -36,7 +36,7 @@ fn parts(data:&[u8])->Result<Vec<Part<'_>>,String>{
             if root{return Err("duplicate root signature part".into());}
             root=true;crate::rootsig::parse(&data[body..limit])?;
         }
-        if &data[at..at+4]==b"FSPX"{
+        if &data[at..at+4]==b"FSPX"||(&data[at..at+4]==b"ACCC"&&data[body..limit].starts_with(b"FSPX")){
             if native{return Err("duplicate native program part".into());}
             native=true;validate_fspx(&data[body..limit])?;
         }
@@ -80,6 +80,17 @@ pub fn parse_fspx(data:&[u8])->Result<Fspx<'_>,String>{
 pub struct Compute<'a>{
     pub native:Fspx<'a>,pub threads:[u32;3],pub waves:Option<(u32,u32)>,
 }
+/// Dispatch-state fields cross-checked against upstream FSPX format notes.
+/// Preserve the complete raw register words; no guessed descriptor mapping.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ComputeState{pub threads:[u32;3],pub wave:u32,pub rsrc1:u32,pub rsrc2:u32}
+impl ComputeState{
+    pub fn from_config(w:[u32;7])->Result<Self,String>{
+        let threads=[w[3]&0xffff,w[3]>>16,w[4]&0xffff];
+        if threads.iter().try_fold(1u32,|a,&n|a.checked_mul(n)).filter(|&n|n>0&&n<=1024).is_none(){return Err("invalid FSPX state workgroup".into());}
+        Ok(Self{threads,wave:if w[4]&(1<<20)!=0{32}else{64},rsrc1:w[5],rsrc2:w[6]})
+    }
+}
 fn single<'a>(parts:&[Part<'a>],tag:[u8;4])->Result<&'a [u8],String>{
     let mut it=parts.iter().filter(|p|p.tag==tag);
     let body=it.next().ok_or("missing required shader part")?.body;
@@ -100,7 +111,19 @@ pub fn compute_container(data:&[u8])->Result<Compute<'_>,String>{
     let min=word(runtime,16)? as u32;let max=word(runtime,20)? as u32;
     if min>max{return Err("invalid PSV0 wave bounds".into());}
     let waves=if min==0&&(max==0||max==u32::MAX){None}else{Some((min,max))};
-    Ok(Compute{native:parse_fspx(single(&parts,*b"FSPX")?)?,threads,waves})
+    // Real native DXBC uses ACCC; retain FSPX only as the legacy fixture tag.
+    let mut native=parts.iter().filter(|p|p.tag==*b"ACCC"||p.tag==*b"FSPX");
+    let part=native.next().ok_or("missing FSPX native part")?;
+    if native.next().is_some(){return Err("ambiguous native compute part".into());}
+    let native=parse_fspx(part.body)?;
+    if part.tag==*b"ACCC"&&native.config.is_none(){return Err("ACCC dispatch state missing".into());}
+    if let Some(config)=native.config{
+        let state=ComputeState::from_config(config)?;
+        if state.threads!=threads||waves.is_some_and(|(lo,hi)|state.wave<lo||state.wave>hi){
+            return Err("FSPX dispatch state conflicts with PSV0".into());
+        }
+    }
+    Ok(Compute{native,threads,waves})
 }
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
     if data.starts_with(b"DXBC"){validate_dxbc(data)}else{Ok(())}
@@ -132,6 +155,24 @@ mod tests{
         for i in 0..d.len(){assert!(compute_container(&d[..i]).is_err());}
         d[at+28]=0;assert!(compute_container(&d).is_err());d[at+28]=5;
         d[at+40..at+44].copy_from_slice(&u32::MAX.to_le_bytes());assert!(compute_container(&d).is_err());
+    }
+    #[test]fn accc_configured_container(){
+        let state=[0,0,0,0x00010040,1,0x402c0000,4];
+        let fspx=bytes(&[0x58505346,1,2,80,0,48,28,0,6,76,4,0,0,0,0,0x00010040,1,0x402c0000,4,0xbf810000]);
+        let mut psv=vec![0u8;52];psv[..4].copy_from_slice(&48u32.to_le_bytes());psv[28]=5;psv[40]=64;psv[44]=1;psv[48]=1;
+        let size=40+8+fspx.len()+8+psv.len();
+        let mut d=bytes(&[0x43425844,0,0,0,0,1,size as u32,2,40,(48+fspx.len()) as u32]);
+        d.extend(b"ACCC");d.extend((fspx.len() as u32).to_le_bytes());d.extend(&fspx);
+        d.extend(b"PSV0");d.extend((psv.len() as u32).to_le_bytes());let at=d.len();d.extend(&psv);
+        let c=compute_container(&d).unwrap();
+        assert_eq!(c.native.config,Some(state));assert_eq!(c.waves,None);
+        assert_eq!(ComputeState::from_config(state).unwrap(),ComputeState{threads:[64,1,1],wave:64,rsrc1:0x402c0000,rsrc2:4});
+        // Unconstrained PSV0 can use state wave, but contradictory declared
+        // wave or dimensions cannot be silently ignored.
+        d[at+20..at+24].copy_from_slice(&32u32.to_le_bytes());d[at+24..at+28].copy_from_slice(&32u32.to_le_bytes());
+        assert!(compute_container(&d).is_err());
+        d[at+20..at+28].fill(0);d[at+40]=32;assert!(compute_container(&d).is_err());
+        d[at+40]=64;assert!(compute_container(&d).is_ok());
     }
     #[test]fn checked_fspx(){
         let d=bytes(&[0x58505346,1,1,36,6,32,4,0,0xbf810000]);

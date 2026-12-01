@@ -238,3 +238,20 @@ The CI gate uses a new binary-origin shader producing 57, with no prepared
 packages present, checks 128 words, unknown container rejection, one compile,
 two native pipeline creations and one live reuse. Hosted and hardware
 acceptance pending; no claim of general title shader compatibility.
+
+## ACCC container and dispatch state reconciliation
+
+The parser now recognizes actual ACCC/FSPX DXBC parts as well as the older
+fixture spelling, rejects ambiguous native parts and checks the packed
+thread dimensions and wave selector against PSV0 when configuration exists.
+ACCC requires a kind-0 record. The runtime compiler accepts the narrow
+existing address ABI when the state specifies it, including unconstrained
+PSV0 wave bounds resolved by the state. Full container bytes remain the
+identity; no metadata normalization or approximate cache hit. Reviewed
+references: TuxBox 6e2c5dab runtime/d3d12/src/device/shader_cache.rs and
+Leonida https://git.tuxy.dev/tuxy/Leonida/src/branch/main/docs/fspx.md
+(kind-0 mapping; upstream current documentation, not the pinned compiler
+revision), and LLVM AMDGPUUsage GFX10 COMPUTE_PGM_RSRC1/2 tables.
+The current JIT gate uses independent ACCC bytes with configuration instead
+of the legacy tag. Other state profiles, FSPX hash prologue/padding handling,
+resource tables, slot 67 and production title shaders remain unresolved.

@@ -158,8 +158,20 @@ fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<&'a [u8],String>{
         return Err("unsupported runtime compute root ABI".into());
     }
     let c=containers::compute_container(code)?;
-    if c.threads!=[64,1,1]||c.waves!=Some((64,64))||c.native.config.is_some(){
-        return Err("unsupported runtime compute configuration".into());
+    if c.threads!=[64,1,1]{return Err("unsupported runtime compute workgroup".into());}
+    if let Some(config)=c.native.config{
+        let state=containers::ComputeState::from_config(config)?;
+        // Only the already-supported two-user-SGPR address ABI: no scratch,
+        // group ID SGPRs, LDS allocation or additional work-item ID VGPRs.
+        // Match the documented floating-point mode; scheduling and register
+        // allocation hints do not become guest root data.
+        let allowed_rsrc1=0x0000_003f|0x000f_f000|(1<<21)|(7<<29);
+        if state.wave!=64||state.rsrc2!=4||config[2]!=0||config[4]!=1||
+            state.rsrc1&!allowed_rsrc1!=0||state.rsrc1&0x002f_f000!=0x002c_0000{
+            return Err("unsupported FSPX dispatch register profile".into());
+        }
+    }else if c.waves!=Some((64,64)){
+        return Err("missing unambiguous wave metadata".into());
     }
     if c.native.code.len()>MAX_BLOB{return Err("runtime code limit".into());}
     Ok(c.native.code)
