@@ -154,7 +154,7 @@ fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool,Opt
     use crate::rootsig::Binding;
     let r=containers::root_signature(root)?;
     let inline=if std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()==Ok("1"){
-        Some(crate::rootsig::inline_compute_layout(&r)?)
+        Some(crate::rootsig::inline_compute_layout_profile(&r,std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()==Ok("1"))?)
     }else{
         if r.version!=1||r.flags!=0||!r.static_samplers.is_empty()||r.parameters.len()!=1||
             r.parameters[0].visibility!=0||r.parameters[0].binding!=(Binding::Address{kind:4,register:0,space:0,flags:0}){
@@ -200,7 +200,7 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
         let mut kinds=vec![b'-';p.user_sgprs as usize];
         for &(kind,start,count) in &p.parameters{
             let at=start as usize;
-            if kind==1{kinds[at..at+count as usize].fill(b'c');}else{kinds[at]=b'l';kinds[at+1]=b'h';}
+            if kind==0{kinds[at]=b't';}else if kind==1{kinds[at..at+count as usize].fill(b'c');}else{kinds[at]=b'l';kinds[at+1]=b'h';}
         }
         let kinds=String::from_utf8(kinds).map_err(|e|e.to_string())?;
         command.arg("--user-sgprs").arg(p.user_sgprs.to_string()).arg(format!("--root-kinds={kinds}"));

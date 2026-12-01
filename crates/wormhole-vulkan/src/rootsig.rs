@@ -106,15 +106,25 @@ pub fn table_spans(ranges:&[Range])->Result<Vec<TableSpan>,String>{
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct InlineComputeLayout{pub parameters:Vec<(u32,u32,u32)>,pub user_sgprs:u32}
 pub fn inline_compute_layout(signature:&Signature)->Result<InlineComputeLayout,String>{
+    inline_compute_layout_profile(signature,false)
+}
+/// The first table profile is intentionally restricted to one finite UAV
+/// range containing one raw buffer view. Metadata does not authorize other
+/// descriptor encodings or table extents.
+pub fn inline_compute_layout_profile(signature:&Signature,allow_table:bool)->Result<InlineComputeLayout,String>{
     if signature.flags!=0||!signature.static_samplers.is_empty()||signature.parameters.is_empty(){
         return Err("unsupported inline compute signature flags/samplers".into());
     }
-    let mut at=4u32;let mut parameters=Vec::new();
+    let mut at=4u32;let mut parameters=Vec::new();let mut has_table=false;
     for p in &signature.parameters{
         if p.visibility!=0{return Err("non-compute visibility".into());}
-        let (kind,n)=match p.binding{
-            Binding::Constants{words,..} if words>0=>(1,words),
-            Binding::Address{kind,flags:0,..} if (2..=4).contains(&kind)=>(kind,2),
+        let (kind,n)=match &p.binding{
+            Binding::Constants{words,..} if *words>0=>(1,*words),
+            Binding::Address{kind,flags:0,..} if (2..=4).contains(kind)=>(*kind,2),
+            Binding::Table(r) if allow_table&&!has_table&&r.len()==1&&r[0].kind==1&&r[0].count==1&&
+                r[0].flags==0&&(r[0].offset==0||r[0].offset==u32::MAX)=>{
+                    has_table=true;(0,1)
+                },
             _=>return Err("descriptor table, flags or spill ABI unsupported".into()),
         };
         let end=at.checked_add(n).filter(|&v|v<=31).ok_or("inline compute SGPR overflow")?;
@@ -155,6 +165,17 @@ mod tests{
         assert_eq!(inline_compute_layout(&s).unwrap(),InlineComputeLayout{parameters:vec![(1,4,2),(4,6,2),(4,8,2)],user_sgprs:10});
         s.parameters[0].binding=Binding::Constants{register:0,space:0,words:24};
         assert!(inline_compute_layout(&s).is_err());
+    }
+    #[test]fn inline_single_uav_table(){
+        let mut s=Signature{version:1,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:1,count:1,register:0,space:0,flags:0,offset:0}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:1}},
+        ]};
+        assert!(inline_compute_layout(&s).is_err());
+        assert_eq!(inline_compute_layout_profile(&s,true).unwrap(),InlineComputeLayout{parameters:vec![(0,4,1),(1,5,1)],user_sgprs:6});
+        s.parameters.push(s.parameters[0].clone());assert!(inline_compute_layout_profile(&s,true).is_err());s.parameters.pop();
+        let Binding::Table(r)=&mut s.parameters[0].binding else{panic!()};r[0].count=2;
+        assert!(inline_compute_layout_profile(&s,true).is_err());
     }
     #[test]fn static_sampler_raw_words(){
         let mut w=vec![2,0,0,1,24,7];w.extend(0..13);

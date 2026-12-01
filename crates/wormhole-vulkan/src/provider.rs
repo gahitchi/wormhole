@@ -332,3 +332,9 @@ pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:u
         Ok(())
     })
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_table_snapshot_v2(id:u64,backing:u64,offset:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let table=buffer_call(id,|s|s.table_snapshot(backing,offset,size))?;unsafe{out.write_unaligned(table)};Ok(())})
+}

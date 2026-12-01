@@ -9,6 +9,21 @@ const PROBES:usize=8;
 const OCCUPIED:u32=0xa11ca7ed;
 const MAX_CAPACITY:usize=1<<20;
 
+/// GFX10 raw (stride-zero) V# for untyped DWORD access. The arena offset
+/// is intentionally not a host device address. NUM_RECORDS is a byte count;
+/// OOB_SELECT=3 selects raw bounds. Identity component selectors are set,
+/// but typed formats are not authorized by this profile.
+pub fn raw_buffer_vsharp(offset:u64,bytes:u64)->Result<[u8;32]>{
+    if offset==0||offset%4!=0||bytes==0||bytes%4!=0||
+        offset.checked_add(bytes).is_none_or(|end|end>u32::MAX as u64){
+        return Err("invalid raw descriptor aperture".into());
+    }
+    let mut result=[0u8;32];
+    for (i,w) in [offset as u32,0,bytes as u32,0x3000_0fac].into_iter().enumerate(){
+        result[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());
+    }
+    Ok(result)
+}
 pub fn hash(key:&Key)->u32{
     key.iter().fold(2166136261u32,|h,w|(h^w).wrapping_mul(16777619))
 }
@@ -92,6 +107,14 @@ mod tests{
             if words[i..i+8]==key[..]{return words[i+8];}
         }
         0
+    }
+    #[test]fn raw_buffer_encoding(){
+        let bytes=raw_buffer_vsharp(0x123400,256).unwrap();
+        let w:Vec<u32>=bytes.chunks_exact(4).map(|s|u32::from_le_bytes(s.try_into().unwrap())).collect();
+        assert_eq!(w,[0x123400,0,256,0x30000fac,0,0,0,0]);
+        for (off,n) in [(0,4),(1,4),(4,0),(4,2),(0xffff_fffc,4),(u64::MAX-3,8)]{
+            assert!(raw_buffer_vsharp(off,n).is_err());
+        }
     }
     #[test]fn collision_miss_and_layout(){
         let a=[0x10,22<<20,0,0,0,0,0,0];let b=[0x20,22<<20,0,0,0,0,0,0];

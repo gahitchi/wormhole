@@ -439,3 +439,28 @@ exact byte coverage and all root checks, and report a rejected mnemonic
 rather than silently allowing unknown instructions. Add positive and
 negative suffix controls. This is a proposed format fix pending actual
 decoder evidence; the known physical receipt is not a blanket authorization.
+
+## First native GPU buffer descriptor table profile
+
+WORMHOLE_NATIVE_BUFFER_TABLES=1 (with inline roots, descriptor heaps and the
+shared BDA arena) adds one finite single-UAV table parameter in one SGPR.
+Root-table slot 35 validates the bound heap and aligned handle. The dispatch
+captures one raw UAV descriptor through RPC 44, retaining its backing view
+and its private device-local snapshot. The host resolves the checked placed
+buffer to its arena offset, encodes a stride-zero V# with byte count and raw
+OOB_SELECT 3, uploads 32 bytes including zero padding with vkCmdUpdateBuffer,
+and records a distinct arena-relative table pointer in the root snapshot.
+The host rejects a table ID as an ordinary root address, refuses stale
+backing, and releases snapshot storage through normal placed lifetime logic.
+This is a trusted independent untyped shader fixture profile, not general
+shader safety or full Xbox descriptor semantics. It uses record-time snapshot
+semantics and a separate small upload submission per snapshot; execute-time
+visibility, slab allocation and coalesced uploads remain future work.
+CI uses an independently assembled shader with scalar V# table load and
+MUBUF store; two dispatches update different 256-byte windows via the same
+rewritten CPU descriptor and verify 128 DWORDs. Missing table is rejected.
+Source basis: Leonida docs/d3d12_vulkan.md at a48b953d (sections 3.3–3.5),
+docs/buffer_bounds.md at 865631448, docs/sandbox.md raw stride-zero profile.
+No code copied, no proprietary inputs. CI and physical acceptance pending.
+Sampler/image tables, multiple ranges/tables, structured/typed descriptors,
+raw game-written heap memory, direct indexing and spill remain unsupported.

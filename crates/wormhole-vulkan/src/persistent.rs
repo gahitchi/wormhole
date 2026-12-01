@@ -38,7 +38,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -64,7 +64,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,arena_capacity,arena:None})
     }
     fn check_allocation(&self,size:u64,ty:u32)->Result<usize>{
         let heap=self.props.memory_types[ty as usize].heap_index as usize;
@@ -187,10 +187,38 @@ impl Store{
         self.release_heap_if_unused(id)
     }
     pub(crate) fn placed_destroy(&mut self,id:u64)->Result<()>{
+        if self.table_snapshots.values().any(|&(backing,_,_)|backing==id){return Err(Error::Invalid);}
         let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
+        self.table_snapshots.remove(&id);
         let h=self.heaps.get_mut(&p.heap).ok_or(Error::Backend)?;
         h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
         self.release_heap_if_unused(p.heap)
+    }
+    fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
+        let p=self.placed.get(&id).ok_or(Error::Invalid)?;
+        let b=self.live.get(&p.heap).filter(|b|b.arena_slot.is_some()).ok_or(Error::Invalid)?;
+        if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
+        b.offset.checked_add(p.offset).and_then(|v|v.checked_add(offset)).filter(|&v|v>0&&v<u32::MAX as u64).ok_or(Error::Invalid)
+    }
+    /// Immutable snapshot of one raw UAV, materialized with a bounded
+    /// transfer command. This is a trusted-input profile, not a sandbox.
+    pub(crate) fn table_snapshot(&mut self,backing:u64,offset:u64,size:u64)->Result<u64>{
+        if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()!=Ok("1")||
+            std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")||
+            self.table_snapshots.contains_key(&backing){return Err(Error::Invalid);}
+        if self.table_snapshots.len()>=256{return Err(Error::Limit);}
+        let va=self.arena_offset(backing,offset,size)?;
+        let data=crate::descriptor::raw_buffer_vsharp(va,size).map_err(|_|Error::Invalid)?;
+        let id=self.committed_create(data.len() as u64)?;
+        let result=(||->Result<()>{
+            let (buffer,dst)=self.transfer_range(id,0,data.len() as u64)?;
+            self.submit(|d,cb|unsafe{d.cmd_update_buffer(cb,buffer,dst,&data)})?;
+            Ok(())
+        })();
+        if let Err(e)=result{self.drain()?;self.placed_destroy(id)?;return Err(e);}
+        self.table_snapshots.insert(id,(backing,offset,size));
+        println!("V06 TABLE_SNAPSHOT id={id} bytes=32 backing={backing} offset={offset} range={size}");
+        Ok(id)
     }
     // Copy resolution uses physical backing offsets, not just guest handles.
     fn transfer_range(&self,id:u64,offset:u64,size:u64)->Result<(vk::Buffer,u64)>{
@@ -655,7 +683,7 @@ impl Store{
     pub(crate) fn inline_layout(&self,data:&[u8])->Result<[u32;32]>{
         if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1"){return Err(Error::Invalid);}
         let signature=crate::containers::root_signature(data).map_err(|_|Error::Invalid)?;
-        let layout=crate::rootsig::inline_compute_layout(&signature).map_err(|_|Error::Invalid)?;
+        let layout=crate::rootsig::inline_compute_layout_profile(&signature,std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()==Ok("1")).map_err(|_|Error::Invalid)?;
         let mut result=[0u32;32];result[0]=layout.parameters.len() as u32;result[1]=layout.user_sgprs;
         for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
         Ok(result)
@@ -668,13 +696,20 @@ impl Store{
         let mut push=[0u8;128];let mut used=[false;32];
         for &(kind,start,count) in &layout.parameters{
             let i=start as usize;used[i..i+count as usize].fill(true);
-            if kind==1{
+            if kind==0{
+                let a=args[i];if a[2]!=0||a[3]!=0{return Err(Error::Invalid);}
+                let &(backing,offset,size)=self.table_snapshots.get(&a[1]).ok_or(Error::Invalid)?;
+                self.arena_offset(backing,offset,size)?;
+                let va=self.arena_offset(a[1],0,32)?;
+                push[i*4..i*4+4].copy_from_slice(&(va as u32).to_le_bytes());
+            }else if kind==1{
                 for j in i..i+count as usize{
                     let a=args[j];if a[1]!=0||a[2]!=0||a[3]>u32::MAX as u64{return Err(Error::Invalid);}
                     push[j*4..j*4+4].copy_from_slice(&(a[3] as u32).to_le_bytes());
                 }
             }else{
                 let a=args[i];if a[3]!=0||args[i+1][1..4]!=[0;3]{return Err(Error::Invalid);}
+                if self.table_snapshots.contains_key(&a[1]){return Err(Error::Invalid);}
                 let p=self.placed.get(&a[1]).ok_or(Error::Invalid)?;
                 let b=self.live.get(&p.heap).filter(|b|b.arena_slot.is_some()).ok_or(Error::Invalid)?;
                 let align=if kind==2{256}else{4};let minimum=if kind==2{256}else{4};

@@ -82,6 +82,7 @@ PC_FREE_OPS = frozenset({
     "s_mov_b32", "s_mov_b64", "s_add_u32", "s_sub_u32",
     "s_and_b32", "s_or_b32", "s_xor_b32", "s_nop", "s_waitcnt",
     "global_load_dword", "global_store_dword", "s_endpgm",
+    "s_load_dwordx4", "buffer_store_dword",
 })
 
 def validate_pc_free_legacy(meta, listing, raw):
@@ -121,7 +122,8 @@ def validate_root_reads(meta, kinds, listing, raw):
         validate_pc_free_legacy(meta, listing, raw)
     reads = meta.get("user_sgpr_reads")
     require(isinstance(reads, list), "compiler lacks root-read reflection")
-    accepted = {"c": {"const32"}, "l": {"ptr64_lo", "ptr32_lo"}, "h": {"ptr64_hi"}}
+    accepted = {"c": {"const32"}, "l": {"ptr64_lo", "ptr32_lo"}, "h": {"ptr64_hi"},
+                "t": {"const32", "ptr32_lo"}}
     for read in reads:
         require(isinstance(read, dict) and type(read.get("sgpr")) is int and
                 isinstance(read.get("kind"), str), "malformed root-read metadata")
@@ -145,7 +147,7 @@ def main():
     require(2 <= a.user_sgprs <= 31, "unsupported user-data size")
     if a.root_kinds is not None:
         require(len(a.root_kinds) == a.user_sgprs and a.root_kinds.startswith("----") and
-                all(c in "clh" for c in a.root_kinds[4:]), "invalid inline root layout")
+                all(c in "clht" for c in a.root_kinds[4:]), "invalid inline root layout")
     else:
         require(a.user_sgprs == 2, "nonlegacy layout requires reflection contract")
     os.umask(0o077)

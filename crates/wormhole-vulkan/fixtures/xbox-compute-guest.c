@@ -49,6 +49,51 @@ typedef void (WINAPI *Dispatch)(void *,UINT,UINT,UINT);
 typedef uint64_t (WINAPI *Address)(void *);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
 static size_t read_file(const char *name,uint8_t *b,size_t max){FILE *f=fopen(name,"rb");if(!f)return 0;size_t n=fread(b,1,max,f);int ok=feof(f)&&!ferror(f);fclose(f);return ok?n:0;}
+typedef uint64_t (WINAPI *GpuHandle)(void *);
+typedef UINT (WINAPI *Increment)(void *,D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *CreateUav)(void *,void *,void *,const D3D12_UNORDERED_ACCESS_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *CopySimple)(void *,UINT,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_CPU_DESCRIPTOR_HANDLE,D3D12_DESCRIPTOR_HEAP_TYPE);
+typedef void (WINAPI *BindHeaps)(void *,UINT,void *const *);
+typedef void (WINAPI *BindTable)(void *,UINT,D3D12_GPU_DESCRIPTOR_HANDLE);
+static int table_compute(void){
+    static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
+    HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
+    Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};void *d=NULL,*root=NULL,*pso=NULL;
+    CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
+    CHECK(!AT(d,16,CreateRoot)(d,0,rb,nr,&IID_ID3D12RootSignature,&root));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC p={0};p.pRootSignature=(ID3D12RootSignature *)root;p.CS=(D3D12_SHADER_BYTECODE){cs,nc};
+    CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));
+    D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=512;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+    void *x=NULL,*readback=NULL,*q=NULL,*a=NULL,*l=NULL,*cpu=NULL,*gpu=NULL;
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;
+    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
+    D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=2;
+    CHECK(!AT(d,14,CreateHeap)(d,&hd,&IID_ID3D12DescriptorHeap,&cpu));hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    CHECK(!AT(d,14,CreateHeap)(d,&hd,&IID_ID3D12DescriptorHeap,&gpu));
+    UINT stride=AT(d,15,Increment)(d,hd.Type);D3D12_CPU_DESCRIPTOR_HANDLE src={AT(cpu,9,CpuHandle)(cpu)},dst={AT(gpu,9,CpuHandle)(gpu)+stride};
+    D3D12_GPU_DESCRIPTOR_HANDLE table={AT(gpu,10,GpuHandle)(gpu)+stride};
+    D3D12_UNORDERED_ACCESS_VIEW_DESC view={0};view.Format=DXGI_FORMAT_R32_TYPELESS;view.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;view.Buffer.NumElements=64;view.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
+    AT(d,19,CreateUav)(d,x,NULL,&view,src);AT(d,24,CopySimple)(d,1,dst,src,hd.Type);
+    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={2,0,1,0};
+    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
+    AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);void *heaps[]={gpu};AT(l,32,BindHeaps)(l,1,heaps);
+    uint32_t v=17;AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);CHECK(AT(l,9,NoArg)(l)==E_INVALIDARG);
+    CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
+    AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,32,BindHeaps)(l,1,heaps);AT(l,35,BindTable)(l,0,table);
+    AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);
+    view.Buffer.FirstElement=64;AT(d,19,CreateUav)(d,x,NULL,&view,src);AT(d,24,CopySimple)(d,1,dst,src,hd.Type);
+    v=57;AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);
+    AT(l,15,Copy)(l,readback,0,x,0,512);CHECK(!AT(l,9,NoArg)(l));
+    AT(cpu,2,Release)(cpu);AT(gpu,2,Release)(gpu);AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(x,2,Release)(x);
+    void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));
+    for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(i<64?17u:57u));
+    AT(readback,9,Unmap)(readback,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
+    CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);puts("V06 RAW TABLE PASS dispatches=2 words=128 snapshots=2 missing_rejected=1");return 0;
+}
 static int inline_compute(void){
     static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
@@ -92,6 +137,7 @@ static int inline_compute(void){
     CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);if(slot67)puts("V06 DESERIALIZE COMPUTE PASS slot=67 malformed_rejected=1");puts("V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1");return 0;
 }
 int main(void){
+    if(getenv("WORMHOLE_NATIVE_BUFFER_TABLES"))return table_compute();
     if(getenv("WORMHOLE_NATIVE_INLINE_ROOTS"))return inline_compute();
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
     const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
