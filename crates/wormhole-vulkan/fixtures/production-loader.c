@@ -13,7 +13,14 @@ typedef struct {uint32_t flags,entries,preserve,pad;uint64_t start,end;} VmRecor
 __declspec(dllimport) HRESULT WINAPI D3D12ConfigureVirtualMemoryX(VmRecord *);
 __declspec(dllimport) HRESULT WINAPI D3D12XboxCreateDevice(void *,const void *,const GUID *,void **);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"MVP PRODUCTION LOADER failed line=%d\n",__LINE__);return 1;}}while(0)
-int main(void){
+int main(int argc,char **argv){
+    if(argc==2&&!strcmp(argv[1],"--reject-capacity")){
+        uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+        void *dev=(void *)1;
+        CHECK(D3D12XboxCreateDevice(NULL,params,&IID_ID3D12Device,&dev)==E_NOTIMPL&&!dev);
+        puts("MVP CAPACITY GUEST REJECT PASS");
+        return 0;
+    }
     HMODULE m=GetModuleHandleW(L"d3d12_xs.dll");
     CHECK(m);
     wchar_t expected[4096],actual[4096];

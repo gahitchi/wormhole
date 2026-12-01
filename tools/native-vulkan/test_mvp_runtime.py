@@ -38,6 +38,27 @@ class ProfileTests(unittest.TestCase):
                                 pathlib.Path("/compiler"), False, device)
 
 
+class CapacityTests(unittest.TestCase):
+    def test_explicit_software_capacity(self):
+        p=mvp.capacity_profile(256,192,96,None,True)
+        self.assertEqual(p["WORMHOLE_NATIVE_MVP_CAPACITY"],"1")
+        self.assertEqual(p["WORMHOLE_NATIVE_GPU_ARENA_MIB"],"96")
+        self.assertNotIn("WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB",p)
+
+    def test_explicit_hardware_capacity(self):
+        p=mvp.capacity_profile(4096,3072,2048,512,False)
+        self.assertEqual(p["WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB"],"512")
+        self.assertEqual(p["WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB"],"3072")
+
+    def test_invalid_budget_relationships_and_reserve(self):
+        for args in [(None,192,96,None,True),(256,257,96,None,True),
+                     (256,159,96,None,True),(8193,4096,2048,None,True),
+                     (8192,5000,4096,None,True),(256,192,96,64,True),
+                     (4096,3072,2048,None,False),(4096,3072,2048,63,False),
+                     (4096,3072,2048,1025,False),(256.0,192,96,None,True)]:
+            with self.subTest(args=args), self.assertRaises(RuntimeError):
+                mvp.capacity_profile(*args)
+
 class BundleTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

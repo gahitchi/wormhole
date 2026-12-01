@@ -7,7 +7,7 @@ on:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan*.yml'
   pull_request:
-    branches: [experimental/native-vulkan, mvp/consolidation-qualification, mvp/essential-interfaces]
+    branches: [experimental/native-vulkan, mvp/consolidation-qualification, mvp/essential-interfaces, mvp/production-launcher]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -176,4 +176,29 @@ jobs:
           export WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/unused-compiler"
           export WORMHOLE_NATIVE_SHADER_CACHE="$RUNNER_TEMP/combined-cache"
           xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$out/xbox-xmem-guest.exe" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/combined-transfer" --marker "V02H XMEM ACCESS PASS leases=8 writes=2 bytes=64 balanced=1" --guest-marker "V06 XMEM WRITEBACK PASS alias_readback=64 cpu_bytes=64 guards=2 ordered=1" --host-marker "MVP XMEM PROFILE accepted staged_copy_only=1"
+          timeout 45s wineserver -w
+      - name: Explicit production capacity and arena reclamation
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          xvfb-run -a python3 ../../tools/native-vulkan/test_arena_pressure.py --host target/debug/native-host --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/mvp-capacity" --mvp-capacity
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12_xs=n;d3d12=b'
+          export WORMHOLE_NATIVE_MVP=1 WORMHOLE_NATIVE_MVP_CAPACITY=1
+          export WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_PRESENT=1
+          export WORMHOLE_NATIVE_INLINE_ROOTS=1 WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_BUFFER_TABLES=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1
+          export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=256 WORMHOLE_NATIVE_GPU_ARENA_MIB=96
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT="$(realpath ../../tools/native-vulkan/compile_runtime_compute.py)"
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/unused-compiler"
+          export WORMHOLE_NATIVE_SHADER_CACHE="$RUNNER_TEMP/capacity-cache"
+          guest="$RUNNER_TEMP/production-pe/production-loader.exe"
+          for bad in missing 159 257 0192; do
+            unset WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB
+            if test "$bad" != missing; then export WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB="$bad"; fi
+            timeout 90s wine "$guest" --reject-capacity 2>&1 | tee "$RUNNER_TEMP/capacity-reject-$bad.log"
+            tr -d '\r' < "$RUNNER_TEMP/capacity-reject-$bad.log" | grep -Fx 'MVP CAPACITY GUEST REJECT PASS'
+          done
+          export WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB=192
+          xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$guest" --shaders "$RUNNER_TEMP/vm-shaders" --out "$RUNNER_TEMP/capacity-loader" --marker "MVP PRODUCTION LOADER PASS direct_imports=3 ordinals=3 native_device=1" --host-marker "V02K PHYSICAL_CAP bytes=201326592 logical=268435456"
           timeout 45s wineserver -w
