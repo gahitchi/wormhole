@@ -728,17 +728,20 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
        p->NodeMask>1||p->NumRenderTargets!=1||!color_texel(p->RTVFormats[0])||p->DSVFormat!=DXGI_FORMAT_UNKNOWN||
        p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Count!=1||p->SampleDesc.Quality||p->SampleMask!=UINT32_MAX||
        p->BlendState.AlphaToCoverageEnable||p->BlendState.IndependentBlendEnable||p->BlendState.RenderTarget[0].BlendEnable||
-       p->BlendState.RenderTarget[0].LogicOpEnable||p->BlendState.RenderTarget[0].RenderTargetWriteMask!=15||
+       p->BlendState.RenderTarget[0].LogicOpEnable||(p->BlendState.RenderTarget[0].RenderTargetWriteMask&~15u)||
        p->DepthStencilState.DepthEnable||p->DepthStencilState.StencilEnable||p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
        p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||!p->RasterizerState.DepthClipEnable||
        p->RasterizerState.DepthBias||p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||
        p->RasterizerState.MultisampleEnable||p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
        p->RasterizerState.ConservativeRaster)return E_NOTIMPL;
-    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,n=16+92+v+f;
+    uint32_t mask=p->BlendState.RenderTarget[0].RenderTargetWriteMask;
+    size_t prefix=mask==15?4:8;
+    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,n=prefix+12+92+v+f;
     uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return E_OUTOFMEMORY;}
-    wh_put32(b,(uint32_t)p->RTVFormats[0]);wh_put32(b+4,92);wh_put32(b+8,(uint32_t)v);wh_put32(b+12,(uint32_t)f);
-    memcpy(b+16,r->bytes,92);memcpy(b+108,p->VS.pShaderBytecode,v);memcpy(b+108+v,p->PS.pShaderBytecode,f);
-    hr=status(wh_rpc_call(&d->rpc,39,b,n,result,8));free(b);if(FAILED(hr)){free(o);return hr;}
+    wh_put32(b,(uint32_t)p->RTVFormats[0]);if(prefix==8)wh_put32(b+4,mask);
+    wh_put32(b+prefix,92);wh_put32(b+prefix+4,(uint32_t)v);wh_put32(b+prefix+8,(uint32_t)f);
+    memcpy(b+prefix+12,r->bytes,92);memcpy(b+prefix+104,p->VS.pShaderBytecode,v);memcpy(b+prefix+104+v,p->PS.pShaderBytecode,f);
+    hr=status(wh_rpc_call(&d->rpc,mask==15?39:59,b,n,result,8));free(b);if(FAILED(hr)){free(o);return hr;}
     init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];addref(&r->obj);*out=o;return S_OK;
 }
 static HRESULT WINAPI create_compute_pipeline(Device *d,const D3D12_COMPUTE_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
