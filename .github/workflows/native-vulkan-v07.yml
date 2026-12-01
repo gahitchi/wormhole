@@ -1,7 +1,7 @@
 name: Native Vulkan V07 Preparation
 on:
   pull_request:
-    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    branches: [mvp/consolidated-launch, experimental/native-vulkan, mvp/v07-initialization]
     paths:
       - 'tools/native-vulkan/**'
       - 'crates/wormhole-vulkan/**'
@@ -67,15 +67,29 @@ jobs:
           test "${#icds[@]}" -eq 1
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1
+          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 WORMHOLE_NATIVE_TEST_PSO_MASK=1
           export WINEPREFIX="$RUNNER_TEMP/wine-independent-pso" WINEDEBUG=-all WINEARCH=win64
           export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
           timeout 120s wineboot --init
           timeout 60s wineserver -w
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/independent-pso/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/independent-pso" --out "$RUNNER_TEMP/independent-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_REUSE"
-          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/independent-execution/host.log")" -eq 3
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/independent-execution/host.log")" -eq 4
           test "$(grep -c 'V06I PIPELINE_REUSE' "$RUNNER_TEMP/independent-execution/host.log")" -eq 1
-          test "$(grep -c 'V06I PIPELINE_CREATE .*live=2$' "$RUNNER_TEMP/independent-execution/host.log")" -eq 2
+          test "$(grep -c 'V06I PIPELINE_CREATE .*live=2
+          grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$RUNNER_TEMP/independent-execution/guest.log"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/independent-execution/host.log"
+          timeout 60s wineserver -w
+      - name: Retain independent software test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-software-graphics
+          path: |
+            ${{ runner.temp }}/independent-pso/receipt.json
+            ${{ runner.temp }}/independent-execution/
+          if-no-files-found: warn
+ "$RUNNER_TEMP/independent-execution/host.log")" -eq 3
+          grep -Fxq 'V06I XBOX COLOR MASK PASS preserved_channels=3 pixels=64 invalid_mask_rejected=1' "$RUNNER_TEMP/independent-execution/guest.log"
           grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$RUNNER_TEMP/independent-execution/guest.log"
           grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/independent-execution/host.log"
           timeout 60s wineserver -w
