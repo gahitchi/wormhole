@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 from binary_input import assemble_fixture
+from check_mvp_exports import verify as verify_exports
 from prepare_compute_library import fspx_container
 from qualify_leonida_compiler import PIN, TREE, TRANSLATOR, git
 
@@ -159,7 +160,8 @@ def build(a):
         cc = "x86_64-w64-mingw32-gcc"
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
              "-shared", fixture / "xbox-native-provider.c", fixture / "rpc-client.c",
-             fixture / "xmem-backing.c", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
+             fixture / "xmem-backing.c", fixture / "xbox-native-provider.def", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
+        verify_exports(stage / "d3d12_xs_native.dll")
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", fixture / "xbox-compute-guest.c",
              "-luuid", "-o", stage / "xbox-compute-guest.exe"])
         imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p",
