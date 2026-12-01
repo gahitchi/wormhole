@@ -4,6 +4,8 @@ on:
     branches: [experimental/native-vulkan]
     paths:
       - 'tools/native-vulkan/qualify_leonida_compiler.py'
+      - 'tools/native-vulkan/binary_input.py'
+      - 'tools/native-vulkan/compile_rdna2.py'
       - 'tools/native-vulkan/test_translated_gpu.py'
       - 'tools/native-vulkan/qualify_leonida_image.py'
       - 'tools/native-vulkan/test_translated_image.py'
@@ -23,7 +25,7 @@ jobs:
       - name: Install independent SPIR-V validation
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends spirv-tools libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
+          sudo apt-get install -y --no-install-recommends spirv-tools libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools llvm
       - name: Fetch pinned public compiler source
         run: |
           git init "$RUNNER_TEMP/leonida"
@@ -31,6 +33,11 @@ jobs:
       - name: Translate synthetic wave32 and wave64 modules
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler"
+      - name: Assemble, decode and translate real RDNA2 binary fixtures
+        run: |
+          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/binary-compiler" --binary
+          python3 tools/native-vulkan/compile_rdna2.py --source "$RUNNER_TEMP/leonida" --code "$RUNNER_TEMP/binary-compiler/inputs/cs_wave64.bin" --wave 64 --threads 64 1 1 --user-sgprs 2 --abi tail --out "$RUNNER_TEMP/binary-package"
+          python3 tools/native-vulkan/compile_rdna2.py --source "$RUNNER_TEMP/leonida" --code "$RUNNER_TEMP/binary-compiler/inputs/cs_wave64.bin" --wave 64 --threads 64 1 1 --user-sgprs 2 --abi tail --out "$RUNNER_TEMP/binary-package"
       - name: Translate image-load fixture with real descriptor ABI
         run: |
           python3 tools/native-vulkan/qualify_leonida_image.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/image-compiler"
@@ -58,6 +65,8 @@ jobs:
             ${{ runner.temp }}/compiler/receipt.json
             ${{ runner.temp }}/compiler/*-compile.log
             ${{ runner.temp }}/compiler/compiler-receipt.tar.gz
+            ${{ runner.temp }}/binary-compiler/compiler-receipt.tar.gz
+            ${{ runner.temp }}/binary-package/
             ${{ runner.temp }}/compiler-integer/receipt.json
             ${{ runner.temp }}/compiler-integer/*-compile.log
             ${{ runner.temp }}/compiler-integer/compiler-receipt.tar.gz

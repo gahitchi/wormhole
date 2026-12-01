@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from binary_input import assemble_fixture, decode_binary
 
 PIN = "05b8a67a96c16eb026177cc0d9278a9fba4d7a39"
 TREE = "0f038ae6c6fdb4fd2ef765367a7bd4593e05b997"
@@ -58,7 +59,7 @@ def run(argv, log, timeout=180):
     require(p.returncode == 0, f"command failed ({p.returncode}): {argv[0]}")
 
 
-def fixtures(root):
+def fixtures(root, upstream, binary):
     root.mkdir()
     listings = root / "disasm"
     listings.mkdir()
@@ -72,8 +73,13 @@ def fixtures(root):
         else:
             lines += ["global_store_dword v1, v0, s[0:1]"]
         lines += ["s_endpgm"]
-        (listings / (name + ".s")).write_text(
-            "; " + name + "\n" + "".join("\t" + line + "\n" for line in lines))
+        listing = listings / (name + ".s")
+        if binary:
+            code = root / (name + ".bin")
+            assemble_fixture(lines, wave, code)
+            decode_binary(upstream, code, wave, listing)
+        else:
+            listing.write_text("; " + name + "\n" + "".join("\t" + line + "\n" for line in lines))
         # Two input SGPRs for a guest VA, x thread ID in v0. Metadata is
         # deliberately synthetic, not a copied FSSM/FSPX program.
         (root / "fspx" / (name + ".json")).write_text(json.dumps(
@@ -86,6 +92,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", type=pathlib.Path, required=True)
     p.add_argument("--out", type=pathlib.Path, required=True)
+    p.add_argument("--binary", action="store_true", help="Assemble and decode actual RDNA2 machine words")
     p.add_argument("--software-integer", action="store_true", help="Separate integer-only profile for software Vulkan")
     a = p.parse_args()
     source, out = a.source.resolve(), a.out.resolve()
@@ -96,7 +103,7 @@ def main():
     upstream = out / "upstream"
     export(source, upstream)
     compiler = upstream / "tools/rdna2spirv.py"
-    listings = fixtures(out / "inputs")
+    listings = fixtures(out / "inputs", upstream, a.binary)
     records = []
     for mode in ("full", "tail"):
         dest = out / mode
@@ -143,8 +150,9 @@ def main():
             run(["spirv-dis", module, "-o", dest / (name + ".dis")],
                 dest / (name + "-dis.log"))
             records.append({"mode": mode, "shader": name, "sha256": sha(module),
-                            "metadata": meta, "expected_words": list(range(32)) if wave == 32 else [40]*64})
-    receipt = {"scope": "synthetic_listing_translation_only", "software_integer": a.software_integer, "upstream_commit": PIN,
+                            "metadata": meta, "code_sha256": sha(out/"inputs"/(name+".bin")) if a.binary else None,
+                            "expected_words": list(range(32)) if wave == 32 else [40]*64})
+    receipt = {"scope": "synthetic_listing_translation_only", "software_integer": a.software_integer, "input_kind": "rdna2_binary" if a.binary else "listing", "upstream_commit": PIN,
                "upstream_tree": TREE, "translator_sha256": sha(compiler),
                "gpu_execution_verified": False, "records": records}
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
@@ -153,6 +161,7 @@ def main():
         for name in ("inputs", "full", "tail", "full-compile.log", "tail-compile.log", "receipt.json"):
             archive.add(out / name, arcname=name)
     print("V03 COMPILER CONTRACT PASS modules=4 gpu_execution_verified=false")
+    if a.binary: print("V03 BINARY PASS independently_assembled=2 decoded=2 translated=4")
     print("Return", out / "compiler-receipt.tar.gz")
 
 
