@@ -12,6 +12,8 @@ on:
       - 'tools/native-vulkan/qualify_leonida_sampler.py'
       - 'tools/native-vulkan/test_translated_sampler.py'
       - 'tools/native-vulkan/qualify_leonida_graphics.py'
+      - 'tools/native-vulkan/prepare_pso_library.py'
+      - 'tools/native-vulkan/test_pe_rpc.py'
       - 'tools/native-vulkan/test_translated_graphics.py'
       - 'tools/native-vulkan/test_vertex_fetch.py'
       - 'tools/native-vulkan/qualify_leonida_bindless_graphics.py'
@@ -89,6 +91,21 @@ jobs:
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-linked-software" --out "$RUNNER_TEMP/graphics-linked-test" --mode staged --software --linked --unlinked-compiler "$RUNNER_TEMP/graphics-software"
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-smooth-software" --out "$RUNNER_TEMP/graphics-smooth-test" --mode staged --software --smooth --unlinked-compiler "$RUNNER_TEMP/graphics-software"
           python3 tools/native-vulkan/test_vertex_fetch.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-fetch-software" --out "$RUNNER_TEMP/graphics-fetch-test" --mode staged --software
+      - name: Execute Xbox root signature and translated graphics PSO through Wine
+        run: |
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+          python3 tools/native-vulkan/prepare_pso_library.py --compiler "$RUNNER_TEMP/graphics-software" --out "$RUNNER_TEMP/pso-test" --software
+          x86_64-w64-mingw32-gcc -shared -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -o "$RUNNER_TEMP/pso-test/d3d12_xs_native.dll" crates/wormhole-vulkan/fixtures/xbox-native-provider.c crates/wormhole-vulkan/fixtures/rpc-client.c -lws2_32 -luuid
+          x86_64-w64-mingw32-gcc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" crates/wormhole-vulkan/fixtures/xbox-pso-guest.c -luuid
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          wineboot --init
+          wineserver -w
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/pso-test/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/pso-test" --out "$RUNNER_TEMP/pso-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --host-marker "V06I PIPELINE_CREATE"
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/pso-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -192,4 +209,6 @@ jobs:
             ${{ runner.temp }}/graphics-mesh-software/modules/
             ${{ runner.temp }}/graphics-mesh-software/inputs/
             ${{ runner.temp }}/graphics-mesh-test/
+            ${{ runner.temp }}/pso-test/receipt.json
+            ${{ runner.temp }}/pso-execution/
           if-no-files-found: warn
