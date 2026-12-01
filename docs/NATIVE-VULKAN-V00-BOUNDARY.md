@@ -67,3 +67,40 @@ modification time is only a candidate, not an accepted reference identity.
 V00 remains open until the inventory is received and reconciled. V01
 hardware evidence remains accepted; subsequent implementation starts
 with V02 rather than further descriptor expansion.
+
+## Local inventory reconciliation — 2026-12-01
+
+Maintainer-supplied read-only inventory confirms the exact Leonida tree and
+translator blob above, a 7,692,883-byte tracked tools subtree (244 top-level
+Python modules), and a static reachable graph of 16 modules from the compiler
+and decoder entrypoints. No unresolved non-stdlib imports, AST parse failures,
+or recognized dynamic-import calls were reported by this scoped scan.
+Root LICENSE SHA-256: 3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986.
+The reachable module header scan found no SPDX tags; retain root license and
+review attribution/derived tables separately before distributing compiler code.
+This is not proof of all dynamic or external dependencies.
+
+All six exact locked registry dependencies had cached package metadata and
+license-file hashes. Reported SPDX expressions:
+
+| Package | License expression |
+|---|---|
+| ash 0.38.0+1.3.281 | MIT OR Apache-2.0 |
+| cfg-if 1.0.5 | MIT OR Apache-2.0 |
+| libloading 0.8.9 | ISC |
+| windows-link 0.2.1 | MIT OR Apache-2.0 |
+| adler2 2.0.1 | 0BSD OR MIT OR Apache-2.0 |
+| miniz_oxide 0.8.9 | MIT OR Zlib OR Apache-2.0 |
+
+These are maintainer-reported local metadata, not independently authenticated
+registry archives or a redistribution clearance. Keep corresponding notices
+and texts in a release review. Private launcher module hashes and environment
+key names were collected locally; no private paths, source, values or binary
+hashes are published here. The selected candidate was chosen by modification
+time, not qualification identity. Its PE import inventory confirmed D3D12 and
+DXGI dependencies, but the original objdump text parser returned an empty
+named export list despite finding an export table. That is inconclusive, not
+proof of missing exports. XMem and XHTTP were absent at the assumed candidate
+paths. Repeat only the provider metadata inventory using a checked PE parser
+and independent known build-directory selection. V00 provider reconciliation
+remains open; do not promote V02 based on this partial receipt.
