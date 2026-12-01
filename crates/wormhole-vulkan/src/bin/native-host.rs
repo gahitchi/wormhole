@@ -121,6 +121,8 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
     reply(&mut stream,Ok(vec![]))?;
     let mut session=Session{id:None};
     let mut requests=0u64;
+    let diagnostics=std::env::var("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS").as_deref()==Ok("1");
+    let mut first_rejection=false;
     let runtime=std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some();
     loop{
         let mut head=[0;8];
@@ -135,6 +137,17 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
         let mut body=vec![0;n];stream.read_exact(&mut body)?;
         let r=dispatch(&mut session,dir,arena,op,&body);
         let fatal=matches!(&r,Err(BACKEND|-4));
+        // Record only control metadata, not request payloads or credentials.
+        // A nonfatal rejection can be an intentional probe, not the blocker.
+        if diagnostics {
+            if let Err(code)=&r{
+                if !first_rejection{
+                    eprintln!("MVP RPC FIRST REJECTION request={} opcode={op} status={code}",requests+1);
+                    first_rejection=true;
+                }
+                if fatal{eprintln!("MVP RPC FATAL request={} opcode={op} status={code}",requests+1);}
+            }
+        }
         reply(&mut stream,r)?;
         requests=requests.checked_add(1).ok_or_else(||io::Error::other("request counter overflow"))?;
         if fatal{return Err(io::Error::other("provider failure"));}
