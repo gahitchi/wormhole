@@ -40,13 +40,13 @@ impl Loaders{pub(crate) fn new(entry:&Entry,instance:&Instance,device:&Device)->
     chain:ash::khr::swapchain::Device::new(instance,device)}}}
 pub(crate) struct Presenter{
     loaders:Loaders,device:Device,_window:Window,surface:vk::SurfaceKHR,chain:vk::SwapchainKHR,
-    fence:vk::Fence,images:Vec<vk::Image>,seen:Vec<bool>,pub(crate) width:u32,pub(crate) height:u32,frames:u64,
+    fence:vk::Fence,acquired:vk::Semaphore,finished:Vec<vk::Semaphore>,images:Vec<vk::Image>,seen:Vec<bool>,pub(crate) width:u32,pub(crate) height:u32,frames:u64,
 }
 impl Presenter{
     pub(crate) fn new(loaders:Loaders,instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,width:u32,height:u32)->Result<Self>{
         let window=Window::new(width,height)?;
         let surface=unsafe{loaders.xlib.create_xlib_surface(&vk::XlibSurfaceCreateInfoKHR::default().dpy(window.display as *mut vk::Display).window(window.id),None)?};
-        let mut p=Self{loaders,device:device.clone(),_window:window,surface,chain:vk::SwapchainKHR::null(),fence:vk::Fence::null(),images:vec![],seen:vec![],width,height,frames:0};
+        let mut p=Self{loaders,device:device.clone(),_window:window,surface,chain:vk::SwapchainKHR::null(),fence:vk::Fence::null(),acquired:vk::Semaphore::null(),finished:vec![],images:vec![],seen:vec![],width,height,frames:0};
         unsafe{
             if !p.loaders.surface.get_physical_device_surface_support(physical,family,surface)?{return Err("selected graphics queue cannot present".into());}
             let caps=p.loaders.surface.get_physical_device_surface_capabilities(physical,surface)?;
@@ -70,24 +70,26 @@ impl Presenter{
             p.images=p.loaders.chain.get_swapchain_images(p.chain)?;
             p.seen=vec![false;p.images.len()];
             p.fence=device.create_fence(&vk::FenceCreateInfo::default(),None)?;
+            p.acquired=device.create_semaphore(&vk::SemaphoreCreateInfo::default(),None)?;
+            for _ in &p.images{p.finished.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(),None)?);}
         }
         println!("V06S SWAPCHAIN images={} extent={}x{}",p.images.len(),width,height);
         Ok(p)
     }
-    pub(crate) fn acquire(&mut self)->Result<(u32,vk::Image,vk::ImageLayout)>{
+    pub(crate) fn acquire(&mut self)->Result<(u32,vk::Image,vk::ImageLayout,vk::Semaphore,vk::Semaphore)>{
         unsafe{
             self.device.reset_fences(&[self.fence])?;
-            let (index,suboptimal)=self.loaders.chain.acquire_next_image(self.chain,30_000_000_000,vk::Semaphore::null(),self.fence)?;
+            let (index,suboptimal)=self.loaders.chain.acquire_next_image(self.chain,30_000_000_000,self.acquired,self.fence)?;
             self.device.wait_for_fences(&[self.fence],true,30_000_000_000)?;
             if suboptimal{return Err("swapchain suboptimal; resize unsupported".into());}
             let i=index as usize;let image=*self.images.get(i).ok_or("invalid swapchain index")?;
-            Ok((index,image,if self.seen[i]{vk::ImageLayout::PRESENT_SRC_KHR}else{vk::ImageLayout::UNDEFINED}))
+            Ok((index,image,if self.seen[i]{vk::ImageLayout::PRESENT_SRC_KHR}else{vk::ImageLayout::UNDEFINED},self.acquired,self.finished[i]))
         }
     }
     pub(crate) fn present(&mut self,queue:vk::Queue,index:u32,token:u64)->Result<()>{
         unsafe{
-            let chains=[self.chain];let indices=[index];
-            let suboptimal=self.loaders.chain.queue_present(queue,&vk::PresentInfoKHR::default().swapchains(&chains).image_indices(&indices))?;
+            let chains=[self.chain];let indices=[index];let waits=[self.finished[index as usize]];
+            let suboptimal=self.loaders.chain.queue_present(queue,&vk::PresentInfoKHR::default().swapchains(&chains).image_indices(&indices).wait_semaphores(&waits))?;
             self.device.queue_wait_idle(queue)?;
             if suboptimal{return Err("swapchain suboptimal; resize unsupported".into());}
         }
@@ -98,6 +100,8 @@ impl Presenter{
 }
 impl Drop for Presenter{fn drop(&mut self){unsafe{
     let _=self.device.device_wait_idle();
+    for &semaphore in &self.finished{self.device.destroy_semaphore(semaphore,None);}
+    if self.acquired!=vk::Semaphore::null(){self.device.destroy_semaphore(self.acquired,None);}
     if self.fence!=vk::Fence::null(){self.device.destroy_fence(self.fence,None);}
     if self.chain!=vk::SwapchainKHR::null(){self.loaders.chain.destroy_swapchain(self.chain,None);}
     self.loaders.surface.destroy_surface(self.surface,None);

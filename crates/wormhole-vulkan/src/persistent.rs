@@ -184,7 +184,8 @@ impl Store{
         if unsafe{self.device.get_semaphore_counter_value(self.timeline)?}!=ticket{return Err(Error::Backend);}
         Ok(())
     }
-    fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{
+    fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
+    fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
         self.drain()?;
         let d=&self.device;let cb=self.cb;
         unsafe{
@@ -207,8 +208,12 @@ impl Store{
             let current=d.get_semaphore_counter_value(self.timeline)?;
             let next=current.checked_add(1).ok_or(Error::Backend)?;
             let commands=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let waits=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let signals=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let mut waits=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let mut signals=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            if let Some((acquired,finished))=wsi{
+                waits.push(vk::SemaphoreSubmitInfo::default().semaphore(acquired).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+                signals.push(vk::SemaphoreSubmitInfo::default().semaphore(finished).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+            }
             d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
             self.pending=Some(next);
             Ok(next)
@@ -444,8 +449,8 @@ impl Store{
         };
         let result=(||->Result<()>{
             if presenter.width!=width||presenter.height!=height{return Err(Error::Invalid);}
-            let (index,dest,old)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
-            self.submit(|d,cb|unsafe{
+            let (index,dest,old,acquired,finished)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
+            self.enqueue_with_wsi(|d,cb|unsafe{
                 let transition=|image,old,new,src_stage,src_access,dst_stage,dst_access|{
                     let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
                         .old_layout(old).new_layout(new).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
@@ -462,7 +467,8 @@ impl Store{
                 d.cmd_blit_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region,vk::Filter::NEAREST);
                 transition(source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL,transfer,vk::AccessFlags2::TRANSFER_READ,all,access);
                 transition(dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::PRESENT_SRC_KHR,transfer,vk::AccessFlags2::TRANSFER_WRITE,none,na);
-            })?;
+            },Some((acquired,finished)))?;
+            self.drain()?;
             presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend})
         })();
         self.presenter=Some(presenter);result

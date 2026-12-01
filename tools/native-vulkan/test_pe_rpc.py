@@ -41,6 +41,10 @@ def main():
                 assert proc.wait(timeout=15)==0
             finally:
                 if proc.poll() is None:proc.kill();proc.wait()
+                # Emit native diagnostics on failure as well as success.
+                log.flush()
+                if proc.returncode!=0 or not (a.out/"guest.log").exists() or a.marker not in (a.out/"guest.log").read_text():
+                    print((a.out/"host.log").read_text(),end="")
         host=(a.out/"host.log").read_text()
         print(host,end="")
         assert "V06E HOST PASS" in host and "Vulkan validation ERROR" not in host
