@@ -132,6 +132,7 @@ def qualify(a):
         mvp.require(mvp.sha(guest.parent/n)==mvp.sha(root/"providers"/n),"probe provider mismatch")
     env=mvp.environment(os.environ,out/"execution",bundle,source,plan["software"],plan["device"])
     env.update(plan["capacity_profile"],WORMHOLE_NATIVE_DYNAMIC_PRESENT="1",
+               WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS="1",
                WORMHOLE_NATIVE_MVP_XMEM="1",WORMHOLE_NATIVE_XMEM_ACCESS="1",
                WORMHOLE_NATIVE_XMEM_WRITEBACK="1",WORMHOLE_NATIVE_PROBE_XMEM="1",
                WINEDLLOVERRIDES="d3d12_xs=n;xmem=n;d3d12=b")
@@ -144,7 +145,8 @@ def qualify(a):
         markers.append(f"selected_identity vendor={vendor} device={device} ")
     report=supervisor.run_peer(bundle/"native-host",guest,bundle,out/"execution",env,wine,server,
                                marker=MARKER,host_markers=markers,guest_markers=(XMEM_MARKER,),timeout=120)
-    verify_plan(root)
+    after,_,_=verify_plan(root)
+    mvp.require(after==plan,"launch plan changed")
     mvp.require(mvp.sha(guest)==probe_hash,"probe changed")
     for n in overlay.FILES:
         mvp.require(mvp.sha(guest.parent/n)==mvp.sha(root/"providers"/n),"provider changed")
