@@ -161,6 +161,11 @@ jobs:
       - name: V05 configured persistent graphics state
         run: |
           python3 ../../tools/native-vulkan/test_graphics_state_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/graphics-state-test" --mode staged
+      - name: V05 persistent depth compare and write state
+        run: |
+          glslangValidator -V --target-env vulkan1.3 fixtures/depth.vert -o "$RUNNER_TEMP/shaders/depth.vert.spv"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/depth.vert.spv"
+          python3 ../../tools/native-vulkan/test_depth_state_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/depth-state-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -196,6 +201,7 @@ jobs:
             ${{ runner.temp }}/bc-test/
             ${{ runner.temp }}/xg-test/
             ${{ runner.temp }}/graphics-state-test/
+            ${{ runner.temp }}/depth-state-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge

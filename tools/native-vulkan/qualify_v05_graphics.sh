@@ -44,6 +44,12 @@ BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
 sha256sum "$BIN" "$SHADERS/fullscreen.vert.spv" "$SHADERS/solid.frag.spv" > "$OUT/binary-and-shaders.sha256"
 echo "=== V05D4 CONFIGURED GRAPHICS STATE ==="
 python3 tools/native-vulkan/test_graphics_state_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/state-test" --mode device
+echo "=== V05D5 PERSISTENT DEPTH ==="
+mkdir "$OUT/depth-shaders"
+cp "$SHADERS/solid.frag.spv" "$OUT/depth-shaders/"
+glslangValidator -V --target-env vulkan1.3 crates/wormhole-vulkan/fixtures/depth.vert -o "$OUT/depth-shaders/depth.vert.spv"
+spirv-val --target-env vulkan1.3 "$OUT/depth-shaders/depth.vert.spv"
+python3 tools/native-vulkan/test_depth_state_gpu.py --binary "$BIN" --shader-dir "$OUT/depth-shaders" --out "$OUT/depth-state-test" --mode device
 echo "=== V05E1 TRANSLATED GRAPHICS ==="
 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
 echo "=== V05E2 LINKED GRAPHICS ==="
@@ -57,5 +63,5 @@ python3 tools/native-vulkan/test_bindless_graphics.py --binary "$BIN" --compiler
 echo "=== V05E6 MESH GRAPHICS ==="
 python3 tools/native-vulkan/test_mesh_graphics.py --binary "$BIN" --compiler "$OUT/compiler-mesh" --out "$OUT/mesh-test" --mode device
 rm -rf -- "$OUT/target"
-echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1 flat_link=1 smooth_link=1 vertex_fetch=1 bindless_graphics=1 mesh_graphics=1"
+echo "V05 GRAPHICS HARDWARE PASS configured_state=1 persistent_depth=1 binary_graphics=1 flat_link=1 smooth_link=1 vertex_fetch=1 bindless_graphics=1 mesh_graphics=1"
 echo "Receipts: $OUT"
