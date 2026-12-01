@@ -96,9 +96,9 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
     Ok((hex(vendor)?,hex(device)?))
 }
 
-fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,bool)>) -> Result<()> {
+fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
-    let needs_images=translated.is_some_and(|(_,_,_,image)|image);
+    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0);
     let needs_bda=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
     let errors = AtomicUsize::new(0);
     // The callback's user pointer remains valid until after instance destruction.
@@ -286,7 +286,9 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
     }
     println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
     if let Some((_,wave,tail,image))=translated{
-        if image{
+        if image==2{
+            println!("V03 SAMPLER PASS registered=2 fallback=1 checked_bytes=1024 validation_errors=0");
+        }else if image==1{
             println!("V03 IMAGE PASS hits=2 collision=1 miss=1 checked_bytes=1024 validation_errors=0");
         }else{
             println!("V03 TRANSLATED PASS wave={wave} abi={} guest_va=256 checked_bytes=1024 validation_errors=0",if tail{"tail"}else{"full"});
@@ -309,13 +311,16 @@ fn run() -> Result<()> {
     match args.as_slice() {
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),
+        [flag,module] if flag=="--translated-sampler"=>{
+            probe(None,false,Some((Path::new(module),32,false,2)))
+        },
         [flag,module] if flag=="--translated-image"=>{
-            probe(None,false,Some((Path::new(module),32,false,true)))
+            probe(None,false,Some((Path::new(module),32,false,1)))
         },
         [flag,module,wave,abi] if flag=="--translated-wave"=>{
             let wave=match wave.to_str(){Some("32")=>32,Some("64")=>64,_=>return Err("expected wave 32 or 64".into())};
             let tail=match abi.to_str(){Some("full")=>false,Some("tail")=>true,_=>return Err("expected full or tail ABI".into())};
-            probe(None,false,Some((Path::new(module),wave,tail,false)))
+            probe(None,false,Some((Path::new(module),wave,tail,0)))
         },
         [flag,dir] if flag=="--emit-spirv"=>{
             let dir=Path::new(dir); std::fs::create_dir_all(dir)?;
@@ -341,7 +346,7 @@ fn run() -> Result<()> {
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 fn main() {

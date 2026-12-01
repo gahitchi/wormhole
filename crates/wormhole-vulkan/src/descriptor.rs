@@ -44,6 +44,20 @@ impl Snapshot{
             cap*=2;
         }
     }
+    /// One shared hash namespace, independent descriptor-array bounds.
+    pub fn build_bindless(images:&[(Key,u32)],image_count:u32,samplers:&[([u32;4],u32)],sampler_count:u32,min_capacity:usize)->Result<Self>{
+        if image_count==0 || sampler_count==0{return Err("missing descriptor fallback".into());}
+        let mut entries=Vec::new();
+        for &(key,index) in images{
+            if index>=image_count || key[4..]==[u32::MAX;4]{return Err("invalid image namespace/index".into());}
+            entries.push((key,index));
+        }
+        for &(key,index) in samplers{
+            if index>=sampler_count{return Err("invalid sampler index".into());}
+            entries.push((sampler_key(key),index));
+        }
+        Self::build(&entries,image_count.max(sampler_count),min_capacity)
+    }
     pub fn capacity(&self)->usize{self.slots.len()}
     pub fn lookup(&self,key:&Key)->u32{
         let base=hash(key) as usize;
@@ -88,6 +102,14 @@ mod tests{
         for (key,index) in [(a,1),(b,2),(miss,0),([0;8],0)]{assert_eq!(s.lookup(&key),index);assert_eq!(read(&w,&key),index);}
         assert_eq!(w[1+(hash(&a) as usize&15)*10+9],OCCUPIED);
         assert_eq!(sampler_key([1,2,3,4]),[1,2,3,4,u32::MAX,u32::MAX,u32::MAX,u32::MAX]);
+    }
+    #[test]fn mixed_namespaces(){
+        let image=[1,2,3,4,0,0,0,0];let sampler=[1,2,3,4];
+        let s=Snapshot::build_bindless(&[(image,1)],2,&[(sampler,2)],3,16).unwrap();
+        assert_eq!(s.lookup(&image),1);assert_eq!(s.lookup(&sampler_key(sampler)),2);
+        assert!(Snapshot::build_bindless(&[(image,2)],2,&[(sampler,1)],3,16).is_err());
+        assert!(Snapshot::build_bindless(&[(image,1)],2,&[(sampler,3)],3,16).is_err());
+        assert!(Snapshot::build_bindless(&[(sampler_key(sampler),1)],2,&[],3,16).is_err());
     }
     #[test]fn growth_and_rejection(){
         let entries:Vec<_>=(1..=128u32).map(|i|([i,i*7,i*11,0,0,0,0,0],i)).collect();

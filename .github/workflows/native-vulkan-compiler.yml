@@ -7,6 +7,8 @@ on:
       - 'tools/native-vulkan/test_translated_gpu.py'
       - 'tools/native-vulkan/qualify_leonida_image.py'
       - 'tools/native-vulkan/test_translated_image.py'
+      - 'tools/native-vulkan/qualify_leonida_sampler.py'
+      - 'tools/native-vulkan/test_translated_sampler.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -32,6 +34,9 @@ jobs:
       - name: Translate image-load fixture with real descriptor ABI
         run: |
           python3 tools/native-vulkan/qualify_leonida_image.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/image-compiler"
+      - name: Translate sampler fixture with shared descriptor table
+        run: |
+          python3 tools/native-vulkan/qualify_leonida_sampler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/sampler-compiler"
       - name: Translate separate integer-only software profile
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer
@@ -60,4 +65,7 @@ jobs:
             ${{ runner.temp }}/image-compiler/receipt.json
             ${{ runner.temp }}/image-compiler/compile.log
             ${{ runner.temp }}/image-compiler/full/
+            ${{ runner.temp }}/sampler-compiler/receipt.json
+            ${{ runner.temp }}/sampler-compiler/compile.log
+            ${{ runner.temp }}/sampler-compiler/full/
           if-no-files-found: warn

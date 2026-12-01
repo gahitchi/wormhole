@@ -546,7 +546,9 @@ impl Backend for Native<'_>{
 // V03B executes only trusted, independently generated compiler fixtures.
 // A bounded 1 KiB arena does not implement the title's entire address space.
 pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,family:u32,
-    queue:vk::Queue,timeline:vk::Semaphore,module_path:&Path,wave:u32,tail:bool,image:bool)->Result<()> {
+    queue:vk::Queue,timeline:vk::Semaphore,module_path:&Path,wave:u32,tail:bool,kind:u8)->Result<()> {
+    let image=kind!=0;
+    let sample=kind==2;
     const SIZE:u64=1024; const VA:u32=256; const GUARD:u32=0xdeadbeef;
     let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
@@ -583,7 +585,11 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     // Two distinct synthetic T# identities that deliberately collide in the
     // low bits of the eight-dword hash. The third key is not registered.
     let keys=image_keys();
-    let table=if image {
+    let sampler_words=sampler_words();
+    let table=if sample{
+        Some(wormhole_vulkan::descriptor::Snapshot::build_bindless(
+            &[(keys[0],1),(keys[1],2)],3,&[(sampler_words[0],1),(sampler_words[1],2)],3,16)?)
+    }else if image {
         Some(wormhole_vulkan::descriptor::Snapshot::build(&[(keys[0],1),(keys[1],2)],3,16)?)
     }else{None};
     let table_bytes=table.as_ref().map(|t|t.bytes()).unwrap_or_default();
@@ -606,7 +612,7 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     push[..4].copy_from_slice(&VA.to_le_bytes());
     let mut tail_data=[0u8;16];tail_data[..8].copy_from_slice(&address.to_le_bytes());
     let mut sets=Vec::new();let mut tail_set=None;
-    let image_set=if image{let (layout,set,images)=make_image_set(&mut r,instance,physical,buffers[&2],table_bytes.len() as u64)?;sets.push(layout);Some((set,images))}else{None};
+    let image_set=if image{let (layout,set,images)=make_image_set(&mut r,instance,physical,buffers[&2],table_bytes.len() as u64,sample)?;sets.push(layout);Some((set,images))}else{None};
     if tail {
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};
         r.set_layouts.push(empty);sets.push(empty);
@@ -653,7 +659,11 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
             d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[*set],&[]);
             for (i,key) in keys.iter().enumerate(){
                 push[..4].copy_from_slice(&(VA+i as u32*128).to_le_bytes());
+                let key=if sample{&keys[1]}else{key};
                 for (j,word) in key.iter().enumerate(){push[16+j*4..20+j*4].copy_from_slice(&word.to_le_bytes());}
+                if sample{
+                    for (j,word) in sampler_words[i].iter().enumerate(){push[48+j*4..52+j*4].copy_from_slice(&word.to_le_bytes());}
+                }
                 d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
                 d.cmd_dispatch(cb,1,1,1);
                 global_barrier(d,cb);
@@ -678,7 +688,8 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     unsafe{d.unmap_memory(staging.memory);}
     let mut expected=vec![GUARD;SIZE as usize/4];
     if image {
-        for (i,value) in [1.0f32,2.0,0.25].into_iter().enumerate(){
+        let values=if sample{[1.0f32,0.0,2.0]}else{[1.0f32,2.0,0.25]};
+        for (i,value) in values.into_iter().enumerate(){
             expected[VA as usize/4+i*32..VA as usize/4+(i+1)*32].fill(value.to_bits());
         }
     }else{
@@ -690,6 +701,7 @@ pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,f
     }
     if let Some(t)=table{
         println!("V03_IMAGE_EXEC physical_subgroup={} table_slots={} table_bytes={} descriptor_count=3 table_device_local=true guard_words=160",subgroup.subgroup_size,t.capacity(),table_bytes.len());
+        if sample{println!("V03_SAMPLER_EXEC samplers=3 registered=2 point=1 border_white=1 border_black=1 fallback_clamp_edge=1");}
     }else{
         println!("V03_WAVE_EXEC wave={wave} physical_subgroup={} pc_bytes={pc_bytes} ubo_tail={tail} words={} guard_words={}",subgroup.subgroup_size,wave,SIZE/4-wave as u64);
     }
@@ -732,7 +744,7 @@ fn image_keys()->[[u32;8];3]{
     [[0x10,22<<20,0,0,0,0,0,0],[0x20,22<<20,0,0,0,0,0,0],[0x30,22<<20,0,0,0,0,0,0]]
 }
 fn make_image_set(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,
-    table:Buffer,table_size:u64)->Result<(vk::DescriptorSetLayout,vk::DescriptorSet,Vec<vk::Image>)>{
+    table:Buffer,table_size:u64,sample:bool)->Result<(vk::DescriptorSetLayout,vk::DescriptorSet,Vec<vk::Image>)>{
     let d=r.d;
     let format=vk::Format::R32_SFLOAT;
     let features=unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
@@ -740,10 +752,11 @@ fn make_image_set(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalD
         return Err("fixture sampled image format unsupported".into());
     }
     let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+    let sampler_count=if sample{3}else{1};
     if limits.max_per_stage_descriptor_sampled_images<3 || limits.max_descriptor_set_sampled_images<3 ||
-        limits.max_per_stage_descriptor_samplers<1 || limits.max_descriptor_set_samplers<1 ||
+        limits.max_per_stage_descriptor_samplers<sampler_count || limits.max_descriptor_set_samplers<sampler_count ||
         limits.max_per_stage_descriptor_storage_buffers<1 || limits.max_descriptor_set_storage_buffers<1 ||
-        limits.max_per_stage_resources<5 || table_size>limits.max_storage_buffer_range as u64{
+        limits.max_per_stage_resources<4+sampler_count || table_size>limits.max_storage_buffer_range as u64{
         return Err("fixture descriptor limits unsupported".into());
     }
     let mut images=Vec::new();
@@ -763,28 +776,32 @@ fn make_image_set(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalD
             .format(format).subresource_range(color_range()),None)?};
         r.views.push(view);images.push(im);views.push(view);
     }
-    let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE).max_lod(0.0),None)?};
-    r.samplers.push(sampler);
+    let mut samplers=Vec::new();
+    for index in 0..sampler_count{
+        let mode=if index==0{vk::SamplerAddressMode::CLAMP_TO_EDGE}else{vk::SamplerAddressMode::CLAMP_TO_BORDER};
+        let border=if index==1{vk::BorderColor::FLOAT_OPAQUE_WHITE}else{vk::BorderColor::FLOAT_OPAQUE_BLACK};
+        let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
+            .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+            .address_mode_u(mode).address_mode_v(mode).address_mode_w(mode).border_color(border).max_lod(0.0),None)?};
+        r.samplers.push(sampler);samplers.push(sampler);
+    }
     let bindings=[
         vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(3).stage_flags(vk::ShaderStageFlags::COMPUTE),
-        vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
+        vk::DescriptorSetLayoutBinding::default().binding(1).descriptor_type(vk::DescriptorType::SAMPLER).descriptor_count(sampler_count).stage_flags(vk::ShaderStageFlags::COMPUTE),
         vk::DescriptorSetLayoutBinding::default().binding(2).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE),
     ];
     let layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
     r.set_layouts.push(layout);
     let sizes=[
         vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLED_IMAGE).descriptor_count(3),
-        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(1),
+        vk::DescriptorPoolSize::default().ty(vk::DescriptorType::SAMPLER).descriptor_count(sampler_count),
         vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1),
     ];
     r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
     let ls=[layout];
     let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&ls))?}[0];
     let ii:Vec<_>=views.iter().map(|&v|vk::DescriptorImageInfo::default().image_view(v).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)).collect();
-    let si=[vk::DescriptorImageInfo::default().sampler(sampler)];
+    let si:Vec<_>=samplers.iter().map(|&s|vk::DescriptorImageInfo::default().sampler(s)).collect();
     let bi=[vk::DescriptorBufferInfo::default().buffer(table.handle).offset(0).range(table_size)];
     let writes=[
         vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&ii),
@@ -812,4 +829,11 @@ fn clear_sampled_image(d:&Device,cb:vk::CommandBuffer,im:vk::Image,value:f32){
         d.cmd_clear_color_image(cb,im,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&vk::ClearColorValue{float32:[value,0.0,0.0,1.0]},&[range]);
         d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_read));
     }
+}
+
+// GFX10 S# CLAMP_BORDER=6, point filters, max LOD zero, border type 2/1/0.
+// Third key is not registered, exercising the fallback sampler.
+fn sampler_words()->[[u32;4];3]{
+    let border=6|(6<<3)|(6<<6);
+    [[border,0,0,2<<30],[border,0,0,1<<30],[border,0,0,0]]
 }
