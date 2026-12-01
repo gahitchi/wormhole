@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Native Vulkan execution of the bounded fixture IR. Synchronous, conservative
+//! barriers, coherent memory and immutable descriptor sets are deliberate V01-V06
+//! correctness choices. No D3D12 calls or synthetic GPU completion.
+use ash::{vk,Device,Instance};
+use std::{collections::{BTreeMap,HashMap},error::Error,path::Path};
+use wormhole_vulkan::{memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
+type Result<T> = std::result::Result<T,Box<dyn Error>>;
+const FORMAT:vk::Format=vk::Format::R8G8B8A8_UNORM;
+
+pub struct Native<'a> {
+    pub instance:&'a Instance,
+    pub device:&'a Device,
+    pub physical:vk::PhysicalDevice,
+    pub family:u32,
+    pub queue:vk::Queue,
+    pub semaphore:vk::Semaphore,
+    pub shader_dir:&'a Path,
+}
+#[derive(Clone,Copy)]
+struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, size:u64 }
+
+struct Resources<'a> {
+    d:&'a Device,
+    memory_properties:vk::PhysicalDeviceMemoryProperties,
+    buffers:Vec<vk::Buffer>,
+    images:Vec<vk::Image>,
+    views:Vec<vk::ImageView>,
+    memory:Vec<vk::DeviceMemory>,
+    shaders:Vec<vk::ShaderModule>,
+    pipelines:Vec<vk::Pipeline>,
+    layouts:Vec<vk::PipelineLayout>,
+    set_layouts:Vec<vk::DescriptorSetLayout>,
+    descriptor_pool:vk::DescriptorPool,
+    command_pool:vk::CommandPool,
+    cache:vk::PipelineCache,
+    allocated:u64,
+    submitted:bool,
+}
+impl<'a> Resources<'a> {
+    fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties)->Self {
+        Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],memory:vec![],shaders:vec![],
+            pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),
+            command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,submitted:false}
+    }
+    fn allocate(&mut self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<vk::DeviceMemory>{
+        let index=(0..self.memory_properties.memory_type_count).find(|&i|
+            req.memory_type_bits&(1u32<<i)!=0 &&
+            self.memory_properties.memory_types[i as usize].property_flags.contains(flags))
+            .ok_or("no compatible Vulkan memory type")?;
+        let total=self.allocated.checked_add(req.size).ok_or("allocation accounting overflow")?;
+        // Bound total fixture allocations, including images and driver alignment.
+        if total>128*1024*1024 {return Err("physical fixture allocation budget exceeded".into());}
+        let info=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index);
+        let memory=unsafe{self.d.allocate_memory(&info,None)?};
+        self.memory.push(memory);self.allocated=total;Ok(memory)
+    }
+    fn buffer(&mut self,size:u64)->Result<Buffer>{
+        let info=vk::BufferCreateInfo::default().size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
+        let req=unsafe{self.d.get_buffer_memory_requirements(handle)};
+        let memory=self.allocate(req,vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT)?;
+        unsafe{
+            self.d.bind_buffer_memory(handle,memory,0)?;
+            let ptr=self.d.map_memory(memory,0,size,vk::MemoryMapFlags::empty())?;
+            std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
+            self.d.unmap_memory(memory);
+        }
+        Ok(Buffer{handle,memory,size})
+    }
+    fn color_image(&mut self,width:u32,height:u32)->Result<(vk::Image,vk::ImageView)> {
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(FORMAT)
+            .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+        let image=unsafe{self.d.create_image(&info,None)?};self.images.push(image);
+        let req=unsafe{self.d.get_image_memory_requirements(image)};
+        let memory=self.allocate(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        unsafe{self.d.bind_image_memory(image,memory,0)?};
+        let info=vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
+            .format(FORMAT).subresource_range(color_range());
+        let view=unsafe{self.d.create_image_view(&info,None)?};self.views.push(view);
+        Ok((image,view))
+    }
+    fn shader(&mut self,words:&[u32])->Result<vk::ShaderModule> {
+        let info=vk::ShaderModuleCreateInfo::default().code(words);
+        let m=unsafe{self.d.create_shader_module(&info,None)?};self.shaders.push(m);Ok(m)
+    }
+    fn layout(&mut self,sets:&[vk::DescriptorSetLayout],push:&[vk::PushConstantRange])->Result<vk::PipelineLayout> {
+        let info=vk::PipelineLayoutCreateInfo::default().set_layouts(sets).push_constant_ranges(push);
+        let layout=unsafe{self.d.create_pipeline_layout(&info,None)?};self.layouts.push(layout);Ok(layout)
+    }
+    fn save_pipeline(&mut self,result:std::result::Result<Vec<vk::Pipeline>,(Vec<vk::Pipeline>,vk::Result)>)->Result<vk::Pipeline> {
+        match result {
+            Ok(p)=>{let first=p[0];self.pipelines.extend(p);Ok(first)},
+            Err((p,e))=>{self.pipelines.extend(p.into_iter().filter(|x|*x!=vk::Pipeline::null()));Err(e.into())}
+        }
+    }
+}
+impl Drop for Resources<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            if self.submitted { let _=self.d.device_wait_idle(); }
+            if self.command_pool!=vk::CommandPool::null(){self.d.destroy_command_pool(self.command_pool,None);}
+            for &p in &self.pipelines{self.d.destroy_pipeline(p,None);}
+            if self.descriptor_pool!=vk::DescriptorPool::null(){self.d.destroy_descriptor_pool(self.descriptor_pool,None);}
+            for &l in &self.layouts{self.d.destroy_pipeline_layout(l,None);}
+            for &l in &self.set_layouts{self.d.destroy_descriptor_set_layout(l,None);}
+            for &s in &self.shaders{self.d.destroy_shader_module(s,None);}
+            for &v in &self.views{self.d.destroy_image_view(v,None);}
+            for &i in &self.images{self.d.destroy_image(i,None);}
+            for &b in &self.buffers{self.d.destroy_buffer(b,None);}
+            for &m in &self.memory{self.d.free_memory(m,None);}
+            if self.cache!=vk::PipelineCache::null(){self.d.destroy_pipeline_cache(self.cache,None);}
+        }
+    }
+}
+fn color_range()->vk::ImageSubresourceRange {
+    vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1).layer_count(1)
+}
+fn global_barrier(d:&Device,cb:vk::CommandBuffer) {
+    // Includes host writes at the beginning and host readback at the end.
+    let barriers=[vk::MemoryBarrier2::default()
+        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS|vk::PipelineStageFlags2::HOST)
+        .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE|vk::AccessFlags2::HOST_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS|vk::PipelineStageFlags2::HOST)
+        .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE|vk::AccessFlags2::HOST_READ)];
+    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
+}
+fn read_words(path:&Path)->Result<Vec<u32>> {
+    let mut file=std::fs::File::open(path)?;
+    if file.metadata()?.len()>1024*1024{return Err("fixture shader exceeds size cap".into());}
+    Ok(ash::util::read_spv(&mut file)?)
+}
+fn make_compute(r:&mut Resources<'_>,layout:vk::PipelineLayout,program:ScalarAdd)->Result<vk::Pipeline> {
+    let module=r.shader(&program.spirv())?;
+    let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE)
+        .module(module).name(c"main");
+    let info=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+    let result=unsafe{r.d.create_compute_pipelines(r.cache,&info,None)};
+    r.save_pipeline(result)
+}
+fn make_graphics(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path)->Result<vk::Pipeline> {
+    let vs=r.shader(&read_words(&dir.join("fullscreen.vert.spv"))?)?;
+    let fs=r.shader(&read_words(&dir.join("solid.frag.spv"))?)?;
+    let stages=[
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+    ];
+    let vertex=vk::PipelineVertexInputStateCreateInfo::default();
+    let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+    let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+    let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
+        .cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+    let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let attachment=[vk::PipelineColorBlendAttachmentState::default().color_write_mask(
+        vk::ColorComponentFlags::R|vk::ColorComponentFlags::G|vk::ColorComponentFlags::B|vk::ColorComponentFlags::A)];
+    let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachment);
+    let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
+    let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
+    let formats=[FORMAT];
+    let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
+    let info=[vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex)
+        .input_assembly_state(&assembly).viewport_state(&viewport).rasterization_state(&raster)
+        .multisample_state(&samples).color_blend_state(&blend).dynamic_state(&dynamic)
+        .layout(layout).push_next(&mut rendering)];
+    let result=unsafe{r.d.create_graphics_pipelines(r.cache,&info,None)};
+    r.save_pipeline(result)
+}
+fn draw(r:&mut Resources<'_>,cb:vk::CommandBuffer,pipeline:vk::Pipeline,layout:vk::PipelineLayout,
+        buffer:vk::Buffer,span:Span,width:u32,height:u32,rgba:u32)->Result<()> {
+    let (image,view)=r.color_image(width,height)?;
+    let to_color=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image).subresource_range(color_range())];
+    let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let attachment=[vk::RenderingAttachmentInfo::default().image_view(view)
+        .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::CLEAR)
+        .store_op(vk::AttachmentStoreOp::STORE).clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:[0.0;4]}})];
+    let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachment);
+    let viewport=[vk::Viewport{x:0.0,y:0.0,width:width as f32,height:height as f32,min_depth:0.0,max_depth:1.0}];
+    let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+    let to_copy=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COPY).dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+        .old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(image).subresource_range(color_range())];
+    let copy=[vk::BufferImageCopy::default().buffer_offset(span.offset)
+        .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+        .image_extent(vk::Extent3D{width,height,depth:1})];
+    unsafe{
+        r.d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_color));
+        r.d.cmd_begin_rendering(cb,&info);
+        r.d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
+        r.d.cmd_set_viewport(cb,0,&viewport);
+        r.d.cmd_set_scissor(cb,0,&[rect]);
+        r.d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&color);
+        r.d.cmd_draw(cb,3,1,0,0);
+        r.d.cmd_end_rendering(cb);
+        r.d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_copy));
+        r.d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffer,&copy);
+    }
+    Ok(())
+}
+impl Native<'_> {
+    fn execute_native(&mut self,plan:&Plan)->Result<Receipt> {
+        let start=std::time::Instant::now();
+        let d=self.device;
+        let props=unsafe{self.instance.get_physical_device_properties(self.physical)};
+        let limits=props.limits;
+        let memory=unsafe{self.instance.get_physical_device_memory_properties(self.physical)};
+        let mut r=Resources::new(d,memory);
+        let mut buffers=BTreeMap::new();
+        for (id,size) in plan.memory().resident_backings(){buffers.insert(id,r.buffer(size)?);}
+        r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};
+        let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        r.command_pool=unsafe{d.create_command_pool(&pool_info,None)?};
+        let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(r.command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+        let dispatches=plan.commands().iter().filter(|x|matches!(x,Command::Dispatch{..})).count() as u32;
+        let compute=if dispatches>0 {
+            let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+            let set=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
+            r.set_layouts.push(set);
+            let layout=r.layout(&[set],&[])?;
+            let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(dispatches)];
+            r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default()
+                .max_sets(dispatches).pool_sizes(&sizes),None)?};
+            Some((set,layout))
+        }else{None};
+        let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..})){
+            let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,FORMAT)}.optimal_tiling_features;
+            if !features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC){
+                return Err("offscreen RGBA8 format unsupported".into());
+            }
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
+            let layout=r.layout(&[],&push)?;
+            Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
+        }else{None};
+        let mut compute_cache=HashMap::<ScalarAdd,vk::Pipeline>::new();
+        unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
+        global_barrier(d,cb);
+        for &command in plan.commands(){
+            match command {
+                Command::Fill{dst,value}=>unsafe{d.cmd_fill_buffer(cb,buffers[&dst.backing].handle,dst.offset,dst.size,value)},
+                Command::Copy{src,dst}=>{
+                    let regions=[vk::BufferCopy::default().src_offset(src.offset).dst_offset(dst.offset).size(src.size)];
+                    unsafe{d.cmd_copy_buffer(cb,buffers[&src.backing].handle,buffers[&dst.backing].handle,&regions);}
+                },
+                Command::Dispatch{dst,shader}=>{
+                    let (set_layout,layout)=compute.ok_or("compute resources missing")?;
+                    if dst.offset%limits.min_storage_buffer_offset_alignment.max(1)!=0 || dst.size>limits.max_storage_buffer_range as u64
+                        || dst.size/4>limits.max_compute_work_group_count[0] as u64 {return Err("device storage buffer or dispatch limit".into());}
+                    let pipeline=if let Some(&p)=compute_cache.get(&shader){p}else{
+                        let p=make_compute(&mut r,layout,shader)?;compute_cache.insert(shader,p);p
+                    };
+                    let sets=[set_layout];
+                    let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(r.descriptor_pool).set_layouts(&sets))?}[0];
+                    let buffer_info=[vk::DescriptorBufferInfo::default().buffer(buffers[&dst.backing].handle).offset(dst.offset).range(dst.size)];
+                    let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffer_info)];
+                    unsafe{
+                        d.update_descriptor_sets(&writes,&[]);
+                        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
+                        d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
+                        d.cmd_dispatch(cb,(dst.size/4) as u32,1,1);
+                    }
+                },
+                Command::Draw{dst,width,height,rgba}=>{
+                    if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
+                        width>limits.max_framebuffer_width || height>limits.max_framebuffer_height {
+                        return Err("device image or framebuffer limit".into());
+                    }
+                    let (pipeline,layout)=graphics.ok_or("graphics resources missing")?;
+                    draw(&mut r,cb,pipeline,layout,buffers[&dst.backing].handle,dst,width,height,rgba)?;
+                },
+            }
+            global_barrier(d,cb);
+        }
+        unsafe{d.end_command_buffer(cb)?;}
+        let current=unsafe{d.get_semaphore_counter_value(self.semaphore)?};
+        let next=current.checked_add(1).ok_or("timeline exhausted")?;
+        let command=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+        let signal=[vk::SemaphoreSubmitInfo::default().semaphore(self.semaphore).value(next)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit=[vk::SubmitInfo2::default().command_buffer_infos(&command).signal_semaphore_infos(&signal)];
+        unsafe{d.queue_submit2(self.queue,&submit,vk::Fence::null())?;}
+        r.submitted=true;
+        let semaphores=[self.semaphore];let values=[next];
+        let wait=vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
+        unsafe{d.wait_semaphores(&wait,30_000_000_000)?;}
+        if unsafe{d.get_semaphore_counter_value(self.semaphore)?}!=next{return Err("timeline completion mismatch".into());}
+        r.submitted=false;
+        let mut outputs=Vec::new();
+        for s in plan.reads(){
+            let b=buffers[&s.backing];
+            // Map from offset zero (minMemoryMapAlignment); read only resolved range.
+            let ptr=unsafe{d.map_memory(b.memory,0,b.size,vk::MemoryMapFlags::empty())?};
+            let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add(s.offset as usize),s.size as usize).to_vec()};
+            unsafe{d.unmap_memory(b.memory);}
+            outputs.push(data);
+        }
+        Ok(Receipt{outputs,elapsed_ns:start.elapsed().as_nanos(),logical_resident_bytes:plan.memory().resident_bytes(),
+            physical_allocation_bytes:Some(r.allocated),commands:plan.commands().len(),pipeline_builds:r.pipelines.len()})
+    }
+}
+impl Backend for Native<'_>{
+    fn execute(&mut self,plan:&Plan)->wormhole_vulkan::Result<Receipt>{
+        self.execute_native(plan).map_err(|e|e.to_string())
+    }
+}

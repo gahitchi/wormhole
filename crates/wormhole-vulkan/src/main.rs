@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! V01 standalone foundation smoke, not an Xbox device or renderer.
+mod gpu;
 use ash::{vk, Device, Entry, Instance};
+use std::path::Path;
+use wormhole_vulkan::{runtime::{self,Backend,Reference},shader};
 use std::error::Error;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -80,7 +83,7 @@ impl RequiredFeatures {
     }
 }
 
-fn probe() -> Result<()> {
+fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
     let errors = AtomicUsize::new(0);
     // The callback's user pointer remains valid until after instance destruction.
     let entry = unsafe { Entry::load()? };
@@ -197,6 +200,16 @@ fn probe() -> Result<()> {
     if after != 1 {
         return Err(format!("timeline value was {after}, expected 1").into());
     }
+    let receipt = if let Some((shader_dir, wire)) = foundation {
+        let plan = runtime::decode(wire)?;
+        let expected = Reference.execute(&plan)?;
+        let mut backend = gpu::Native {
+            instance, device, physical, family, queue, semaphore, shader_dir,
+        };
+        let actual = backend.execute(&plan)?;
+        runtime::compare(&expected,&actual)?;
+        Some(actual)
+    } else { None };
     drop(device_guard);
     drop(guard);
     let validation_errors = errors.load(Ordering::Relaxed);
@@ -204,11 +217,39 @@ fn probe() -> Result<()> {
         return Err(format!("{validation_errors} Vulkan validation errors").into());
     }
     println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
+    if let Some(r) = receipt {
+        let bytes:usize=r.outputs.iter().map(Vec::len).sum();
+        println!("FOUNDATION PASS scope=synthetic readback_bytes={bytes} commands={} logical_bytes={} physical_allocation_bytes={} pipeline_builds={} elapsed_ns={} validation_errors=0",
+            r.commands,r.logical_resident_bytes,r.physical_allocation_bytes.ok_or("missing Vulkan accounting")?,
+            r.pipeline_builds,r.elapsed_ns);
+    }
     Ok(())
 }
 
+fn run() -> Result<()> {
+    let args:Vec<_>=std::env::args_os().skip(1).collect();
+    match args.as_slice() {
+        []=>probe(None),
+        [flag,dir] if flag=="--emit-spirv"=>{
+            let dir=Path::new(dir); std::fs::create_dir_all(dir)?;
+            for (name,word) in [("add5",0x80008500),("sub1",0x8000c100)] {
+                let program=shader::ScalarAdd::decode(&[word,shader::END])?;
+                std::fs::write(dir.join(format!("{name}.spv")),shader::bytes(&program.spirv()))?;
+            }
+            Ok(())
+        },
+        [flag,path] if flag=="--write-fixture"=>{std::fs::write(path,runtime::fixture())?;Ok(())},
+        [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture()))),
+        [flag,dir,path] if flag=="--foundation"=>{
+            if std::fs::metadata(path)?.len()>8204 { return Err("wire fixture exceeds size limit".into()); }
+            let wire=std::fs::read(path)?;
+            probe(Some((Path::new(dir),&wire)))
+        },
+        _=>Err("usage: wormhole-vulkan [--emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE]]".into()),
+    }
+}
 fn main() {
-    if let Err(error) = probe() {
+    if let Err(error) = run() {
         eprintln!("V01 FAIL: {error}");
         std::process::exit(1);
     }
