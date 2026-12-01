@@ -69,9 +69,13 @@ impl<'a> Resources<'a> {
         (0..self.memory_properties.memory_type_count).find(|&i|{
             let ty=self.memory_properties.memory_types[i as usize];
             let local=self.memory_properties.memory_heaps[ty.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
-            req.memory_type_bits&(1u32<<i)!=0 && ty.property_flags.contains(flags) &&
+            let compatible=if self.placement_mode.staged() {
+                ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) &&
+                    (self.placement_mode!=PlacementMode::Device || !ty.property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
+            }else{ty.property_flags.contains(flags)};
+            req.memory_type_bits&(1u32<<i)!=0 && compatible &&
                 self.placement_mode.accepts(if local{MemoryKind::DeviceLocal}else{MemoryKind::Host})
-        }).ok_or_else(||format!("no compatible coherent buffer memory for placement={}",self.placement_mode.label()).into())
+        }).ok_or_else(||format!("no compatible buffer memory for placement={}",self.placement_mode.label()).into())
     }
     fn allocate(&mut self,size:u64,index:u32,dedicated:Option<vk::MemoryDedicatedAllocateInfo<'_>>,bda:bool)->Result<vk::DeviceMemory>{
         let total=self.allocated.checked_add(size).ok_or("allocation accounting overflow")?;
@@ -117,10 +121,14 @@ impl<'a> Resources<'a> {
             let heap=self.memory_properties.memory_types[block.memory_type as usize].heap_index;
             let local=self.memory_properties.memory_heaps[heap as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
             println!("V02_PLACEMENT mode={} memory_type={} heap={} device_local={} bytes={}",self.placement_mode.label(),block.memory_type,heap,local,block.size);
-            unsafe{
-                let ptr=self.d.map_memory(memory,0,block.size,vk::MemoryMapFlags::empty())?;
-                std::ptr::write_bytes(ptr.cast::<u8>(),0,block.size as usize);
-                self.d.unmap_memory(memory);
+            let host_visible=self.memory_properties.memory_types[block.memory_type as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE);
+            println!("V02_BUFFER_PATH mode={} memory_type={} host_visible={} mapped={}",self.placement_mode.label(),block.memory_type,host_visible,!self.placement_mode.staged());
+            if !self.placement_mode.staged(){
+                unsafe{
+                    let ptr=self.d.map_memory(memory,0,block.size,vk::MemoryMapFlags::empty())?;
+                    std::ptr::write_bytes(ptr.cast::<u8>(),0,block.size as usize);
+                    self.d.unmap_memory(memory);
+                }
             }
             for placement in &block.placements {
                 let (handle,size)=pending[&placement.id];
@@ -136,6 +144,25 @@ impl<'a> Resources<'a> {
         println!("V02_POOL buffers={} blocks={} buffer_allocation_bytes={} dedicated_blocks={}",
             buffers.len(),planner.blocks().len(),total,planner.blocks().iter().filter(|b|b.dedicated.is_some()).count());
         Ok(buffers)
+    }
+    fn staging(&mut self,size:u64)->Result<Buffer>{
+        let info=vk::BufferCreateInfo::default().size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
+        let req=unsafe{self.d.get_buffer_memory_requirements(handle)};
+        let flags=vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT;
+        let index=(0..self.memory_properties.memory_type_count)
+            .filter(|&i|req.memory_type_bits&(1u32<<i)!=0 && self.memory_properties.memory_types[i as usize].property_flags.contains(flags))
+            .min_by_key(|&i|{
+                let ty=self.memory_properties.memory_types[i as usize];
+                self.memory_properties.memory_heaps[ty.heap_index as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+            }).ok_or("no coherent staging memory type")?;
+        let memory=self.allocate(req.size,index,Some(vk::MemoryDedicatedAllocateInfo::default().buffer(handle)),false)?;
+        unsafe{self.d.bind_buffer_memory(handle,memory,0)?;}
+        let heap=self.memory_properties.memory_types[index as usize].heap_index;
+        println!("V02_STAGING_MEMORY memory_type={index} heap={heap} allocation_bytes={}",req.size);
+        Ok(Buffer{handle,memory,offset:0,size,address:0})
     }
     fn color_image(&mut self,width:u32,height:u32)->Result<(vk::Image,vk::ImageView)> {
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(FORMAT)
@@ -318,8 +345,35 @@ impl Native<'_> {
         for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
         let image_count=plan.commands().iter().filter(|c|matches!(c,Command::Draw{..})).count() as u32;
-        let buffer_limit=limits.max_memory_allocation_count.checked_sub(image_count).ok_or("image allocation count exceeds device limit")?;
+        // One zero source can initialize each backing; uploads and readbacks
+        // use distinct packed regions, all sizes and offsets are four-aligned.
+        let zero_bytes=if mode.staged(){plan.memory().resident_backings().map(|(_,n)|n).max().unwrap_or(0)}else{0};
+        let upload_bytes:u64=plan.commands().iter().filter_map(|c|match c{Command::Upload{dst,..}=>Some(dst.size),_=>None}).sum();
+        let readback_bytes:u64=if mode.staged(){plan.reads().iter().map(|s|s.size).sum()}else{0};
+        let staging_size=zero_bytes.checked_add(upload_bytes).and_then(|n|n.checked_add(readback_bytes)).ok_or("staging size overflow")?;
+        let reserve=image_count+u32::from(staging_size>0);
+        let buffer_limit=limits.max_memory_allocation_count.checked_sub(reserve).ok_or("image/staging allocation count exceeds device limit")?;
         let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit,self.bda)?;
+        let staging=if staging_size>0{
+            let b=r.staging(staging_size)?;
+            unsafe{
+                let ptr=d.map_memory(b.memory,0,staging_size,vk::MemoryMapFlags::empty())?.cast::<u8>();
+                std::ptr::write_bytes(ptr,0,staging_size as usize);
+                let mut offset=zero_bytes as usize;
+                for c in plan.commands(){
+                    if let Command::Upload{dst,seed}=*c{
+                        // Host-generated nonuniform wrapping pattern, copied by the GPU.
+                        for i in 0..dst.size/4{
+                            let word=seed.wrapping_add(i as u32).to_le_bytes();
+                            std::ptr::copy_nonoverlapping(word.as_ptr(),ptr.add(offset),4);
+                            offset+=4;
+                        }
+                    }
+                }
+                d.unmap_memory(b.memory);
+            }
+            Some(b)
+        }else{None};
         r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};
         let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -360,6 +414,15 @@ impl Native<'_> {
         let mut compute_cache=HashMap::<ScalarAdd,vk::Pipeline>::new();
         unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
         global_barrier(d,cb);
+        if mode.staged(){
+            let stage=staging.ok_or("missing staging buffer")?;
+            for b in buffers.values(){
+                let region=[vk::BufferCopy::default().size(b.size)];
+                unsafe{d.cmd_copy_buffer(cb,stage.handle,b.handle,&region);}
+            }
+            global_barrier(d,cb);
+        }
+        let mut upload_offset=zero_bytes;
         for &command in plan.commands(){
             match command {
                 Command::Fill{dst,value}=>unsafe{d.cmd_fill_buffer(cb,buffers[&dst.backing].handle,dst.offset,dst.size,value)},
@@ -386,6 +449,12 @@ impl Native<'_> {
                         d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
                         d.cmd_dispatch(cb,(dst.size/4) as u32,1,1);
                     }
+                },
+                Command::Upload{dst,..}=>{
+                    let stage=staging.ok_or("missing upload staging buffer")?;
+                    let region=[vk::BufferCopy::default().src_offset(upload_offset).dst_offset(dst.offset).size(dst.size)];
+                    unsafe{d.cmd_copy_buffer(cb,stage.handle,buffers[&dst.backing].handle,&region);}
+                    upload_offset+=dst.size;
                 },
                 Command::AddressAdd{src,dst,delta}=>{
                     let (pipeline,layout)=address_compute.ok_or("buffer device addressing not enabled")?;
@@ -416,6 +485,16 @@ impl Native<'_> {
             }
             global_barrier(d,cb);
         }
+        let mut read_offset=zero_bytes+upload_bytes;
+        if mode.staged(){
+            let stage=staging.ok_or("missing readback staging buffer")?;
+            for s in plan.reads(){
+                let region=[vk::BufferCopy::default().src_offset(s.offset).dst_offset(read_offset).size(s.size)];
+                unsafe{d.cmd_copy_buffer(cb,buffers[&s.backing].handle,stage.handle,&region);}
+                read_offset+=s.size;
+            }
+            global_barrier(d,cb);
+        }
         unsafe{d.end_command_buffer(cb)?;}
         let current=unsafe{d.get_semaphore_counter_value(self.semaphore)?};
         let next=current.checked_add(1).ok_or("timeline exhausted")?;
@@ -431,13 +510,21 @@ impl Native<'_> {
         if unsafe{d.get_semaphore_counter_value(self.semaphore)?}!=next{return Err("timeline completion mismatch".into());}
         r.submitted=false;
         let mut outputs=Vec::new();
+        let mut read_offset=zero_bytes+upload_bytes;
         for s in plan.reads(){
-            let b=buffers[&s.backing];
-            // Map from offset zero (minMemoryMapAlignment); read only resolved range.
+            let (b,offset)=if mode.staged(){
+                let b=staging.ok_or("missing readback staging buffer")?;
+                let offset=read_offset;read_offset+=s.size;(b,offset)
+            }else{let b=buffers[&s.backing];(b,b.offset+s.offset)};
+            // Map only coherent memory, never device-only backing.
             let ptr=unsafe{d.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?};
-            let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add((b.offset+s.offset) as usize),s.size as usize).to_vec()};
+            let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add(offset as usize),s.size as usize).to_vec()};
             unsafe{d.unmap_memory(b.memory);}
             outputs.push(data);
+        }
+        if staging.is_some(){
+            let zero_copied=if mode.staged(){plan.memory().resident_bytes()}else{0};
+            println!("V02_STAGING mode={} zero_copied={} upload_bytes={} readback_bytes={} staging_buffer_bytes={}",mode.label(),zero_copied,upload_bytes,readback_bytes,staging_size);
         }
         if self.bda {println!("V02_ADDRESS dispatches={} addressed_buffers={}",address_dispatches,buffers.len());}
         for (i,used) in r.heap_limits.used().iter().enumerate(){println!("V02_HEAP_USED heap={i} bytes={used}");}

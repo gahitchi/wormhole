@@ -14,6 +14,7 @@ pub enum Command {
     Dispatch { dst:Span, shader:ScalarAdd },
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
     AddressAdd { src:Span, dst:Span, delta:u32 },
+    Upload { dst:Span, seed:u32 },
 }
 pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span> }
 impl Plan {
@@ -49,6 +50,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
     let mut reads=Vec::new();
     let mut frozen=false;
     let mut read_bytes=0u64;
+    let mut upload_bytes=0u64;
     let address=|handles:&BTreeMap<u32,u64>,h:u32,o:u32|->Result<u64>{
         handles.get(&h).ok_or_else(||"unknown handle".to_string())?.checked_add(o as u64).ok_or("address overflow".into())
     };
@@ -108,6 +110,12 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 }
                 commands.push(Command::AddressAdd{src,dst,delta:f});
             }
+            15 if reads.is_empty() && e==0 && f==0 && g==0 => {
+                frozen=true;
+                upload_bytes+=c as u64;
+                if upload_bytes>BUDGET {return Err("upload budget exceeded".into());}
+                commands.push(Command::Upload{dst:span(a,b,c)?,seed:d});
+            }
             20 if d==0 && e==0 && f==0 && g==0 => {
                 frozen=true; read_bytes+=c as u64;
                 if read_bytes>BUDGET { return Err("readback budget exceeded".into()); }
@@ -151,6 +159,9 @@ impl Backend for Reference {
                 Command::Dispatch{dst,shader}=>for x in write(&mut storage,dst).chunks_exact_mut(4){
                     let old=u32::from_le_bytes(x.try_into().unwrap()); x.copy_from_slice(&shader.evaluate(old).to_le_bytes());
                 },
+                Command::Upload{dst,seed}=>for (i,x) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
+                    x.copy_from_slice(&seed.wrapping_add(i as u32).to_le_bytes());
+                },
                 Command::AddressAdd{src,dst,delta}=>{
                     let data=read(&storage,src).to_vec();
                     for (input,output) in data.chunks_exact(4).zip(write(&mut storage,dst).chunks_exact_mut(4)){
@@ -181,6 +192,13 @@ mod tests {
         assert_eq!(r.outputs,vec![[3,0,0,0].repeat(64),[7,0,0,0].repeat(64),[0,255,0,255].repeat(64)]);
         assert_eq!(r.logical_resident_bytes,768);
         assert_eq!(r.commands,6);
+    }
+    #[test] fn upload_pattern_and_guards(){
+        let p=decode(&encode(&[[1,1,32,0,0,0,0,0],[15,1,8,12,u32::MAX,0,0,0],[20,1,0,32,0,0,0,0]])).unwrap();
+        let data=Reference.execute(&p).unwrap().outputs.remove(0);
+        let words:Vec<u32>=data.chunks_exact(4).map(|w|u32::from_le_bytes(w.try_into().unwrap())).collect();
+        assert_eq!(words,[0,0,u32::MAX,0,1,0,0,0]);
+        assert!(decode(&encode(&[[1,1,32,0,0,0,0,0],[15,1,28,8,0,0,0,0],[20,1,0,32,0,0,0,0]])).is_err());
     }
     #[test] fn address_dispatch_checks() {
         let alloc=[1,1,64,0,0,0,0,0];

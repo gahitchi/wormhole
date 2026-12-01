@@ -126,6 +126,9 @@ jobs:
           set -o pipefail
           timeout 90s target/debug/wormhole-vulkan --recycle | tee "$RUNNER_TEMP/recycle.log"
           grep -F 'V02 RECYCLE PASS gpu_submissions=2 allocations=1' "$RUNNER_TEMP/recycle.log"
+      - name: V02 staged device-local transfers and shader readback
+        run: |
+          python3 ../../tools/native-vulkan/test_staging_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/staging-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -151,6 +154,7 @@ jobs:
             ${{ runner.temp }}/heap-budget.log
             ${{ runner.temp }}/address-test/
             ${{ runner.temp }}/recycle.log
+            ${{ runner.temp }}/staging-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge

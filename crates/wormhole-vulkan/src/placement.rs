@@ -5,15 +5,16 @@ use crate::Result;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub enum MemoryKind{Host,DeviceLocal}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum PlacementMode{Default,Host,Local}
+pub enum PlacementMode{Default,Host,Local,Staged,Device}
 impl PlacementMode{
     pub fn parse(raw:&str)->Result<Self>{match raw{
-        "default"=>Ok(Self::Default),"host"=>Ok(Self::Host),"local"=>Ok(Self::Local),
-        _=>Err("invalid WORMHOLE_BUFFER_PLACEMENT (expected default, host or local)".into()),
+        "default"=>Ok(Self::Default),"host"=>Ok(Self::Host),"local"=>Ok(Self::Local),"staged"=>Ok(Self::Staged),"device"=>Ok(Self::Device),
+        _=>Err("invalid WORMHOLE_BUFFER_PLACEMENT (expected default, host, local, staged or device)".into()),
     }}
-    pub fn label(self)->&'static str{match self{Self::Default=>"default",Self::Host=>"host",Self::Local=>"local"}}
+    pub fn label(self)->&'static str{match self{Self::Default=>"default",Self::Host=>"host",Self::Local=>"local",Self::Staged=>"staged",Self::Device=>"device"}}
+    pub fn staged(self)->bool{matches!(self,Self::Staged|Self::Device)}
     pub fn accepts(self,kind:MemoryKind)->bool{
-        matches!((self,kind),(Self::Default,_)|(Self::Host,MemoryKind::Host)|(Self::Local,MemoryKind::DeviceLocal))
+        matches!((self,kind),(Self::Default,_)|(Self::Host,MemoryKind::Host)|(Self::Local|Self::Staged|Self::Device,MemoryKind::DeviceLocal))
     }
 }
 #[derive(Debug)]
