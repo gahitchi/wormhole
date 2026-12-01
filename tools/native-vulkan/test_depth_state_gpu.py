@@ -81,8 +81,8 @@ def main():
     print(r.stdout,end="");assert r.returncode==0
     assert lower.read_bytes()==expected_wire(),"independent depth state lowering mismatch"
     cases=[
-        ("nan","blue",words(54,1,1,2,0xffff0000,0x7fc00000,0,pair(4,4)),"depth value"),
-        ("out_of_range","blue",words(54,1,1,2,0xffff0000,0x40000000,0,pair(4,4)),"depth value"),
+        ("nan","blue",words(54,1,1,2,0xffff0000,0x7fc00000,0,pair(4,4)),"invalid normalized depth"),
+        ("out_of_range","blue",words(54,1,1,2,0xffff0000,0x40000000,0,pair(4,4)),"invalid normalized depth"),
         ("extent","depth_image",words(41,2,4,2,1,1,4),"color/depth extent mismatch"),
         ("format","depth_image",words(41,2,4,4,1,1),"format is not a supported depth target"),
         ("layout","state2",words(42,1,2,0,0,1,3),"image access state mismatch"),

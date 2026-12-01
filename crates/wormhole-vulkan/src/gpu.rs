@@ -268,6 +268,9 @@ fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32
     make_graphics_stages(r,layout,vs,fs,state,fetch,false,None)
 }
 fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool,depth:Option<u32>)->Result<vk::Pipeline>{
+    make_graphics_options(r,layout,vs,fs,state,fetch,mesh,depth,None)
+}
+fn make_graphics_options(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool,depth:Option<u32>,msaa:Option<(u32,bool)>)->Result<vk::Pipeline>{
     let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
         vk::PipelineShaderStageCreateInfo::default().stage(if mesh{vk::ShaderStageFlags::MESH_EXT}else{vk::ShaderStageFlags::VERTEX}).module(vs).name(c"main"),
@@ -281,7 +284,8 @@ fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32]
     let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
         .cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
-    let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+    let mask=[msaa.map_or(1,|x|x.0)];
+    let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(if msaa.is_some(){vk::SampleCountFlags::TYPE_4}else{vk::SampleCountFlags::TYPE_1}).sample_mask(&mask);
     let attachment=[vk::PipelineColorBlendAttachmentState::default()
         .color_write_mask(vk::ColorComponentFlags::from_raw(state&15)).blend_enable(state&16!=0)
         .src_color_blend_factor(vk::BlendFactor::ONE).dst_color_blend_factor(vk::BlendFactor::ONE).color_blend_op(vk::BlendOp::ADD)
@@ -291,14 +295,19 @@ fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32]
     let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
     let formats=[FORMAT];
     let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-    let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth.is_some())
+    let stencil=vk::StencilOpState::default().fail_op(vk::StencilOp::KEEP).depth_fail_op(vk::StencilOp::KEEP)
+        .pass_op(if msaa.is_some_and(|x|x.1){vk::StencilOp::REPLACE}else{vk::StencilOp::KEEP})
+        .compare_op(if msaa.is_some_and(|x|x.1){vk::CompareOp::ALWAYS}else{vk::CompareOp::EQUAL})
+        .compare_mask(255).write_mask(if msaa.is_some_and(|x|x.1){255}else{0}).reference(1);
+    let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().stencil_test_enable(msaa.is_some()).front(stencil).back(stencil).depth_test_enable(depth.is_some())
         .depth_write_enable(depth.is_some_and(|s|s&8!=0)).depth_compare_op(vk::CompareOp::from_raw((depth.unwrap_or(7)&7) as i32));
     if depth.is_some(){rendering=rendering.depth_attachment_format(vk::Format::D32_SFLOAT);}
+    if msaa.is_some(){rendering=rendering.stencil_attachment_format(vk::Format::D32_SFLOAT_S8_UINT);}
     let mut info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).viewport_state(&viewport).rasterization_state(&raster)
         .multisample_state(&samples).color_blend_state(&blend).dynamic_state(&dynamic)
         .layout(layout).push_next(&mut rendering);
     if !mesh{info=info.vertex_input_state(&vertex).input_assembly_state(&assembly);}
-    if depth.is_some(){info=info.depth_stencil_state(&depth_state);}
+    if depth.is_some() || msaa.is_some(){info=info.depth_stencil_state(&depth_state);}
     let result=unsafe{r.d.create_graphics_pipelines(r.cache,&[info],None)};
     r.save_pipeline(result)
 }
@@ -375,7 +384,7 @@ impl Native<'_> {
         for (i,&cap) in caps.iter().enumerate(){println!("V02_HEAP_LIMIT heap={i} bytes={cap}");}
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
         let needs_bindless=plan.commands().iter().any(|c|matches!(c,Command::ImageBindlessDraw{..}));
-        let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,_=>0}).sum::<u32>()+plan.images().len() as u32;
+        let image_count=plan.commands().iter().map(|c|match c{Command::Draw{..}=>1u32,Command::Raster{..}=>3,Command::ImageMsaaResolve{..}=>2,_=>0}).sum::<u32>()+plan.images().len() as u32;
         // One zero source can initialize each backing; uploads and readbacks
         // use distinct packed regions, all sizes and offsets are four-aligned.
         let zero_bytes=if mode.staged(){plan.memory().resident_backings().map(|(_,n)|n).max().unwrap_or(0)}else{0};
@@ -479,6 +488,17 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics_stages(&mut r,layout,&ms,&ps,15,false,true,None)?,layout,ash::ext::mesh_shader::Device::new(self.instance,d)))
         }else{None};
+        let msaa_masks:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageMsaaResolve{mask,..}=>Some(*mask),_=>None}).collect();
+        let mut msaa_pipelines=BTreeMap::new();let mut msaa_views=BTreeMap::new();let mut msaa_draws=0usize;
+        let msaa_layout=if msaa_masks.is_empty(){None}else{
+            let vs=read_words(&self.shader_dir.join("fullscreen.vert.spv"))?;
+            let fs=read_words(&self.shader_dir.join("solid.frag.spv"))?;
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::FRAGMENT).offset(0).size(16)];
+            let layout=r.layout(&[],&push)?;
+            let write=make_graphics_options(&mut r,layout,&vs,&fs,0,false,false,None,Some((15,true)))?;
+            for mask in msaa_masks{msaa_pipelines.insert(mask,make_graphics_options(&mut r,layout,&vs,&fs,15,false,false,None,Some((mask,false)))?);}
+            Some((layout,write))
+        };
         let depth_states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageDepthDraw{state,..}=>Some(*state),_=>None}).collect();
         let mut depth_pipelines=BTreeMap::new();let mut depth_views=BTreeMap::new();let mut depth_draws=0usize;
         let depth_layout=if depth_states.is_empty(){None}else{
@@ -654,6 +674,16 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
+                Command::ImageMsaaResolve{sub,background,foreground,rect,mask}=>{
+                    let (layout,write)=msaa_layout.ok_or("multisample graphics layout missing")?;
+                    if !msaa_views.contains_key(&sub){
+                        let view=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
+                        msaa_views.insert(sub,view);
+                    }
+                    let (width,height)=plan.images()[&sub.id].extent(0)?;
+                    draw_msaa_stencil(&mut r,self.instance,self.physical,cb,msaa_views[&sub],layout,write,msaa_pipelines[&mask],width,height,background,foreground,rect)?;
+                    msaa_draws+=1;
+                },
                 Command::ImageDepthDraw{color,depth,rgba,z,rect,state}=>{
                     let layout=depth_layout.ok_or("depth graphics layout missing")?;
                     for sub in [color,depth]{
@@ -816,6 +846,7 @@ impl Native<'_> {
         if let Some(b)=&bindless{
             println!("V05_BINDLESS_GRAPHICS draws={bindless_draws} source_sets={} target_views={} samplers=2 table=1",b.sets.len(),b.targets.len());
         }
+        if msaa_draws>0{println!("V05_MSAA_STENCIL resolves={msaa_draws} samples=4 pipeline_variants={} target_views={}",msaa_pipelines.len()+1,msaa_views.len());}
         if depth_draws>0{println!("V05_DEPTH_STATE draws={depth_draws} pipeline_variants={} target_views={}",depth_pipelines.len(),depth_views.len());}
         if mesh_draws>0{println!("V05_MESH_GRAPHICS draws={mesh_draws} groups_per_draw=1 local_size=64 max_vertices=3 max_primitives=1");}
         if vertex_draws>0{println!("V05_VERTEX_FETCH draws={vertex_draws} stride=16 vertices_per_draw=3");}
@@ -1706,5 +1737,69 @@ fn check_mesh_limits(instance:&Instance,physical:vk::PhysicalDevice,words:&[u32]
     if sizes!=[4,564]{return Err(format!("mesh workgroup allocation mismatch: {sizes:?}").into());}
     println!("V05_MESH_LIMITS local_size=64 output_vertices=3 output_primitives=1 shared_bytes=568 max_invocations={} max_vertices={} max_primitives={}",
         props.max_mesh_work_group_invocations,props.max_mesh_output_vertices,props.max_mesh_output_primitives);
+    Ok(())
+}
+
+ // V05D6: transient multisample attachments with native stencil operations
+ // and average resolve into a persistent single-sample color target.
+fn msaa_attachment(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,width:u32,height:u32,
+    format:vk::Format,usage:vk::ImageUsageFlags,aspect:vk::ImageAspectFlags)->Result<(vk::Image,vk::ImageView)>{
+    let caps=unsafe{instance.get_physical_device_image_format_properties(physical,format,vk::ImageType::TYPE_2D,
+        vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
+    if !caps.sample_counts.contains(vk::SampleCountFlags::TYPE_4) || width>caps.max_extent.width || height>caps.max_extent.height{
+        return Err("four-sample attachment unsupported".into());
+    }
+    let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
+        .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1)
+        .samples(vk::SampleCountFlags::TYPE_4).tiling(vk::ImageTiling::OPTIMAL).usage(usage)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
+    let im=unsafe{r.d.create_image(&info,None)?};r.images.push(im);
+    let req=unsafe{r.d.get_image_memory_requirements(im)};
+    let index=r.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+    let memory=r.allocate(req.size,index,Some(vk::MemoryDedicatedAllocateInfo::default().image(im)),false)?;
+    unsafe{r.d.bind_image_memory(im,memory,0)?;}
+    let view=unsafe{r.d.create_image_view(&vk::ImageViewCreateInfo::default().image(im)
+        .view_type(vk::ImageViewType::TYPE_2D).format(format).subresource_range(color_range().aspect_mask(aspect)),None)?};
+    r.views.push(view);Ok((im,view))
+}
+fn draw_msaa_stencil(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,cb:vk::CommandBuffer,
+    resolve:vk::ImageView,layout:vk::PipelineLayout,write:vk::Pipeline,paint:vk::Pipeline,
+    width:u32,height:u32,background:u32,foreground:u32,clip:DrawRect)->Result<()>{
+    let (color,cv)=msaa_attachment(r,instance,physical,width,height,FORMAT,vk::ImageUsageFlags::COLOR_ATTACHMENT,vk::ImageAspectFlags::COLOR)?;
+    let (stencil,sv)=msaa_attachment(r,instance,physical,width,height,vk::Format::D32_SFLOAT_S8_UINT,
+        vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,vk::ImageAspectFlags::STENCIL)?;
+    let barriers=[
+        vk::ImageMemoryBarrier2::default().dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(color).subresource_range(color_range()),
+        vk::ImageMemoryBarrier2::default().dst_stage_mask(vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS|vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS)
+            .dst_access_mask(vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ|vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(stencil).subresource_range(color_range().aspect_mask(vk::ImageAspectFlags::DEPTH|vk::ImageAspectFlags::STENCIL)),
+    ];
+    let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},extent:vk::Extent2D{width:clip.width,height:clip.height}};
+    let vp=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
+    let bg=background.to_le_bytes().map(|x|x as f32/255.0);
+    let fg:Vec<u8>=foreground.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+    let ca=[vk::RenderingAttachmentInfo::default().image_view(cv).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .resolve_mode(vk::ResolveModeFlags::AVERAGE).resolve_image_view(resolve).resolve_image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:bg}})];
+    let sa=vk::RenderingAttachmentInfo::default().image_view(sv).image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::DONT_CARE)
+        .clear_value(vk::ClearValue{depth_stencil:vk::ClearDepthStencilValue{depth:1.,stencil:0}});
+    let info=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&ca).stencil_attachment(&sa);
+    unsafe{
+        let d=r.d;d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));
+        d.cmd_begin_rendering(cb,&info);
+        d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
+        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,write);
+        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::FRAGMENT,0,&fg);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_set_scissor(cb,0,&[rect]);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,paint);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_end_rendering(cb);
+    }
     Ok(())
 }

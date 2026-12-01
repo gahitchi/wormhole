@@ -24,6 +24,7 @@ pub enum Command {
     ImageBindlessDraw { src:Subresource, dst:Subresource, mode:u32 },
     ImageMeshDraw { sub:Subresource, rgba:u32, rect:crate::texture::DrawRect },
     ImageDepthDraw { color:Subresource, depth:Subresource, rgba:u32, z:u32, rect:crate::texture::DrawRect, state:u32 },
+    ImageMsaaResolve { sub:Subresource, background:u32, foreground:u32, rect:crate::texture::DrawRect, mask:u32 },
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
@@ -287,6 +288,18 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if d.to_le_bytes().iter().any(|&v|v!=0 && v!=255){return Err("translated fixture color requires endpoints".into());}
                 commands.push(Command::ImageMeshDraw{sub,rgba:d,rect});
             },
+            35 if reads.is_empty() && (1..=15).contains(&f) && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:0,layer:0};images.read(sub,State::Color)?;
+                let (w,h)=images.desc(sub)?.extent(0)?;
+                let rect=crate::texture::DrawRect::parse(d,e,w,h)?;
+                // Exact integer average under UNORM resolve. No ambiguous half-LSB oracle.
+                let n=f.count_ones();
+                if b.to_le_bytes().iter().zip(c.to_le_bytes()).any(|(&bg,fg)|((4-n)*bg as u32+n*fg as u32)%4!=0){
+                    return Err("multisample fixture requires integral resolve channels".into());
+                }
+                commands.push(Command::ImageMsaaResolve{sub,background:b,foreground:c,rect,mask:f});
+            },
             34 if reads.is_empty() && g<=15=>{
                 frozen=true;
                 let color=Subresource{id:a,mip:0,layer:0};let depth=Subresource{id:b,mip:0,layer:0};
@@ -388,6 +401,17 @@ impl Backend for Reference {
                         let di=(y*dw+x) as usize*4;
                         let pixel=crate::texture::sample_pixel(plan.images[&src.id].format,&source,sw,x*sw/dw,y*sh/dh);
                         dest[di..di+4].copy_from_slice(&pixel);
+                    }}
+                },
+                Command::ImageMsaaResolve{sub,background,foreground,rect,mask}=>{
+                    let (w,h)=plan.images[&sub.id].extent(0)?;
+                    let image=pixels.get_mut(&sub).unwrap();
+                    let bg=background.to_le_bytes();let fg=foreground.to_le_bytes();let n=mask.count_ones();
+                    let average=std::array::from_fn::<u8,4,_>(|i|(((4-n)*bg[i] as u32+n*fg[i] as u32)/4) as u8);
+                    for y in 0..h{for x in 0..w{
+                        let i=((y*w+x)*4) as usize;
+                        let inside=x>=rect.x && x<rect.x+rect.width && y>=rect.y && y<rect.y+rect.height;
+                        image[i..i+4].copy_from_slice(if inside{&average}else{&bg});
                     }}
                 },
                 Command::ImageDepthDraw{color,depth,rgba,z,rect,state}=>{
