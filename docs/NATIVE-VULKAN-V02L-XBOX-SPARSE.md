@@ -50,3 +50,34 @@ cleanup. Host SHA-256 6f6146b5e0e7aa10dc68099854ce7cd6fb7d42adb41a37b0696965fd84
 provider SHA-256 22486ef5d6666c2a499b7927c170036e3dc7731fb7ab65ebb73c37b0a480e384.
 Foundation run 46730497211 passed. Compiler 46730497600 failed; inspect
 its error before assigning a cause. No title or general residency claim.
+
+
+## V02 runtime-sized sparse resources and descriptor arena follow-up
+
+The configured runtime resource limit now bounds individual reserved
+buffers and tile pools (up to 1 GiB); aggregate logical and physical
+admission remains active. Smoke sessions retain the old 4 MiB host cap.
+Guest reserved-buffer heap-reference storage is allocated to match its
+extent. Preflight and publication touch at most 64 selected tiles per
+mapping request, independent of total resource size. Duplicate virtual
+tiles remain invalid, including indices above 63. No implicit replacement,
+simultaneous aliases, sparse images, shader access, or general residency
+is added. Virtual reservations still count against the logical budget.
+
+Host and Xbox fixtures extend the existing disjoint/remap workload to
+68 virtual and 66 physical tiles in runtime-budget mode; test high tile
+indices and retained bytes, hole rejection and cleanup. New qualification
+is pending; earlier physical receipts remain evidence for their exact
+revisions, not proof of the expanded path.
+
+The same V02 memory work removes the 64 KiB backing reservation for each
+32-byte V06 raw UAV table snapshot. The existing timeline-retired device
+arena allocates 32-byte aligned slots, charges the actual logical bytes,
+and rejects destruction of referenced resource backing. Snapshot uploads
+now happen in the consuming ordered command buffer after preflight, with
+a transfer-to-consumer memory barrier and zero extra queue submissions.
+The compiler CI gate checks two snapshots, 64 uploaded bytes and one
+consuming submission. Portable allocator test checks 256 compact slots,
+alignment and retirement. This retains record-time descriptor capture,
+not general execute-time heap visibility. No measured latency, VRAM or
+title performance claim; hosted and physical acceptance pending.
