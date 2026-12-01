@@ -83,6 +83,18 @@ def check_stage(stage,records,hashes):
         if r["name"] in hashes:
             v07.require_hash(p,hashes[r["name"]])
 
+def diagnostic_environment(out,env,enabled):
+    # The runtime can attach a scratch drive using its existing Wine
+    # storage interface. Use only a new private writable directory.
+    # Do not inherit a package drive or any external scratch location.
+    env.pop("TUXBOX_WINE_TITLE_TEMP",None)
+    env.pop("TUXBOX_WINE_PACKAGE_DRIVE",None)
+    if enabled:
+        scratch=out/"diagnostics"
+        scratch.mkdir(mode=0o700,exist_ok=False)
+        env["TUXBOX_WINE_TITLE_TEMP"]=str(scratch)
+    return env
+
 def worker(config):
     cfg=json.loads(config.read_text())
     out=config.parent
@@ -103,6 +115,7 @@ def worker(config):
     if enabled:
         mvp.require(cfg["hashes"][runtime_control.NAME]==runtime_control.SHA256,"runtime identity mismatch")
     runtime_control.configure(env,enabled)
+    diagnostic_environment(out,env,enabled)
     try:
         sup.run_peer(bundle/"native-host",stage/cfg["entry"],bundle,execution,env,
                      cfg["wine"],cfg["wineserver"],marker=None,observe=True,
@@ -178,6 +191,7 @@ def launch(a):
             "runtime_control_sha256":hashes.get(runtime_control.NAME),
             "runtime_scope":"lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected",
             "runtime_service_emulation":False,"runtime_probe":False,
+            "private_scratch_requested":runtime_control.NAME in hashes,
             "title_execution_verified":False,"gameplay_verified":False,"actual_xmem_transfer_verified":False}
     try:
         args=mount_command(out,records,config,display)
