@@ -163,8 +163,7 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                             guard(out)
                             next_guard=now+1.0
                         g=guest_proc.poll();h=host_proc.poll()
-                        if h is not None and (h!=0 or (observe and g is None)):
-                            raise LaunchFailure("native host exited during guest execution")
+                        if h is not None and h!=0:raise LaunchFailure("native host failed during guest execution")
                         if g is not None:
                             if g!=0:raise LaunchFailure("guest returned nonzero status")
                             break
