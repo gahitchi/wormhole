@@ -31,7 +31,7 @@ def main():
                 (a.out/"guest.log").write_text(r.stdout+r.stderr)
                 print(r.stdout+r.stderr,end="")
                 assert r.returncode==0 and a.marker in r.stdout
-            if a.guest_marker:assert a.guest_marker in r.stdout
+                if a.guest_marker:assert a.guest_marker in r.stdout
                 assert proc.wait(timeout=15)==0
             finally:
                 if proc.poll() is None:proc.kill();proc.wait()
