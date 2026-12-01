@@ -82,3 +82,14 @@ jobs:
             exit 1
           fi
           (cd "$out" && sha256sum *.dll *.exe)
+      - name: Install Wine for CPU metadata ABI only
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64
+      - name: Execute versioned root signature serialization without a GPU device
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/wine-metadata" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12=b'
+          cd "$RUNNER_TEMP/pe"
+          timeout 120s wine ./xbox-root-serialize-guest.exe 2>&1 | tee "$RUNNER_TEMP/serializer.log"
+          grep -Fx 'MVP SERIALIZER PASS ordinal=11 versions=2 invalid=4 desktop_devices=0' "$RUNNER_TEMP/serializer.log"
+          timeout 45s wineserver -w
