@@ -7,6 +7,7 @@ actual provider overlay and asset paths without copying the installation.
 """
 import argparse
 import json
+import mmap
 import os
 import pathlib
 import re
@@ -20,6 +21,7 @@ import mvp_runtime as mvp
 import production_launch as production
 import production_overlay as overlay
 import launch_supervisor as supervisor
+from audit_mvp_imports import imports
 
 ACCEPTED="c49e1a11d5f6ca932eb9b8d6bbe31e0b909404a3"
 INTEGRATED="6c345e8d602e1c1c0c8d30d3bbe8edcab0d8829ef765371002923b5b86eeab21"
@@ -95,6 +97,48 @@ def build_layout(root,entry,providers):
     mvp.require(any(r["name"]==entry.name and r["kind"]=="file" for r in records),"entry absent from layout")
     return records,replaced
 
+def dependency_inventory(records,entry,providers):
+    """Bounded AMD64 PE static closure through staged top-level DLLs.
+    External imports are not declared missing: Wine/system resolution,
+    forwarders, delayed loading and dynamic lookups need runtime evidence.
+    """
+    lookup={r["name"].casefold():r for r in records}
+    queue=[entry.name.casefold()];visited=set();modules=[];hashes={};external=set()
+    native=overlay.native_exports(providers/"d3d12_xs.dll")
+    memory=overlay.xmem_exports(providers/"xmem.dll")
+    while queue:
+        key=queue.pop(0)
+        if key in visited:continue
+        mvp.require(len(visited)<64,"local PE dependency closure exceeds bound")
+        visited.add(key)
+        rec=lookup[key]
+        mvp.require(rec["kind"] in ("file","provider"),"imported module is not a file")
+        path=pathlib.Path(rec["source"])
+        hashes[rec["name"]]=supervisor.digest(path)
+        with path.open("rb") as f,mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ) as data:
+            entries=imports(data,targets=None)
+        grouped={}
+        for r in entries:
+            dll=r["dll"]
+            mvp.require(not any(c in dll for c in "/\\:") and dll not in (".",".."),
+                        "non-basename DLL import needs explicit review")
+            if dll in ("d3d12_xs.dll","xmem.dll"):
+                exports=native if dll=="d3d12_xs.dll" else memory
+                if "ordinal" in r:
+                    present=r["ordinal"] in exports.values()
+                else:
+                    present=r["name"] in exports
+                mvp.require(present,"missing staged provider export: "+dll)
+            elif dll=="d3d12_xs_native.dll":
+                raise RuntimeError("unqualified native alias import")
+            if dll in lookup:
+                if dll not in visited and dll not in queue:queue.append(dll)
+            else:external.add(dll)
+            counts=grouped.setdefault(dll,{"normal":0,"delay":0,"staged":dll in lookup})
+            counts["delay" if r["delay"] else "normal"]+=1
+        modules.append({"name":rec["name"],"imports":grouped})
+    return {"modules":modules,"external_unresolved_at_static_stage":sorted(external),
+            "module_hashes":hashes,"dynamic_lookup_verified":False}
 def headroom(out,capacity):
     # This first initialization budget is deliberately a candidate, not an
     # estimate of title needs. Preserve headroom outside Store accounting.
@@ -140,7 +184,7 @@ for name,r in expected.items():
 print('V07 PRIVATE MOUNT PASS entries='+str(len(expected))+' application_execution=0')
 """
 
-def verify_mount(stage,records,entry,entry_hash,provider_hashes):
+def verify_mount(stage,records,entry,entry_hash,provider_hashes,module_hashes=None):
     bwrap=shutil.which("bwrap")
     mvp.require(bwrap,"bubblewrap required for private mount verification")
     args=[bwrap,"--die-with-parent","--new-session","--unshare-net","--ro-bind","/","/","--tmpfs",str(stage)]
@@ -149,6 +193,7 @@ def verify_mount(stage,records,entry,entry_hash,provider_hashes):
         n=r["name"];p=pathlib.Path(r["source"])
         args.extend(["--ro-bind",str(p),str(stage/n)])
         record={"identity":[r["device"],r["inode"],r["size"],r["mtime_ns"]]}
+        if module_hashes and n in module_hashes:record["sha256"]=module_hashes[n]
         if n==entry.name:record["sha256"]=entry_hash
         if n in provider_hashes:record["sha256"]=provider_hashes[n]
         expected[n]=record
@@ -185,13 +230,19 @@ def prepare(a):
             "actual_xmem_transfer_verified":False,"scope":"read_only_mount_preparation"}
     try:
         report["headroom"]=headroom(out,capacity)
+        report["phase"]="static_dependencies"
+        deps=dependency_inventory(records,entry,providers)
+        mvp.require(deps["module_hashes"].get(entry.name)==entry_hash,"entry changed")
+        report["dependencies"]=deps
         report["phase"]="private_mount"
         with tempfile.TemporaryDirectory(prefix="mount-",dir=out) as tmp:
-            verify_mount(pathlib.Path(tmp),records,entry,entry_hash,provider_hashes)
+            verify_mount(pathlib.Path(tmp),records,entry,entry_hash,provider_hashes,deps["module_hashes"])
         report["phase"]="postcheck"
         after,_,_,_=verify_baseline(run)
         mvp.require(after==plan and build_layout(root,entry,providers)==(records,replaced),
                     "input layout changed during preparation")
+        mvp.require(all(supervisor.digest(pathlib.Path(r["source"]))==deps["module_hashes"][r["name"]]
+                        for r in records if r["name"] in deps["module_hashes"]),"local PE dependency changed")
         report["passed"]=True;report["phase"]="complete"
     except (Exception,KeyboardInterrupt) as exc:
         report["failure"]=str(exc)[:1024]
