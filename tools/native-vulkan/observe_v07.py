@@ -110,15 +110,22 @@ def mount_command(out,records,config,display):
     # hostile-code sandbox: GPU device and desktop socket access are needed.
     stage=out/"application"
     args=[bwrap,"--die-with-parent","--new-session","--unshare-net","--unshare-pid",
-          "--ro-bind","/","/","--proc","/proc","--dev-bind","/dev","/dev",
-          "--tmpfs","/dev/shm","--tmpfs","/tmp",
+          "--ro-bind","/","/","--proc","/proc","--dev","/dev",
+          "--dir","/dev/shm","--tmpfs","/dev/shm","--tmpfs","/tmp",
           "--ro-bind","/tmp/.X11-unix","/tmp/.X11-unix",
           "--bind",str(out),str(out),"--tmpfs",str(stage),
           "--setenv","DISPLAY",display]
+    # Give the native driver access to GPU nodes, not arbitrary host disks.
+    for node in sorted(pathlib.Path("/dev").glob("nvidia*")):
+        if node.name in ("nvidiactl","nvidia-modeset","nvidia-uvm","nvidia-uvm-tools","nvidia-caps") or re.fullmatch(r"nvidia[0-9]+",node.name):
+            if stat.S_ISCHR(node.stat().st_mode) or node.name=="nvidia-caps" and node.is_dir():
+                args.extend(["--dev-bind",str(node),str(node)])
+    if pathlib.Path("/dev/dri").is_dir():
+        args.extend(["--dev-bind","/dev/dri","/dev/dri"])
     for r in records:
         args.extend(["--ro-bind",r["source"],str(stage/r["name"])])
     args.extend(["--remount-ro",str(stage),"--chdir",str(out),"--",sys.executable,
-                 "-E","-B",str(pathlib.Path(__file__).resolve()),"--worker",str(config)])
+                 "-E","-B",str(pathlib.Path(__file__).resolve()),"--worker",str(config),"--authorize-initialization"])
     return args
 
 def launch(a):
@@ -179,6 +186,8 @@ def launch(a):
             report.update(guest_started=False,phase="namespace_preflight")
         sup.atomic_json(out/"initialization.json",report)
     print(json.dumps({k:v for k,v in report.items() if k!="headroom"},indent=2))
+    if not report.get("guest_started"):
+        raise RuntimeError("V07 prelaunch blocker; inspect namespace.log and initialization.json")
     print("V07 OBSERVATION RECORDED gameplay_verified=0")
 
 def main():
@@ -191,6 +200,7 @@ def main():
     parser.add_argument("--authorize-initialization",action="store_true")
     a=parser.parse_args()
     if a.worker:
+        if not a.authorize_initialization:parser.error("explicit initialization authorization required")
         worker(a.worker.resolve(strict=True))
     else:
         if not all(getattr(a,k) for k in ("accepted_run","preparation","support_receipt","support_root","out","revision")):
