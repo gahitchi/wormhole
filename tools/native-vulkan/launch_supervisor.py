@@ -74,7 +74,7 @@ def first_diagnostic(paths):
         with path.open(errors="replace") as f:
             for line in f:
                 if any(marker in line for marker in (
-                    "WORMHOLE_NATIVE_UNSUPPORTED","V06E HOST FAIL",
+                    "WORMHOLE_NATIVE_UNSUPPORTED","MVP RPC FATAL","V06E HOST FAIL",
                     "Vulkan validation ERROR","MVP PRODUCTION LOADER failed",
                     "MVP VM failed","MVP SERIALIZER failure")):
                     return {"log":path.name,"line":line.strip()[:512]}
