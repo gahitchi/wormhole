@@ -3,7 +3,7 @@
 //! No host pointer, Xbox COM object, or D3D12 dependency is exposed.
 use crate::{memory::{AddressSpace,Span},shader::{self,ScalarAdd},Result};
 use std::collections::BTreeMap;
-use crate::texture::{ImageDesc,Subresource,State,Tracker};
+use crate::texture::{Format,ImageDesc,Subresource,State,Tracker};
 pub const MAGIC:u32=0x57484f4c;
 pub const VERSION:u32=1;
 pub const BUDGET:u64=16*1024*1024;
@@ -16,9 +16,9 @@ pub enum Command {
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
     Raster { dst:Span, width:u32, height:u32 },
     ImageTransition { sub:Subresource, before:State, after:State },
-    ImageUpload { sub:Subresource, src:Span },
+    ImageUpload { sub:Subresource, src:Span, pitch:u32 },
     ImageDraw { sub:Subresource, rgba:u32, left:bool },
-    ImageRead { sub:Subresource, dst:Span },
+    ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
     AddressAdd { src:Span, dst:Span, delta:u32 },
@@ -97,8 +97,8 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
             4 if !frozen && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
                 memory.unmap(address(&handles,a,0)?)?; handles.remove(&a); sizes.remove(&a);
             }
-            5 if !frozen && f==0 && g==0 => {
-                images.create(a,ImageDesc::new(b,c,d,e)?)?;
+            5 if !frozen && g==0 => {
+                images.create(a,ImageDesc::with_format(b,c,d,e,Format::parse(f)?)?)?;
             }
             10 if reads.is_empty() && e==0 && f==0 && g==0 => {
                 frozen=true; commands.push(Command::Fill{dst:span(a,b,c)?,value:d});
@@ -166,12 +166,13 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 images.transition(sub,before,after)?;
                 commands.push(Command::ImageTransition{sub,before,after});
             },
-            23 if reads.is_empty() && f==0 && g==0=>{
+            23 if reads.is_empty() && g==0=>{
                 frozen=true;
                 let sub=Subresource{id:a,mip:b,layer:c};
-                let src=span(d,e,images.desc(sub)?.bytes(sub.mip)?)?;
+                let (_,pitch,size)=images.desc(sub)?.transfer(sub.mip,f)?;
+                let src=span(d,e,size)?;
                 images.write(sub,State::TransferDst)?;
-                commands.push(Command::ImageUpload{sub,src});
+                commands.push(Command::ImageUpload{sub,src,pitch});
             },
             24 if reads.is_empty() && e<=1 && f==0 && g==0=>{
                 frozen=true;
@@ -180,12 +181,13 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if e==1 && images.desc(sub)?.extent(sub.mip)?.0<2{return Err("left draw requires width >= 2".into());}
                 commands.push(Command::ImageDraw{sub,rgba:d,left:e==1});
             },
-            25 if reads.is_empty() && f==0 && g==0=>{
+            25 if reads.is_empty() && g==0=>{
                 frozen=true;
                 let sub=Subresource{id:a,mip:b,layer:c};
                 images.read(sub,State::TransferSrc)?;
-                let dst=span(d,e,images.desc(sub)?.bytes(sub.mip)?)?;
-                commands.push(Command::ImageRead{sub,dst});
+                let (_,pitch,size)=images.desc(sub)?.transfer(sub.mip,f)?;
+                let dst=span(d,e,size)?;
+                commands.push(Command::ImageRead{sub,dst,pitch});
             },
             26 if reads.is_empty() && g==0=>{
                 frozen=true;
@@ -194,6 +196,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if src==dst || images.desc(src)?.extent(src.mip)?!=images.desc(dst)?.extent(dst.mip)?{
                     return Err("image copy extent or identity mismatch".into());
                 }
+                if images.desc(src)?.format!=images.desc(dst)?.format{return Err("image copy format mismatch".into());}
                 images.write(dst,State::TransferDst)?;
                 commands.push(Command::ImageCopy{src,dst});
             },
@@ -272,8 +275,20 @@ impl Backend for Reference {
                     x.copy_from_slice(&value.to_le_bytes());
                 },
                 Command::ImageTransition{..}=>{},
-                Command::ImageUpload{sub,src}=>pixels.get_mut(&sub).unwrap().copy_from_slice(read(&storage,src)),
-                Command::ImageRead{sub,dst}=>write(&mut storage,dst).copy_from_slice(&pixels[&sub]),
+                Command::ImageUpload{sub,src,pitch}=>{
+                    let (row,_,_)=plan.images[&sub.id].transfer(sub.mip,pitch)?;
+                    let source=read(&storage,src);
+                    for (y,dest) in pixels.get_mut(&sub).unwrap().chunks_exact_mut(row as usize).enumerate(){
+                        let start=y*pitch as usize;dest.copy_from_slice(&source[start..start+row as usize]);
+                    }
+                },
+                Command::ImageRead{sub,dst,pitch}=>{
+                    let (row,_,_)=plan.images[&sub.id].transfer(sub.mip,pitch)?;
+                    let dest=write(&mut storage,dst);
+                    for (y,source) in pixels[&sub].chunks_exact(row as usize).enumerate(){
+                        let start=y*pitch as usize;dest[start..start+row as usize].copy_from_slice(source);
+                    }
+                },
                 Command::ImageCopy{src,dst}=>{let data=pixels[&src].clone();pixels.get_mut(&dst).unwrap().copy_from_slice(&data);},
                 Command::ImageSample{src,dst}=>{
                     let (sw,sh)=plan.images[&src.id].extent(src.mip)?;
@@ -283,7 +298,9 @@ impl Backend for Reference {
                     for y in 0..dh{for x in 0..dw{
                         let si=((y*sh/dh)*sw+x*sw/dw) as usize*4;
                         let di=(y*dw+x) as usize*4;
-                        dest[di..di+4].copy_from_slice(&source[si..si+4]);
+                        let mut pixel:[u8;4]=source[si..si+4].try_into().unwrap();
+                        if plan.images[&src.id].format==Format::Bgra8{pixel.swap(0,2);}
+                        dest[di..di+4].copy_from_slice(&pixel);
                     }}
                 },
                 Command::ImageDraw{sub,rgba,left}=>{

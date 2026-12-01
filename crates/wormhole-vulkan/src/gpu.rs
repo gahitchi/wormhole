@@ -3,7 +3,7 @@
 //! barriers, coherent memory and immutable descriptor sets are deliberate V01-V06
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
-use wormhole_vulkan::texture::{ImageDesc,Subresource,State};
+use wormhole_vulkan::texture::{Format,ImageDesc,Subresource,State};
 use std::{collections::{BTreeMap,BTreeSet,HashMap},error::Error,path::Path};
 use wormhole_vulkan::{placement::{PlacementMode,HeapLimits,MemoryKind},suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
@@ -406,10 +406,13 @@ impl Native<'_> {
             Some((set,layout))
         }else{None};
         let sampled_sources:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageSample{src,..}=>Some(*src),_=>None}).collect();
-        let sampled_ids:BTreeSet<_>=sampled_sources.iter().map(|s|s.id).collect();
+        let mut sampled_ids:BTreeSet<_>=sampled_sources.iter().map(|s|s.id).collect();
+        sampled_ids.extend(plan.commands().iter().filter_map(|c|match c{
+            Command::ImageTransition{sub,after:State::Sampled,..}=>Some(sub.id),_=>None
+        }));
         let persistent=make_persistent_images(&mut r,self.instance,self.physical,plan.images(),&sampled_ids)?;
         let mut sample=if sampled_sources.is_empty(){None}else{
-            Some(Sampling::new(&mut r,self.shader_dir,&persistent,&sampled_sources)?)
+            Some(Sampling::new(&mut r,self.shader_dir,&persistent,plan.images(),&sampled_sources)?)
         };
         let mut sample_draws=0usize;
         let graphics=if plan.commands().iter().any(|x|matches!(x,Command::Draw{..}|Command::ImageDraw{..})){
@@ -540,12 +543,12 @@ impl Native<'_> {
                 Command::ImageTransition{sub,before,after}=>{
                     transition_subresource(d,cb,persistent[&sub.id],sub,before,after);
                 },
-                Command::ImageUpload{sub,src}=>{
-                    let region=image_region(plan.images()[&sub.id],sub,src.offset)?;
+                Command::ImageUpload{sub,src,pitch}=>{
+                    let region=image_region(plan.images()[&sub.id],sub,src.offset,pitch)?;
                     unsafe{d.cmd_copy_buffer_to_image(cb,buffers[&src.backing].handle,persistent[&sub.id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,&[region]);}
                 },
-                Command::ImageRead{sub,dst}=>{
-                    let region=image_region(plan.images()[&sub.id],sub,dst.offset)?;
+                Command::ImageRead{sub,dst,pitch}=>{
+                    let region=image_region(plan.images()[&sub.id],sub,dst.offset,pitch)?;
                     unsafe{d.cmd_copy_image_to_buffer(cb,persistent[&sub.id],vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffers[&dst.backing].handle,&[region]);}
                 },
                 Command::ImageCopy{src,dst}=>{
@@ -1130,9 +1133,11 @@ fn make_persistent_images(r:&mut Resources<'_>,instance:&Instance,physical:vk::P
     if descs.is_empty(){return Ok(out);}
     let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
     for (&id,desc) in descs{
-        let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        let format=image_format(desc.format);
+        let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+        if desc.format==Format::Rgba8{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;}
         if sampled.contains(&id){usage|=vk::ImageUsageFlags::SAMPLED;}
-        let caps=unsafe{instance.get_physical_device_image_format_properties(physical,FORMAT,vk::ImageType::TYPE_2D,
+        let caps=unsafe{instance.get_physical_device_image_format_properties(physical,format,vk::ImageType::TYPE_2D,
             vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())?};
         if desc.width>caps.max_extent.width || desc.height>caps.max_extent.height || desc.mips>caps.max_mip_levels ||
             desc.layers>caps.max_array_layers || !caps.sample_counts.contains(vk::SampleCountFlags::TYPE_1) ||
@@ -1140,7 +1145,7 @@ fn make_persistent_images(r:&mut Resources<'_>,instance:&Instance,physical:vk::P
             desc.width>limits.max_viewport_dimensions[0] || desc.height>limits.max_viewport_dimensions[1]{
             return Err("persistent image exceeds device limits".into());
         }
-        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(FORMAT)
+        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
             .extent(vk::Extent3D{width:desc.width,height:desc.height,depth:1}).mip_levels(desc.mips).array_layers(desc.layers)
             .samples(vk::SampleCountFlags::TYPE_1).tiling(vk::ImageTiling::OPTIMAL).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
@@ -1171,9 +1176,10 @@ fn transition_subresource(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subres
         .image(im).subresource_range(sub_range(sub))];
     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
 }
-fn image_region(desc:ImageDesc,sub:Subresource,offset:u64)->Result<vk::BufferImageCopy>{
+fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM}}
+fn image_region(desc:ImageDesc,sub:Subresource,offset:u64,pitch:u32)->Result<vk::BufferImageCopy>{
     let (width,height)=desc.extent(sub.mip)?;
-    Ok(vk::BufferImageCopy::default().buffer_offset(offset).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
+    Ok(vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(if pitch==width*4{0}else{pitch/4}).image_subresource(sub_layers(sub)).image_extent(vk::Extent3D{width,height,depth:1}))
 }
 fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub:Subresource,
     pipeline:vk::Pipeline,layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,left:bool)->Result<()>{
@@ -1203,13 +1209,13 @@ struct Sampling{
     layout:vk::PipelineLayout,pipeline:vk::Pipeline,
     sets:BTreeMap<Subresource,vk::DescriptorSet>,targets:BTreeMap<Subresource,vk::ImageView>,
 }
-fn persistent_view(r:&mut Resources<'_>,image:vk::Image,sub:Subresource)->Result<vk::ImageView>{
+fn persistent_view(r:&mut Resources<'_>,image:vk::Image,sub:Subresource,format:Format)->Result<vk::ImageView>{
     let view=unsafe{r.d.create_image_view(&vk::ImageViewCreateInfo::default().image(image)
-        .view_type(vk::ImageViewType::TYPE_2D).format(FORMAT).subresource_range(sub_range(sub)),None)?};
+        .view_type(vk::ImageViewType::TYPE_2D).format(image_format(format)).subresource_range(sub_range(sub)),None)?};
     r.views.push(view);Ok(view)
 }
 impl Sampling{
-    fn new(r:&mut Resources<'_>,dir:&Path,images:&BTreeMap<u32,vk::Image>,sources:&BTreeSet<Subresource>)->Result<Self>{
+    fn new(r:&mut Resources<'_>,dir:&Path,images:&BTreeMap<u32,vk::Image>,descs:&BTreeMap<u32,ImageDesc>,sources:&BTreeSet<Subresource>)->Result<Self>{
         let d=r.d;let count=sources.len() as u32;
         let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
@@ -1228,7 +1234,7 @@ impl Sampling{
         r.extra_pools.push(pool);
         let mut sets=BTreeMap::new();
         for &sub in sources{
-            let view=persistent_view(r,images[&sub.id],sub)?;
+            let view=persistent_view(r,images[&sub.id],sub,descs[&sub.id].format)?;
             let layouts=[set_layout];
             let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?}[0];
             let info=[vk::DescriptorImageInfo::default().sampler(sampler).image_view(view).image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
@@ -1241,7 +1247,7 @@ impl Sampling{
     }
     fn draw(&mut self,r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,src:Subresource,dst:Subresource,width:u32,height:u32)->Result<()>{
         let view=if let Some(&v)=self.targets.get(&dst){v}else{
-            let v=persistent_view(r,image,dst)?;self.targets.insert(dst,v);v
+            let v=persistent_view(r,image,dst,Format::Rgba8)?;self.targets.insert(dst,v);v
         };
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         let viewport=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
