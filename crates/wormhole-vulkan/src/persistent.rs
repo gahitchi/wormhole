@@ -7,6 +7,24 @@ pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
 const MIB:u64=1024*1024;
 const MAX_RUNTIME_RESOURCE:u64=1024*MIB;
+// Driver usage is an estimate of this process, not incremental memory.
+// Keep at least our independently accounted backing bytes in the estimate.
+// Never subtract our allocations a second time from driver headroom.
+fn live_headroom(budget:u64,usage:u64,accounted:u64,reserve:u64)->u64{
+    budget.saturating_sub(usage.max(accounted)).saturating_sub(reserve)
+}
+#[cfg(test)]
+mod budget_tests{
+    use super::*;
+    #[test]fn live_pressure_is_conservative(){
+        assert_eq!(live_headroom(100,40,30,10),50);
+        assert_eq!(live_headroom(100,20,40,10),50);
+        assert_eq!(live_headroom(100,110,30,10),0);
+        assert_eq!(live_headroom(100,95,0,10),0);
+        assert_eq!(live_headroom(0,0,0,0),0);
+        assert_eq!(live_headroom(u64::MAX,u64::MAX-1,0,1),0);
+    }
+}
 fn runtime_budget()->Result<Option<u64>>{
     match std::env::var("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB"){
         Ok(s)=>s.parse::<u64>().ok().filter(|n|(64..=8192).contains(n)).map(|n|Some(n*MIB)).ok_or(Error::Invalid),
@@ -38,7 +56,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -54,6 +72,22 @@ impl Store{
         let logical_limit=runtime.unwrap_or(MAX_BYTES);
         let allocation_limit=runtime.unwrap_or(MAX_ALLOCATED);
         let resource_limit=if runtime.is_some(){MAX_RUNTIME_RESOURCE.min(logical_limit)}else{MAX_BYTES};
+        // Runtime sessions use live pressure information when supported.
+        // An explicit reserve requests the extension even in smoke mode;
+        // fail rather than pretend that live accounting is available.
+        let requested_reserve=match std::env::var("WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB"){
+            Ok(s)=>Some(s.parse::<u64>().ok().filter(|n|*n<=1024).ok_or(Error::Invalid)?*MIB),
+            Err(std::env::VarError::NotPresent)=>None,Err(_)=>return Err(Error::Invalid),
+        };
+        let has_budget=if runtime.is_some()||requested_reserve.is_some(){
+            unsafe{instance.enumerate_device_extension_properties(physical)?}.iter()
+                .any(|e|unsafe{std::ffi::CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::memory_budget::NAME)
+        }else{false};
+        if requested_reserve.is_some()&&!has_budget{return Err(Error::Invalid);}
+        let live_reserve=if has_budget{Some(requested_reserve.unwrap_or(64*MIB))}else{None};
+        if runtime.is_some()||requested_reserve.is_some(){
+            println!("V02K BUDGET source={} reserve={}",if has_budget{"extension_live"}else{"static_fallback"},live_reserve.unwrap_or(0));
+        }
         let mut heap_limits=[0;16];
         for (i,h) in props.memory_heaps[..props.memory_heap_count as usize].iter().enumerate(){
             // Static capacity guard, not a live system-wide memory budget.
@@ -64,12 +98,25 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,live_reserve,arena_capacity,arena:None})
     }
     fn check_allocation(&self,size:u64,ty:u32)->Result<usize>{
         let heap=self.props.memory_types[ty as usize].heap_index as usize;
         if self.allocated.checked_add(size).ok_or(Error::Limit)?>self.allocation_limit||
             self.heap_usage[heap].checked_add(size).ok_or(Error::Limit)?>self.heap_limits[heap]{return Err(Error::Limit);}
+        if let Some(reserve)=self.live_reserve{
+            let mut budget=vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            {
+                let mut out=vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+                unsafe{self.instance.get_physical_device_memory_properties2(self.physical,&mut out);}
+            }
+            let cap=budget.heap_budget[heap].min(self.props.memory_heaps[heap].size);
+            let free=live_headroom(cap,budget.heap_usage[heap],self.heap_usage[heap],reserve);
+            if size>free{
+                println!("V02K PRESSURE_REJECT heap={heap} requested={size} headroom={free} budget={cap} driver_usage={} accounted={} reserve={reserve}",budget.heap_usage[heap],self.heap_usage[heap]);
+                return Err(Error::Limit);
+            }
+        }
         Ok(heap)
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}

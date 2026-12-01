@@ -53,3 +53,18 @@ and observed marks are diagnostic, not yet a full tracking gate.
 Use the known local XMem binary from the V00 inventory in an isolated
 directory; no fake XMem, title files or live prefix. No remap callback or
 general shader-write claim. Fixture qualification pending.
+
+## Actual XMem dense staged acceptance (maintainer receipt, 2026-12-01)
+
+Native 759a8a3a579b812109bcea074254cc46d785c24c, fixture
+db8eb55f18c4ba0bb18f5850bb431614c960fcec, physical NVIDIA 10de:28e1,
+actual XMem SHA-256 f261071a6334e593c4c8aad26c191c67b89bb7dc8475a963aea9a6b99afe2f17.
+Exit 0, actual_xmem_verified=true, title_execution_verified=false.
+Two mapped pages and one hole, 128 bytes across two read snapshots,
+64-byte writeback and ordered alias read, two guard bytes, hole and
+retired-pool rejection, cleanup. Host/provider hashes unchanged from
+accepted G-I receipt. Watch diagnostic available=1 rearm=2 marks=3;
+not a clean tracked-range result. No clean-page upload elision authorized.
+Actual selective remap callbacks, true physical alias mapping, sparse and
+shader-write coherency remain open. No title execution. Proceed with live
+budgeting while retaining these explicitly scoped V02 requirements.
