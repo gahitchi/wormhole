@@ -1,6 +1,6 @@
 # Native Vulkan V00–V06 evidence audit — 2026-12-01
 
-Branch: experimental/native-vulkan. Reviewed code checkpoint a3b32e98e7a286adc4fd706d2debbfaee28fa639. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
+Branch: experimental/native-vulkan. Reviewed code checkpoint d89fa528134a46d1f7ba5af033a9f72130cb14c7. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
 
 | Milestone | Established evidence | Still open |
 |---|---|---|
@@ -19,10 +19,10 @@ Branch: experimental/native-vulkan. Reviewed code checkpoint a3b32e98e7a286adc4f
 | V06 M | File-backed PE/Linux bulk arena, 1 MiB patterned GPU roundtrip | Foundation 46666334245 and compiler 46666334240 passed; not zero-copy GPU import |
 | V06 N/O | Registered VA, explicit read-only scattered XMem staging, invalidation and retirement | Foundation 46666690805 and compiler 46666690853 passed; synthetic XMem exports only, real writable backing unsupported |
 | V06 P | Strict DXBC/FSPX directory validation, exact full synthetic container PSO identity | Foundation 46667046294 and compiler 46667046257 passed; general shader metadata not implemented |
-| V06 Q | Persistent translated compute root UAV, bounded VA to BDA and native UBO descriptor | Binary package passed; initial pipeline UBO allocation failed on missing heap budget, corrected in 695a575; rerun pending |
+| V06 Q | Persistent translated compute root UAV, bounded VA to BDA and native UBO descriptor | Compiler 46670086491 passed two dispatches, 128 words, one pipeline and VA rejection; strict hardware and general descriptors remain open |
 | V06 R | Actual async copy ticket and timeline-backed Xbox fence poll/wait | Foundation 46667470910 and compiler 46667471111 passed; one in-flight copy, not general async queues |
-| V06 S | Native X11 WSI swapchain, Xbox PresentX single plane | Initial and semaphore-only attempts reported PRESENT_AFTER_WRITE; a3b32e9 uses queue-ordered WSI handoff, rerun pending |
-| V06 T | Isolated explicit native release package/launcher and hash mutation test | Hosted gate pending; private title launcher not integrated |
+| V06 S | Native X11 WSI swapchain, Xbox PresentX single plane | Foundation 46670086638 still reports PRESENT_AFTER_WRITE with Ubuntu VVL 1.3.275; pinned 1.4.309 differential gate plus recording-only negative control pending |
+| V06 T | Isolated explicit native release package/launcher and hash mutation test | Previous gate skipped after V06S; now independently executed after V06S attempt; private title launcher not integrated |
 | V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
 
 ## Latest V06I hosted receipt

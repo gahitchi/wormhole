@@ -21,3 +21,19 @@ is not proof of actual game display or hardware timing.
 No native Wayland surface, resize, close/event pumping, multiframe
 pacing, HDR, plane composition or actual title-window/input integration.
 Hosted qualification pending.
+
+## Validator differential
+
+Foundation 46670086638 reproduced the same PRESENT_AFTER_WRITE diagnostic
+with VVL 1.3.275 despite acquire and render-finished semaphore handoff.
+KhronosGroup/Vulkan-ValidationLayers issue #7479 identifies an equivalent
+ALL_COMMANDS/layout-transition diagnostic, fixed by #7480 in February
+2024, after 1.3.275. This is a plausible tool-version issue, not proof
+that our WSI implementation is correct. The WSI gate now uses only an
+isolated signed LunarG 1.4.309 validation-layer package; the loader,
+Lavapipe ICD, WSI code and strict error handling are unchanged. It logs
+the actual enumerated layer version, requires an independently recorded
+WAW hazard to be detected without executing the invalid command buffer,
+and requires the unmodified PE presentation test to pass without errors.
+No message filtering, validation disablement or blanket exemption.
+V06T runs independently even if the presentation gate fails.

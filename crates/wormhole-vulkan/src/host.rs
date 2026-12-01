@@ -143,9 +143,10 @@ impl Context {
     }
     let layer = c"VK_LAYER_KHRONOS_validation";
     let layers = unsafe { entry.enumerate_instance_layer_properties()? };
-    if !layers.iter().any(|p| unsafe { CStr::from_ptr(p.layer_name.as_ptr()) } == layer) {
-        return Err("Khronos validation layer is required, not optional".into());
-    }
+    let validation=layers.iter().find(|p| unsafe { CStr::from_ptr(p.layer_name.as_ptr()) } == layer)
+        .ok_or("Khronos validation layer is required, not optional")?;
+    println!("validation_layer spec={}.{}.{} implementation={}",vk::api_version_major(validation.spec_version),
+        vk::api_version_minor(validation.spec_version),vk::api_version_patch(validation.spec_version),validation.implementation_version);
     let layer_names = [layer.as_ptr()];
     let present=persistent_cache&&std::env::var("WORMHOLE_NATIVE_PRESENT").as_deref()==Ok("1");
     let mut extensions=vec![ash::ext::debug_utils::NAME.as_ptr()];
