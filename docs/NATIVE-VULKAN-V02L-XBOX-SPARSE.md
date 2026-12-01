@@ -40,3 +40,13 @@ multiple disjoint regions, or simultaneous aliases. Guest refs change
 only after confirmed host success. Single-tile requests use the same
 new batch path. Qualification pending; previous single-tile receipt
 applies to the previous implementation. No MakeResident/Evict claim.
+
+## Contiguous batch physical acceptance (maintainer receipt, 2026-12-01)
+
+Revision 1b22794ff6c1784f516c3da32253a3af0cf9d016; NVIDIA 10de:28e1,
+exit 0. Three two-tile batches (six tile operations) with one submission
+per batch, byte-exact 64-byte remap, retained heap and hole rejection,
+cleanup. Host SHA-256 6f6146b5e0e7aa10dc68099854ce7cd6fb7d42adb41a37b0696965fd84d75d7e;
+provider SHA-256 22486ef5d6666c2a499b7927c170036e3dc7731fb7ab65ebb73c37b0a480e384.
+Foundation run 46730497211 passed. Compiler 46730497600 failed; inspect
+its error before assigning a cause. No title or general residency claim.

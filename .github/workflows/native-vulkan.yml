@@ -1,19 +1,13 @@
 name: Native Vulkan Foundation
 on:
-  push:
-    branches: [experimental/native-vulkan]
-    paths:
-      - 'crates/wormhole-vulkan/**'
-      - 'tools/native-vulkan/**'
-      - 'docs/NATIVE-VULKAN*'
-      - '.github/workflows/native-vulkan.yml'
   pull_request:
     branches: [experimental/native-vulkan]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
-      - 'docs/NATIVE-VULKAN*'
       - '.github/workflows/native-vulkan.yml'
+      - '.github/workflows/native-vulkan-fast.yml'
+      - 'docs/NATIVE-VULKAN-MILESTONE-CLOSURE.md'
   workflow_dispatch:
     inputs:
       wine_bridge:

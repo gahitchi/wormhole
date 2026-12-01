@@ -105,3 +105,30 @@ behavior. Reuse accepted receipts, maintain forward progression, and do
 not promote a milestone while its production exit requirements are open.
 No percentage estimate based on test counts. Completion is determined by
 the exit criteria, and title-specific unknowns are resolved during V07.
+
+## Accelerated development and qualification (2026-12-01)
+
+Maintain the same sequential V00–V08 exit requirements. Work in coherent
+subsystem batches, not one proof fixture at a time. The experimental
+branch's pushes run Native Vulkan Fast: locked native build and portable
+unit tests, Python checks, and strict MinGW linking/import checks for
+all Xbox fixtures. Superseded fast jobs for the same ref may be canceled.
+This is not a GPU execution receipt. Full Foundation (including Wine)
+and Compiler Contract suites remain intact as pull-request and manual
+workflow gates, to be run on the chosen milestone candidate revision
+before acceptance. Manual Foundation must retain wine_bridge=true for
+closure. A green fast gate never substitutes for the full gates. A
+blocked external compiler fetch is an unresolved gate, not a pass.
+No protected-branch settings changed. The new fast workflow itself
+requires a successful first run before relying on its results.
+
+At each milestone: inspect and reconcile the existing production path,
+implement the remaining mutually dependent capabilities together, add
+focused positive and negative controls, review the combined change,
+run full hosted gates and one consolidated physical qualification.
+Reuse prior receipts only for unchanged contracts; run targeted
+regressions when shared code changes. If a hardware failure occurs,
+resume only the failed stage after proving unchanged binaries/sources.
+Do not require the maintainer to launch a game until V07 and explicit
+approval. Do not equate development speed with acceptance or delete
+existing evidence. Keep unrelated backends unchanged.

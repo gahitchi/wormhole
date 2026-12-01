@@ -1,0 +1,82 @@
+name: Native Vulkan Fast
+on:
+  push:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan*.yml'
+  pull_request:
+    branches: [experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan*.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-fast-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Cache registry inputs (lockfile keyed, no build outputs)
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
+      - name: Compile all native targets
+        run: cargo +1.85.1 build --locked --all-targets
+      - name: Portable Rust and Python correctness
+        run: |
+          cargo +1.85.1 test --locked
+          python3 -m unittest discover -s ../../tools/native-vulkan -p 'test_*.py'
+          python3 -m compileall -q ../../tools/native-vulkan
+  pe-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW only if unavailable
+        run: |
+          if ! command -v x86_64-w64-mingw32-gcc >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
+          fi
+      - name: Link provider and every Xbox guest fixture
+        run: |
+          out="$RUNNER_TEMP/pe"
+          mkdir "$out"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          for src in fixtures/xbox-*-guest.c; do
+            "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$src" -luuid -o "$out/$(basename "$src" .c).exe"
+          done
+          "$cc" -std=c11 -Wall -Wextra -Werror -shared fixtures/xmem-backing-fake.c -o "$out/xmem.dll"
+          "$cc" -std=c11 -Wall -Wextra -Werror fixtures/xmem-backing.c fixtures/xmem-backing-test.c -o "$out/hold-test.exe"
+          for src in fixtures/rpc-guest.c fixtures/arena-guest.c; do
+            "$cc" -std=c11 -Wall -Wextra -Werror fixtures/rpc-client.c "$src" -lws2_32 -o "$out/$(basename "$src" .c).exe"
+          done
+          x86_64-w64-mingw32-objdump -p "$out/d3d12_xs_native.dll" > "$out/imports.log"
+          if grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$out/imports.log"; then
+            echo "Unexpected desktop D3D12/DXGI dependency"
+            exit 1
+          fi
+          (cd "$out" && sha256sum *.dll *.exe)

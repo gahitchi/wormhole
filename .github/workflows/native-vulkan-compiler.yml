@@ -1,6 +1,6 @@
 name: Native Vulkan Compiler Contract
 on:
-  push:
+  pull_request:
     branches: [experimental/native-vulkan]
     paths:
       - 'tools/native-vulkan/qualify_leonida_compiler.py'
@@ -29,6 +29,8 @@ on:
       - 'tools/native-vulkan/test_mesh_graphics.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
+      - '.github/workflows/native-vulkan-fast.yml'
+      - 'docs/NATIVE-VULKAN-MILESTONE-CLOSURE.md'
   workflow_dispatch:
 permissions:
   contents: read
@@ -87,14 +89,13 @@ jobs:
       - name: Fetch pinned public compiler source
         run: |
           git init "$RUNNER_TEMP/leonida"
-          git -C "$RUNNER_TEMP/leonida" fetch --no-tags --depth=1 https://git.tuxy.dev/tuxy/Leonida.git 05b8a67a96c16eb026177cc0d9278a9fba4d7a39
+          GIT_TERMINAL_PROMPT=0 timeout 120s git -C "$RUNNER_TEMP/leonida" fetch --no-tags --depth=1 https://git.tuxy.dev/tuxy/Leonida.git 05b8a67a96c16eb026177cc0d9278a9fba4d7a39
       - name: Translate synthetic wave32 and wave64 modules
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler"
       - name: Assemble, decode and translate real RDNA2 binary fixtures
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/binary-compiler" --binary
-          python3 tools/native-vulkan/compile_rdna2.py --source "$RUNNER_TEMP/leonida" --code "$RUNNER_TEMP/binary-compiler/inputs/cs_wave64.bin" --wave 64 --threads 64 1 1 --user-sgprs 2 --abi tail --out "$RUNNER_TEMP/binary-package"
           python3 tools/native-vulkan/compile_rdna2.py --source "$RUNNER_TEMP/leonida" --code "$RUNNER_TEMP/binary-compiler/inputs/cs_wave64.bin" --wave 64 --threads 64 1 1 --user-sgprs 2 --abi tail --out "$RUNNER_TEMP/binary-package"
       - name: Translate image-load fixture with real descriptor ABI
         run: |
