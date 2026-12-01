@@ -48,6 +48,63 @@ typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
 static volatile LONG debug_flags;
+/* Process lifetime guest VA configuration; independent implementation of
+ * the reviewed TuxBox export contract (6e2c5dab). 0: unused, 1: implicit,
+ * otherwise the exclusive configured upper address. Serialize transitions
+ * and reads; no graphics allocations occur in this metadata call. */
+static SRWLOCK vm_lock=SRWLOCK_INIT;
+static uint64_t vm_limit;
+static uint32_t vm_preserve;
+#define WH_VM_START UINT64_C(0x80000000)
+static uint64_t vm_address_limit(uint32_t entries){
+    uint64_t bytes=(entries?((uint64_t)entries<<22):UINT64_C(20971520));
+    uint64_t limit=(bytes/2056u/8u)*UINT64_C(134217728);
+    return limit>UINT64_C(0x10000000000)?UINT64_C(0x10000000000):limit;
+}
+static void vm_device_created(void){
+    AcquireSRWLockExclusive(&vm_lock);
+    if(!vm_limit)vm_limit=1;
+    ReleaseSRWLockExclusive(&vm_lock);
+}
+static int vm_range_fits(uint64_t address,uint64_t size){
+    if(size>UINT64_MAX-address)return 0;
+    AcquireSRWLockShared(&vm_lock);
+    uint64_t upper=vm_limit;
+    ReleaseSRWLockShared(&vm_lock);
+    /* XMem may legitimately allocate below the advertised window. */
+    return upper<=1||address+size<=upper;
+}
+uint32_t WINAPI wh_framebuffer_preserve_bytes(void){
+    AcquireSRWLockShared(&vm_lock);
+    uint32_t bytes=vm_preserve;
+    ReleaseSRWLockShared(&vm_lock);
+    return bytes;
+}
+HRESULT WINAPI wh_configure_virtual_memory(void *record){
+    if(!record)return E_INVALIDARG;
+    uint8_t *p=record;
+    uint32_t flags,entries,preserve;
+    memcpy(&flags,p,4);
+    if(flags&~1u)return E_INVALIDARG;
+    memcpy(&entries,p+4,4);
+    if(entries>33)return E_INVALIDARG;
+    memcpy(&preserve,p+8,4);
+    AcquireSRWLockExclusive(&vm_lock);
+    vm_preserve=preserve;
+    HRESULT hr=E_FAIL;
+    uint64_t upper=0;
+    if(vm_limit==1)upper=vm_address_limit(0);
+    else if(vm_limit)upper=vm_limit;
+    else if(!preserve){
+        upper=vm_address_limit(entries);
+        vm_limit=upper;
+        hr=(HRESULT)0x10000000;
+    }
+    uint64_t start=upper?WH_VM_START:0;
+    memcpy(p+16,&start,8);memcpy(p+24,&upper,8);
+    ReleaseSRWLockExclusive(&vm_lock);
+    return hr;
+}
 /* XMem exposes one process-wide callback. Keep it registered until the
  * last participating device is destroyed. Callback uses a separate lock. */
 static SRWLOCK subscription_lock=SRWLOCK_INIT;
@@ -206,7 +263,7 @@ static int shader_buffer_desc(const Device *d,const D3D12_RESOURCE_DESC *desc){
 }
 static int can_assign_va(const Device *d,const D3D12_RESOURCE_DESC *desc){
     if(desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return 1;
-    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&d->next_va<=UINT64_MAX-((desc->Width+65535)&~UINT64_C(65535));
+    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&vm_range_fits(d->next_va,(desc->Width+65535)&~UINT64_C(65535));
 }
 static void assign_va(Device *d,Resource *r){
     if(r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return;
@@ -503,7 +560,7 @@ static int sparse_range(const Resource *r,uint64_t offset,uint64_t bytes){
 static HRESULT WINAPI register_pages(Device *d,uint64_t base,UINT count,SIZE_T *out){
     if(!out)return E_POINTER;*out=0;
     uint64_t bytes=(uint64_t)count*WH_PAGE;
-    if(!base||base%WH_PAGE||!count||count>WH_MAX_RUNS||bytes>UINT64_MAX-base)return E_INVALIDARG;
+    if(!base||base%WH_PAGE||!count||count>WH_MAX_RUNS||!vm_range_fits(base,bytes))return E_INVALIDARG;
     unsigned free_slot=64;
     for(unsigned i=0;i<64;i++){
         PagePool *p=&d->pools[i];
@@ -531,7 +588,7 @@ static void WINAPI unregister_pages(Device *d,SIZE_T token){
 static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!default_buffer_desc(desc)||desc->Width>16u*1024u*1024u||clear||(state!=D3D12_RESOURCE_STATE_GENERIC_READ&&!(d->xmem_writeback&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
-    if(!address||address%4||desc->Width>UINT64_MAX-address)return E_INVALIDARG;
+    if(!address||address%4||!vm_range_fits(address,desc->Width))return E_INVALIDARG;
     uint64_t start=address&~(WH_PAGE-1),end=address+desc->Width;
     if(end>UINT64_MAX-(WH_PAGE-1))return E_INVALIDARG;
     uint64_t bytes=((end+WH_PAGE-1)&~(WH_PAGE-1))-start;
@@ -1397,7 +1454,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
     uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
-    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;*out=d;return S_OK;
+    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;vm_device_created();*out=d;return S_OK;
 }
 /* Explicit CPU-only serialization service. The reference export delegates
  * to this same standard ABI. Never create a desktop device or use a
