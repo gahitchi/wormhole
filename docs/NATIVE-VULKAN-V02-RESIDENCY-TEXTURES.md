@@ -43,3 +43,14 @@ nonresident. Actual allocation-failure rollback is still unqualified:
 logical quota also counts evicted buffers, so a deterministic restore
 OOM cannot be assumed from a static cap alone. No artificial physical
 exhaustion. The focused fixtures are pending execution.
+
+Independent WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB=1..runtime physical cap
+(default unchanged) enables real bounded rollback qualification. The
+host test now uses 64 MiB logical/16 MiB physical, two 4 MiB evicted
+objects and an 11 MiB live pressure allocation. One staged restoration
+must succeed and the next reject; require rollback marker staged=1,
+prove both objects remain evicted, remove pressure and restore data.
+The texture fixture uses a changed pixel pattern to distinguish image
+execution from stale readback, retaining padding. Both tests are added
+to the full Foundation gate; fast CI compiles the new guest. No real
+VRAM exhaustion or laptop run yet.

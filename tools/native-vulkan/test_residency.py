@@ -21,7 +21,7 @@ def main():
     a = p.parse_args()
     a.out.mkdir(parents=True, exist_ok=False)
     ready = a.out.resolve() / "ready"
-    env = dict(os.environ, WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="64", WORMHOLE_NATIVE_RESIDENCY="1")
+    env = dict(os.environ, WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="64", WORMHOLE_NATIVE_RESIDENCY="1", WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB="16")
     with (a.out / "host.log").open("w") as log:
         proc = subprocess.Popen([str(a.host.resolve()), str(ready), str(a.shaders.resolve())], env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
@@ -59,6 +59,14 @@ def main():
                 residency(1,x,0xffffffffffffffff,expected=-1)
                 assert call(12,struct.pack("<QQI",x,0,64),-1)==b""
                 residency(1,x,x,expected=-1)
+                # Independent 16 MiB physical cap, 64 MiB logical cap.
+                # 11 MiB live + 4 MiB staged restoration fits; the second
+                # 4 MiB restoration must fail and roll back the first.
+                pressure=allocate(11*MIB)
+                residency(1,x,y,expected=-2)
+                for obj in (x,y):
+                    assert call(12,struct.pack("<QQI",obj,0,64),-1)==b""
+                assert call(15,struct.pack("<Q",pressure))==b""
                 residency(1,x,y)
                 assert call(12,struct.pack("<QQI",x,0,64))==struct.pack("<I",0x11223344)*16
                 assert call(12,struct.pack("<QQI",y,0,64))==struct.pack("<I",0xaabbccdd)*16
@@ -78,7 +86,8 @@ def main():
     assert "V06E HOST PASS" in host and "Vulkan validation ERROR" not in host
     assert host.count("V02L RESIDENT_EVICT ")==3
     assert host.count("V02L RESIDENT_RESTORE ")==2
-    (a.out / "receipt.txt").write_text("V02L RESIDENCY HOST PASS evictions=3 restores=2 invalid_batch_unchanged=1 bytes=128\n")
+    assert host.count("V02L RESIDENT_RESTORE_ROLLBACK staged=1")==1
+    (a.out / "receipt.txt").write_text("V02L RESIDENCY HOST PASS evictions=3 restores=2 invalid_batch_unchanged=1 rollback=1 bytes=128\n")
     print((a.out / "receipt.txt").read_text(), end="")
 
 if __name__ == "__main__":

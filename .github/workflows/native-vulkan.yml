@@ -101,6 +101,9 @@ jobs:
       - name: V02L reclaim idle physical arena under bounded allocation pressure
         run: |
           python3 ../../tools/native-vulkan/test_arena_pressure.py --host target/debug/native-host --shaders "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/arena-pressure"
+      - name: V02 bounded residency restoration and real rollback
+        run: |
+          python3 ../../tools/native-vulkan/test_residency.py --host target/debug/native-host --shaders "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/residency"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -209,6 +212,7 @@ jobs:
             ${{ runner.temp }}/native-provider.log
             ${{ runner.temp }}/runtime-capacity/
             ${{ runner.temp }}/arena-pressure/
+            ${{ runner.temp }}/residency/
             ${{ runner.temp }}/native-provider-mutation.log
             ${{ runner.temp }}/pool-test/
             ${{ runner.temp }}/heap-budget.log
@@ -307,6 +311,18 @@ jobs:
           grep -F 'V06J HEAP_CLOSE' "$RUNNER_TEMP/xbox-native-test/host.log" | grep -F 'retained_views=2'
           grep -F 'V06J HEAP_FREE' "$RUNNER_TEMP/xbox-native-test/host.log"
           WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_COMPUTE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/descriptor-metadata-test" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR RTV COPY PASS pixels=6" --host-marker "V06E HOST PASS"
+      - name: V02 combined Xbox buffer residency and placed texture heaps
+        working-directory: crates/wormhole-vulkan
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-memory-guest.c -luuid -o "$RUNNER_TEMP/xbox-memory-guest.exe"
+          WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-memory-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-memory" --marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --guest-marker "V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4" --host-marker "V02M IMAGE_HEAP_CLOSE"
+          test "$(grep -c 'V02M IMAGE_PLACE ' "$RUNNER_TEMP/xbox-memory/host.log")" -eq 2
+          test "$(grep -c 'V02M IMAGE_HEAP_FREE ' "$RUNNER_TEMP/xbox-memory/host.log")" -eq 1
       - name: V06N/O registered guest VA and staged XMem source under Wine
         working-directory: crates/wormhole-vulkan
         run: |

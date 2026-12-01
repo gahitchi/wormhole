@@ -59,9 +59,13 @@ int main(void){
     for(unsigned y=0;y<2;y++)for(unsigned x=0;x<256;x++)CHECK(mapped[y*256+x]==(x<12?(uint8_t)(y*17+x):0xa5));
     AT(dst,9,Unmap)(dst,0,&empty);
     puts("V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4");
-    // Make readback padding distinguishable from pixel writes.
+    // Change the upload pattern after the buffer-copy oracle. Otherwise
+    // an omitted texture copy would falsely pass against old readback.
     CHECK(!AT(dev,35,Pageables)(dev,1,&both[1]));
     CHECK(!AT(dev,34,Pageables)(dev,1,&both[1]));
+    CHECK(!AT(upload,8,Map)(upload,0,&full,(void **)&mapped));
+    for(unsigned y=0;y<2;y++)for(unsigned x=0;x<12;x++)mapped[y*256+x]=(uint8_t)(0x40+y*31+x);
+    AT(upload,9,Unmap)(upload,0,&full);
     D3D12_RESOURCE_DESC tex={0};tex.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;tex.Width=3;tex.Height=2;tex.DepthOrArraySize=tex.MipLevels=1;tex.Format=DXGI_FORMAT_R8G8B8A8_UNORM;tex.SampleDesc.Count=1;tex.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
     D3D12_RESOURCE_ALLOCATION_INFO ai={0};CHECK(AT(dev,25,AllocInfo)(&ai,dev,0,1,&tex)==&ai&&ai.SizeInBytes>=24&&ai.SizeInBytes<=4*1024*1024&&ai.Alignment>=65536&&ai.SizeInBytes%ai.Alignment==0);
     uint64_t stride=ai.SizeInBytes;
@@ -90,7 +94,7 @@ int main(void){
     AT(list,16,TextureCopy)(list,&tr,0,0,0,&t2,NULL);
     CHECK(!AT(list,9,NoArg)(list));AT(queue,10,Execute)(queue,1,lists);
     CHECK(!AT(dst,8,Map)(dst,0,&full,(void **)&mapped));
-    for(unsigned y=0;y<2;y++)for(unsigned x=0;x<256;x++)CHECK(mapped[y*256+x]==(x<12?(uint8_t)(y*17+x):0xa5));
+    for(unsigned y=0;y<2;y++)for(unsigned x=0;x<256;x++)CHECK(mapped[y*256+x]==(x<12?(uint8_t)(0x40+y*31+x):0xa5));
     AT(dst,9,Unmap)(dst,0,&empty);
     AT(list,2,Release)(list);AT(alloc,2,Release)(alloc);AT(queue,2,Release)(queue);
     CHECK(AT(first,2,Release)(first)==0&&AT(second,2,Release)(second)==0);

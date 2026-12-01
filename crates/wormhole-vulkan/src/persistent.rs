@@ -75,7 +75,13 @@ impl Store{
         };
         let max_count=if runtime.is_some(){physical_limits.max_memory_allocation_count.saturating_sub(64).min(16384)}else{physical_limits.max_memory_allocation_count.min(64)} as usize;
         let logical_limit=runtime.unwrap_or(MAX_BYTES);
-        let allocation_limit=runtime.unwrap_or(MAX_ALLOCATED);
+        let physical_default=runtime.unwrap_or(MAX_ALLOCATED);
+        let allocation_limit=match std::env::var("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB"){
+            Ok(s)=>s.parse::<u64>().ok().filter(|n|*n>=1&&*n<=physical_default/MIB).ok_or(Error::Invalid)?*MIB,
+            Err(std::env::VarError::NotPresent)=>physical_default,Err(_)=>return Err(Error::Invalid),
+        };
+        if arena_capacity.is_some_and(|n|n>allocation_limit){return Err(Error::Invalid);}
+        if allocation_limit!=physical_default{println!("V02K PHYSICAL_CAP bytes={allocation_limit} logical={logical_limit}");}
         let resource_limit=if runtime.is_some(){MAX_RUNTIME_RESOURCE.min(logical_limit)}else{MAX_BYTES};
         // Runtime sessions use live pressure information when supported.
         // An explicit reserve requests the extension even in smoke mode;
@@ -199,7 +205,7 @@ impl Store{
                 })();
                 match result{
                     Ok(b)=>staged.push((id,b)),
-                    Err(e)=>{for (_,b) in staged{self.release_physical_buffer(b);}return Err(e);}
+                    Err(e)=>{println!("V02L RESIDENT_RESTORE_ROLLBACK staged={}",staged.len());for (_,b) in staged{self.release_physical_buffer(b);}return Err(e);}
                 }
             }
             for (id,b) in staged{
