@@ -203,7 +203,7 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
             if kind==1{kinds[at..at+count as usize].fill(b'c');}else{kinds[at]=b'l';kinds[at+1]=b'h';}
         }
         let kinds=String::from_utf8(kinds).map_err(|e|e.to_string())?;
-        command.arg("--user-sgprs").arg(p.user_sgprs.to_string()).arg("--root-kinds").arg(kinds);
+        command.arg("--user-sgprs").arg(p.user_sgprs.to_string()).arg(format!("--root-kinds={kinds}"));
     }
     if xdat{
         let helper=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_XDAT_HELPER").ok_or("runtime XDAT decoder not configured")?);
