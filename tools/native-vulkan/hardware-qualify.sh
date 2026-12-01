@@ -4,11 +4,16 @@
 set -Eeuo pipefail
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 DEVICE="${WORMHOLE_HARDWARE_ID:-10de:28e1}"
-OUT="${1:-$(mktemp -d "$HOME/wormhole-native-hw.XXXXXXXX")}"
-mkdir -p "$OUT"
+if (( $# > 1 )); then echo 'Usage: hardware-qualify.sh [NEW_RECEIPT_DIR]' >&2; exit 2; fi
+if (( $# == 1 )); then
+  OUT="$(realpath -m "$1")"
+  case "$OUT/" in "$ROOT/"*) echo 'Use a receipt path outside the repository' >&2; exit 2;; esac
+  mkdir -- "$OUT" # Existing paths are rejected; never reuse an old build directory.
+else
+  OUT="$(mktemp -d "$HOME/wormhole-native-hw.XXXXXXXX")"
+fi
 OUT="$(realpath "$OUT")"
 case "$OUT/" in "$ROOT/"*) echo 'Use a receipt path outside the repository' >&2; exit 2;; esac
-test ! -e "$OUT/qualification.log" || { echo 'Receipt directory already used' >&2; exit 2; }
 exec > >(tee "$OUT/qualification.log") 2>&1
 trap 'rc=$?; echo "qualification_exit=$rc receipts=$OUT"; exit "$rc"' EXIT
 echo "receipts=$OUT"
@@ -37,7 +42,7 @@ cd "$ROOT/crates/wormhole-vulkan"
 # Use the installed default toolchain unless explicitly overridden; report it.
 TOOLCHAIN="${WORMHOLE_RUST_TOOLCHAIN:-$(rustup show active-toolchain | awk '{print $1}')}"
 rustc "+$TOOLCHAIN" --version
-export CARGO_TARGET_DIR="$OUT/target"
+export CARGO_TARGET_DIR="$(mktemp -d "$OUT/target.XXXXXXXX")"
 cargo "+$TOOLCHAIN" build --locked
 BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
 mkdir "$OUT/shaders"
@@ -67,5 +72,5 @@ PY
 echo "HARDWARE FOUNDATION PASS device=$DEVICE scope=synthetic"
 # Build products are reproducible, receipts are small. Delete only the target
 # directory created by this invocation, and only after success.
-rm -rf -- "$OUT/target"
+rm -rf -- "$CARGO_TARGET_DIR"
 echo "Return qualification.log and native-receipts/receipt.json plus native-receipts/synthetic-000.log"
