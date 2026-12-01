@@ -55,7 +55,7 @@ jobs:
           python3 tools/native-vulkan/qualify_leonida_sampler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/sampler-compiler"
       - name: Translate separate integer-only software profile
         run: |
-          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer --binary
+          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler-integer" --software-integer
       - name: Compile strict and software endpoint graphics profiles
         run: |
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-strict"
@@ -109,7 +109,8 @@ jobs:
           grep -F 'V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1' "$RUNNER_TEMP/pso-execution/guest.log"
       - name: Execute Xbox compute root UAV through native BDA and Vulkan UBO binding
         run: |
-          python3 tools/native-vulkan/prepare_compute_library.py --compiler "$RUNNER_TEMP/compiler-integer" --out "$RUNNER_TEMP/compute-test" --software
+          python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compute-binary-integer" --software-integer --binary
+          python3 tools/native-vulkan/prepare_compute_library.py --compiler "$RUNNER_TEMP/compute-binary-integer" --out "$RUNNER_TEMP/compute-test" --software
           cp "$RUNNER_TEMP/pso-test/d3d12_xs_native.dll" "$RUNNER_TEMP/compute-test/"
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" crates/wormhole-vulkan/fixtures/xbox-compute-guest.c -luuid
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
@@ -224,6 +225,7 @@ jobs:
             ${{ runner.temp }}/graphics-mesh-test/
             ${{ runner.temp }}/pso-test/receipt.json
             ${{ runner.temp }}/pso-execution/
+            ${{ runner.temp }}/compute-binary-integer/compiler-receipt.tar.gz
             ${{ runner.temp }}/compute-test/receipt.json
             ${{ runner.temp }}/compute-execution/
           if-no-files-found: warn
