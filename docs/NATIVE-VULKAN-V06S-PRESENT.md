@@ -37,3 +37,12 @@ WAW hazard to be detected without executing the invalid command buffer,
 and requires the unmodified PE presentation test to pass without errors.
 No message filtering, validation disablement or blanket exemption.
 V06T runs independently even if the presentation gate fails.
+
+## Hosted result
+
+At a5c0b58, Foundation 46679465144 Wine bridge passed. Enumerated VVL 1.4.309,
+independent overlapping-write hazard detected without submission; real swapchain
+with three images and both frame tokens 11 and 12 successfully presented;
+no validation errors. The WSI implementation was unchanged from the failing
+old-layer run. The old diagnostic is therefore resolved in the hosted profile.
+This does not qualify hardware presentation, Wayland windowing or resize.

@@ -1,6 +1,6 @@
 # Native Vulkan V00–V06 evidence audit — 2026-12-01
 
-Branch: experimental/native-vulkan. Reviewed CI checkpoint 071747d6f9adf7185b8bf0665ded06cffc657846. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
+Branch: experimental/native-vulkan. Reviewed CI checkpoint a5c0b58b1e88e46954593b1a83e2be60b0126b78. This is a progress/exit audit, not a declaration of full title compatibility. No roadmap change. Prior accepted receipts are retained.
 
 | Milestone | Established evidence | Still open |
 |---|---|---|
@@ -21,7 +21,7 @@ Branch: experimental/native-vulkan. Reviewed CI checkpoint 071747d6f9adf7185b8bf
 | V06 P | Strict DXBC/FSPX directory validation, exact full synthetic container PSO identity | Foundation 46667046294 and compiler 46667046257 passed; general shader metadata not implemented |
 | V06 Q | Persistent translated compute root UAV, bounded VA to BDA and native UBO descriptor | Compiler 46670086491 passed two dispatches, 128 words, one pipeline and VA rejection; strict hardware and general descriptors remain open |
 | V06 R | Actual async copy ticket and timeline-backed Xbox fence poll/wait | Foundation 46667470910 and compiler 46667471111 passed; one in-flight copy, not general async queues |
-| V06 S | Native X11 WSI swapchain, Xbox PresentX single plane | Foundation 46670086638 still reports PRESENT_AFTER_WRITE with Ubuntu VVL 1.3.275; pinned 1.4.309 differential gate plus recording-only negative control pending |
+| V06 S | Native X11 WSI swapchain, Xbox PresentX single plane | Foundation 46679465144 Wine job passed VVL 1.4.309 negative control and two frames, zero validation errors; hardware and full WSI remain open |
 | V06 T | Isolated explicit native release package/launcher and hash mutation test | Foundation 46673521599 passed release bundle, launch and corruption rejection; private title launcher not integrated |
 | V07–V08 | Not entered | Actual initialization, gameplay and matched performance evidence |
 
@@ -107,3 +107,15 @@ pages. The new Wine gate compares alias readback and guest CPU bytes, checks
 both guard bytes, and verifies all three holds released. Externally synchronized
 CPU/remap access required; concurrent invalidation is fatal, not atomic rollback.
 Not shader-writable, zero-copy, general aliasing, or actual XMem qualification.
+
+## FSSM/XDAT decoder adapter
+
+Use the pinned Apache-2.0 TuxBox DXBC library as an isolated local decoder,
+not a second runtime or HLSL compiler. Build its exact source tree with a
+separate Rust 1.95.0 toolchain, locked minimal dependencies and retained
+LICENSE. Validate DXBC, native DXIL, FSSM descriptor/preamble extents and
+compute metadata; export all variants, separately preserving executable
+ISA and PC-relative data. No automatic variant selection, no translation
+of PC-relative data yet. CI independently constructs synthetic XBCH zlib
+records, branch and data separation, two variants and four invalid inputs.
+No title data, actual title execution or general shader binding claim.

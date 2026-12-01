@@ -7,6 +7,9 @@ on:
       - 'tools/native-vulkan/binary_input.py'
       - 'tools/native-vulkan/compile_rdna2.py'
       - 'tools/native-vulkan/compile_fspx.py'
+      - 'tools/native-vulkan/build_xdat_helper.py'
+      - 'tools/native-vulkan/test_xdat_helper.py'
+      - 'tools/native-vulkan/xdat-helper/**'
       - 'tools/native-vulkan/prepare_compute_library.py'
       - 'tools/native-vulkan/test_translated_gpu.py'
       - 'tools/native-vulkan/qualify_leonida_image.py'
@@ -28,6 +31,29 @@ on:
 permissions:
   contents: read
 jobs:
+  xdat-decoder:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned Apache-licensed TuxBox decoder
+        run: |
+          git init "$RUNNER_TEMP/tuxbox"
+          git -C "$RUNNER_TEMP/tuxbox" fetch --no-tags --depth=1 https://github.com/brcly/TuxBox.git 6e2c5dab406139014ed3f710151de023519c4265
+          rustup toolchain install 1.95.0 --profile minimal
+      - name: Build isolated decoder and qualify executable extent
+        run: |
+          python3 tools/native-vulkan/build_xdat_helper.py --source "$RUNNER_TEMP/tuxbox" --out "$RUNNER_TEMP/xdat-helper"
+          python3 tools/native-vulkan/test_xdat_helper.py --inspector "$RUNNER_TEMP/xdat-helper/target/release/native-xdat-inspect" --out "$RUNNER_TEMP/xdat-test"
+      - name: Preserve decoder receipts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-xdat-decoder
+          path: |
+            ${{ runner.temp }}/xdat-helper/build-receipt.json
+            ${{ runner.temp }}/xdat-test/
+          if-no-files-found: warn
   compiler:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

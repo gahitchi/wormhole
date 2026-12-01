@@ -1,0 +1,16 @@
+[workspace]
+members = ["upstream/runtime/dxbc"]
+resolver = "3"
+[workspace.package]
+edition = "2024"
+rust-version = "1.95"
+publish = false
+[package]
+name = "native-xdat-inspect"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-only"
+publish = false
+[dependencies]
+tuxbox-dxbc = { path = "upstream/runtime/dxbc", features = ["native-bindings"] }
