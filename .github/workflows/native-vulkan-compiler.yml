@@ -4,6 +4,8 @@ on:
     branches: [experimental/native-vulkan]
     paths:
       - 'tools/native-vulkan/qualify_leonida_compiler.py'
+      - 'tools/native-vulkan/test_translated_gpu.py'
+      - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
 permissions:
@@ -11,13 +13,13 @@ permissions:
 jobs:
   compiler:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - name: Install independent SPIR-V validation
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends spirv-tools
+          sudo apt-get install -y --no-install-recommends spirv-tools libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
       - name: Fetch pinned public compiler source
         run: |
           git init "$RUNNER_TEMP/leonida"
@@ -25,6 +27,15 @@ jobs:
       - name: Translate synthetic wave32 and wave64 modules
         run: |
           python3 tools/native-vulkan/qualify_leonida_compiler.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/compiler"
+      - name: Execute translated wave64 split ABI on software Vulkan
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          python3 tools/native-vulkan/test_translated_gpu.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/compiler" --out "$RUNNER_TEMP/translated" --software
       - name: Preserve compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -34,4 +45,5 @@ jobs:
             ${{ runner.temp }}/compiler/receipt.json
             ${{ runner.temp }}/compiler/*-compile.log
             ${{ runner.temp }}/compiler/compiler-receipt.tar.gz
+            ${{ runner.temp }}/translated/
           if-no-files-found: warn

@@ -96,9 +96,9 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
     Ok((hex(vendor)?,hex(device)?))
 }
 
-fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
+fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
-    let needs_bda=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
+    let needs_bda=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
     let errors = AtomicUsize::new(0);
     // The callback's user pointer remains valid until after instance destruction.
     let entry = unsafe { Entry::load()? };
@@ -168,6 +168,7 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
         };
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
+        if translated.is_some() && unsafe{instance.get_physical_device_features(physical)}.shader_int64!=vk::TRUE {continue;}
         if !required.supported() || (needs_bda && f12.buffer_device_address!=vk::TRUE) || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU)
             || required_id.is_some_and(|id| id != (props.vendor_id,props.device_id)
                 || props.device_type == vk::PhysicalDeviceType::CPU) {
@@ -225,7 +226,8 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true).dynamic_rendering(true);
-    let create = vk::DeviceCreateInfo::default()
+    let core=vk::PhysicalDeviceFeatures::default().shader_int64(translated.is_some());
+    let create = vk::DeviceCreateInfo::default().enabled_features(&core)
         .queue_create_infos(&queues)
         .push_next(&mut f12)
         .push_next(&mut f13);
@@ -267,6 +269,9 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
     let recycled=if recycle {
         Some(recycle_gpu::run(instance,device,physical,family,queue,semaphore)?)
     }else{None};
+    if let Some((module,wave,tail))=translated {
+        gpu::run_translated(instance,device,physical,family,queue,semaphore,module,wave,tail)?;
+    }
     drop(device_guard);
     drop(guard);
     let validation_errors = errors.load(Ordering::Relaxed);
@@ -274,6 +279,9 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
         return Err(format!("{validation_errors} Vulkan validation errors").into());
     }
     println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
+    if let Some((_,wave,tail))=translated{
+        println!("V03 TRANSLATED PASS wave={wave} abi={} guest_va=256 checked_bytes=1024 validation_errors=0",if tail{"tail"}else{"full"});
+    }
     if let Some(r)=recycled{
         println!("V02 RECYCLE PASS gpu_submissions=2 allocations=1 reused_offset={} checked_bytes=512 early_reuse_rejected=1 stale_handle_rejected=1 validation_errors=0 block_bytes={}",r.offset,r.bytes);
     }
@@ -289,8 +297,13 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool) -> Result<()> {
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
-        []=>probe(None,false),
-        [flag] if flag=="--recycle"=>probe(None,true),
+        []=>probe(None,false,None),
+        [flag] if flag=="--recycle"=>probe(None,true,None),
+        [flag,module,wave,abi] if flag=="--translated-wave"=>{
+            let wave=match wave.to_str(){Some("32")=>32,Some("64")=>64,_=>return Err("expected wave 32 or 64".into())};
+            let tail=match abi.to_str(){Some("full")=>false,Some("tail")=>true,_=>return Err("expected full or tail ABI".into())};
+            probe(None,false,Some((Path::new(module),wave,tail)))
+        },
         [flag,dir] if flag=="--emit-spirv"=>{
             let dir=Path::new(dir); std::fs::create_dir_all(dir)?;
             for (name,word) in [("add5",0x80008500),("sub1",0x8000c100)] {
@@ -300,22 +313,22 @@ fn run() -> Result<()> {
             Ok(())
         },
         [flag,path] if flag=="--write-fixture"=>{std::fs::write(path,runtime::fixture())?;Ok(())},
-        [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture())),false),
+        [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture())),false,None),
         [flag,dir,path] if flag=="--heap-bridge"=>{
             use std::io::Read;
             let mut input=Vec::new();
             std::fs::File::open(path)?.take((wormhole_vulkan::heap_bridge::MAX_INPUT+1) as u64).read_to_end(&mut input)?;
             let wire=wormhole_vulkan::heap_bridge::lower(&input)?;
-            probe(Some((Path::new(dir),&wire)),false)?;
+            probe(Some((Path::new(dir),&wire)),false,None)?;
             println!("V02 HEAP BRIDGE PASS scope=reviewed_default_buffer_subset");
             Ok(())
         },
         [flag,dir,path] if flag=="--foundation"=>{
             if std::fs::metadata(path)?.len()>8204 { return Err("wire fixture exceeds size limit".into()); }
             let wire=std::fs::read(path)?;
-            probe(Some((Path::new(dir),&wire)),false)
+            probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 fn main() {

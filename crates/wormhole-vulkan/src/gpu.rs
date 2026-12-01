@@ -146,8 +146,11 @@ impl<'a> Resources<'a> {
         Ok(buffers)
     }
     fn staging(&mut self,size:u64)->Result<Buffer>{
+        self.staging_usage(size,vk::BufferUsageFlags::empty())
+    }
+    fn staging_usage(&mut self,size:u64,extra:vk::BufferUsageFlags)->Result<Buffer>{
         let info=vk::BufferCreateInfo::default().size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|extra)
             .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
         let req=unsafe{self.d.get_buffer_memory_requirements(handle)};
@@ -536,4 +539,106 @@ impl Backend for Native<'_>{
     fn execute(&mut self,plan:&Plan)->wormhole_vulkan::Result<Receipt>{
         self.execute_native(plan).map_err(|e|e.to_string())
     }
+}
+
+// V03B executes only trusted, independently generated compiler fixtures.
+// A bounded 1 KiB arena does not implement the title's entire address space.
+pub fn run_translated(instance:&Instance,d:&Device,physical:vk::PhysicalDevice,family:u32,
+    queue:vk::Queue,timeline:vk::Semaphore,module_path:&Path,wave:u32,tail:bool)->Result<()> {
+    const SIZE:u64=1024; const VA:u32=256; const GUARD:u32=0xdeadbeef;
+    let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
+    let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
+    let props={
+        let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup).push_next(&mut float);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p);}
+        p.properties
+    };
+    let pc_bytes=if tail{128}else{144};
+    if props.limits.max_push_constants_size<pc_bytes{return Err("translated fixture push constant limit".into());}
+    if props.limits.max_compute_work_group_invocations<wave || props.limits.max_compute_work_group_size[0]<wave {
+        return Err("translated workgroup limit".into());
+    }
+    if wave==32 && (subgroup.subgroup_size!=32 || !subgroup.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)){
+        return Err("translated wave32 requires a native 32-lane compute subgroup".into());
+    }
+    if float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE || float.shader_denorm_preserve_float16!=vk::TRUE{
+        return Err("translated fixture float-control property unavailable".into());
+    }
+    let mp=unsafe{instance.get_physical_device_memory_properties(physical)};
+    let caps=mp.memory_heaps[..mp.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
+    let mut r=Resources::new(d,mp,HeapLimits::new(caps),PlacementMode::Staged);
+    let buffers=r.buffers([(1,SIZE)].into_iter(),props.limits.max_memory_allocation_count.checked_sub(if tail{2}else{1}).ok_or("allocation count limit")?,true)?;
+    let arena=buffers[&1];
+    let address=arena.address(Span{backing:1,offset:0,size:SIZE})?;
+    let staging=r.staging(SIZE*2)?;
+    unsafe {
+        let ptr=d.map_memory(staging.memory,0,SIZE*2,vk::MemoryMapFlags::empty())?.cast::<u8>();
+        for i in 0..SIZE as usize/4{std::ptr::copy_nonoverlapping(GUARD.to_le_bytes().as_ptr(),ptr.add(i*4),4);}
+        std::ptr::write_bytes(ptr.add(SIZE as usize),0,SIZE as usize);
+        d.unmap_memory(staging.memory);
+    }
+    let mut push=vec![0u8;pc_bytes as usize];
+    push[..4].copy_from_slice(&VA.to_le_bytes());
+    let mut tail_data=[0u8;16];tail_data[..8].copy_from_slice(&address.to_le_bytes());
+    let mut sets=Vec::new();let mut tail_set=None;
+    if tail {
+        let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};
+        r.set_layouts.push(empty);sets.push(empty);
+        let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
+        r.set_layouts.push(layout);sets.push(layout);
+        let ubo=r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+        unsafe{
+            let ptr=d.map_memory(ubo.memory,0,16,vk::MemoryMapFlags::empty())?.cast::<u8>();
+            std::ptr::copy_nonoverlapping(tail_data.as_ptr(),ptr,16);d.unmap_memory(ubo.memory);
+        }
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER).descriptor_count(1)];
+        r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
+        let ls=[layout];
+        let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&ls))?}[0];
+        let info=[vk::DescriptorBufferInfo::default().buffer(ubo.handle).offset(0).range(16)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&info)];
+        unsafe{d.update_descriptor_sets(&writes,&[]);}tail_set=Some(set);
+    }else{push[128..144].copy_from_slice(&tail_data);}
+    let ranges=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(pc_bytes)];
+    let layout=r.layout(&sets,&ranges)?;
+    let module=r.shader(&read_words(module_path)?)?;
+    let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let infos=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+    let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(vk::PipelineCache::null(),&infos,None)})?;
+    r.command_pool=unsafe{d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family),None)?};
+    let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(r.command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+    unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
+    global_barrier(d,cb);
+    unsafe{d.cmd_copy_buffer(cb,staging.handle,arena.handle,&[vk::BufferCopy::default().size(SIZE)]);}
+    global_barrier(d,cb);
+    unsafe{
+        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
+        if let Some(set)=tail_set{d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[]);}
+        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);d.cmd_dispatch(cb,1,1,1);
+    }
+    global_barrier(d,cb);
+    unsafe{d.cmd_copy_buffer(cb,arena.handle,staging.handle,&[vk::BufferCopy::default().dst_offset(SIZE).size(SIZE)]);}
+    global_barrier(d,cb);
+    unsafe{d.end_command_buffer(cb)?;}
+    let next=unsafe{d.get_semaphore_counter_value(timeline)?}.checked_add(1).ok_or("timeline exhausted")?;
+    let cmds=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+    let signals=[vk::SemaphoreSubmitInfo::default().semaphore(timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+    unsafe{d.queue_submit2(queue,&[vk::SubmitInfo2::default().command_buffer_infos(&cmds).signal_semaphore_infos(&signals)],vk::Fence::null())?;}
+    r.submitted=true;
+    unsafe{d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[timeline]).values(&[next]),30_000_000_000)?;}
+    r.submitted=false;
+    let ptr=unsafe{d.map_memory(staging.memory,0,SIZE*2,vk::MemoryMapFlags::empty())?};
+    let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add(SIZE as usize),SIZE as usize).to_vec()};
+    unsafe{d.unmap_memory(staging.memory);}
+    let mut expected=vec![GUARD;SIZE as usize/4];
+    for i in 0..wave as usize{expected[VA as usize/4+i]=if wave==32{i as u32}else{40};}
+    for (i,(bytes,want)) in data.chunks_exact(4).zip(expected).enumerate(){
+        let actual=u32::from_le_bytes(bytes.try_into().unwrap());
+        if actual!=want{return Err(format!("translated readback mismatch word={i} actual={actual:#x} expected={want:#x}").into());}
+    }
+    println!("V03_WAVE_EXEC wave={wave} physical_subgroup={} pc_bytes={pc_bytes} ubo_tail={tail} words={} guard_words={}",subgroup.subgroup_size,wave,SIZE/4-wave as u64);
+    Ok(())
 }
