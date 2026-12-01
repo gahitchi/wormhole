@@ -235,6 +235,8 @@ def launch(a):
     if any(n is not None for n in requested):
         capacity=capacity_profile(*requested,a.software)
         env.update(capacity)
+    if a.dynamic_present:
+        env["WORMHOLE_NATIVE_DYNAMIC_PRESENT"]="1"
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
     guest = bundle / "xbox-compute-guest.exe"
     fixture_hash = None
@@ -269,6 +271,8 @@ def launch(a):
         if capacity and marker.startswith("V06 GPU_ARENA_CREATE bytes="):
             marker="V06 GPU_ARENA_CREATE bytes="+str(a.arena_mib*1024*1024)
         require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
+    if a.dynamic_present:
+        require(host.count("MVP WSI GENERATION id=1 extent=")==1,"dynamic presentation not observed")
     if capacity:
         require("V06 RUNTIME_BUDGET bytes="+str(a.physical_mib*1024*1024)+" " in host,"capacity not observed")
     require("Vulkan validation ERROR" not in host, "Vulkan validation error")
@@ -280,7 +284,8 @@ def launch(a):
             require(sha(stage / name)==sha(bundle / name), "fixture stage changed: "+name)
     receipt = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem" if a.xmem_fixture else "synthetic_consolidated_mvp",
                "synthetic_xmem_sha256": fixture_hash,
-               "capacity_profile": capacity, "revision": a.revision,
+               "capacity_profile": capacity,
+               "dynamic_present": a.dynamic_present, "revision": a.revision,
                "backend": "native-vulkan", "software": a.software, "device": a.device,
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
@@ -299,6 +304,7 @@ def main():
     l = sub.add_parser("launch")
     l.add_argument("--bundle", type=pathlib.Path, required=True)
     l.add_argument("--wine", default="wine")
+    l.add_argument("--dynamic-present", action="store_true", help="Opt into native X11 lifecycle in the synthetic run")
     l.add_argument("--xmem-fixture", action="store_true", help="Run the independent synthetic XMem extension, never a title")
     for key in ("logical","physical","arena","reserve"):
         l.add_argument("--"+key+"-mib",type=int,help="Explicit capacity qualification; no title execution")

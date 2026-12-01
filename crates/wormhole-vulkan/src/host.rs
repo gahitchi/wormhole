@@ -183,6 +183,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
     if cpu==device.is_some()||device.as_deref().is_some_and(|s|parse_device_id(s).is_err()){
         return Err("MVP requires exactly one explicit GPU selector".into());
     }
+    if get("WORMHOLE_NATIVE_DYNAMIC_PRESENT").is_some_and(|s|s!="1"){return Err("MVP invalid dynamic presentation flag".into());}
     validate_mvp_capacity(&get,cpu)?;
     Ok(true)
 }

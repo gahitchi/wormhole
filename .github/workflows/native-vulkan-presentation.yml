@@ -1,0 +1,86 @@
+name: Native Vulkan Presentation Lifecycle
+on:
+  pull_request:
+    branches: [mvp/production-capacity, experimental/native-vulkan]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/qualify_wsi_lifecycle.py'
+      - 'tools/native-vulkan/test_pe_rpc.py'
+      - 'tools/native-vulkan/install_ci_wsi_layer.sh'
+      - '.github/workflows/native-vulkan-presentation.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-wsi-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    defaults:
+      run:
+        shell: bash
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install targeted WSI and PE dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends libvulkan1 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools gcc-mingw-w64-x86-64 wine wine64 xvfb xauth libx11-6
+          for attempt in 1 2 3; do
+            if rustup run 1.85.1 rustc --version || rustup toolchain install 1.85.1 --profile minimal; then break; fi
+            test "$attempt" -lt 3 || exit 1
+            sleep "$((attempt * 3))"
+          done
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
+      - name: Compile native host and relevant PE fixtures
+        run: |
+          cargo +1.85.1 test --locked
+          cargo +1.85.1 build --locked --bin native-host
+          mkdir "$RUNNER_TEMP/wsi-pe" "$RUNNER_TEMP/wsi-shaders"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$RUNNER_TEMP/wsi-pe/d3d12_xs_native.dll"
+          python3 ../../tools/native-vulkan/check_mvp_exports.py "$RUNNER_TEMP/wsi-pe/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-present-guest.c -luuid -o "$RUNNER_TEMP/wsi-pe/xbox-present-guest.exe"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$RUNNER_TEMP/wsi-shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/wsi-shaders/solid.frag.spv"
+      - name: Install pinned independent WSI validation layer
+        run: bash ../../tools/native-vulkan/install_ci_wsi_layer.sh "$RUNNER_TEMP/wsi-validation"
+      - name: Fixed extent regression and actual dynamic X11 lifecycle
+        run: |
+          shopt -s nullglob
+          icds=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_PRESENT=1
+          export VK_LAYER_PATH="$RUNNER_TEMP/wsi-validation/layer"
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wsi-prefix" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='d3d12_xs_native=n'
+          xvfb-run -a wineboot --init
+          timeout 45s wineserver -w
+          cc -std=c11 -Wall -Wextra -Werror fixtures/sync-negative.c -lvulkan -o "$RUNNER_TEMP/sync-negative"
+          "$RUNNER_TEMP/sync-negative" 2>&1 | tee "$RUNNER_TEMP/wsi-sync-negative.log"
+          grep -F 'V06S SYNC NEGATIVE PASS overlapping_writes_detected=1 never_submitted=1' "$RUNNER_TEMP/wsi-sync-negative.log"
+          xvfb-run -a python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/wsi-pe/xbox-present-guest.exe" --shaders "$RUNNER_TEMP/wsi-shaders" --out "$RUNNER_TEMP/wsi-fixed" --marker "V06S XBOX PRESENT PASS frames=2 tokens=11,12" --host-marker "V06S PRESENT PASS frame=2 token=12"
+          xvfb-run -a python3 ../../tools/native-vulkan/qualify_wsi_lifecycle.py --host target/debug/native-host --guest "$RUNNER_TEMP/wsi-pe/xbox-present-guest.exe" --shaders "$RUNNER_TEMP/wsi-shaders" --out "$RUNNER_TEMP/wsi-dynamic"
+          grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/wsi-fixed/host.log"
+          grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/wsi-dynamic/host.log"
+          timeout 45s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-wsi-lifecycle-receipts
+          path: |
+            ${{ runner.temp }}/wsi-fixed/host.log
+            ${{ runner.temp }}/wsi-fixed/guest.log
+            ${{ runner.temp }}/wsi-dynamic/host.log
+            ${{ runner.temp }}/wsi-dynamic/guest.log
+            ${{ runner.temp }}/wsi-sync-negative.log
+            ${{ runner.temp }}/wsi-validation/package.txt
+            ${{ runner.temp }}/wsi-validation/package.sha256
+          if-no-files-found: warn

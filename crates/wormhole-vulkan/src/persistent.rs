@@ -1356,8 +1356,13 @@ impl Store{
                 .map_err(|e|{eprintln!("V06S initialization: {e}");Error::Backend})?,
         };
         let result=(||->Result<()>{
-            if presenter.width!=width||presenter.height!=height{return Err(Error::Invalid);}
+            if !presenter.dynamic()&&(presenter.width!=width||presenter.height!=height){return Err(Error::Invalid);}
+            for _ in 0..2{
+            if !presenter.prepare(width,height).map_err(|e|{eprintln!("MVP WSI prepare: {e}");Error::Backend})?{return Err(Error::Invalid);}
             let (index,dest,old,acquired,finished)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
+            // Acquire may have rebuilt the chain. Read the actual destination
+            // extent afterwards; source extent remains unchanged.
+            let (dw,dh)=(presenter.width,presenter.height);
             self.enqueue_with_wsi(|d,cb|unsafe{
                 let transition=|image,old,new,src_stage,src_access,dst_stage,dst_access|{
                     let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
@@ -1371,14 +1376,17 @@ impl Store{
                 transition(dest,old,vk::ImageLayout::TRANSFER_DST_OPTIMAL,none,na,transfer,vk::AccessFlags2::TRANSFER_WRITE);
                 let sub=vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
                 let ext=[vk::Offset3D{x:0,y:0,z:0},vk::Offset3D{x:width as i32,y:height as i32,z:1}];
-                let region=[vk::ImageBlit::default().src_subresource(sub).src_offsets(ext).dst_subresource(sub).dst_offsets(ext)];
+                let dst_ext=[vk::Offset3D{x:0,y:0,z:0},vk::Offset3D{x:dw as i32,y:dh as i32,z:1}];
+                let region=[vk::ImageBlit::default().src_subresource(sub).src_offsets(ext).dst_subresource(sub).dst_offsets(dst_ext)];
                 d.cmd_blit_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region,vk::Filter::NEAREST);
                 transition(source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL,transfer,vk::AccessFlags2::TRANSFER_READ,all,access);
                 transition(dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::PRESENT_SRC_KHR,transfer,vk::AccessFlags2::TRANSFER_WRITE,none,na);
             },Some((acquired,finished)))?;
             let presented=presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend});
             self.drain()?;
-            presented
+            if presented?{return Ok(());}
+            }
+            eprintln!("MVP WSI out of date after bounded retry");Err(Error::Backend)
         })();
         self.presenter=Some(presenter);result
     }
