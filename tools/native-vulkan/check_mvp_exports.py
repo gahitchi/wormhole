@@ -9,7 +9,8 @@ import json
 import pathlib
 import struct
 
-EXPECTED = {"D3D12XboxCreateDevice": 13,
+EXPECTED = {"D3D12SerializeVersionedRootSignature": 11,
+            "D3D12XboxCreateDevice": 13,
             "D3D12XboxGetProcessDebugFlags": 15,
             "D3D12XboxSetProcessDebugFlags": 16}
 
