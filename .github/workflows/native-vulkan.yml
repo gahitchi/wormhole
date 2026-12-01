@@ -1,54 +1,141 @@
-name: Native Vulkan V01
+name: Native Vulkan Foundation
 on:
   push:
     branches: [experimental/native-vulkan]
     paths:
       - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - 'docs/NATIVE-VULKAN*'
       - '.github/workflows/native-vulkan.yml'
   pull_request:
     branches: [experimental/native-vulkan]
     paths:
       - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - 'docs/NATIVE-VULKAN*'
       - '.github/workflows/native-vulkan.yml'
   workflow_dispatch:
+    inputs:
+      wine_bridge:
+        description: 'Also validate the synthetic PE producer under Wine'
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 jobs:
   lavapipe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
         working-directory: crates/wormhole-vulkan
     steps:
       - uses: actions/checkout@v4
-      - name: Install Vulkan software driver and validation
+      - name: Install Vulkan software driver, compiler and independent validation tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
-          dpkg-query -W libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools spirv-tools glslang-tools llvm
+          dpkg-query -W libvulkan1 mesa-vulkan-drivers vulkan-validationlayers spirv-tools glslang-tools llvm
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
           test "${#icds[@]}" -eq 1
           echo "VK_DRIVER_FILES=${icds[0]}" >> "$GITHUB_ENV"
           echo "WORMHOLE_REQUIRE_CPU=1" >> "$GITHUB_ENV"
+          echo "VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT" >> "$GITHUB_ENV"
       - name: Toolchain and driver inventory
         run: |
           rustup toolchain install 1.85.1 --profile minimal
           rustc +1.85.1 --version
           vulkaninfo --summary
+          spirv-val --version
+          llvm-mc --version
       - name: Resolve dependencies and compile
         run: |
-          cargo +1.85.1 generate-lockfile
+          test -f Cargo.lock || cargo +1.85.1 generate-lockfile
+          cat Cargo.lock
           cargo +1.85.1 build --locked
-      - name: Capability rejection controls
-        run: cargo +1.85.1 test --locked
-      - name: Real Vulkan queue smoke
-        run: cargo +1.85.1 run --locked
-      - name: Preserve dependency resolution
+      - name: CPU model and negative controls
+        run: |
+          cargo +1.85.1 test --locked
+          python3 -m unittest discover -s ../../tools/native-vulkan -p 'test_*.py'
+      - name: V01 native queue smoke
+        run: target/debug/wormhole-vulkan
+      - name: V03 independently verify actual RDNA2 encodings and emitted SPIR-V
+        run: |
+          set -o pipefail
+          printf 's_add_u32 s0, s0, 5\ns_add_u32 s0, s0, -1\ns_endpgm\n' |
+            llvm-mc -triple=amdgcn-amd-amdhsa -mcpu=gfx1030 -show-encoding | tee "$RUNNER_TEMP/rdna-encodings.txt"
+          grep -F '[0x00,0x85,0x00,0x80]' "$RUNNER_TEMP/rdna-encodings.txt"
+          grep -F '[0x00,0xc1,0x00,0x80]' "$RUNNER_TEMP/rdna-encodings.txt"
+          grep -F '[0x00,0x00,0x81,0xbf]' "$RUNNER_TEMP/rdna-encodings.txt"
+          target/debug/wormhole-vulkan --emit-spirv "$RUNNER_TEMP/shaders"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/add5.spv"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/sub1.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$RUNNER_TEMP/shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$RUNNER_TEMP/shaders/solid.frag.spv"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/fullscreen.vert.spv"
+          spirv-val --target-env vulkan1.3 "$RUNNER_TEMP/shaders/solid.frag.spv"
+      - name: V06 independent guest fixture and wire identity
+        run: |
+          cc -std=c11 -Wall -Wextra -Werror fixtures/guest.c -o "$RUNNER_TEMP/guest"
+          "$RUNNER_TEMP/guest" "$RUNNER_TEMP/guest.wh"
+          target/debug/wormhole-vulkan --write-fixture "$RUNNER_TEMP/rust.wh"
+          cmp "$RUNNER_TEMP/guest.wh" "$RUNNER_TEMP/rust.wh"
+      - name: V02–V08 native Vulkan execution and benchmark receipts
+        run: |
+          python3 ../../tools/native-vulkan/run.py synthetic \
+            --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" \
+            --wire "$RUNNER_TEMP/guest.wh" --repeat 3 --out "$RUNNER_TEMP/native-receipts"
+          cat "$RUNNER_TEMP/native-receipts/receipt.json"
+          python3 - "$RUNNER_TEMP/native-receipts/receipt.json" <<'PY'
+          import json, sys
+          r=json.load(open(sys.argv[1]))
+          assert r["status"]=="passed" and r["scope"]=="synthetic"
+          assert len(r["samples"])==3
+          for s in r["samples"]:
+              assert s["readback_bytes"]==768 and s["logical_bytes"]==768
+              assert s["commands"]==6 and s["pipeline_builds"]==3
+              assert s["physical_allocation_bytes"]>=768
+          PY
+      - name: Reject a rendering mutation on real Vulkan
+        run: |
+          mkdir "$RUNNER_TEMP/mutation"
+          cp "$RUNNER_TEMP/shaders/fullscreen.vert.spv" "$RUNNER_TEMP/mutation/"
+          printf '#version 450\nlayout(location=0) out vec4 c; void main(){c=vec4(1,0,0,1);}\n' > "$RUNNER_TEMP/mutation/wrong.frag"
+          glslangValidator -V --target-env vulkan1.3 "$RUNNER_TEMP/mutation/wrong.frag" -o "$RUNNER_TEMP/mutation/solid.frag.spv"
+          if target/debug/wormhole-vulkan --foundation "$RUNNER_TEMP/mutation" "$RUNNER_TEMP/guest.wh" > "$RUNNER_TEMP/mutation.log" 2>&1; then
+            echo "mutated shader incorrectly passed"; exit 1
+          fi
+          grep -F 'backend readback mismatch' "$RUNNER_TEMP/mutation.log"
+          ! grep -F 'FOUNDATION PASS' "$RUNNER_TEMP/mutation.log"
+      - name: Preserve synthetic evidence only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: v01-cargo-lock
-          path: crates/wormhole-vulkan/Cargo.lock
+          name: native-foundation-receipts
+          path: |
+            crates/wormhole-vulkan/Cargo.lock
+            ${{ runner.temp }}/native-receipts/
+            ${{ runner.temp }}/rdna-encodings.txt
+            ${{ runner.temp }}/mutation.log
           if-no-files-found: warn
+  wine-bridge:
+    if: github.event_name == 'workflow_dispatch' && inputs.wine_bridge
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Execute the independent synthetic PE producer under Wine
+        working-directory: crates/wormhole-vulkan
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/guest.c -o "$RUNNER_TEMP/guest.exe"
+          cc -std=c11 -Wall -Wextra -Werror fixtures/guest.c -o "$RUNNER_TEMP/guest-native"
+          "$RUNNER_TEMP/guest-native" "$RUNNER_TEMP/native.wh"
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all
+          guest_path="$(winepath -w "$RUNNER_TEMP/guest.wh")"
+          wine "$RUNNER_TEMP/guest.exe" "$guest_path"
+          wineserver -w
+          cmp "$RUNNER_TEMP/native.wh" "$RUNNER_TEMP/guest.wh"

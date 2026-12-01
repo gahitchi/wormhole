@@ -118,6 +118,7 @@ pub fn fixture()->Vec<u8> {
         [12,2,0,256,0x80008500,shader::END,0,0],
         [11,2,0,3,0,256,0,0],
         [12,3,0,256,0x8000c100,shader::END,0,0],
+        [12,3,0,256,0x80008500,shader::END,0,0],
         [13,4,0,8,8,0xff00ff00,0,0],
         [20,1,0,256,0,0,0,0], [20,3,0,256,0,0,0,0], [20,4,0,256,0,0,0,0],
     ])
@@ -160,9 +161,9 @@ mod tests {
     #[test] fn fixture_oracle() {
         let p=decode(&fixture()).unwrap();
         let r=Reference.execute(&p).unwrap();
-        assert_eq!(r.outputs,vec![[3,0,0,0].repeat(64),[2,0,0,0].repeat(64),[0,255,0,255].repeat(64)]);
+        assert_eq!(r.outputs,vec![[3,0,0,0].repeat(64),[7,0,0,0].repeat(64),[0,255,0,255].repeat(64)]);
         assert_eq!(r.logical_resident_bytes,768);
-        assert_eq!(r.commands,5);
+        assert_eq!(r.commands,6);
     }
     #[test] fn invalid_packets() {
         let base=[1,1,64,0,0,0,0,0];
