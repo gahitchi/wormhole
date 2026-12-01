@@ -111,7 +111,7 @@ def headroom(out,capacity):
     for line in query.splitlines():
         fields=[s.strip() for s in line.split(",")]
         if len(fields)==3 and fields[0].lower()=="0x28e110de":
-            matches.append((int(fields[1]),int(fields[2])))
+            matches.append((int(fields[1]),float(fields[2])))
     mvp.require(len(matches)==1,"exact RTX 4050 identity unavailable")
     vram,temp=matches[0]
     required=int(capacity["WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB"])+int(capacity["WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB"])+256
@@ -193,6 +193,9 @@ def prepare(a):
         mvp.require(after==plan and build_layout(root,entry,providers)==(records,replaced),
                     "input layout changed during preparation")
         report["passed"]=True;report["phase"]="complete"
+    except (Exception,KeyboardInterrupt) as exc:
+        report["failure"]=str(exc)[:1024]
+        raise
     finally:
         supervisor.atomic_json(out/"preparation.json",report)
     print("V07 PREPARATION PASS application_execution=0")
