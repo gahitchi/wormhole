@@ -41,6 +41,7 @@ python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/nat
 python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/native-host" --guest "$out/pe/xbox-native-guest.exe" --shaders "$out/shaders" --out "$out/xbox" --wine "$wine_bin" --require-device "$WORMHOLE_REQUIRE_DEVICE_ID" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --host-marker "V06C COPY_BATCH count=2 submissions=1" --guest-marker "V06G XBOX RTV PASS pixels=6 persistent_submissions=2"
 grep -F 'V06J NATIVE HEAP PASS' "$out/native.log"
 grep -F 'V06J XBOX HEAP PASS' "$out/xbox/guest.log"
+grep -F 'V06K XBOX COMMITTED PASS' "$out/xbox/guest.log"
 grep -F 'V06J HEAP_CLOSE' "$out/xbox/host.log" | grep -F 'retained_views=2'
 grep -F 'V06J HEAP_FREE' "$out/xbox/host.log"
 python3 - "$out" "$rev" "$WORMHOLE_REQUIRE_DEVICE_ID" <<'PY'

@@ -76,6 +76,16 @@ impl Store{
         println!("V06J HEAP_CREATE id={id} bytes={size} allocations=1");
         Ok(id)
     }
+    // A committed default buffer owns an implicit heap, inaccessible to the
+    // guest. Reuse the same backing, accounting and lifetime contract.
+    pub(crate) fn committed_create(&mut self,size:u64)->Result<u64>{
+        if size==0||size%4!=0{return Err(Error::Invalid);}
+        let reserved=size.checked_add(PLACEMENT_ALIGN-1).ok_or(Error::Invalid)?/PLACEMENT_ALIGN*PLACEMENT_ALIGN;
+        let heap=self.heap_create(reserved)?;
+        let result=self.placed_create(heap,0,size);
+        self.heap_destroy(heap)?;
+        result
+    }
     pub(crate) fn placed_create(&mut self,heap:u64,offset:u64,size:u64)->Result<u64>{
         if size==0||size%4!=0||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
         if self.placed.len()>=4096{return Err(Error::Limit);}

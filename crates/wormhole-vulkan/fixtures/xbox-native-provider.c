@@ -102,6 +102,26 @@ static HRESULT check_output(const GUID *iid,const GUID *expected,void **out){
     return equal(iid,expected)?S_OK:E_NOINTERFACE;
 }
 static int range(const Resource *r,uint64_t offset,uint64_t n){return n>0&&offset<=r->desc.Width&&n<=r->desc.Width-offset;}
+static int default_buffer_desc(const D3D12_RESOURCE_DESC *desc){
+    return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&(!desc->Alignment||desc->Alignment==65536)&&
+        desc->Width&&desc->Width%4==0&&desc->Width<=16u*1024u*1024u&&desc->Height==1&&desc->DepthOrArraySize==1&&
+        desc->MipLevels==1&&desc->Format==DXGI_FORMAT_UNKNOWN&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&
+        desc->Layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR&&desc->Flags==D3D12_RESOURCE_FLAG_NONE;
+}
+/* Xbox slot 25 places the aggregate result pointer before the device. */
+static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_ALLOCATION_INFO *out,Device *d,UINT visible,UINT count,const D3D12_RESOURCE_DESC *descs){
+    (void)d;if(!out)return NULL;
+    *out=(D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX,0};
+    if(visible>1||!count||count>256||!descs)return out;
+    uint64_t total=0;
+    for(UINT i=0;i<count;i++){
+        if(!default_buffer_desc(&descs[i]))return out;
+        uint64_t reserved=(descs[i].Width+65535)&~UINT64_C(65535);
+        if(reserved>16u*1024u*1024u-total)return out;
+        total+=reserved;
+    }
+    *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,65536};return out;
+}
 static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *heap,D3D12_HEAP_FLAGS flags,
     const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
@@ -118,6 +138,15 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
         uint8_t b[8],result[8];wh_put32(b,(uint32_t)desc->Width);wh_put32(b+4,desc->Height);
         hr=status(wh_rpc_call(&d->rpc,20,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
         init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;*out=r;return S_OK;
+    }
+    if(heap->Type==D3D12_HEAP_TYPE_DEFAULT){
+        if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
+           heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
+           state!=D3D12_RESOURCE_STATE_COMMON||!default_buffer_desc(desc))return E_NOTIMPL;
+        Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+        uint8_t b[8],result[8];wh_put64(b,desc->Width);
+        hr=status(wh_rpc_call(&d->rpc,29,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
+        init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->placed=1;r->desc=*desc;r->heap=*heap;r->state=state;*out=r;return S_OK;
     }
     if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
        heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
@@ -469,7 +498,7 @@ static void common(Slot *t,unsigned n,int child_object){
 static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     (void)once;(void)param;(void)context;
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
-    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(memory_heap_vt,8,memory_heap_desc);
+    SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);

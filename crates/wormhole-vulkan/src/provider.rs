@@ -237,3 +237,9 @@ pub unsafe extern "C" fn wh_native_placed_create_v2(id:u64,heap:u64,offset:u64,s
 pub extern "C" fn wh_native_placed_destroy_v2(id:u64,resource:u64)->i32{
     status(||buffer_call(id,|s|s.placed_destroy(resource)))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_committed_create_v2(id:u64,size:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let r=buffer_call(id,|s|s.committed_create(size))?;unsafe{out.write_unaligned(r)};Ok(())})
+}
