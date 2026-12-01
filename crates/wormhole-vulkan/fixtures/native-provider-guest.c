@@ -54,5 +54,30 @@ int main(int argc,char **argv) {
         for(unsigned i=16;i<sizeof(out);i+=4)if(memcmp(out+i,green,4))return 9;
     }
     puts("V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3");
+    if(wh_native_session_abi_version()!=2)return 10;
+    uint64_t id=0,t=0;
+    if(wh_native_open_v2(dir,dn,64,&id)!=-1||id!=0)return 11;
+    if(wh_native_open_v2(dir,dn,0,&id)||!id)return 12;
+    if(wh_native_timeline_v2(id,&t)||t!=1)return 13;
+    for(unsigned run=0;run<3;run++){
+        uint32_t v=0x44332211+run;
+        le32(wire+12+8*32+5*4,v);
+        memset(out,0xa5,sizeof(out));
+        if(wh_native_submit_v2(id,wire,sizeof(wire),out,sizeof(out)-1)!=-2
+           || !all(out,sizeof(out),0xa5))return 14;
+        if(wh_native_submit_v2(id,wire,sizeof(wire),out,sizeof(out)))return 15;
+        if(wh_native_timeline_v2(id,&t)||t!=2+run)return 16;
+        uint8_t expected[4];le32(expected,v);
+        for(unsigned i=0;i<16;i+=4)if(memcmp(out+i,expected,4))return 17;
+        const uint8_t green[4]={0,255,0,255};
+        for(unsigned i=16;i<sizeof(out);i+=4)if(memcmp(out+i,green,4))return 18;
+    }
+    if(wh_native_close_v2(id))return 19;
+    t=99;
+    if(wh_native_timeline_v2(id,&t)!=-1||t!=99||wh_native_close_v2(id)!=-1)return 20;
+    uint64_t next=0;
+    if(wh_native_open_v2(dir,dn,0,&next)||next==id||!next)return 21;
+    if(wh_native_close_v2(next))return 22;
+    puts("V06B SESSION PASS calls=3 timeline=1->4 stale_rejected=1");
     return 0;
 }

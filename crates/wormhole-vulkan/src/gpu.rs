@@ -18,6 +18,7 @@ pub struct Native<'a> {
     pub semaphore:vk::Semaphore,
     pub shader_dir:&'a Path,
     pub bda:bool,
+    pub cache:Option<vk::PipelineCache>,
 }
 #[derive(Clone,Copy)]
 struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, offset:u64, size:u64, address:u64 }
@@ -50,6 +51,7 @@ struct Resources<'a> {
     extra_pools:Vec<vk::DescriptorPool>,
     command_pool:vk::CommandPool,
     cache:vk::PipelineCache,
+    owns_cache:bool,
     allocated:u64,
     heap_limits:HeapLimits,
     placement_mode:PlacementMode,
@@ -59,7 +61,7 @@ impl<'a> Resources<'a> {
     fn new(d:&'a Device, memory_properties:vk::PhysicalDeviceMemoryProperties,heap_limits:HeapLimits,placement_mode:PlacementMode)->Self {
         Self{d,memory_properties,buffers:vec![],images:vec![],views:vec![],samplers:vec![],memory:vec![],shaders:vec![],
             pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),extra_pools:vec![],
-            command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,heap_limits,placement_mode,submitted:false}
+            command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),owns_cache:false,allocated:0,heap_limits,placement_mode,submitted:false}
     }
     fn memory_type(&self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<u32>{
         (0..self.memory_properties.memory_type_count).find(|&i|
@@ -223,7 +225,7 @@ impl Drop for Resources<'_> {
             for &i in &self.images{self.d.destroy_image(i,None);}
             for &b in &self.buffers{self.d.destroy_buffer(b,None);}
             for &m in &self.memory{self.d.free_memory(m,None);}
-            if self.cache!=vk::PipelineCache::null(){self.d.destroy_pipeline_cache(self.cache,None);}
+            if self.owns_cache && self.cache!=vk::PipelineCache::null(){self.d.destroy_pipeline_cache(self.cache,None);}
         }
     }
 }
@@ -414,7 +416,9 @@ impl Native<'_> {
             }
             Some(b)
         }else{None};
-        r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};
+        if let Some(cache)=self.cache{r.cache=cache;}else{
+            r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};r.owns_cache=true;
+        }
         let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         r.command_pool=unsafe{d.create_command_pool(&pool_info,None)?};

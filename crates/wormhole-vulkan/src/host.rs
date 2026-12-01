@@ -51,6 +51,7 @@ impl Drop for InstanceGuard {
 struct DeviceGuard {
     device: Device,
     semaphore: Option<vk::Semaphore>,
+    cache: Option<vk::PipelineCache>,
 }
 
 impl Drop for DeviceGuard {
@@ -58,6 +59,7 @@ impl Drop for DeviceGuard {
         unsafe {
             // Complete any submitted work before destroying its synchronization objects.
             let _ = self.device.device_wait_idle();
+            if let Some(cache)=self.cache {self.device.destroy_pipeline_cache(cache,None);}
             if let Some(semaphore) = self.semaphore {
                 self.device.destroy_semaphore(semaphore, None);
             }
@@ -95,15 +97,42 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
     Ok((hex(vendor)?,hex(device)?))
 }
 
-fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<Option<runtime::Receipt>> {
-    let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
-    let needs_mesh=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageMeshDraw{..})));
-    let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..}|runtime::Command::ImageBindlessDraw{..})));
-    let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
-    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0) || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageBindlessDraw{..})));
-    let needs_translated=translated.is_some() || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
-    let needs_bda=needs_translated || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
-    let errors = AtomicUsize::new(0);
+#[derive(Clone, Copy, Default)]
+struct Requirements { mesh:bool, graphics:bool, bc:bool, images:bool, translated:bool, bda:bool }
+impl Requirements {
+    fn for_plan(plan:Option<&runtime::Plan>, translated:Option<(&Path,u32,bool,u8)>)->Self{
+    let needs_mesh=plan.is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageMeshDraw{..})));
+    let needs_graphics_translation=plan.is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..}|runtime::Command::ImageBindlessDraw{..})));
+    let needs_bc=plan.is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
+    let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0) || plan.is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageBindlessDraw{..})));
+    let needs_translated=translated.is_some() || plan.is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::Translated{..})));
+    let needs_bda=needs_translated || plan.is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
+        Self{mesh:needs_mesh,graphics:needs_graphics_translation,bc:needs_bc,images:needs_images,translated:needs_translated,bda:needs_bda}
+    }
+    fn from_mask(mask:u32)->Result<Self>{
+        if mask & !63 != 0 {return Err("unknown feature bit".into());}
+        Ok(Self{mesh:mask&1!=0,graphics:mask&2!=0,bc:mask&4!=0,images:mask&8!=0,translated:mask&16!=0,bda:mask&48!=0})
+    }
+    fn mask(self)->u32{u32::from(self.mesh)|u32::from(self.graphics)<<1|u32::from(self.bc)<<2|u32::from(self.images)<<3|u32::from(self.translated)<<4|u32::from(self.bda)<<5}
+}
+/// Field order is intentional: destroy device, instance, then loader/callback data.
+pub(crate) struct Context {
+    device_guard:DeviceGuard,
+    guard:InstanceGuard,
+    _entry:Entry,
+    errors:Box<AtomicUsize>,
+    physical:vk::PhysicalDevice,
+    family:u32,
+    queue:vk::Queue,
+    semaphore:vk::Semaphore,
+    requirements:Requirements,
+    require_cpu:bool,
+    failed:bool,
+}
+impl Context {
+    fn new(requirements:Requirements,persistent_cache:bool)->Result<Self>{
+        let Requirements{mesh:needs_mesh,graphics:needs_graphics_translation,bc:needs_bc,images:needs_images,translated:needs_translated,bda:needs_bda}=requirements;
+    let errors = Box::new(AtomicUsize::new(0));
     // The callback's user pointer remains valid until after instance destruction.
     let entry = unsafe { Entry::load()? };
     let version = unsafe { entry.try_enumerate_instance_version()? }
@@ -128,7 +157,7 @@ fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Op
             | vk::DebugUtilsMessageTypeFlagsEXT::VALIDATION
             | vk::DebugUtilsMessageTypeFlagsEXT::PERFORMANCE)
         .pfn_user_callback(Some(validation_callback))
-        .user_data(std::ptr::from_ref(&errors).cast_mut().cast());
+        .user_data(std::ptr::from_ref(errors.as_ref()).cast_mut().cast());
     let info = vk::InstanceCreateInfo::default()
         .application_info(&app)
         .enabled_layer_names(&layer_names)
@@ -258,7 +287,7 @@ fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Op
         .push_next(&mut f13);
     if needs_mesh{create=create.push_next(&mut mesh);}
     let device = unsafe { instance.create_device(physical, &create, None)? };
-    let mut device_guard = DeviceGuard { device, semaphore: None };
+    let mut device_guard = DeviceGuard { device, semaphore: None, cache: None };
     let device = &device_guard.device;
     let queue = unsafe { device.get_device_queue(family, 0) };
     let mut timeline = vk::SemaphoreTypeCreateInfo::default()
@@ -283,27 +312,61 @@ fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Op
     if after != 1 {
         return Err(format!("timeline value was {after}, expected 1").into());
     }
+
+        if persistent_cache {
+            device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
+        }
+        if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
+        Ok(Self{device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
+    }
+    pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}
+    pub(crate) fn supports(&self,plan:&runtime::Plan)->bool{
+        Requirements::for_plan(Some(plan),None).mask() & !self.requirements.mask()==0
+    }
+    pub(crate) fn timeline(&self)->Result<u64>{
+        if self.failed{return Err("context poisoned".into());}
+        Ok(unsafe{self.device_guard.device.get_semaphore_counter_value(self.semaphore)?})
+    }
+    pub(crate) fn execute(&mut self,shader_dir:&Path,plan:&runtime::Plan)->Result<runtime::Receipt>{
+        if self.failed{return Err("context poisoned".into());}
+        if !self.supports(plan){return Err("context feature profile insufficient".into());}
+        let result=(||->Result<runtime::Receipt>{
+            let expected=Reference.execute(plan)?;
+            let mut backend=gpu::Native{instance:&self.guard.instance,device:&self.device_guard.device,
+                physical:self.physical,family:self.family,queue:self.queue,semaphore:self.semaphore,
+                shader_dir,bda:self.requirements.bda,cache:self.device_guard.cache};
+            let actual=backend.execute(plan)?;
+            runtime::compare(&expected,&actual)?;
+            if self.errors.load(Ordering::Relaxed)!=0{return Err("Vulkan validation errors".into());}
+            Ok(actual)
+        })();
+        if result.is_err(){self.failed=true;}
+        result
+    }
+    pub(crate) fn close(self)->Result<()>{
+        let Self{device_guard,guard,_entry,errors,..}=self;
+        drop(device_guard);drop(guard);drop(_entry);
+        let count=errors.load(Ordering::Relaxed);
+        if count!=0{return Err(format!("{count} Vulkan validation errors").into());}
+        Ok(())
+    }
+}
+
+fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<Option<runtime::Receipt>> {
+    let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let requirements=Requirements::for_plan(plan.as_ref(),translated);
+    let mut context=Context::new(requirements,false)?;
+    let require_cpu=context.require_cpu;
     let receipt = if let (Some((shader_dir,_)),Some(plan)) = (foundation,plan) {
-        let expected = Reference.execute(&plan)?;
-        let mut backend = gpu::Native {
-            instance, device, physical, family, queue, semaphore, shader_dir, bda:needs_bda,
-        };
-        let actual = backend.execute(&plan)?;
-        runtime::compare(&expected,&actual)?;
-        Some(actual)
+        Some(context.execute(shader_dir,&plan)?)
     } else { None };
     let recycled=if recycle {
-        Some(recycle_gpu::run(instance,device,physical,family,queue,semaphore)?)
+        Some(recycle_gpu::run(&context.guard.instance,&context.device_guard.device,context.physical,context.family,context.queue,context.semaphore)?)
     }else{None};
     if let Some((module,wave,tail,image))=translated {
-        gpu::run_translated(instance,device,physical,family,queue,semaphore,module,wave,tail,image)?;
+        gpu::run_translated(&context.guard.instance,&context.device_guard.device,context.physical,context.family,context.queue,context.semaphore,module,wave,tail,image)?;
     }
-    drop(device_guard);
-    drop(guard);
-    let validation_errors = errors.load(Ordering::Relaxed);
-    if validation_errors != 0 {
-        return Err(format!("{validation_errors} Vulkan validation errors").into());
-    }
+    context.close()?;
     println!("V01 PASS timeline=0->1 validation_errors=0 required_cpu={require_cpu}");
     if let Some((_,wave,tail,image))=translated{
         if image==2{

@@ -58,3 +58,75 @@ pub unsafe extern "C" fn wh_native_execute_v1(
     }));
     match result { Ok(Ok(()))=>0, Ok(Err(code))=>code, Err(_)=>PANIC }
 }
+
+// V06B: opaque, never-reused IDs. Serialize entry into Vulkan and ensure
+// close cannot race a submission. This is a bounded experimental registry.
+use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
+struct Session{context:host::Context,shader_dir:std::path::PathBuf}
+struct Sessions{next:u64,live:BTreeMap<u64,Session>}
+fn sessions()->&'static Mutex<Sessions>{
+    static LIVE:OnceLock<Mutex<Sessions>>=OnceLock::new();
+    LIVE.get_or_init(||Mutex::new(Sessions{next:1,live:BTreeMap::new()}))
+}
+fn status(f:impl FnOnce()->std::result::Result<(),i32>)->i32{
+    match catch_unwind(AssertUnwindSafe(f)){Ok(Ok(()))=>0,Ok(Err(e))=>e,Err(_)=>PANIC}
+}
+const UNSUPPORTED:i32=-5;
+/// # Safety
+/// Caller supplies live, disjoint input/output storage as for V1.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_open_v2(dir:*const u8,len:usize,features:u32,out:*mut u64)->i32{
+    if dir.is_null() || out.is_null() || !(1..=4096).contains(&len) || features&!63!=0{return INVALID;}
+    status(||{
+        let path=std::str::from_utf8(unsafe{slice::from_raw_parts(dir,len)}).map_err(|_|INVALID)?;
+        if path.as_bytes().contains(&0)||!Path::new(path).is_absolute(){return Err(INVALID);}
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        if registry.live.len()>=8{return Err(SIZE);}
+        let id=registry.next;let next=id.checked_add(1).ok_or(SIZE)?;
+        let context=host::Context::session(features).map_err(|e|{eprintln!("V06B open: {e}");BACKEND})?;
+        registry.live.insert(id,Session{context,shader_dir:path.into()});registry.next=next;
+        unsafe{out.write_unaligned(id)};Ok(())
+    })
+}
+/// # Safety
+/// Caller supplies live, disjoint input/output storage as for V1.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_submit_v2(id:u64,input:*const u8,len:usize,output:*mut u8,n:usize)->i32{
+    if input.is_null()||output.is_null()||!(12..=commands::MAX_INPUT).contains(&len)||n==0||n>runtime::BUDGET as usize{return INVALID;}
+    status(||{
+        let stream=unsafe{slice::from_raw_parts(input,len)};
+        let lowered=commands::lower(stream).map_err(|_|INVALID)?;
+        let plan=runtime::decode(&lowered.wire).map_err(|_|INVALID)?;
+        if plan.reads().iter().try_fold(0usize,|x,s|x.checked_add(s.size as usize)).ok_or(SIZE)?!=n{return Err(SIZE);}
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if !session.context.supports(&plan){return Err(UNSUPPORTED);}
+        let receipt=session.context.execute(&session.shader_dir,&plan).map_err(|e|{eprintln!("V06B submit: {e}");BACKEND})?;
+        if receipt.outputs.len()!=plan.reads().len()||receipt.outputs.iter().zip(plan.reads()).any(|(b,s)|b.len()!=s.size as usize){return Err(BACKEND);}
+        let out=unsafe{slice::from_raw_parts_mut(output,n)};
+        let mut offset=0;
+        for bytes in receipt.outputs{out[offset..offset+bytes.len()].copy_from_slice(&bytes);offset+=bytes.len();}
+        Ok(())
+    })
+}
+/// # Safety
+/// out is a writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_timeline_v2(id:u64,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{
+        let registry=sessions().lock().map_err(|_|PANIC)?;
+        let value=registry.live.get(&id).ok_or(INVALID)?.context.timeline().map_err(|_|BACKEND)?;
+        unsafe{out.write_unaligned(value)};Ok(())
+    })
+}
+#[no_mangle]
+pub extern "C" fn wh_native_close_v2(id:u64)->i32{
+    status(||{
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.remove(&id).ok_or(INVALID)?;
+        session.context.close().map_err(|_|BACKEND)
+    })
+}
+#[no_mangle]
+pub extern "C" fn wh_native_session_abi_version()->u32{2}

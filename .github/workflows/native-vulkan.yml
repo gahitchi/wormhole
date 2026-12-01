@@ -94,6 +94,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror fixtures/native-provider-guest.c -Ltarget/debug -lwormhole_vulkan -o "$RUNNER_TEMP/native-provider-guest"
           LD_LIBRARY_PATH="$PWD/target/debug" "$RUNNER_TEMP/native-provider-guest" "$RUNNER_TEMP/shaders" | tee "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3' "$RUNNER_TEMP/native-provider.log"
+          grep -F 'V06B SESSION PASS calls=3 timeline=1->4 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -199,6 +200,8 @@ jobs:
             ${{ runner.temp }}/native-receipts/
             ${{ runner.temp }}/rdna-encodings.txt
             ${{ runner.temp }}/mutation.log
+            ${{ runner.temp }}/native-provider.log
+            ${{ runner.temp }}/native-provider-mutation.log
             ${{ runner.temp }}/pool-test/
             ${{ runner.temp }}/heap-budget.log
             ${{ runner.temp }}/address-test/
