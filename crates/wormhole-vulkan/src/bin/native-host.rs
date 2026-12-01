@@ -78,6 +78,8 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         54 if b.len()==8=>{let mut h=0;let code=unsafe{p::wh_native_image_heap_create_v2(id,u64_at(b,0),&mut h)};result(code,h.to_le_bytes().to_vec())},
         55 if b.len()==8=>result(p::wh_native_image_heap_destroy_v2(id,u64_at(b,0)),vec![]),
         56 if b.len()==28=>{let mut h=0;let code=unsafe{p::wh_native_image_placed_create_v2(id,u64_at(b,0),u64_at(b,8),u32_at(b,16),u32_at(b,20),u32_at(b,24),&mut h)};result(code,h.to_le_bytes().to_vec())},
+        57 if b.len()==24=>{let mut h=0;let code=unsafe{p::wh_native_tile_view_create_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut h)};result(code,h.to_le_bytes().to_vec())},
+        58 if b.len()>8&&b.len()<=8+64*32&&(b.len()-8)%32==0=>result(unsafe{p::wh_native_sparse_regions_v2(id,u64_at(b,0),b[8..].as_ptr(),b.len()-8)},vec![]),
         44 if b.len()==24=>{let mut table=0;let code=unsafe{p::wh_native_table_snapshot_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut table)};result(code,table.to_le_bytes().to_vec())},
         41 if !b.is_empty()&&b.len()<=1024*1024=>{let mut layout=vec![0u8;128];let code=unsafe{p::wh_native_inline_layout_v2(id,b.as_ptr(),b.len(),layout.as_mut_ptr())};result(code,layout)},
         40 if !b.is_empty()&&b.len()%56==0&&b.len()<=6464*56=>result(unsafe{p::wh_native_ordered_batch_v2(id,b.as_ptr(),b.len())},vec![]),

@@ -41,6 +41,7 @@ struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
 enum SparsePage{Owned(vk::DeviceMemory),Tile{pool:u64,index:u64}}
 struct SparseBuffer{handle:vk::Buffer,size:u64,ty:u32,heap:usize,pages:BTreeMap<u64,SparsePage>}
 struct TilePool{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,mapped:BTreeMap<u64,(u64,u64)>}
+struct TileView{handle:vk::Buffer,pool:u64,offset:u64,size:u64,reserved:u64}
 struct Heap{open:bool,views:usize}
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
@@ -61,7 +62,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -109,10 +110,10 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     fn check_allocation(&self,size:u64,ty:u32)->Result<usize>{
         let heap=self.props.memory_types[ty as usize].heap_index as usize;
@@ -358,6 +359,7 @@ impl Store{
         self.release_heap_if_unused(id)
     }
     pub(crate) fn placed_destroy(&mut self,id:u64)->Result<()>{
+        if self.tile_views.contains_key(&id){self.drain()?;let v=self.tile_views.remove(&id).ok_or(Error::Backend)?;unsafe{self.device.destroy_buffer(v.handle,None);}return Ok(());}
         if self.table_snapshots.values().any(|&(backing,_,_)|backing==id){return Err(Error::Invalid);}
         let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
         self.table_snapshots.remove(&id);
@@ -421,12 +423,15 @@ impl Store{
         self.enqueue_sparse_range(handle,offset,memory,memory_offset,PLACEMENT_ALIGN)
     }
     fn enqueue_sparse_range(&mut self,handle:vk::Buffer,offset:u64,memory:vk::DeviceMemory,memory_offset:u64,bytes:u64)->Result<u64>{
+        let binds=[vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(memory).memory_offset(memory_offset)];
+        self.enqueue_sparse_binds(handle,&binds)
+    }
+    fn enqueue_sparse_binds(&mut self,handle:vk::Buffer,binds:&[vk::SparseMemoryBind])->Result<u64>{
         self.drain()?;
         let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
         let next=current.checked_add(1).ok_or(Error::Backend)?;
         let sem=[self.timeline];let waits=[current];let signals=[next];
-        let binds=[vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(memory).memory_offset(memory_offset)];
-        let buffers=[vk::SparseBufferMemoryBindInfo::default().buffer(handle).binds(&binds)];
+        let buffers=[vk::SparseBufferMemoryBindInfo::default().buffer(handle).binds(binds)];
         let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits).signal_semaphore_values(&signals);
         let info=vk::BindSparseInfo::default().wait_semaphores(&sem).signal_semaphores(&sem).buffer_binds(&buffers).push_next(&mut timeline);
         unsafe{self.device.queue_bind_sparse(self.queue,&[info],vk::Fence::null())?;}
@@ -486,7 +491,7 @@ impl Store{
         let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
         let memory_offset=index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Invalid)?;
         if offset%PLACEMENT_ALIGN!=0||offset>=b.size||b.pages.contains_key(&offset)||
-            p.ty!=b.ty||memory_offset>=p.bytes||p.mapped.contains_key(&index){return Err(Error::Invalid);}
+            p.ty!=b.ty||memory_offset>=p.bytes||p.mapped.contains_key(&index)||self.tile_view_overlap(pool,memory_offset,PLACEMENT_ALIGN){return Err(Error::Invalid);}
         let (handle,memory)=(b.handle,p.memory);
         self.enqueue_sparse(handle,offset,memory,memory_offset)?;
         // Record ownership before waiting: a failed wait must not release
@@ -500,40 +505,98 @@ impl Store{
     // Entire contiguous mapping is validated before a single queue bind.
     // Pool 0 means unbind: only pool-owned pages may be removed here.
     pub(crate) fn sparse_tile_batch(&mut self,id:u64,offset:u64,pool:u64,index:u64,count:u64)->Result<()>{
-        if count==0||count>64||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
-        let bytes=count*PLACEMENT_ALIGN;
+        self.sparse_tile_regions(id,&[[offset,pool,index,count]])
+    }
+    fn tile_view_overlap(&self,pool:u64,offset:u64,size:u64)->bool{
+        self.tile_views.values().any(|v|v.pool==pool&&offset<v.offset+v.reserved&&v.offset<offset+size)
+    }
+    // A tile heap may also own ordinary, non-addressable transfer buffer
+    // views. Bind only the view's own interval, never the whole pool.
+    pub(crate) fn tile_view_create(&mut self,pool:u64,offset:u64,size:u64)->Result<u64>{
+        if self.bda||size==0||size%4!=0||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
+        if self.tile_views.len()>=256||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
+        if offset.checked_add(size).is_none_or(|e|e>p.bytes){return Err(Error::Invalid);}
+        let (memory,ty,capacity)=(p.memory,p.ty,p.bytes);
+        let d=self.device.clone();
+        let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size)
+            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
+        let result=(||->Result<u64>{
+            let mut dedicated=vk::MemoryDedicatedRequirements::default();
+            let req={
+                let mut out=vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                unsafe{d.get_buffer_memory_requirements2(&vk::BufferMemoryRequirementsInfo2::default().buffer(handle),&mut out);}
+                out.memory_requirements
+            };
+            let (reserved,alignment)=Self::image_extent(req)?;
+            let end=offset.checked_add(reserved).ok_or(Error::Invalid)?;
+            if dedicated.requires_dedicated_allocation==vk::TRUE||req.memory_type_bits&(1<<ty)==0||
+                offset%alignment!=0||end>capacity||self.tile_view_overlap(pool,offset,reserved){return Err(Error::Invalid);}
+            let p=self.tile_pools.get(&pool).ok_or(Error::Backend)?;
+            for page in offset/PLACEMENT_ALIGN..end/PLACEMENT_ALIGN{
+                if p.mapped.contains_key(&page){return Err(Error::Invalid);}
+            }
+            unsafe{d.bind_buffer_memory(handle,memory,offset)?;}
+            Ok(reserved)
+        })();
+        let reserved=match result{Ok(n)=>n,Err(e)=>{unsafe{d.destroy_buffer(handle,None);}return Err(e);}};
+        self.tile_views.insert(id,TileView{handle,pool,offset,size,reserved});self.next=next;
+        println!("V02L TILE_VIEW_CREATE id={id} pool={pool} offset={offset} reserved={reserved}");
+        Ok(id)
+    }
+    // Full preflight of a bounded list of nonoverlapping virtual regions.
+    // No implicit replacement, simultaneous physical aliases, or transfer
+    // of an occupied tile within the same call. Explicit unmap first.
+    pub(crate) fn sparse_tile_regions(&mut self,id:u64,regions:&[[u64;4]])->Result<()>{
+        if regions.is_empty()||regions.len()>64{return Err(Error::Invalid);}
         let b=self.sparse.get(&id).ok_or(Error::Invalid)?;
-        if offset.checked_add(bytes).is_none_or(|end|end>b.size){return Err(Error::Invalid);}
         let (handle,heap)=(b.handle,b.heap);
-        if pool!=0{
-            let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
-            let start=index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Invalid)?;
-            if p.ty!=b.ty||start.checked_add(bytes).is_none_or(|end|end>p.bytes){return Err(Error::Invalid);}
-            for i in 0..count{
-                if b.pages.contains_key(&(offset+i*PLACEMENT_ALIGN))||p.mapped.contains_key(&(index+i)){return Err(Error::Invalid);}
-            }
-            let memory=p.memory;
-            self.enqueue_sparse_range(handle,offset,memory,start,bytes)?;
-            for i in 0..count{
-                let at=offset+i*PLACEMENT_ALIGN;
-                self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.insert(at,SparsePage::Tile{pool,index:index+i});
-                self.tile_pools.get_mut(&pool).ok_or(Error::Backend)?.mapped.insert(index+i,(id,at));
-            }
-            self.drain().map_err(|_|Error::Backend)?;
-        }else{
-            if index!=0{return Err(Error::Invalid);}
-            for i in 0..count{
-                if !matches!(b.pages.get(&(offset+i*PLACEMENT_ALIGN)),Some(SparsePage::Tile{..})){return Err(Error::Invalid);}
-            }
-            self.enqueue_sparse_range(handle,offset,vk::DeviceMemory::null(),0,bytes)?;
-            self.drain().map_err(|_|Error::Backend)?;
-            for i in 0..count{
-                let at=offset+i*PLACEMENT_ALIGN;
-                let page=self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.remove(&at).ok_or(Error::Backend)?;
-                self.release_sparse_page(id,at,heap,page)?;
+        let mut virtual_pages=std::collections::BTreeSet::new();
+        let mut physical_pages=std::collections::BTreeSet::new();
+        let mut binds=Vec::with_capacity(regions.len());
+        let mut maps=Vec::new();let mut unmaps=Vec::new();
+        for &[offset,pool,index,count] in regions{
+            if count==0||count>64||offset%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
+            let bytes=count*PLACEMENT_ALIGN;
+            if offset.checked_add(bytes).is_none_or(|end|end>b.size){return Err(Error::Invalid);}
+            for i in 0..count{if !virtual_pages.insert(offset+i*PLACEMENT_ALIGN){return Err(Error::Invalid);}}
+            if pool!=0{
+                let p=self.tile_pools.get(&pool).ok_or(Error::Invalid)?;
+                let start=index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Invalid)?;
+                if p.ty!=b.ty||start.checked_add(bytes).is_none_or(|end|end>p.bytes)||self.tile_view_overlap(pool,start,bytes){return Err(Error::Invalid);}
+                for i in 0..count{
+                    let at=offset+i*PLACEMENT_ALIGN;
+                    if b.pages.contains_key(&at)||p.mapped.contains_key(&(index+i))||!physical_pages.insert((pool,index+i)){return Err(Error::Invalid);}
+                    maps.push((at,pool,index+i));
+                }
+                binds.push(vk::SparseMemoryBind::default().resource_offset(offset).size(bytes).memory(p.memory).memory_offset(start));
+            }else{
+                if index!=0{return Err(Error::Invalid);}
+                for i in 0..count{
+                    let at=offset+i*PLACEMENT_ALIGN;
+                    if !matches!(b.pages.get(&at),Some(SparsePage::Tile{..})){return Err(Error::Invalid);}
+                    unmaps.push(at);
+                }
+                binds.push(vk::SparseMemoryBind::default().resource_offset(offset).size(bytes));
             }
         }
-        println!("V02L TILE_BATCH buffer={id} offset={offset} pool={pool} count={count} submissions=1");
+        self.enqueue_sparse_binds(handle,&binds)?;
+        // Retain every newly bound allocation even if the wait fails.
+        for (at,pool,index) in maps{
+            self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.insert(at,SparsePage::Tile{pool,index});
+            self.tile_pools.get_mut(&pool).ok_or(Error::Backend)?.mapped.insert(index,(id,at));
+        }
+        self.drain().map_err(|_|Error::Backend)?;
+        for at in unmaps{
+            let page=self.sparse.get_mut(&id).ok_or(Error::Backend)?.pages.remove(&at).ok_or(Error::Backend)?;
+            self.release_sparse_page(id,at,heap,page)?;
+        }
+        if let [[offset,pool,_,count]]=regions{
+            println!("V02L TILE_BATCH buffer={id} offset={offset} pool={pool} count={count} submissions=1");
+        }else{
+            println!("V02L TILE_REGIONS buffer={id} regions={} tiles={} submissions=1",regions.len(),virtual_pages.len());
+        }
         Ok(())
     }
     fn release_sparse_page(&mut self,id:u64,offset:u64,heap:usize,page:SparsePage)->Result<()>{
@@ -552,7 +615,7 @@ impl Store{
     }
     pub(crate) fn tile_pool_destroy(&mut self,id:u64)->Result<()>{
         let p=self.tile_pools.get(&id).ok_or(Error::Invalid)?;
-        if !p.mapped.is_empty(){return Err(Error::Invalid);}
+        if !p.mapped.is_empty()||self.tile_views.values().any(|v|v.pool==id){return Err(Error::Invalid);}
         self.drain()?;
         let p=self.tile_pools.remove(&id).ok_or(Error::Backend)?;
         unsafe{self.device.free_memory(p.memory,None);}
@@ -572,6 +635,10 @@ impl Store{
     }
     // Copy resolution uses physical backing offsets, not just guest handles.
     fn transfer_range(&self,id:u64,offset:u64,size:u64)->Result<(vk::Buffer,u64)>{
+        if let Some(v)=self.tile_views.get(&id){
+            if size==0||offset.checked_add(size).is_none_or(|end|end>v.size){return Err(Error::Invalid);}
+            return Ok((v.handle,offset));
+        }
         if let Some(b)=self.sparse.get(&id){
             let end=offset.checked_add(size).filter(|&n|n<=b.size).ok_or(Error::Invalid)?;
             if size==0{return Err(Error::Invalid);}
@@ -1303,6 +1370,7 @@ impl Drop for Store{
                 self.device.destroy_buffer(b.handle,None);
                 for page in b.pages.values(){if let SparsePage::Owned(memory)=page{self.device.free_memory(*memory,None);}}
             }
+            for v in self.tile_views.values(){self.device.destroy_buffer(v.handle,None);}
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}
             if let Some(a)=self.arena.take(){self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
         }
