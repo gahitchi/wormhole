@@ -51,7 +51,7 @@ def main():
             {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"})
         if name.startswith("ms"):
             assert meta["local_size"]==[64,1,1] and meta["max_vertices"]==3 and meta["max_primitives"]==1
-            assert meta["wave64_exchange"]=="workgroup" and meta.get("lds_bytes",0)<=4
+            assert meta["wave64_exchange"]=="workgroup" and meta.get("lds_bytes")==568
         subprocess.run(["spirv-val","--target-env","vulkan1.3",str(mod)],check=True)
         hashes[name]=r["sha256"]
     events,labels=fixture()

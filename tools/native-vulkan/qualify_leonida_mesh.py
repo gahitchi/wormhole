@@ -57,7 +57,7 @@ def main():
         require(meta["src_sha256"]==sha(listings/(name+".s")),"listing identity")
         if stage=="ms":
             require(meta.get("local_size")==[64,1,1] and meta.get("max_vertices")==3 and meta.get("max_primitives")==1
-                and meta.get("wave64_exchange")=="workgroup" and meta.get("lds_bytes",0)<=4,"wrong mesh limits")
+                and meta.get("wave64_exchange")=="workgroup" and meta.get("lds_bytes")==568,f"wrong mesh limits: {meta}")
         run(["spirv-val","--target-env","vulkan1.3",mod],dest/(name+"-validate.log"))
         run(["spirv-dis",mod,"-o",dest/(name+".dis")],dest/(name+"-dis.log"))
         if stage=="ms":

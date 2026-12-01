@@ -1613,7 +1613,7 @@ fn check_mesh_limits(instance:&Instance,physical:vk::PhysicalDevice,words:&[u32]
     if props.max_mesh_work_group_invocations<64 || props.max_mesh_work_group_size[0]<64 ||
         props.max_mesh_work_group_count[0]<1 || props.max_mesh_work_group_total_count<1 ||
         props.max_mesh_output_vertices<3 || props.max_mesh_output_primitives<1 ||
-        props.max_mesh_shared_memory_size<4 || props.max_mesh_output_memory_size<128{
+        props.max_mesh_shared_memory_size<568 || props.max_mesh_output_memory_size<128{
         return Err("mesh fixture exceeds device limits".into());
     }
     translated_float_modes(words)?;
@@ -1628,7 +1628,35 @@ fn check_mesh_limits(instance:&Instance,physical:vk::PhysicalDevice,words:&[u32]
     if modes!=BTreeMap::from([(17,vec![64,1,1]),(26,vec![3]),(5270,vec![1]),(5298,vec![])]){
         return Err("mesh fixture execution modes mismatch".into());
     }
-    println!("V05_MESH_LIMITS local_size=64 output_vertices=3 output_primitives=1 max_invocations={} max_vertices={} max_primitives={}",
+    // Reflect the two bounded uint workgroup allocations: 141 scheduler
+    // words (4*(2*64+6+6+1)) and one mesh count word.
+    let mut ints=BTreeSet::new();let mut constants=BTreeMap::new();let mut arrays=BTreeMap::new();
+    let mut pointers=BTreeMap::new();let mut workgroup=Vec::new();let mut j=5;
+    while j<words.len(){
+        let n=(words[j]>>16) as usize;let op=words[j]&65535;let a=&words[j..j+n];
+        match op{
+            21 if n==4 && a[2]==32=>{ints.insert(a[1]);},
+            43 if n==4=>{constants.insert(a[2],(a[1],a[3]));},
+            28 if n==4=>{arrays.insert(a[1],(a[2],a[3]));},
+            32 if n==4 && a[2]==4=>{pointers.insert(a[1],a[3]);},
+            59 if n>=4 && a[3]==4=>{workgroup.push(a[1]);},
+            _=>{},
+        }
+        j+=n;
+    }
+    let mut sizes=Vec::new();
+    for ptr in workgroup{
+        let ty=*pointers.get(&ptr).ok_or("mesh workgroup pointer missing")?;
+        if ints.contains(&ty){sizes.push(4u32);}else{
+            let &(elem,len)=arrays.get(&ty).ok_or("mesh workgroup array missing")?;
+            let &(ct,count)=constants.get(&len).ok_or("mesh workgroup array length missing")?;
+            if !ints.contains(&elem)||!ints.contains(&ct){return Err("mesh workgroup type mismatch".into());}
+            sizes.push(count.checked_mul(4).ok_or("mesh workgroup size overflow")?);
+        }
+    }
+    sizes.sort_unstable();
+    if sizes!=[4,564]{return Err(format!("mesh workgroup allocation mismatch: {sizes:?}").into());}
+    println!("V05_MESH_LIMITS local_size=64 output_vertices=3 output_primitives=1 shared_bytes=568 max_invocations={} max_vertices={} max_primitives={}",
         props.max_mesh_work_group_invocations,props.max_mesh_output_vertices,props.max_mesh_output_primitives);
     Ok(())
 }

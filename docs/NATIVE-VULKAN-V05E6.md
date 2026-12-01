@@ -12,3 +12,7 @@ max 3 vertices/1 primitive, m0 alloc request and pos/prim export.
 Pinned wave64 emulation, strict float modes, push constants 128.
 No task shaders, general dispatch dimensions, arbitrary mesh output
 or guest mesh/PSO binding. Compiler CI and hardware gates separate.
+
+Correction: wave64 scheduler workgroup array is 141 dwords (564 bytes),
+plus 4-byte mesh counts = 568 bytes. Initial metadata guard was too low;
+corrected compiler and native reflection require the actual allocation.
