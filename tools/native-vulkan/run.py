@@ -153,10 +153,10 @@ def synthetic(args, out):
 def private_title(args, out):
     # This is a future adapter launch protocol, not a bypass for missing V06.
     # A caller-supplied attestation is not independent proof of Xbox ABI compatibility.
-    config = json.loads(args.config.read_text(encoding="utf-8"))
     report = {"scope": "private_title", "status": "blocked", "gameplay_verified": False,
               "observed_stages": []}
     try:
+        config = json.loads(args.config.read_text(encoding="utf-8"))
         adapter = verified_file(config["adapter"], "adapter")
         launcher = verified_file(config["launcher"], "launcher")
         title = Path(config["title"]).expanduser().resolve(strict=True)

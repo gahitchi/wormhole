@@ -19,7 +19,7 @@ on:
       wine_bridge:
         description: 'Also validate the synthetic PE producer under Wine'
         required: false
-        default: false
+        default: true
         type: boolean
 permissions:
   contents: read
@@ -52,7 +52,7 @@ jobs:
           llvm-mc --version
       - name: Resolve dependencies and compile
         run: |
-          test -f Cargo.lock || cargo +1.85.1 generate-lockfile
+          test -f Cargo.lock
           cat Cargo.lock
           cargo +1.85.1 build --locked
       - name: CPU model and negative controls
@@ -121,7 +121,7 @@ jobs:
             ${{ runner.temp }}/mutation.log
           if-no-files-found: warn
   wine-bridge:
-    if: github.event_name == 'workflow_dispatch' && inputs.wine_bridge
+    if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -134,7 +134,7 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/guest.c -o "$RUNNER_TEMP/guest.exe"
           cc -std=c11 -Wall -Wextra -Werror fixtures/guest.c -o "$RUNNER_TEMP/guest-native"
           "$RUNNER_TEMP/guest-native" "$RUNNER_TEMP/native.wh"
-          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all
+          export WINEPREFIX="$RUNNER_TEMP/wine-prefix" WINEDEBUG=-all WINEARCH=win64
           guest_path="$(winepath -w "$RUNNER_TEMP/guest.wh")"
           wine "$RUNNER_TEMP/guest.exe" "$guest_path"
           wineserver -w

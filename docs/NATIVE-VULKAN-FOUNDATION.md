@@ -16,7 +16,7 @@ inventory and full Xbox ABI review remain open V00 work.
 | V03 | Genuine narrowly decoded GFX10 scalar add and end-program to directly emitted SPIR-V; independent LLVM encoding and SPIRV-Tools checks | General RDNA2 decoding, SCC/register/wave/EXEC semantics, control flow, vector/texture/atomic operations, actual Xbox shader ABI |
 | V04 | Validated versioned packet, real fill/copy/dispatch/draw, immutable descriptor sets, conservative synchronization2 barriers and timeline completion | Full command-list API, root signatures, descriptors, resource states, multiple queues, indirect work and precise hazards |
 | V05 | Dynamic rendering, real triangle rasterization, RGBA8 image layout transitions and pixel readback, reusable pipeline | Texture/sampler and depth/stencil pipelines, geometry/tessellation/mesh/indirect/present/swapchain and format coverage |
-| V06 | Rust backend interface, CPU oracle, independent C wire producer, optional PE/Wine file-transport test | Real Xbox COM/vtable adapter, PE-to-host Vulkan boundary, integration with Wormhole provider; no PC D3D12 calls in fixture renderer |
+| V06 | Rust backend interface, CPU oracle, independent C wire producer, PE/Wine file-transport test (separate CI job) | Real Xbox COM/vtable adapter, PE-to-host Vulkan boundary, integration with Wormhole provider; no PC D3D12 calls in fixture renderer |
 | V07 | Synthetic initialization and private receipt harness with replaceable paths, SHA checks, explicit native adapter attestation and ordered observation protocol | Real integrated adapter, lawful local title, actual initialization milestones and independent evidence |
 | V08 | Measured synthetic execution time, actual allocation bytes, explicit pipeline reuse, repeat samples and immutable identities | Hardware VRAM/time measurements, persistent cache identity, queue overlap, streaming and real gameplay profiling |
 
@@ -32,11 +32,11 @@ From repository root, install Vulkan loader, validation layers, Mesa Lavapipe,
 SPIRV-Tools, glslangValidator, LLVM and a C compiler. On Arch Linux package
 names include vulkan-icd-loader, vulkan-validation-layers, vulkan-swrast,
 spirv-tools, glslang, llvm and base-devel; use the actual NVIDIA ICD for the
-hardware check. CI pins Rust 1.85.1 and records dependency resolution.
+hardware check. CI pins Rust 1.85.1 and the committed Cargo.lock is copied from the successful foundation workflow's generated dependency resolution.
 
 ```sh
 cd crates/wormhole-vulkan
-test -f Cargo.lock || cargo +1.85.1 generate-lockfile
+test -f Cargo.lock
 cargo +1.85.1 test --locked
 cargo +1.85.1 build --locked
 D="$(mktemp -d)"
@@ -107,6 +107,10 @@ python3 tools/native-vulkan/run.py title --config /private/config.json \
 
 Never upload title captures, title binaries, private configuration, shader
 dumps or private logs to public CI.
+
+## Recorded validation
+
+See [NATIVE-VULKAN-RECEIPTS.md](NATIVE-VULKAN-RECEIPTS.md) for the immutable initial software-GPU result. The subsequent locked-build and PE/Wine jobs are separate evidence, not assumed passed.
 
 ## Next implementation work within the approved roadmap
 
