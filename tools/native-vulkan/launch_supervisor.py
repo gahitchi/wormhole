@@ -101,17 +101,24 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
     prefix_started=False
     def phase(name):
         report["phase"]=name
-    def auxiliary(args,log,deadline,**kw):
+    def auxiliary(args,log,deadline,stdout_path=None):
         nonlocal aux
         with log.open("wb") as stream:
-            aux=subprocess.Popen([str(x) for x in args],env=env,stdout=stream,
-                                 stderr=subprocess.STDOUT,start_new_session=True,**kw)
-            code=aux.wait(timeout=deadline)
+            if stdout_path is None:
+                aux=subprocess.Popen([str(x) for x in args],env=env,stdout=stream,
+                                     stderr=subprocess.STDOUT,start_new_session=True)
+                code=aux.wait(timeout=deadline)
+            else:
+                with stdout_path.open("wb") as output:
+                    aux=subprocess.Popen([str(x) for x in args],env=env,stdout=output,
+                                         stderr=stream,start_new_session=True)
+                    code=aux.wait(timeout=deadline)
             aux=None
         if code!=0:raise LaunchFailure("auxiliary process failed")
     try:
         prefix_started=True
         auxiliary([wine,"wineboot.exe","--init"],out/"wineboot.log",120)
+        auxiliary([wineserver,"-w"],out/"wineboot-wait.log",45)
         phase("host_ready")
         with tempfile.TemporaryDirectory(prefix="rpc-",dir=out) as tmp:
             ready=pathlib.Path(tmp)/"ready"
@@ -129,7 +136,7 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                         time.sleep(.025)
                     phase("arena_mapping")
                     auxiliary([wine,"winepath.exe","-w",ready.with_suffix(".arena")],
-                              out/"winepath.log",30)
+                              out/"winepath-stderr.log",30,stdout_path=out/"winepath.log")
                     arena_win=(out/"winepath.log").read_text(errors="strict").strip()
                     if not re.fullmatch(r"[A-Za-z]:\\[^\r\n\x00]+",arena_win):
                         raise LaunchFailure("invalid Wine arena path")
@@ -155,9 +162,9 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                     if guest_proc is not None:report["guest_exit"]=guest_proc.returncode
                     if host_proc is not None:report["host_exit"]=host_proc.returncode
         phase("receipt_validation")
-        guest_text=(out/"guest.log").read_text(errors="replace")
+        guest_lines=(out/"guest.log").read_text(errors="replace").splitlines()
         host_text=(out/"host.log").read_text(errors="replace")
-        if marker not in guest_text or any(s not in guest_text for s in guest_markers):
+        if guest_lines.count(marker)!=1 or any(guest_lines.count(s)!=1 for s in guest_markers):
             raise LaunchFailure("missing guest qualification marker")
         if "V06E HOST PASS" not in host_text or any(s not in host_text for s in host_markers):
             raise LaunchFailure("missing native host qualification marker")
