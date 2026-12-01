@@ -383,8 +383,10 @@ impl Native<'_> {
         let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
         r.command_pool=unsafe{d.create_command_pool(&pool_info,None)?};
-        let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
-            .command_pool(r.command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+        let command_buffers=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+            .command_pool(r.command_pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(plan.submissions().len() as u32))?};
+        let mut batch=0usize;
+        let mut cb=command_buffers[0];
         let dispatches=plan.commands().iter().filter(|x|matches!(x,Command::Dispatch{..})).count() as u32;
         let compute=if dispatches>0 {
             let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -406,7 +408,7 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
         }else{None};
-        let address_compute=if self.bda {
+        let address_compute=if plan.commands().iter().any(|c|matches!(c,Command::AddressAdd{..})) {
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(20)];
             let layout=r.layout(&[],&push)?;
             let module=r.shader(&read_words(&self.shader_dir.join("address-add.comp.spv"))?)?;
@@ -415,6 +417,13 @@ impl Native<'_> {
             let result=unsafe{d.create_compute_pipelines(r.cache,&info,None)};
             Some((r.save_pipeline(result)?,layout))
         }else{None};
+        let translated_layout=if plan.commands().iter().any(|c|matches!(c,Command::Translated{..})){
+            let range=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(144)];
+            if limits.max_push_constants_size<144{return Err("V04 translated dispatch needs full ABI".into());}
+            Some(r.layout(&[],&range)?)
+        }else{None};
+        let mut translated_pipelines=HashMap::<u32,vk::Pipeline>::new();
+        let mut translated_dispatches=0;
         let mut address_dispatches=0;
         let mut compute_cache=HashMap::<ScalarAdd,vk::Pipeline>::new();
         unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
@@ -428,7 +437,7 @@ impl Native<'_> {
             global_barrier(d,cb);
         }
         let mut upload_offset=zero_bytes;
-        for &command in plan.commands(){
+        for (index,&command) in plan.commands().iter().enumerate(){
             match command {
                 Command::Fill{dst,value}=>unsafe{d.cmd_fill_buffer(cb,buffers[&dst.backing].handle,dst.offset,dst.size,value)},
                 Command::Copy{src,dst}=>{
@@ -479,6 +488,31 @@ impl Native<'_> {
                     }
                     address_dispatches+=1;
                 },
+                Command::Barrier{span:_}=>{
+                    // A conservative full memory dependency covers aliases as
+                    // well as separate buffers. State validation happens in V04 IR.
+                    global_barrier(d,cb);
+                },
+                Command::Translated{dst,wave}=>{
+                    let layout=translated_layout.ok_or("translated pipeline layout missing")?;
+                    let pipeline=if let Some(&p)=translated_pipelines.get(&wave){p}else{
+                        let p=make_translated_compute(&mut r,self.instance,self.physical,self.shader_dir,wave,layout)?;
+                        translated_pipelines.insert(wave,p);p
+                    };
+                    let b=buffers[&dst.backing];
+                    // Bounded fixture ABI: guest VA = offset within this backing,
+                    // not the title's process-wide console VA.
+                    b.address(dst)?;
+                    let mut push=[0u8;144];
+                    push[..8].copy_from_slice(&dst.offset.to_le_bytes());
+                    push[128..136].copy_from_slice(&b.address.to_le_bytes());
+                    unsafe{
+                        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
+                        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
+                        d.cmd_dispatch(cb,1,1,1);
+                    }
+                    translated_dispatches+=1;
+                },
                 Command::Draw{dst,width,height,rgba}=>{
                     if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
                         width>limits.max_framebuffer_width || height>limits.max_framebuffer_height {
@@ -489,6 +523,12 @@ impl Native<'_> {
                 },
             }
             global_barrier(d,cb);
+            if index+1==plan.submissions()[batch].0 && batch+1<command_buffers.len(){
+                unsafe{d.end_command_buffer(cb)?;}
+                batch+=1;cb=command_buffers[batch];
+                unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
+                global_barrier(d,cb);
+            }
         }
         let mut read_offset=zero_bytes+upload_bytes;
         if mode.staged(){
@@ -502,18 +542,28 @@ impl Native<'_> {
         }
         unsafe{d.end_command_buffer(cb)?;}
         let current=unsafe{d.get_semaphore_counter_value(self.semaphore)?};
-        let next=current.checked_add(1).ok_or("timeline exhausted")?;
-        let command=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-        let signal=[vk::SemaphoreSubmitInfo::default().semaphore(self.semaphore).value(next)
-            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-        let submit=[vk::SubmitInfo2::default().command_buffer_infos(&command).signal_semaphore_infos(&signal)];
-        unsafe{d.queue_submit2(self.queue,&submit,vk::Fence::null())?;}
-        r.submitted=true;
-        let semaphores=[self.semaphore];let values=[next];
-        let wait=vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
-        unsafe{d.wait_semaphores(&wait,30_000_000_000)?;}
-        if unsafe{d.get_semaphore_counter_value(self.semaphore)?}!=next{return Err("timeline completion mismatch".into());}
-        r.submitted=false;
+        let end=current.checked_add(command_buffers.len() as u64).ok_or("timeline exhausted")?;
+        let mut host_waits=0usize;
+        for (i,&cb) in command_buffers.iter().enumerate(){
+            let next=current+i as u64+1;
+            let command=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            let signal=[vk::SemaphoreSubmitInfo::default().semaphore(self.semaphore).value(next)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let waits=[vk::SemaphoreSubmitInfo::default().semaphore(self.semaphore).value(next-1)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let submit=[vk::SubmitInfo2::default().command_buffer_infos(&command).signal_semaphore_infos(&signal).wait_semaphore_infos(&waits)];
+            unsafe{d.queue_submit2(self.queue,&submit,vk::Fence::null())?;}
+            r.submitted=true;
+            if plan.submissions()[i].1 || i+1==command_buffers.len(){
+                unsafe{d.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.semaphore]).values(&[next]),30_000_000_000)?;}
+                if unsafe{d.get_semaphore_counter_value(self.semaphore)?}!=next{return Err("timeline completion mismatch".into());}
+                r.submitted=false;
+                if plan.submissions()[i].1{host_waits+=1;}
+            }
+        }
+        if command_buffers.len()>1 || host_waits>0 || translated_dispatches>0{
+            println!("V04_QUEUE_SUBMITS batches={} timeline_start={current} timeline_end={end} host_waits={host_waits} translated_dispatches={translated_dispatches}",command_buffers.len());
+        }
         let mut outputs=Vec::new();
         let mut read_offset=zero_bytes+upload_bytes;
         for s in plan.reads(){
@@ -836,4 +886,34 @@ fn clear_sampled_image(d:&Device,cb:vk::CommandBuffer,im:vk::Image,value:f32){
 fn sampler_words()->[[u32;4];3]{
     let border=6|(6<<3)|(6<<6);
     [[border,0,0,2<<30],[border,0,0,1<<30],[border,0,0,0]]
+}
+
+// V04 uses only the independently qualified binary-origin compute fixtures.
+// Production arbitrary shader/pipeline objects require a reflected ABI.
+fn make_translated_compute(r:&mut Resources<'_>,instance:&Instance,physical:vk::PhysicalDevice,
+    dir:&Path,wave:u32,layout:vk::PipelineLayout)->Result<vk::Pipeline>{
+    if !matches!(wave,32|64){return Err("unsupported translated fixture wave".into());}
+    let mut subgroup=vk::PhysicalDeviceSubgroupProperties::default();
+    let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
+    let props={
+        let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut subgroup).push_next(&mut float);
+        unsafe{instance.get_physical_device_properties2(physical,&mut p);}
+        p.properties
+    };
+    if props.limits.max_compute_work_group_invocations<wave || props.limits.max_compute_work_group_size[0]<wave{
+        return Err("translated dispatch exceeds workgroup limit".into());
+    }
+    if wave==32 && (subgroup.subgroup_size!=32 || !subgroup.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)){
+        return Err("native wave32 subgroup unavailable".into());
+    }
+    let words=read_words(&dir.join(format!("cs_wave{wave}.spv")))?;
+    if translated_float_modes(&words)?!=[(4459,16),(4461,32)] ||
+        float.shader_signed_zero_inf_nan_preserve_float32!=vk::TRUE || float.shader_denorm_preserve_float16!=vk::TRUE{
+        return Err("V04 translated shader full floating-point profile unavailable".into());
+    }
+    let module=r.shader(&words)?;
+    let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let info=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+    let result=unsafe{r.d.create_compute_pipelines(r.cache,&info,None)};
+    r.save_pipeline(result)
 }

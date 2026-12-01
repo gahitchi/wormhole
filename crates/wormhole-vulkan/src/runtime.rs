@@ -15,12 +15,16 @@ pub enum Command {
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
     AddressAdd { src:Span, dst:Span, delta:u32 },
     Upload { dst:Span, seed:u32 },
+    Barrier { span:Span },
+    Translated { dst:Span, wave:u32 },
 }
-pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span> }
+pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span>, submissions:Vec<(usize,bool)> }
 impl Plan {
     pub fn memory(&self)->&AddressSpace { &self.memory }
     pub fn commands(&self)->&[Command] { &self.commands }
     pub fn reads(&self)->&[Span] { &self.reads }
+    /// End-command index and host-wait requirement, in submission order.
+    pub fn submissions(&self)->&[(usize,bool)] { &self.submissions }
 }
 #[derive(Debug)]
 pub struct Receipt {
@@ -48,6 +52,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
     let mut handles=BTreeMap::<u32,u64>::new();
     let mut commands=Vec::new();
     let mut reads=Vec::new();
+    let mut submissions:Vec<(usize,bool)>=Vec::new();
     let mut frozen=false;
     let mut read_bytes=0u64;
     let mut upload_bytes=0u64;
@@ -116,6 +121,21 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if upload_bytes>BUDGET {return Err("upload budget exceeded".into());}
                 commands.push(Command::Upload{dst:span(a,b,c)?,seed:d});
             }
+            16 if reads.is_empty() && d==0 && e==0 && f==0 && g==0 => {
+                frozen=true;commands.push(Command::Barrier{span:span(a,b,c)?});
+            }
+            17 if reads.is_empty() && a==0 && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
+                if commands.len()==submissions.last().map_or(0,|x|x.0){return Err("empty submission boundary".into());}
+                submissions.push((commands.len(),false));
+            }
+            18 if reads.is_empty() && a==0 && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
+                let last=submissions.last_mut().ok_or("host wait without submission")?;
+                if last.0!=commands.len(){return Err("host wait must follow submission boundary".into());}
+                last.1=true;
+            }
+            19 if reads.is_empty() && matches!(c,32|64) && d==0 && e==0 && f==0 && g==0 => {
+                frozen=true;commands.push(Command::Translated{dst:span(a,b,c*4)?,wave:c});
+            }
             20 if d==0 && e==0 && f==0 && g==0 => {
                 frozen=true; read_bytes+=c as u64;
                 if read_bytes>BUDGET { return Err("readback budget exceeded".into()); }
@@ -125,7 +145,8 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
         }
     }
     if commands.is_empty() || reads.is_empty() { return Err("empty execution/readback".into()); }
-    Ok(Plan{memory,commands,reads})
+    if submissions.last().map_or(0,|x|x.0)<commands.len(){submissions.push((commands.len(),false));}
+    Ok(Plan{memory,commands,reads,submissions})
 }
 
 pub fn fixture()->Vec<u8> {
@@ -169,6 +190,11 @@ impl Backend for Reference {
                         output.copy_from_slice(&value.to_le_bytes());
                     }
                 },
+                Command::Barrier{..}=>{},
+                Command::Translated{dst,wave}=>for (i,x) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
+                    let value=if wave==32{i as u32}else{40};
+                    x.copy_from_slice(&value.to_le_bytes());
+                },
                 Command::Draw{dst,rgba,..}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&rgba.to_le_bytes())},
             }
         }
@@ -210,6 +236,15 @@ mod tests {
         let data=Reference.execute(&p).unwrap().outputs.remove(0);
         assert_eq!(&data[32..48],&1u32.to_le_bytes().repeat(4));
         assert_eq!(&data[48..64],&[0;16]);
+    }
+    #[test] fn submissions_and_translated_oracle(){
+        let records=[[1,1,512,0,0,0,0,0],[10,1,0,512,7,0,0,0],[17,0,0,0,0,0,0,0],
+            [18,0,0,0,0,0,0,0],[16,1,0,512,0,0,0,0],[19,1,128,64,0,0,0,0],
+            [17,0,0,0,0,0,0,0],[20,1,0,512,0,0,0,0]];
+        let p=decode(&encode(&records)).unwrap();assert_eq!(p.submissions(),&[(1,true),(3,false)]);
+        let r=Reference.execute(&p).unwrap();assert_eq!(&r.outputs[0][128..384],&40u32.to_le_bytes().repeat(64));
+        assert_eq!(&r.outputs[0][384..],&7u32.to_le_bytes().repeat(32));
+        assert!(decode(&encode(&[[1,1,4,0,0,0,0,0],[17,0,0,0,0,0,0,0],[20,1,0,4,0,0,0,0]])).is_err());
     }
     #[test] fn invalid_packets() {
         let base=[1,1,64,0,0,0,0,0];
