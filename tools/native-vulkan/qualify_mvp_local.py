@@ -26,6 +26,7 @@ def main():
     p.add_argument("--graphics", type=pathlib.Path, help="Reuse a matching strict/software compiler receipt")
     p.add_argument("--wine", default="wine")
     p.add_argument("--keep-prefix", action="store_true")
+    p.add_argument("--dynamic-present", action="store_true")
     p.add_argument("--xmem-fixture", action="store_true", help="Qualify synthetic cross-queue XMem dataflow")
     for key in ("logical","physical","arena","reserve"):
         p.add_argument("--"+key+"-mib",type=int,help="Explicit capacity qualification; no title execution")
@@ -57,6 +58,8 @@ def main():
     selector = ["--software"] if a.software else ["--device", a.device]
     if a.xmem_fixture:
         selector.append("--xmem-fixture")
+    if a.dynamic_present:
+        selector.append("--dynamic-present")
     if capacity:
         for key in ("logical","physical","arena","reserve"):
             value=getattr(a,key+"_mib")
@@ -93,7 +96,7 @@ def main():
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)
     receipt = json.loads((out / "execution/receipt.json").read_text())
-    if receipt.get("passed") is not True or receipt.get("revision") != a.revision or receipt.get("capacity_profile") != capacity:
+    if receipt.get("passed") is not True or receipt.get("revision") != a.revision or receipt.get("capacity_profile") != capacity or receipt.get("dynamic_present") is not a.dynamic_present:
         raise RuntimeError("Missing or mismatched integrated receipt")
     # Keep receipts and exact bundle. Remove only the new Wine prefix,
     # after its own server has exited; no global wineserver kill.
@@ -108,6 +111,7 @@ def main():
     summary = {"passed": True, "scope": "synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local",
                "revision": a.revision, "software": a.software, "device": a.device,
                "capacity_profile": capacity,
+               "dynamic_present": a.dynamic_present,
                "title_execution_verified": False, "title_execution_authorized": False,
                "receipt_sha256": digest(out / "execution/receipt.json")}
     (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
