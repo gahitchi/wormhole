@@ -204,3 +204,14 @@ CI exercises a direct list with two translated compute dispatches, two copies,
 RTV clear, transition and image readback. This is general ordering for the
 currently implemented operations, not general graphics/descriptor coverage
 or a single native Vulkan submission. No new standalone runtime introduced.
+
+## Heap-backed shader addresses
+
+The existing native compute address resolver now receives placed DEFAULT UAV
+resources through the Xbox ABI, not only committed buffers. Allocation-info,
+committed and placed creation share the same validated buffer-shape contract.
+Guest VA ranges remain monotonic, non-reused and lifetime-bound. The direct
+queue CI case uses a placed UAV at nonzero heap offset, closes the heap while
+the view remains live, rejects the retired sibling address and verifies GPU
+writes through the surviving view. Other descriptor kinds, arbitrary shader
+access and real XMem shader backing remain outstanding.

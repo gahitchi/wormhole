@@ -72,7 +72,17 @@ int main(void){
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=512;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     void *out=NULL,*readback=NULL,*cq=NULL,*ca=NULL,*cl=NULL,*q=NULL,*a=NULL,*l=NULL;
-    CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
+    uint64_t retired_va=0;
+    if(direct){
+        D3D12_RESOURCE_ALLOCATION_INFO ai={0};CHECK(AT(d,25,AllocationInfo)(&ai,d,0,1,&desc)==&ai&&ai.SizeInBytes==65536&&ai.Alignment==65536);
+        D3D12_HEAP_DESC hd={0};hd.SizeInBytes=131072;hd.Properties=heap;hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        void *memory=NULL,*retired=NULL;
+        CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&memory));
+        CHECK(!AT(d,29,CreatePlaced)(d,memory,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&retired));
+        CHECK(!AT(d,29,CreatePlaced)(d,memory,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
+        retired_va=AT(retired,11,Address)(retired);CHECK(retired_va&&retired_va!=AT(out,11,Address)(out));
+        AT(retired,2,Release)(retired);AT(memory,2,Release)(memory);
+    }else CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
     uint64_t va=AT(out,11,Address)(out);CHECK(va!=0);
     heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
     void *image=NULL,*image_read=NULL,*rtv=NULL;D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle={0};
@@ -88,6 +98,10 @@ int main(void){
     D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=direct?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={(uint32_t)qd.Type,0,1,0};
     CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&cq)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&ca)&&!AT(d,73,CreateList)(d,ld,ca,NULL,&IID_ID3D12GraphicsCommandList,&cl));
     AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+260);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+    if(direct){
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,retired_va);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+    }
     if(multi){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,25,Bind)(cl,pso);AT(cl,45,BindUav)(cl,0,va);

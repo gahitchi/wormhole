@@ -170,14 +170,31 @@ static int default_buffer_desc(const D3D12_RESOURCE_DESC *desc){
         desc->MipLevels==1&&desc->Format==DXGI_FORMAT_UNKNOWN&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&
         desc->Layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR&&desc->Flags==D3D12_RESOURCE_FLAG_NONE;
 }
+// The same buffer shape and virtual address rules apply to committed and
+// placed UAV resources. The guest address is not a native Vulkan pointer.
+static int shader_buffer_desc(const Device *d,const D3D12_RESOURCE_DESC *desc){
+    if(!desc)return 0;
+    D3D12_RESOURCE_DESC shape=*desc;
+    if(shape.Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&d->compute_enabled)shape.Flags=D3D12_RESOURCE_FLAG_NONE;
+    return default_buffer_desc(&shape);
+}
+static int can_assign_va(const Device *d,const D3D12_RESOURCE_DESC *desc){
+    if(desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)return 1;
+    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&d->next_va<=UINT64_MAX-((desc->Width+65535)&~UINT64_C(65535));
+}
+static void assign_va(Device *d,Resource *r){
+    if(r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)return;
+    r->va=d->next_va;d->next_va+=(r->desc.Width+65535)&~UINT64_C(65535);
+    r->va_next=d->va_resources;d->va_resources=r;
+}
 /* Xbox slot 25 places the aggregate result pointer before the device. */
 static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_ALLOCATION_INFO *out,Device *d,UINT visible,UINT count,const D3D12_RESOURCE_DESC *descs){
-    (void)d;if(!out)return NULL;
+    if(!out)return NULL;
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX,0};
     if(visible>1||!count||count>256||!descs)return out;
     uint64_t total=0;
     for(UINT i=0;i<count;i++){
-        if(!default_buffer_desc(&descs[i]))return out;
+        if(!shader_buffer_desc(d,&descs[i]))return out;
         uint64_t reserved=(descs[i].Width+65535)&~UINT64_C(65535);
         if(reserved>UINT64_MAX-total||(!getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")&&reserved>16u*1024u*1024u-total))return out;
         total+=reserved;
@@ -202,17 +219,16 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
         init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;*out=r;return S_OK;
     }
     if(heap->Type==D3D12_HEAP_TYPE_DEFAULT){
-        D3D12_RESOURCE_DESC shape=*desc;int storage=desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        if(storage)shape.Flags=D3D12_RESOURCE_FLAG_NONE;
-        if(storage&&(!d->compute_enabled||d->next_va>UINT64_MAX-runtime_resource_limit()-65536))return E_NOTIMPL;
+        if(!shader_buffer_desc(d,desc))return E_NOTIMPL;
+        if(!can_assign_va(d,desc))return E_OUTOFMEMORY;
         if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
            heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
-           state!=D3D12_RESOURCE_STATE_COMMON||!default_buffer_desc(&shape))return E_NOTIMPL;
+           state!=D3D12_RESOURCE_STATE_COMMON)return E_NOTIMPL;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[8],result[8];wh_put64(b,desc->Width);
         hr=status(wh_rpc_call(&d->rpc,29,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
         init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->placed=1;r->desc=*desc;r->heap=*heap;r->state=state;
-        if(storage){r->va=d->next_va;d->next_va+=(desc->Width+65535)&~UINT64_C(65535);r->va_next=d->va_resources;d->va_resources=r;}
+        assign_va(d,r);
         *out=r;return S_OK;
     }
     if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
@@ -306,15 +322,13 @@ static D3D12_HEAP_DESC * WINAPI memory_heap_desc(MemoryHeap *h,D3D12_HEAP_DESC *
 static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!child(h?&h->obj:NULL,d,MEMHEAP)||!desc)return E_INVALIDARG;
-    if(clear||state!=D3D12_RESOURCE_STATE_COMMON||desc->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
-       (desc->Alignment&&desc->Alignment!=65536)||desc->Height!=1||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
-       desc->Format!=DXGI_FORMAT_UNKNOWN||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality||
-       desc->Layout!=D3D12_TEXTURE_LAYOUT_ROW_MAJOR||desc->Flags!=D3D12_RESOURCE_FLAG_NONE)return E_NOTIMPL;
+    if(clear||state!=D3D12_RESOURCE_STATE_COMMON||!shader_buffer_desc(d,desc))return E_NOTIMPL;
+    if(!can_assign_va(d,desc))return E_OUTOFMEMORY;
     if(!desc->Width||desc->Width%4||offset%65536||offset>h->desc.SizeInBytes||desc->Width>h->desc.SizeInBytes-offset)return E_INVALIDARG;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     uint8_t b[24],result[8];wh_put64(b,h->id);wh_put64(b+8,offset);wh_put64(b+16,desc->Width);
     hr=status(wh_rpc_call(&d->rpc,27,b,24,result,8));if(FAILED(hr)){free(r);return hr;}
-    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->placed=1;r->desc=*desc;r->heap=h->desc.Properties;r->state=state;*out=r;return S_OK;
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->placed=1;r->desc=*desc;r->heap=h->desc.Properties;r->state=state;assign_va(d,r);*out=r;return S_OK;
 }
 /* Registered page ranges are metadata only. Each source acquires its own
  * backing hold. The callback conservatively retires every old source. */
