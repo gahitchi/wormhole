@@ -97,7 +97,7 @@ def build_layout(root,entry,providers):
     mvp.require(any(r["name"]==entry.name and r["kind"]=="file" for r in records),"entry absent from layout")
     return records,replaced
 
-def dependency_inventory(records,entry,providers):
+def dependency_inventory(records,entry,providers,*,support_exports=None):
     """Bounded AMD64 PE static closure through staged top-level DLLs.
     External imports are not declared missing: Wine/system resolution,
     forwarders, delayed loading and dynamic lookups need runtime evidence.
@@ -106,6 +106,10 @@ def dependency_inventory(records,entry,providers):
     queue=[entry.name.casefold()];visited=set();modules=[];hashes={};external=set()
     native=overlay.native_exports(providers/"d3d12_xs.dll")
     memory=overlay.xmem_exports(providers/"xmem.dll")
+    provider_exports={"d3d12_xs.dll":native,"xmem.dll":memory}
+    if support_exports:
+        mvp.require(not set(provider_exports).intersection(support_exports),"support cannot replace core providers")
+        provider_exports.update(support_exports)
     while queue:
         key=queue.pop(0)
         if key in visited:continue
@@ -122,8 +126,8 @@ def dependency_inventory(records,entry,providers):
             dll=r["dll"]
             mvp.require(not any(c in dll for c in "/\\:") and dll not in (".",".."),
                         "non-basename DLL import needs explicit review")
-            if dll in ("d3d12_xs.dll","xmem.dll"):
-                exports=native if dll=="d3d12_xs.dll" else memory
+            if dll in provider_exports:
+                exports=provider_exports[dll]
                 if "ordinal" in r:
                     present=r["ordinal"] in exports.values()
                 else:
