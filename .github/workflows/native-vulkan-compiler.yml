@@ -315,6 +315,7 @@ jobs:
           PY
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-table/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-table" --out "$RUNNER_TEMP/compute-table-execution" --guest-timeout 330 --marker "V06 RAW TABLE PASS dispatches=2 words=128 snapshots=2 missing_rejected=1" --host-marker "V06 MIXED_NATIVE groups=3 dispatches=2 copies=1 image_ops=0 submissions=1"
           test "$(grep -c 'V06 TABLE_SNAPSHOT ' "$RUNNER_TEMP/compute-table-execution/host.log")" -eq 2
+          test "$(grep -c 'V06 TABLE_BATCH_UPLOAD snapshots=2 bytes=64 extra_submissions=0' "$RUNNER_TEMP/compute-table-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
