@@ -32,3 +32,14 @@ Reference: Microsoft ID3D12Device MakeResident/Evict documentation
 Vulkan VkMemoryRequirements, vkBindImageMemory and
 VkMemoryDedicatedRequirements. Tests and combined physical acceptance
 pending; do not close V02 on implementation alone.
+
+Combined PE fixture exercises reference counts, invalid and duplicate
+objects, mapped/evicted rejection, paired restoration and a byte-exact
+512-byte transfer; two placed color images share one heap and survive
+heap close; overlap/alignment/bounds rejection and pitched copy/padding
+checks follow. Host fixture checks invalid batch preflight without
+partial restoration, two restored patterns and destruction while
+nonresident. Actual allocation-failure rollback is still unqualified:
+logical quota also counts evicted buffers, so a deterministic restore
+OOM cannot be assumed from a static cap alone. No artificial physical
+exhaustion. The focused fixtures are pending execution.
