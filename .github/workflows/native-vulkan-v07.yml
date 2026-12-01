@@ -1,0 +1,25 @@
+name: Native Vulkan V07 Preparation
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-v07.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-v07-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable import, receipt and mount-layout correctness
+        run: |
+          python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
+          python3 -m compileall -q tools/native-vulkan
+      - name: Explicit preparation scope
+        run: echo 'No private application inputs, GPU execution or title launch in this gate.'
