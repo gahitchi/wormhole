@@ -13,7 +13,9 @@ def main():
     p.add_argument("--binary",type=pathlib.Path,required=True)
     p.add_argument("--compiler",type=pathlib.Path,required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
-    p.add_argument("--software",action="store_true")
+    mode=p.add_mutually_exclusive_group()
+    mode.add_argument("--software",action="store_true")
+    mode.add_argument("--tail-only",action="store_true")
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
     r=json.loads((a.compiler/"receipt.json").read_text())
@@ -24,7 +26,7 @@ def main():
     binary_input=r.get("input_kind","listing")=="rdna2_binary"
     rows={(x["mode"],x["shader"]):x for x in r["records"]}
     assert len(rows)==len(r["records"])==4
-    cases=[("tail",64)] if a.software else [(mode,wave) for mode in ("full","tail") for wave in (32,64)]
+    cases=[("tail",64)] if a.software else [(mode,wave) for mode in (("tail",) if a.tail_only else ("full","tail")) for wave in (32,64)]
     results=[]
     for mode,wave in cases:
         name=f"cs_wave{wave}"

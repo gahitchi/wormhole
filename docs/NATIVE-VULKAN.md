@@ -1,6 +1,11 @@
 # Wormhole Native — V00–V08
 
-Status: V00 initial audit recorded; source-level audit remains open. V01 standalone foundation may proceed in parallel; no change of roadmap without maintainer approval.
+Status: V01 hardware/CI qualified; V02 core memory mechanisms and narrow heap
+subset qualified; V03 direct compiler, wave and image fixtures qualified,
+sampler/binary execution pending; V04 implementation pass published, mixed
+command replay qualification pending. V00 full source/provenance and
+actual title-facing adapter remain open. No change of roadmap without
+maintainer approval. See milestone-specific receipts and V04 command docs.
 
 ## Approved roadmap
 

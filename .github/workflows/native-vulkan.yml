@@ -132,6 +132,9 @@ jobs:
       - name: V02F reviewed heap descriptor bridge
         run: |
           python3 ../../tools/native-vulkan/test_heap_bridge.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/heap-bridge"
+      - name: V04 command-list replay, descriptors, aliases and fence boundaries
+        run: |
+          python3 ../../tools/native-vulkan/test_command_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/command-test" --mode staged
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -159,6 +162,7 @@ jobs:
             ${{ runner.temp }}/recycle.log
             ${{ runner.temp }}/staging-test/
             ${{ runner.temp }}/heap-bridge/
+            ${{ runner.temp }}/command-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge
