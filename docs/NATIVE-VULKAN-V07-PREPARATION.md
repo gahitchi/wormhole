@@ -89,3 +89,46 @@ Once this changed boundary passes, proceed to the supervised initialization
 launcher and explicit maintainer authorization, rather than expanding
 synthetic graphics coverage. Do not select competing graphics DLLs,
 invent missing runtime functions or claim gameplay readiness.
+
+
+## V07B acceptance and V07C initialization observation
+
+Revision 3b0cd4a02ea2931aa4e7a978670861f58b4cc6f2 passed the maintainer's
+local support composition: 52 read-only entries, 16 reachable PE modules,
+all six selected support providers present in the static closure. Hosted
+portable CI 46755021954 passed. Remaining external imports are system,
+API-set, multimedia and input libraries. Static export coverage is not
+proof that Wine resolves them at runtime.
+
+observe_v07.py provides an explicitly approved local initialization
+observation for an authorized application. It verifies the accepted
+Step 4 bundle, V07A receipt, exact V07B support receipt and selected
+provider bytes. The native engine remains the exact accepted build.
+A new mount/network/PID namespace holds a read-only application layout,
+isolated writable run directory, private Wine prefix and shader cache.
+It exposes GPU device nodes and the local X11 display; this is not a
+complete security sandbox for hostile software. Do not execute software
+without authorization or trust. No access-control modification is
+performed. The existing system D3D12 serializer remains available;
+runtime loader logs must establish the actual selected modules.
+
+The observation mode uses the existing authenticated RPC supervisor
+without requiring synthetic PASS markers, and never marks title or
+gameplay acceptance. The default guest limit is 120 seconds (explicit
+10..300 seconds), with low available RAM (1536 MiB), low storage
+(2 GiB), and log-size (128 MiB per log) guards during guest execution.
+These are best-effort polling guards, not guarantees against OOM.
+The accepted host still has a 60-second initial peer accept window.
+No automatic fallback if the namespace, graphics driver, or Wine
+initialization fails. A local initialization.json links the supervision
+receipt and records guest start, phase, exit codes and diagnostics.
+No title execution is performed by CI. The new observation namespace
+and combined runtime behavior remain locally unqualified.
+
+Portable tests exercise the observation/qualification distinction,
+resource guard cleanup, explicit approval and mount command wiring.
+Review the new revision's CI before local execution. If the owner
+explicitly approves initialization of an authorized local application,
+use the accepted local inputs and a fresh output directory with
+observe_v07.py --authorize-initialization. Keep all private application
+files, configuration, loader logs and shader outputs local.
