@@ -196,7 +196,15 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
     let mut command=Command::new("python3");
     command.arg("-I").arg(script).arg("--source").arg(source);
     if software{command.arg("--software-integer");}
-    if let Some(p)=&inline{command.arg("--user-sgprs").arg(p.user_sgprs.to_string());}
+    if let Some(p)=&inline{
+        let mut kinds=vec![b'-';p.user_sgprs as usize];
+        for &(kind,start,count) in &p.parameters{
+            let at=start as usize;
+            if kind==1{kinds[at..at+count as usize].fill(b'c');}else{kinds[at]=b'l';kinds[at+1]=b'h';}
+        }
+        let kinds=String::from_utf8(kinds).map_err(|e|e.to_string())?;
+        command.arg("--user-sgprs").arg(p.user_sgprs.to_string()).arg("--root-kinds").arg(kinds);
+    }
     if xdat{
         let helper=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_XDAT_HELPER").ok_or("runtime XDAT decoder not configured")?);
         if !helper.is_absolute()||!helper.is_file(){return Err("XDAT decoder path must be absolute".into());}

@@ -376,3 +376,11 @@ Compiler run 46703289076 found an undeclared little-endian decoder in the
 new layout response path (MinGW -Werror). The existing RPC implementation
 now exposes that decoder consistently through the shared header; no shader
 or rendering behavior was changed in this correction. Full CI pending.
+
+Inline PSO creation now also passes the checked root layout to the compiler
+bridge and reconciles each reflected SGPR read against its root argument
+kind. Driver-prefix reads, unavailable reflection, code-base dependencies,
+descriptor kinds and mismatched address halves are refused rather than
+zero-filled. This check is applied to cache hits too. The external compiler
+metadata contract is taken from upstream root_sig_contract.py; actual
+classification/compatibility of the pinned compiler is subject to CI.

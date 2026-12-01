@@ -72,14 +72,42 @@ def cache_package(raw, software, temporary, source, user_sgprs):
                 require(p.is_file() and not p.is_symlink(), "invalid shader cache file")
         yield package, hit
 
+def validate_root_reads(meta, kinds):
+    """Match reflected user reads against the implemented inline ABI.
+
+    No driver-prefix or spill reads, code-base access, descriptor tables,
+    image/sampler descriptors, or unclassified SGPR uses are authorized.
+    """
+    require(meta.get("uses_code_base") is False, "shader code-base access unsupported")
+    reads = meta.get("user_sgpr_reads")
+    require(isinstance(reads, list), "compiler lacks root-read reflection")
+    accepted = {"c": {"const32"}, "l": {"ptr64_lo", "ptr32_lo"}, "h": {"ptr64_hi"}}
+    for read in reads:
+        require(isinstance(read, dict) and type(read.get("sgpr")) is int and
+                isinstance(read.get("kind"), str), "malformed root-read metadata")
+        index, kind = read["sgpr"], read["kind"]
+        require(4 <= index < len(kinds) and kind in accepted.get(kinds[index], set()),
+                f"unsupported root read s{index} ({kind})")
+        if "pair" in read and kind in ("ptr64_lo", "ptr64_hi"):
+            # Upstream reports the two source registers in low/high order.
+            low = index if kind == "ptr64_lo" else index - 1
+            require(read["pair"] == [low, low + 1] and kinds[low:low+2] == "lh",
+                    "root address pair crosses parameter boundary")
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", type=pathlib.Path, required=True)
     p.add_argument("--software-integer", action="store_true")
     p.add_argument("--xdat-helper", type=pathlib.Path)
     p.add_argument("--user-sgprs", type=int, default=2)
+    p.add_argument("--root-kinds")
     a = p.parse_args()
     require(2 <= a.user_sgprs <= 31, "unsupported user-data size")
+    if a.root_kinds is not None:
+        require(len(a.root_kinds) == a.user_sgprs and a.root_kinds.startswith("----") and
+                all(c in "clh" for c in a.root_kinds[4:]), "invalid inline root layout")
+    else:
+        require(a.user_sgprs == 2, "nonlegacy layout requires reflection contract")
     os.umask(0o077)
     raw = sys.stdin.buffer.read(MAX + 1)
     require(0 < len(raw) <= MAX, "invalid runtime input size")
@@ -129,6 +157,8 @@ def main():
             require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == a.user_sgprs and
                     meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
             require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
+            if a.root_kinds is not None:
+                validate_root_reads(meta, a.root_kinds)
             if os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE"):
                 print(f"V06 COMPUTE_DISK_CACHE hit={int(hit)}", file=sys.stderr, flush=True)
             sys.stdout.buffer.write(module)
