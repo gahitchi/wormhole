@@ -28,8 +28,8 @@ class Supervisor(unittest.TestCase):
             with arena.open("wb") as f:f.truncate(16*1024*1024)
             arena.chmod(0o600)
             ready.touch(mode=0o600)
-            ready.write_text("12345 "+"a"*64+"\n")
             if mode=="public":ready.chmod(0o644)
+            ready.write_text("12345 "+"a"*64+chr(10))
             for _ in range(500):
                 if (pathlib.Path(os.environ["WINEPREFIX"]).parent/"done").exists():
                     print("V06E HOST PASS requests=1",flush=True)
