@@ -42,3 +42,32 @@ The static inventory does not include dynamic symbol lookups, vtable
 calls or dependencies of every additional module. No title execution
 authorization or gameplay claim. No proprietary inputs or source excerpts
 are to be committed to this repository.
+
+
+## Local dependency receipt and serializer implementation
+
+The maintainer's reconciliation report confirmed all 12 XMem imports
+and nine reviewed backing extensions at the previously qualified exact
+binary identity. The pinned TuxBox tree matched. Reference DLL metadata
+confirmed ConfigureVirtualMemoryX=5 and SerializeVersionedRootSignature=11.
+This is import metadata acceptance, not proof of title-side calls.
+The reference .def maps the serializer to the ordinary D3D12 CPU-side
+serialization API. We therefore expose an explicit adapter at ordinal 11,
+resolved from the system32 d3d12.dll with a retained module reference.
+There is no PE forwarder or desktop D3D12 static import, no desktop device,
+and no graphics fallback. The adapter returns real blobs and HRESULTs
+from the standard serializer; it is not an independent serializer.
+The Wine CI fixture selects the builtin metadata service explicitly and
+checks actual RTS0 1.0/1.1 constants, invalid inputs, COM blob release,
+and name/ordinal identity without a host or GPU. Source implementation
+is pending CI execution. Native PSO support is still restricted.
+
+The memory configuration excerpt confirms a writable 32-byte record,
+flags bit 0, maximum 33 entries, framebuffer-preserve state, and first
+successful count=1/preserve=0 outputs start=0x80000000,
+end=0x7f8000000 with HRESULT 0x10000000. The excerpt terminates before
+the remaining branches and does not include address_limit. Obtain only
+the remaining source and address-range helpers before implementing.
+Do not claim the memory export works until the native VA paths enforce
+the published range and its lifecycle. Keep the accepted GPU profile
+and its receipt unchanged.
