@@ -180,6 +180,16 @@ jobs:
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-multi-execution" --marker "V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2" --host-marker "V06 COMPUTE_BATCH dispatches=2 submissions=1"
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-multi-execution/host.log")" -eq 2
           test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-multi-execution/host.log")" -eq 1
+      - name: Execute ordered mixed compute and copy commands
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_COMPUTE_MULTI=1 WORMHOLE_NATIVE_COMPUTE_MIXED=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-test/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-test" --out "$RUNNER_TEMP/compute-mixed-execution" --marker "V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1" --guest-marker "V06 MIXED COMPUTE dispatches=2 copies=2 groups=4" --host-marker "V06 COMPUTE_BATCH dispatches=1 submissions=1"
+          test "$(grep -c 'V06 COMPUTE_BATCH dispatches=1 submissions=1' "$RUNNER_TEMP/compute-mixed-execution/host.log")" -eq 2
+          test "$(grep -c 'V06C COPY_BATCH count=1 submissions=1' "$RUNNER_TEMP/compute-mixed-execution/host.log")" -eq 2
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -290,4 +300,5 @@ jobs:
             ${{ runner.temp }}/compute-execution/
             ${{ runner.temp }}/compute-test/xdat-receipt.json
             ${{ runner.temp }}/compute-multi-execution/
+            ${{ runner.temp }}/compute-mixed-execution/
           if-no-files-found: warn

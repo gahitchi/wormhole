@@ -31,7 +31,7 @@ typedef struct { Obj obj; uint64_t id; Root *root; int compute; } Pipeline;
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; } ComputeDispatch;
-typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; unsigned dispatch_count; ComputeDispatch dispatches[64]; } List;
+typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; unsigned dispatch_count; ComputeDispatch dispatches[64]; unsigned ordered_count; uint8_t ordered[128]; } List;
 typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
@@ -63,7 +63,7 @@ static void clear_list(List *l){
     if(l->root)release(&l->root->obj);if(l->pipeline)release(&l->pipeline->obj);if(l->target)release(&l->target->obj);
     if(l->uav)release(&l->uav->obj);l->uav=NULL;
     for(unsigned i=0;i<l->dispatch_count;i++){release(&l->dispatches[i].pipeline->obj);release(&l->dispatches[i].uav->obj);}
-    l->dispatch_count=0;
+    l->dispatch_count=0;l->ordered_count=0;
     l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
 }
 static void init_obj(Obj *o,Slot *vt,unsigned kind,Device *parent){
@@ -451,10 +451,13 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
         l->phase=OPEN;l->allocator->recording=1;
     }
     if(l->phase!=OPEN||FAILED(l->error)){l->error=E_FAIL;return;}
-    if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_COPY){l->error=E_NOTIMPL;return;}
+    int compute=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_COPY&&!compute){l->error=E_NOTIMPL;return;}
     if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||!child(src?&src->obj:NULL,l->obj.parent,RES)||
        (dst->backing&&(!l->obj.parent->xmem_writeback||dst->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(dst)))||!backing_live(src)||(dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed)||(src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
+    if(compute&&(src->backing||dst->backing)){l->error=E_NOTIMPL;return;}
+    if(compute){if(l->ordered_count>=128){l->error=E_INVALIDARG;return;}l->ordered[l->ordered_count++]=(uint8_t)l->count;}
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
 }
 static HRESULT WINAPI create_heap(Device *d,const D3D12_DESCRIPTOR_HEAP_DESC *desc,const GUID *iid,void **out){
@@ -524,7 +527,8 @@ static void WINAPI bind_uav(List *l,UINT index,uint64_t address){
 static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
     if(!state_recording(l,1))return;
     if(x!=1||y!=1||z!=1||!l->root||!l->pipeline||l->pipeline->root!=l->root||!l->uav){l->error=E_NOTIMPL;return;}
-    if(l->dispatch_count==64){l->error=E_INVALIDARG;return;}
+    if(l->dispatch_count==64||l->ordered_count>=128){l->error=E_INVALIDARG;return;}
+    l->ordered[l->ordered_count++]=(uint8_t)(64+l->dispatch_count);
     addref(&l->pipeline->obj);addref(&l->uav->obj);
     l->dispatches[l->dispatch_count++]=(ComputeDispatch){l->pipeline,l->uav,l->uav_offset};
 }
@@ -628,13 +632,35 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     }
     if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT){execute_images(queue,count,lists);return;}
     if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
-        uint8_t b[64*24];size_t n=0;
-        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->dispatch_count;j++){
-            ComputeDispatch *op=&lists[i]->dispatches[j];
-            if(n==64||op->uav->mapped)fatal("invalid compute batch");
-            wh_put64(b+n*24,op->pipeline->id);wh_put64(b+n*24+8,op->uav->id);wh_put64(b+n*24+16,op->offset);n++;
+        // Preflight recorded guest operations before issuing any RPC.
+        size_t total_dispatch=0,total_copy=0;
+        for(UINT i=0;i<count;i++){
+            List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;
+            if(l->ordered_count!=l->dispatch_count+l->count||total_dispatch>64||total_copy>4096)fatal("invalid compute submission size");
+            for(unsigned j=0;j<l->dispatch_count;j++)if(l->dispatches[j].uav->mapped)fatal("mapped compute UAV");
+            for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
         }
-        if(n&&wh_rpc_call(&q->parent->rpc,38,b,n*24,NULL,0))fatal("native compute batch failed");
+        // Group adjacent operations of the same kind, preserving recorded
+        // order across lists. Each RPC completes on the same Vulkan timeline.
+        uint8_t b[64*40];size_t n=0;unsigned kind=0,groups=0;
+        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+            List *l=lists[i];unsigned op=l->ordered[j],next_kind=op>=64?38:16;
+            if(n&&(kind!=next_kind||n==64)){
+                if(wh_rpc_call(&q->parent->rpc,kind,b,n*(kind==38?24:40),NULL,0))fatal("native mixed batch failed");
+                n=0;groups++;
+            }
+            kind=next_kind;
+            if(kind==38){
+                ComputeDispatch *c=&l->dispatches[op-64];uint8_t *p=b+n*24;
+                wh_put64(p,c->pipeline->id);wh_put64(p+8,c->uav->id);wh_put64(p+16,c->offset);
+            }else{
+                Copy *c=&l->copies[op];uint8_t *p=b+n*40;
+                wh_put64(p,c->src->id);wh_put64(p+8,c->so);wh_put64(p+16,c->dst->id);wh_put64(p+24,c->doff);wh_put64(p+32,c->n);
+            }
+            n++;
+        }
+        if(n){if(wh_rpc_call(&q->parent->rpc,kind,b,n*(kind==38?24:40),NULL,0))fatal("native mixed batch failed");groups++;}
+        if(total_copy)fprintf(stderr,"V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         queue->ticket=0;return;
     }
     uint64_t epoch=epoch_now();int virtual_used=0,writeback=0;

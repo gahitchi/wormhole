@@ -147,3 +147,14 @@ No cross-session or inactive-pipeline retention. The Wine compute fixtures now
 create duplicate COM PSOs, release the original and execute via the second.
 Hosted and strict hardware scripts require one reuse marker and unchanged unique
 pipeline creation counts. CI and hardware receipts pending.
+
+## Ordered mixed compute and transfer command lists
+
+Compute queues now accept bounded non-XMem buffer copies alongside dispatches.
+Retain command recording order across lists and group adjacent operations of
+the same kind. The existing synchronous timeline submissions establish GPU
+visibility between compute and copy groups; this is not yet a unified native
+command buffer or a general resource state/barrier implementation. CI adds a
+write/copy/overwrite/copy gate using two independently translated shader
+containers and the same output address, requiring both exact 64-word snapshots.
+Direct graphics/compute mixing, XMem and hardware acceptance remain open.

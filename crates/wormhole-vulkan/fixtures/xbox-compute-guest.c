@@ -47,6 +47,7 @@ typedef uint64_t (WINAPI *Address)(void *);
 static size_t read_file(const char *name,uint8_t *b,size_t max){FILE *f=fopen(name,"rb");if(!f)return 0;size_t n=fread(b,1,max,f);int ok=feof(f)&&!ferror(f);fclose(f);return ok?n:0;}
 int main(void){
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
+    const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
     static uint8_t rb[128],cs[1048577],cs2[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr==88&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -80,8 +81,11 @@ int main(void){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,25,Bind)(cl,pso);AT(cl,45,BindUav)(cl,0,va);
         AT(cl,14,Dispatch)(cl,1,1,1);
-        // Rebind pipeline and address within the same command list.
-        AT(cl,25,Bind)(cl,pso2);AT(cl,45,BindUav)(cl,0,va+256);AT(cl,14,Dispatch)(cl,1,1,1);
+        if(mixed)AT(cl,15,Copy)(cl,readback,0,out,0,256);
+        // Mixed mode overwrites the same physical address, so an incorrectly
+        // reordered copy cannot produce both independent expected values.
+        AT(cl,25,Bind)(cl,pso2);AT(cl,45,BindUav)(cl,0,va+(mixed?0:256));AT(cl,14,Dispatch)(cl,1,1,1);
+        if(mixed)AT(cl,15,Copy)(cl,readback,256,out,0,256);
         CHECK(!AT(cl,9,NoArg)(cl));AT(pso,2,Release)(pso);pso=NULL;AT(pso2,2,Release)(pso2);
         void *lists[]={cl};AT(cq,10,Execute)(cq,1,lists);
     }else{
@@ -92,10 +96,12 @@ int main(void){
         }
     }
     AT(root,2,Release)(root);if(pso)AT(pso,2,Release)(pso);AT(cl,2,Release)(cl);AT(ca,2,Release)(ca);AT(cq,2,Release)(cq);
-    qd.Type=D3D12_COMMAND_LIST_TYPE_COPY;ld[0]=D3D12_COMMAND_LIST_TYPE_COPY;
-    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
-    AT(l,15,Copy)(l,readback,0,out,0,512);CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    if(!mixed){
+        qd.Type=D3D12_COMMAND_LIST_TYPE_COPY;ld[0]=D3D12_COMMAND_LIST_TYPE_COPY;
+        CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
+        AT(l,15,Copy)(l,readback,0,out,0,512);CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    }
     D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(multi&&i>=64?41u:40u));AT(readback,9,Unmap)(readback,0,&empty);
-    AT(out,2,Release)(out);AT(readback,2,Release)(readback);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
-    if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
+    AT(out,2,Release)(out);AT(readback,2,Release)(readback);if(!mixed){AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);}CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+    if(mixed)puts("V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1");else if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
 }
