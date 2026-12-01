@@ -265,9 +265,12 @@ fn make_graphics_state(r:&mut Resources<'_>,layout:vk::PipelineLayout,dir:&Path,
     make_graphics_modules(r,layout,&vs,&fs,state,false)
 }
 fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool)->Result<vk::Pipeline>{
+    make_graphics_stages(r,layout,vs,fs,state,fetch,false)
+}
+fn make_graphics_stages(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32],fs:&[u32],state:u32,fetch:bool,mesh:bool)->Result<vk::Pipeline>{
     let vs=r.shader(vs)?;let fs=r.shader(fs)?;
     let stages=[
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(if mesh{vk::ShaderStageFlags::MESH_EXT}else{vk::ShaderStageFlags::VERTEX}).module(vs).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
     ];
     let bindings=[vk::VertexInputBindingDescription::default().binding(0).stride(16).input_rate(vk::VertexInputRate::VERTEX)];
@@ -288,11 +291,11 @@ fn make_graphics_modules(r:&mut Resources<'_>,layout:vk::PipelineLayout,vs:&[u32
     let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
     let formats=[FORMAT];
     let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-    let info=[vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex)
-        .input_assembly_state(&assembly).viewport_state(&viewport).rasterization_state(&raster)
+    let mut info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).viewport_state(&viewport).rasterization_state(&raster)
         .multisample_state(&samples).color_blend_state(&blend).dynamic_state(&dynamic)
-        .layout(layout).push_next(&mut rendering)];
-    let result=unsafe{r.d.create_graphics_pipelines(r.cache,&info,None)};
+        .layout(layout).push_next(&mut rendering);
+    if !mesh{info=info.vertex_input_state(&vertex).input_assembly_state(&assembly);}
+    let result=unsafe{r.d.create_graphics_pipelines(r.cache,&[info],None)};
     r.save_pipeline(result)
 }
 fn draw(r:&mut Resources<'_>,cb:vk::CommandBuffer,pipeline:vk::Pipeline,layout:vk::PipelineLayout,
@@ -451,18 +454,28 @@ impl Native<'_> {
                 let (v,p)=if smooth{("vs_smooth.spv","ps_smooth.spv")}else{("vs_fixture.spv","ps_fixture.spv")};
                 let vs=read_words(&self.shader_dir.join(v))?;
                 let fs=read_words(&self.shader_dir.join(p))?;
-                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth,false,false)?;
+                check_graphics_fixture(self.instance,self.physical,&vs,&fs,smooth,false,false,false)?;
                 translated_graphics.insert(smooth,(make_graphics_modules(&mut r,layout,&vs,&fs,15,false)?,layout));
             }
         }
         let vertex_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageVertexDraw{..})){
             let vs=read_words(&self.shader_dir.join("vs_fetch.spv"))?;
             let fs=read_words(&self.shader_dir.join("ps_fetch.spv"))?;
-            check_graphics_fixture(self.instance,self.physical,&vs,&fs,false,true,false)?;
+            check_graphics_fixture(self.instance,self.physical,&vs,&fs,false,true,false,false)?;
             let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
             let layout=r.layout(&[],&push)?;
             Some((make_graphics_modules(&mut r,layout,&vs,&fs,15,true)?,layout))
         }else{None};
+        let mesh_graphics=if plan.commands().iter().any(|c|matches!(c,Command::ImageMeshDraw{..})){
+            let ms=read_words(&self.shader_dir.join("ms_fixture.spv"))?;
+            let ps=read_words(&self.shader_dir.join("ps_mesh.spv"))?;
+            check_mesh_limits(self.instance,self.physical,&ms)?;
+            check_graphics_fixture(self.instance,self.physical,&ms,&ps,false,false,false,true)?;
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::MESH_EXT|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+            let layout=r.layout(&[],&push)?;
+            Some((make_graphics_stages(&mut r,layout,&ms,&ps,15,false,true)?,layout,ash::ext::mesh_shader::Device::new(self.instance,d)))
+        }else{None};
+        let mut mesh_draws=0usize;
         let mut vertex_draws=0usize;
         let mut translated_views=BTreeMap::new();let mut translated_draws=0usize;
         let states:BTreeSet<_>=plan.commands().iter().filter_map(|c|match c{Command::ImageStateDraw{state,..}=>Some(*state),_=>None}).collect();
@@ -626,6 +639,19 @@ impl Native<'_> {
                     sampler.draw(&mut r,cb,persistent[&dst.id],src,dst,width,height)?;
                     sample_draws+=1;
                 },
+                Command::ImageMeshDraw{sub,rgba,rect}=>{
+                    let (pipeline,layout,loader)=mesh_graphics.as_ref().ok_or("mesh graphics pipeline missing")?;
+                    let view=if let Some(&v)=translated_views.get(&sub){v}else{
+                        let v=persistent_view(&mut r,persistent[&sub.id],sub,Format::Rgba8)?;
+                        translated_views.insert(sub,v);v
+                    };
+                    let (width,height)=plan.images()[&sub.id].extent(sub.mip)?;
+                    let mut push=[0u8;128];
+                    for (i,c) in rgba.to_le_bytes().into_iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());}
+                    draw_push_view(d,cb,view,*pipeline,*layout,width,height,rect,
+                        vk::ShaderStageFlags::MESH_EXT|vk::ShaderStageFlags::FRAGMENT,&push,None,Some(loader));
+                    mesh_draws+=1;
+                },
                 Command::ImageBindlessDraw{src,dst,mode}=>{
                     let b=bindless.as_mut().ok_or("bindless graphics resources missing")?;
                     let (width,height)=plan.images()[&dst.id].extent(dst.mip)?;
@@ -643,7 +669,7 @@ impl Native<'_> {
                     for (i,c) in rgba.to_le_bytes().into_iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());}
                     draw_push_view(d,cb,view,pipeline,layout,width,height,DrawRect{x:0,y:0,width,height},
                         vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,
-                        Some((buffers[&vertices.backing].handle,vertices.offset)));
+                        Some((buffers[&vertices.backing].handle,vertices.offset)),None);
                     vertex_draws+=1;
                 },
                 Command::ImageTranslatedDraw{sub,rgba,rect,smooth}=>{
@@ -658,7 +684,7 @@ impl Native<'_> {
                         push[i*4..i*4+4].copy_from_slice(&(c as f32/255.0).to_ne_bytes());
                     }
                     draw_push_view(d,cb,view,pipeline,layout,width,height,rect,
-                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None);
+                        vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None);
                     translated_draws+=1;
                 },
                 Command::ImageStateDraw{sub,rgba,rect,state}=>{
@@ -760,6 +786,7 @@ impl Native<'_> {
         if let Some(b)=&bindless{
             println!("V05_BINDLESS_GRAPHICS draws={bindless_draws} source_sets={} target_views={} samplers=2 table=1",b.sets.len(),b.targets.len());
         }
+        if mesh_draws>0{println!("V05_MESH_GRAPHICS draws={mesh_draws} groups_per_draw=1 local_size=64 max_vertices=3 max_primitives=1");}
         if vertex_draws>0{println!("V05_VERTEX_FETCH draws={vertex_draws} stride=16 vertices_per_draw=3");}
         if translated_draws>0{
             println!("V05_TRANSLATED_GRAPHICS draws={translated_draws} pipeline_variants={} target_views={} pc_bytes=128",translated_graphics.len(),translated_views.len());
@@ -1312,10 +1339,10 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
 fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,clip:DrawRect){
     let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
-    draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color,None);
+    draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color,None,None);
 }
 fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
-    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>){
+    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>,mesh:Option<&ash::ext::mesh_shader::Device>){
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
     let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
         extent:vk::Extent2D{width:clip.width,height:clip.height}};
@@ -1327,7 +1354,8 @@ fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk:
         d.cmd_begin_rendering(cb,&info);d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
         d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[scissor]);
         if let Some((buffer,offset))=vertex{d.cmd_bind_vertex_buffers(cb,0,&[buffer],&[offset]);}
-        d.cmd_push_constants(cb,layout,stages,0,push);d.cmd_draw(cb,3,1,0,0);
+        d.cmd_push_constants(cb,layout,stages,0,push);
+        if let Some(loader)=mesh{loader.cmd_draw_mesh_tasks(cb,1,1,1);}else{d.cmd_draw(cb,3,1,0,0);}
         d.cmd_end_rendering(cb);
     }
 }
@@ -1397,13 +1425,13 @@ impl Sampling{
 
 // Strictly bounded fixture shader capabilities; reject subgroup operations,
 // storage, arbitrary descriptors and other unnegotiated SPIR-V features.
-fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool,fetch:bool,bindless:bool)->Result<()>{
+fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u32],fs:&[u32],smooth:bool,fetch:bool,bindless:bool,mesh:bool)->Result<()>{
     let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
     let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);
         unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
     if props.limits.max_push_constants_size<128{return Err("graphics push constant limit".into());}
     let software=props.device_type==vk::PhysicalDeviceType::CPU;
-    for (words,model) in [(vs,0u32),(fs,4u32)]{
+    for (words,model) in [(vs,if mesh{5365u32}else{0u32}),(fs,4u32)]{
         let modes=translated_float_modes(words)?;
         if software{
             if !modes.is_empty(){return Err("software requires separate endpoint graphics profile".into());}
@@ -1414,7 +1442,7 @@ fn check_graphics_fixture(instance:&Instance,physical:vk::PhysicalDevice,vs:&[u3
             let n=(words[i]>>16) as usize;let op=words[i]&65535;
             if op==17{
                 if n!=2 || !(matches!(words[i+1],1|4427|4464|4466) ||
-                    (bindless && model==4 && matches!(words[i+1],29|5302))){
+                    (bindless && model==4 && matches!(words[i+1],29|5302)) || (mesh && model==5365 && words[i+1]==5283)){
                     return Err("unsupported translated graphics capability".into());
                 }
             }
@@ -1547,7 +1575,7 @@ impl GraphicsBindless{
             unsafe{d.update_descriptor_sets(&writes,&[]);}sets.insert(sub,set);
         }
         let vs=read_words(&dir.join("vs_bindless.spv"))?;let ps=read_words(&dir.join("ps_bindless.spv"))?;
-        check_graphics_fixture(instance,physical,&vs,&ps,false,false,true)?;
+        check_graphics_fixture(instance,physical,&vs,&ps,false,false,true,false)?;
         let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
         let layout=r.layout(&[set_layout],&push)?;
         let pipeline=make_graphics_modules(r,layout,&vs,&ps,15,false)?;
@@ -1570,7 +1598,37 @@ impl GraphicsBindless{
         let bytes:Vec<u8>=push.into_iter().flat_map(u32::to_ne_bytes).collect();
         unsafe{r.d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,self.layout,0,&[self.sets[&src]],&[]);}
         draw_push_view(r.d,cb,view,self.pipeline,self.layout,width,height,DrawRect{x:0,y:0,width,height},
-            vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&bytes,None);
+            vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&bytes,None,None);
         Ok(())
     }
+}
+
+// Mesh execution is explicit opt-in via wire 33, not a silent fallback.
+// The pinned fixture's local workgroup and output counts are checked
+// against the module and device properties before pipeline creation.
+fn check_mesh_limits(instance:&Instance,physical:vk::PhysicalDevice,words:&[u32])->Result<()>{
+    let mut props=vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+    let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut props);
+    unsafe{instance.get_physical_device_properties2(physical,&mut p);}
+    if props.max_mesh_work_group_invocations<64 || props.max_mesh_work_group_size[0]<64 ||
+        props.max_mesh_work_group_count[0]<1 || props.max_mesh_work_group_total_count<1 ||
+        props.max_mesh_output_vertices<3 || props.max_mesh_output_primitives<1 ||
+        props.max_mesh_shared_memory_size<4 || props.max_mesh_output_memory_size<128{
+        return Err("mesh fixture exceeds device limits".into());
+    }
+    translated_float_modes(words)?;
+    let mut modes=BTreeMap::<u32,Vec<u32>>::new();let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;
+        if op==16 && n>=3 && matches!(words[i+2],17|26|5270|5298){
+            if modes.insert(words[i+2],words[i+3..i+n].to_vec()).is_some(){return Err("duplicate mesh execution mode".into());}
+        }
+        i+=n;
+    }
+    if modes!=BTreeMap::from([(17,vec![64,1,1]),(26,vec![3]),(5270,vec![1]),(5298,vec![])]){
+        return Err("mesh fixture execution modes mismatch".into());
+    }
+    println!("V05_MESH_LIMITS local_size=64 output_vertices=3 output_primitives=1 max_invocations={} max_vertices={} max_primitives={}",
+        props.max_mesh_work_group_invocations,props.max_mesh_output_vertices,props.max_mesh_output_primitives);
+    Ok(())
 }

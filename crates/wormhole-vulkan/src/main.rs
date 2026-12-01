@@ -98,6 +98,7 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
 
 fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<()> {
     let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let needs_mesh=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageMeshDraw{..})));
     let needs_graphics_translation=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageTranslatedDraw{..}|runtime::Command::ImageVertexDraw{..}|runtime::Command::ImageBindlessDraw{..})));
     let needs_bc=plan.as_ref().is_some_and(|p|p.images().values().any(|d|d.format.compressed()));
     let needs_images=translated.is_some_and(|(_,_,_,kind)|kind!=0) || plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::ImageBindlessDraw{..})));
@@ -175,6 +176,14 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
+        if needs_mesh{
+            let ext=unsafe{instance.enumerate_device_extension_properties(physical)?};
+            if !ext.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==ash::ext::mesh_shader::NAME){continue;}
+            let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+            let mut features=vk::PhysicalDeviceFeatures2::default().push_next(&mut mesh);
+            unsafe{instance.get_physical_device_features2(physical,&mut features);}
+            if mesh.mesh_shader!=vk::TRUE{continue;}
+        }
         if needs_graphics_translation && f11.shader_draw_parameters!=vk::TRUE {continue;}
         if needs_bc && core.texture_compression_bc!=vk::TRUE {continue;}
         if needs_translated && core.shader_int64!=vk::TRUE {continue;}
@@ -241,11 +250,14 @@ fn probe(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&P
         .synchronization2(true).dynamic_rendering(true);
     let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc);
-    let create = vk::DeviceCreateInfo::default().enabled_features(&core)
+    let extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
+    let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
+    let mut create = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extension_names)
         .queue_create_infos(&queues)
         .push_next(&mut f11)
         .push_next(&mut f12)
         .push_next(&mut f13);
+    if needs_mesh{create=create.push_next(&mut mesh);}
     let device = unsafe { instance.create_device(physical, &create, None)? };
     let mut device_guard = DeviceGuard { device, semaphore: None };
     let device = &device_guard.device;

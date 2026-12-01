@@ -16,6 +16,7 @@ on:
       - 'tools/native-vulkan/test_vertex_fetch.py'
       - 'tools/native-vulkan/qualify_leonida_bindless_graphics.py'
       - 'tools/native-vulkan/test_bindless_graphics.py'
+      - 'tools/native-vulkan/qualify_leonida_mesh.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -65,6 +66,9 @@ jobs:
       - name: Translate strict fragment-stage bindless descriptors
         run: |
           python3 tools/native-vulkan/qualify_leonida_bindless_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-bindless"
+      - name: Translate wave64 NGG mesh export fixture
+        run: |
+          python3 tools/native-vulkan/qualify_leonida_mesh.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-mesh"
       - name: Execute translated wave64 split ABI on software Vulkan
         run: |
           rustup toolchain install 1.85.1 --profile minimal
@@ -145,4 +149,8 @@ jobs:
             ${{ runner.temp }}/graphics-bindless/modules/
             ${{ runner.temp }}/graphics-bindless/inputs/
             ${{ runner.temp }}/graphics-bindless-lower/
+            ${{ runner.temp }}/graphics-mesh/receipt.json
+            ${{ runner.temp }}/graphics-mesh/compile.log
+            ${{ runner.temp }}/graphics-mesh/modules/
+            ${{ runner.temp }}/graphics-mesh/inputs/
           if-no-files-found: warn
