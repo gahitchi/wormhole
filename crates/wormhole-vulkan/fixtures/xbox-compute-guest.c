@@ -48,6 +48,7 @@ static size_t read_file(const char *name,uint8_t *b,size_t max){FILE *f=fopen(na
 int main(void){
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
     const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
+    const char *direct_flag=getenv("WORMHOLE_NATIVE_COMPUTE_DIRECT");int direct=direct_flag&&strcmp(direct_flag,"1")==0;CHECK(!direct||mixed);
     static uint8_t rb[128],cs[1048577],cs2[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr==88&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -74,7 +75,17 @@ int main(void){
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&out));
     uint64_t va=AT(out,11,Address)(out);CHECK(va!=0);
     heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
-    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COMPUTE,0,1,0};
+    void *image=NULL,*image_read=NULL,*rtv=NULL;D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle={0};
+    if(direct){
+        D3D12_RESOURCE_DESC im=desc;im.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;im.Width=4;im.Height=1;
+        im.Format=DXGI_FORMAT_R8G8B8A8_UNORM;im.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;im.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        heap.Type=D3D12_HEAP_TYPE_DEFAULT;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image));
+        heap.Type=D3D12_HEAP_TYPE_READBACK;CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&image_read));
+        D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;hd.NumDescriptors=1;
+        CHECK(!AT(d,14,CreateHeap)(d,&hd,&IID_ID3D12DescriptorHeap,&rtv));
+        rtv_handle.ptr=AT(rtv,9,CpuHandle)(rtv);AT(d,20,CreateRtv)(d,image,NULL,rtv_handle);
+    }
+    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=direct?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={(uint32_t)qd.Type,0,1,0};
     CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&cq)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&ca)&&!AT(d,73,CreateList)(d,ld,ca,NULL,&IID_ID3D12GraphicsCommandList,&cl));
     AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+260);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
     if(multi){
@@ -82,6 +93,16 @@ int main(void){
         AT(cl,33,Bind)(cl,root);AT(cl,25,Bind)(cl,pso);AT(cl,45,BindUav)(cl,0,va);
         AT(cl,14,Dispatch)(cl,1,1,1);
         if(mixed)AT(cl,15,Copy)(cl,readback,0,out,0,256);
+        if(direct){
+            FLOAT color[4]={0,1,0,1};AT(cl,52,ClearRtv)(cl,rtv_handle,color,0,NULL);
+            D3D12_RESOURCE_BARRIER b={0};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=(ID3D12Resource *)image;
+            b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            AT(cl,26,Barrier)(cl,1,&b);
+            D3D12_TEXTURE_COPY_LOCATION from={0},to={0};from.pResource=(ID3D12Resource *)image;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            to.pResource=(ID3D12Resource *)image_read;to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            to.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,4,1,1,256};
+            AT(cl,16,TextureCopy)(cl,&to,0,0,0,&from,NULL);
+        }
         // Mixed mode overwrites the same physical address, so an incorrectly
         // reordered copy cannot produce both independent expected values.
         AT(cl,25,Bind)(cl,pso2);AT(cl,45,BindUav)(cl,0,va+(mixed?0:256));AT(cl,14,Dispatch)(cl,1,1,1);
@@ -102,6 +123,7 @@ int main(void){
         AT(l,15,Copy)(l,readback,0,out,0,512);CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
     }
     D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(multi&&i>=64?41u:40u));AT(readback,9,Unmap)(readback,0,&empty);
+    if(direct){CHECK(!AT(image_read,8,Map)(image_read,0,&full,(void **)&mapped));for(unsigned i=0;i<4;i++)CHECK(mapped[i]==0xff00ff00u);AT(image_read,9,Unmap)(image_read,0,&empty);AT(rtv,2,Release)(rtv);AT(image,2,Release)(image);AT(image_read,2,Release)(image_read);}
     AT(out,2,Release)(out);AT(readback,2,Release)(readback);if(!mixed){AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);}CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
-    if(mixed)puts("V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1");else if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
+    if(direct)puts("V06 XBOX MIXED DIRECT PASS dispatches=2 copies=2 pixels=4 words=128");else if(mixed)puts("V06 XBOX MIXED COMPUTE PASS dispatches=2 copies=2 words=128 ordered=1");else if(multi)puts("V06 XBOX MULTI COMPUTE PASS dispatches=2 pipelines=2 words=128 unknown_rejected=1 retained=2");else puts("V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1");return 0;
 }

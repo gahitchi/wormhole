@@ -190,3 +190,17 @@ upload mapping, copies via Vulkan and checks every byte of the readback,
 requiring the two chunk sizes in the native log. Vulkan allocation exhaustion
 maps to the existing resource-limit status rather than fatal transport loss.
 The default smoke allocation-query cap is retained. CI pending.
+
+## Unified guest direct/compute command ordering
+
+The persistent Xbox direct-list path now records buffer copies, compute
+and image operations in one ordered stream, preserving independent graphics
+and compute root bindings while SetPipelineState selects the active PSO.
+Equivalent root objects are accepted by exact serialized identity. The
+same ordered replay engine handles compute and direct queues; preflight
+checks image state transitions and mapped resources across lists before RPC.
+Adjacent operations batch into the existing native Vulkan timeline path.
+CI exercises a direct list with two translated compute dispatches, two copies,
+RTV clear, transition and image readback. This is general ordering for the
+currently implemented operations, not general graphics/descriptor coverage
+or a single native Vulkan submission. No new standalone runtime introduced.
