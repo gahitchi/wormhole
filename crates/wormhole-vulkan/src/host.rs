@@ -115,6 +115,66 @@ impl Requirements {
     }
     fn mask(self)->u32{u32::from(self.mesh)|u32::from(self.graphics)<<1|u32::from(self.bc)<<2|u32::from(self.images)<<3|u32::from(self.translated)<<4|u32::from(self.bda)<<5}
 }
+// The consolidated synthetic profile is explicit and fail-closed.
+// Production title features are negotiated separately; do not infer them.
+fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool>{
+    let Some(profile)=get("WORMHOLE_NATIVE_MVP") else{return Ok(false);};
+    if profile!="1"||mask!=18{return Err("invalid consolidated MVP feature mask".into());}
+    for (name,value) in [
+        ("WORMHOLE_NATIVE_GRAPHICS","1"),("WORMHOLE_NATIVE_COMPUTE","1"),
+        ("WORMHOLE_NATIVE_PRESENT","1"),("WORMHOLE_NATIVE_INLINE_ROOTS","1"),
+        ("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS","1"),("WORMHOLE_NATIVE_BUFFER_TABLES","1"),
+        ("WORMHOLE_NATIVE_TEXTURE_HEAPS","1"),("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","128"),
+        ("WORMHOLE_NATIVE_GPU_ARENA_MIB","32"),
+    ]{
+        if get(name).as_deref()!=Some(value){return Err(format!("MVP missing or invalid {name}").into());}
+    }
+    for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE",
+        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XMEM_WRITEBACK",
+        "WORMHOLE_NATIVE_XMEM_ACCESS","WORMHOLE_NATIVE_XDAT_HELPER"]{
+        if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
+    }
+    for name in ["WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT","WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE",
+        "WORMHOLE_NATIVE_SHADER_CACHE"]{
+        if !get(name).is_some_and(|p|std::path::Path::new(&p).is_absolute()){
+            return Err(format!("MVP invalid {name}").into());
+        }
+    }
+    let cpu=get("WORMHOLE_REQUIRE_CPU").as_deref()==Some("1");
+    let device=get("WORMHOLE_REQUIRE_DEVICE_ID");
+    if cpu==device.is_some()||device.as_deref().is_some_and(|s|parse_device_id(s).is_err()){
+        return Err("MVP requires exactly one explicit GPU selector".into());
+    }
+    Ok(true)
+}
+#[cfg(test)]
+mod mvp_profile_tests{
+    use super::*;
+    #[test]
+    fn exact_profile_and_incompatible_switches(){
+        let mut env=std::collections::BTreeMap::from([
+            ("WORMHOLE_NATIVE_MVP","1"),("WORMHOLE_NATIVE_GRAPHICS","1"),
+            ("WORMHOLE_NATIVE_COMPUTE","1"),("WORMHOLE_NATIVE_PRESENT","1"),
+            ("WORMHOLE_NATIVE_INLINE_ROOTS","1"),("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS","1"),
+            ("WORMHOLE_NATIVE_BUFFER_TABLES","1"),("WORMHOLE_NATIVE_TEXTURE_HEAPS","1"),
+            ("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","128"),("WORMHOLE_NATIVE_GPU_ARENA_MIB","32"),
+            ("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT","/local/script"),("WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE","/local/source"),
+            ("WORMHOLE_NATIVE_SHADER_CACHE","/local/cache"),("WORMHOLE_REQUIRE_CPU","1"),
+        ]);
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
+        assert!(validate_mvp_profile(2,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_XBOX_SPARSE","1");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.remove("WORMHOLE_NATIVE_XBOX_SPARSE");
+        env.insert("WORMHOLE_REQUIRE_DEVICE_ID","10de:28e1");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.remove("WORMHOLE_REQUIRE_CPU");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
+        env.remove("WORMHOLE_NATIVE_PRESENT");
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        assert!(!validate_mvp_profile(0,|_|None).unwrap());
+    }
+}
 /// Field order is intentional: destroy device, instance, then loader/callback data.
 pub(crate) struct Context {
     buffers:Option<crate::persistent::Store>,
@@ -334,7 +394,12 @@ impl Context {
         let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
-    pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}
+    pub(crate) fn session(mask:u32)->Result<Self>{
+        if validate_mvp_profile(mask,|key|std::env::var(key).ok())?{
+            println!("MVP PROFILE accepted mask={mask} backend=native-vulkan");
+        }
+        Self::new(Requirements::from_mask(mask)?,true)
+    }
     pub(crate) fn supports(&self,plan:&runtime::Plan)->bool{
         Requirements::for_plan(Some(plan),None).mask() & !self.requirements.mask()==0
     }
