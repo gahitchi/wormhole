@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 
+import launch_supervisor as supervisor
 from binary_input import assemble_fixture
 from check_mvp_exports import verify as verify_exports
 from prepare_compute_library import fspx_container
@@ -226,6 +227,7 @@ def launch(a):
     bundle, out, source = a.bundle.resolve(), a.out.resolve(), a.source.resolve()
     require(out != bundle and bundle not in out.parents and out not in bundle.parents,
             "receipt must be separate from bundle")
+    check_revision(a.revision)
     verify_bundle(bundle, a.revision, a.software)
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
@@ -254,19 +256,22 @@ def launch(a):
         guest = stage / "xbox-compute-guest.exe"
         env.update(WORMHOLE_NATIVE_MVP_XMEM="1", WORMHOLE_NATIVE_XMEM_ACCESS="1",
                    WORMHOLE_NATIVE_XMEM_WRITEBACK="1", WINEDLLOVERRIDES="xmem=n;d3d12_xs_native=n;d3d12=b")
-    # Initialize the isolated prefix before opening the host's 60s accept window.
-    with (out / "wineboot.log").open("w") as log:
-        run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-    cmd = [sys.executable, "-E", "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
-           "--guest", guest, "--shaders", bundle,
-           "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
-            "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
-    if a.xmem_fixture:
-        cmd.extend(["--guest-marker", "MVP XMEM DATAFLOW PASS compute_words=16 cross_page_bytes=64 writes=2 guards=2 leases_balanced=1"])
+    # Reuse the qualified production supervisor for the consolidated run.
+    wine=shutil.which(a.wine)
+    require(wine is not None,"Wine executable unavailable")
+    server=pathlib.Path(wine).parent/"wineserver"
+    require(server.is_file() and os.access(server,os.X_OK),"matching wineserver unavailable")
+    env["WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"]="1"
+    host_markers=["V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
     if not a.software:
-        cmd.extend(["--require-device", a.device])
-    run(cmd, env=env)
+        vendor,device=a.device.lower().split(":")
+        host_markers.append(f"selected_identity vendor={vendor} device={device} ")
+    guest_markers=("MVP XMEM DATAFLOW PASS compute_words=16 cross_page_bytes=64 writes=2 guards=2 leases_balanced=1",) if a.xmem_fixture else ()
+    supervisor.run_peer(bundle/"native-host",guest,bundle,out/"execution",env,wine,str(server),
+                        marker=GUEST_MARKER,host_markers=host_markers,guest_markers=guest_markers,timeout=330)
     host = (out / "execution/host.log").read_text()
+    if not a.software:
+        require("type=CPU" not in next(s for s in host.splitlines() if s.startswith("selected_identity ")),"CPU substitution rejected")
     for marker in HOST_MARKERS:
         if capacity and marker.startswith("V06 GPU_ARENA_CREATE bytes="):
             marker="V06 GPU_ARENA_CREATE bytes="+str(a.arena_mib*1024*1024)
@@ -290,8 +295,9 @@ def launch(a):
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
                "logs": {n: sha(out / "execution" / n) for n in ("host.log", "guest.log")},
-               "wineboot_sha256": sha(out / "wineboot.log")}
-    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+               "wineboot_sha256": sha(out / "execution/wineboot.log"),
+               "supervision_sha256": sha(out / "execution/supervision.json")}
+    supervisor.atomic_json(out / "receipt.json",receipt)
     print("MVP LAUNCH PASS")
 
 def main():
