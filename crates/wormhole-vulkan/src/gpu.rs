@@ -1427,7 +1427,7 @@ fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk
     let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
     draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color,None,None);
 }
-fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
+pub(crate) fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>,mesh:Option<&ash::ext::mesh_shader::Device>){
     draw_push_depth_view(d,cb,view,pipeline,layout,width,height,clip,stages,push,vertex,mesh,None);
 }
@@ -1833,4 +1833,28 @@ fn draw_msaa_stencil(r:&mut Resources<'_>,instance:&Instance,physical:vk::Physic
         d.cmd_end_rendering(cb);
     }
     Ok(())
+}
+
+// V06I persistent graphics object. Temporary modules and the construction
+// scope are destroyed immediately; pipeline/layout survive across batches.
+pub(crate) struct PersistentGraphics{
+    device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
+}
+impl PersistentGraphics{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32])->Result<Self>{
+        check_graphics_fixture(instance,physical,vs,ps,false,false,false,false)?;
+        let props=unsafe{instance.get_physical_device_memory_properties(physical)};
+        let mut r=Resources::new(d,props,HeapLimits::new(vec![]),PlacementMode::Default);
+        if let Some(cache)=cache{r.cache=cache;}
+        let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT).offset(0).size(128)];
+        let layout=r.layout(&[],&push)?;
+        let pipeline=make_graphics_modules(&mut r,layout,vs,ps,15,false)?;
+        debug_assert_eq!(r.pipelines.last().copied(),Some(pipeline));
+        debug_assert_eq!(r.layouts.last().copied(),Some(layout));
+        r.pipelines.pop();r.layouts.pop();
+        Ok(Self{device:d.clone(),pipeline,layout})
+    }
+}
+impl Drop for PersistentGraphics{
+    fn drop(&mut self){unsafe{self.device.destroy_pipeline(self.pipeline,None);self.device.destroy_pipeline_layout(self.layout,None);}}
 }

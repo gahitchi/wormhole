@@ -318,7 +318,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{Self::new(Requirements::from_mask(mask)?,true)}

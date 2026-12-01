@@ -12,21 +12,23 @@ impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulk
 struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64}
 struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,allocated:u64,initialized:bool}
 #[derive(Clone,Copy)]
-enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32)}
+enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
+    Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 pub(crate) struct Store{
-    device:Device,props:vk::PhysicalDeviceMemoryProperties,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,props:vk::PhysicalDeviceMemoryProperties,
+    library:Option<crate::programs::Library>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,
     live:BTreeMap<u64,Buffer>,images:BTreeMap<u64,Image>,next:u64,logical:u64,allocated:u64,max_count:usize,
 }
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let max_count=unsafe{instance.get_physical_device_properties(physical)}.limits.max_memory_allocation_count.min(64) as usize;
         let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),None)?};
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{device:device.clone(),props,queue,timeline,pool,cb,live:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
+        Ok(Self{device:device.clone(),instance:instance.clone(),physical,cache,graphics,library:None,pipelines:BTreeMap::new(),props,queue,timeline,pool,cb,live:BTreeMap::new(),images:BTreeMap::new(),next:1,logical:0,allocated:0,max_count})
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
@@ -192,6 +194,24 @@ impl Store{
         self.images.insert(id,Image{handle,view,memory,width,height,allocated,initialized:false});
         self.next=next;self.logical+=logical;self.allocated+=allocated;Ok(id)
     }
+    pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
+        if !self.graphics{return Err(Error::Invalid);}
+        let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
+        if self.pipelines.len()>=128{return Err(Error::Limit);}
+        if self.library.is_none(){
+            self.library=Some(crate::programs::Library::load(dir).map_err(|e|{eprintln!("V06I library: {e}");Error::Backend})?);
+        }
+        let package=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps)
+            .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
+        self.pipelines.insert(id,pipeline);self.next=next;
+        println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
+        Ok(id)
+    }
+    pub(crate) fn graphics_destroy(&mut self,id:u64)->Result<()>{
+        self.pipelines.remove(&id).ok_or(Error::Invalid)?;Ok(())
+    }
     fn image_range()->vk::ImageSubresourceRange{
         vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1)
     }
@@ -218,6 +238,17 @@ impl Store{
                     let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*4)).ok_or(Error::Invalid)?;
                     let buf=self.range(a,b,n)?;
                     native.push(ImageCommand::Read(img.handle,buf.handle,b,(c/4) as u32,img.width,img.height));
+                },
+                3=>{
+                    if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
+                    let pipeline=self.pipelines.get(&a).ok_or(Error::Invalid)?;
+                    let color=[b as u32,(b>>32) as u32,c as u32,(c>>32) as u32];
+                    if !color.iter().all(|&v|matches!(v,0|0x3f800000)){return Err(Error::Invalid);}
+                    let rect=[e as u16 as u32,(e>>16) as u16 as u32,(e>>32) as u16 as u32,(e>>48) as u16 as u32];
+                    if rect[2]==0||rect[3]==0||rect[0]+rect[2]>img.width||rect[1]+rect[3]>img.height{return Err(Error::Invalid);}
+                    let mut push=[0u8;128];
+                    for (i,v) in color.iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&v.to_ne_bytes());}
+                    native.push(ImageCommand::Draw(img.handle,img.view,img.width,img.height,pipeline.pipeline,pipeline.layout,push,rect));
                 },
                 _=>return Err(Error::Invalid)
             }
@@ -251,6 +282,13 @@ impl Store{
                             .image_extent(vk::Extent3D{width,height,depth:1})];
                         d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffer,&copy);
                         transition(d,cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::Draw(image,view,width,height,pipeline,layout,push,rect)=>{
+                        transition(d,cb,image,vk::ImageLayout::GENERAL,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        crate::gpu::draw_push_view(d,cb,view,pipeline,layout,width,height,
+                            crate::texture::DrawRect{x:rect[0],y:rect[1],width:rect[2],height:rect[3]},
+                            vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None);
+                        transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
                 // Also orders overlapping destination buffer writes.
@@ -280,6 +318,7 @@ impl Drop for Store{
         unsafe{
             let _=self.device.device_wait_idle();
             self.device.destroy_command_pool(self.pool,None);
+            self.pipelines.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);self.device.free_memory(i.memory,None);}
             for b in self.live.values(){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
         }

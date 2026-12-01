@@ -48,6 +48,8 @@ fn dispatch(s:&mut Session,dir:&[u8],op:u32,b:&[u8])->Reply{
         20 if b.len()==8=>{let mut image=0;let code=unsafe{p::wh_native_image_create_v2(id,u32_at(b,0),u32_at(b,4),&mut image)};result(code,image.to_le_bytes().to_vec())},
         21 if !b.is_empty()&&b.len()%48==0&&b.len()<=256*48=>result(unsafe{p::wh_native_image_batch_v2(id,b.as_ptr(),b.len())},vec![]),
         22 if b.len()==8=>result(p::wh_native_image_destroy_v2(id,u64_at(b,0)),vec![]),
+        23 if (15..=3*1024*1024+12).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::wh_native_graphics_create_v2(id,b.as_ptr(),b.len(),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
+        24 if b.len()==8=>result(p::wh_native_graphics_destroy_v2(id,u64_at(b,0)),vec![]),
         _=>Err(INVALID)
     }
 }

@@ -201,3 +201,20 @@ pub unsafe extern "C" fn wh_native_image_batch_v2(id:u64,input:*const u8,len:usi
         buffer_call(id,|s|s.image_batch(&items))
     })
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_graphics_create_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
+    if input.is_null()||out.is_null()||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
+    status(||{
+        let data=unsafe{slice::from_raw_parts(input,len)};
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data))
+            .map_err(|e|match e{crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
+        unsafe{out.write_unaligned(handle)};Ok(())
+    })
+}
+#[no_mangle]
+pub extern "C" fn wh_native_graphics_destroy_v2(id:u64,pipeline:u64)->i32{
+    status(||buffer_call(id,|s|s.graphics_destroy(pipeline)))
+}

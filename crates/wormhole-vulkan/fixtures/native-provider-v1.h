@@ -52,6 +52,12 @@ int32_t wh_native_buffer_copy_many_v2(uint64_t id,const uint8_t *input,size_t le
 int32_t wh_native_image_create_v2(uint64_t id,uint32_t width,uint32_t height,uint64_t *out);
 int32_t wh_native_image_destroy_v2(uint64_t id,uint64_t image);
 int32_t wh_native_image_batch_v2(uint64_t id,const uint8_t *input,size_t len);
+/* Exact registered guest root/VS/PS bytes, each prefixed by a u32 length
+ * (three lengths first). Persistent graphics profile: four pixel SGPRs,
+ * no descriptors, one RGBA8 attachment, triangle list. Image opcode 3:
+ * {3,image,pipeline,rg_bits,ba_bits,packed_xywh_u16}. */
+int32_t wh_native_graphics_create_v2(uint64_t id,const uint8_t *input,size_t len,uint64_t *out);
+int32_t wh_native_graphics_destroy_v2(uint64_t id,uint64_t pipeline);
 #ifdef __cplusplus
 }
 #endif
