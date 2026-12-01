@@ -13,6 +13,7 @@ on:
       - 'tools/native-vulkan/test_translated_sampler.py'
       - 'tools/native-vulkan/qualify_leonida_graphics.py'
       - 'tools/native-vulkan/test_translated_graphics.py'
+      - 'tools/native-vulkan/test_vertex_fetch.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -57,6 +58,8 @@ jobs:
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-linked-software" --linked --software
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-smooth-strict" --smooth
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-smooth-software" --smooth --software
+          python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-fetch-strict" --fetch
+          python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-fetch-software" --fetch --software
       - name: Execute translated wave64 split ABI on software Vulkan
         run: |
           rustup toolchain install 1.85.1 --profile minimal
@@ -75,6 +78,7 @@ jobs:
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-software" --out "$RUNNER_TEMP/graphics-test" --mode staged --software
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-linked-software" --out "$RUNNER_TEMP/graphics-linked-test" --mode staged --software --linked --unlinked-compiler "$RUNNER_TEMP/graphics-software"
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-smooth-software" --out "$RUNNER_TEMP/graphics-smooth-test" --mode staged --software --smooth --unlinked-compiler "$RUNNER_TEMP/graphics-software"
+          python3 tools/native-vulkan/test_vertex_fetch.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-fetch-software" --out "$RUNNER_TEMP/graphics-fetch-test" --mode staged --software
       - name: Preserve compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -121,4 +125,11 @@ jobs:
             ${{ runner.temp }}/graphics-smooth-software/modules/
             ${{ runner.temp }}/graphics-smooth-software/inputs/
             ${{ runner.temp }}/graphics-smooth-test/
+            ${{ runner.temp }}/graphics-fetch-strict/receipt.json
+            ${{ runner.temp }}/graphics-fetch-strict/modules/
+            ${{ runner.temp }}/graphics-fetch-strict/inputs/
+            ${{ runner.temp }}/graphics-fetch-software/receipt.json
+            ${{ runner.temp }}/graphics-fetch-software/modules/
+            ${{ runner.temp }}/graphics-fetch-software/inputs/
+            ${{ runner.temp }}/graphics-fetch-test/
           if-no-files-found: warn
