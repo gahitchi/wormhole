@@ -2,6 +2,7 @@
 ; Exact named ordinals reconciled in V00. Do not invent the others.
 LIBRARY d3d12_xs_native
 EXPORTS
+    D3D12SerializeVersionedRootSignature=wh_serialize_versioned_root_signature @11
     D3D12XboxCreateDevice             @13
     D3D12XboxGetProcessDebugFlags     @15
     D3D12XboxSetProcessDebugFlags     @16
