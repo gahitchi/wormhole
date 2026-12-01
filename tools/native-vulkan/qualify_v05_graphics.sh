@@ -34,6 +34,8 @@ echo "=== V05E3 SMOOTH GRAPHICS COMPILER ==="
 python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$SOURCE" --out "$OUT/compiler-smooth" --smooth
 echo "=== V05E4 VERTEX FETCH COMPILER ==="
 python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$SOURCE" --out "$OUT/compiler-fetch" --fetch
+echo "=== V05E5 BINDLESS GRAPHICS COMPILER ==="
+python3 tools/native-vulkan/qualify_leonida_bindless_graphics.py --source "$SOURCE" --out "$OUT/compiler-bindless"
 echo "=== BUILD NATIVE RUNTIME ==="
 cargo build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml
 BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
@@ -48,6 +50,8 @@ echo "=== V05E3 SMOOTH GRAPHICS ==="
 python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler-smooth" --out "$OUT/smooth-test" --mode device --smooth --unlinked-compiler "$OUT/compiler"
 echo "=== V05E4 VERTEX FETCH ==="
 python3 tools/native-vulkan/test_vertex_fetch.py --binary "$BIN" --compiler "$OUT/compiler-fetch" --out "$OUT/fetch-test" --mode device
+echo "=== V05E5 BINDLESS GRAPHICS ==="
+python3 tools/native-vulkan/test_bindless_graphics.py --binary "$BIN" --compiler "$OUT/compiler-bindless" --out "$OUT/bindless-test" --mode device
 rm -rf -- "$OUT/target"
-echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1 flat_link=1 smooth_link=1 vertex_fetch=1"
+echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1 flat_link=1 smooth_link=1 vertex_fetch=1 bindless_graphics=1"
 echo "Receipts: $OUT"

@@ -15,6 +15,7 @@ on:
       - 'tools/native-vulkan/test_translated_graphics.py'
       - 'tools/native-vulkan/test_vertex_fetch.py'
       - 'tools/native-vulkan/qualify_leonida_bindless_graphics.py'
+      - 'tools/native-vulkan/test_bindless_graphics.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -83,6 +84,9 @@ jobs:
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-linked-software" --out "$RUNNER_TEMP/graphics-linked-test" --mode staged --software --linked --unlinked-compiler "$RUNNER_TEMP/graphics-software"
           python3 tools/native-vulkan/test_translated_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-smooth-software" --out "$RUNNER_TEMP/graphics-smooth-test" --mode staged --software --smooth --unlinked-compiler "$RUNNER_TEMP/graphics-software"
           python3 tools/native-vulkan/test_vertex_fetch.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-fetch-software" --out "$RUNNER_TEMP/graphics-fetch-test" --mode staged --software
+      - name: Validate fragment bindless graphics lowering without GPU feature assumptions
+        run: |
+          python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
       - name: Preserve compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -140,4 +144,5 @@ jobs:
             ${{ runner.temp }}/graphics-bindless/compile.log
             ${{ runner.temp }}/graphics-bindless/modules/
             ${{ runner.temp }}/graphics-bindless/inputs/
+            ${{ runner.temp }}/graphics-bindless-lower/
           if-no-files-found: warn
