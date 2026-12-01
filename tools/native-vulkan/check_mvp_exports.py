@@ -13,7 +13,7 @@ EXPECTED = {"D3D12XboxCreateDevice": 13,
             "D3D12XboxGetProcessDebugFlags": 15,
             "D3D12XboxSetProcessDebugFlags": 16}
 
-def exports(data):
+def exports(data, *, reference=False):
     def fail(msg):
         raise ValueError(msg)
     def unpack(fmt, off):
@@ -74,12 +74,18 @@ def exports(data):
     for i in range(nn):
         name = string(unpack("<I", np+i*4)[0])
         idx, = unpack("<H", op+i*2)
-        if not name or name in result or idx >= nf or idx in seen:
+        if not name or name in result or idx >= nf or (idx in seen and not reference):
             fail("duplicate or invalid export")
         target, = unpack("<I", fp+idx*4)
-        if not target or exp_rva <= target < exp_rva+exp_size:
-            fail("missing or forwarded export: " + name)
-        rva(target, 1)
+        if not target:
+            fail("missing export: " + name)
+        if exp_rva <= target < exp_rva+exp_size:
+            if not reference:
+                fail("forwarded export: " + name)
+            if "." not in string(target):
+                fail("invalid reference forwarder")
+        else:
+            rva(target, 1)
         result[name] = base+idx
         seen.add(idx)
     # Holes in the ordinal range are permitted, but unnamed nonzero entries are not.
