@@ -117,8 +117,54 @@ static int mvp_verify_present(void *q,MvpGraphics *g){
     AT(g->image,2,Release)(g->image);AT(g->readback,2,Release)(g->readback);
     return 0;
 }
+/* Synthetic-only cross-queue dataflow: compute result -> XMem scattered
+ * backing -> aliased source -> native readback, with the same device.
+ * No writable shader VA into XMem, no mixed-list XMem submission. */
+typedef HRESULT (WINAPI *Register)(void *,uint64_t,UINT,SIZE_T *);
+typedef void (WINAPI *Unregister)(void *,SIZE_T);
+typedef HRESULT (WINAPI *VirtualPlace)(void *,uint64_t,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef void (WINAPI *FixtureConfigure)(unsigned);
+typedef void *(WINAPI *FixturePages)(void);
+typedef unsigned (WINAPI *FixtureCounter)(void);
+typedef void (WINAPI *FixtureFree)(void);
+static int mvp_xmem_publish(void *d,void *computed,void *readback){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    FixtureConfigure configure=(FixtureConfigure)(Slot)GetProcAddress(xm,"fixture_configure");
+    FixturePages pages=(FixturePages)(Slot)GetProcAddress(xm,"fixture_pages");
+    FixtureFree free_pages=(FixtureFree)(Slot)GetProcAddress(xm,"fixture_free_pages");
+    FixtureCounter acquired=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_acquired"),released=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_released");
+    FixtureCounter notes=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_notes"),bytes=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_note_bytes"),invalid=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_note_invalid");
+    CHECK(configure&&pages&&free_pages&&acquired&&released&&notes&&bytes&&invalid);
+    uint8_t *mem=pages();CHECK(mem);configure(7);
+    mem[65536-33]=0x9b;mem[2*65536+32]=0x6c;
+    SIZE_T pool=0;CHECK(!AT(d,74,Register)(d,0x10000,2,&pool)&&pool);
+    D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=64;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    void *w=NULL,*r=NULL,*q=NULL,*a=NULL,*l=NULL;
+    CHECK(!AT(d,44,VirtualPlace)(d,0x1ffe0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&w));
+    CHECK(!AT(d,44,VirtualPlace)(d,0x1ffe0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&r));
+    D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COPY;uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COPY,0,1,0};
+    CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
+    AT(l,15,Copy)(l,w,0,computed,0,64);
+    AT(l,15,Copy)(l,readback,0,r,0,64);
+    CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+    D3D12_RANGE full={0,64},empty={0,0};uint32_t *mapped=NULL;
+    CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped)&&mapped);
+    for(unsigned i=0;i<16;i++){
+        uint32_t v;memcpy(&v,mem+(i<8?65536-32+i*4:2*65536+(i-8)*4),4);
+        CHECK(v==17&&mapped[i]==17);
+    }
+    AT(readback,9,Unmap)(readback,0,&empty);
+    CHECK(mem[65536-33]==0x9b&&mem[2*65536+32]==0x6c);
+    CHECK(notes()==2&&bytes()==64&&!invalid()&&acquired()==released());
+    AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);
+    AT(w,2,Release)(w);AT(r,2,Release)(r);AT(d,75,Unregister)(d,pool);
+    CHECK(acquired()==released());free_pages();FreeLibrary(xm);
+    puts("MVP XMEM DATAFLOW PASS compute_words=16 cross_page_bytes=64 writes=2 guards=2 leases_balanced=1");
+    return 0;
+}
 static int table_compute(void){
-    int mvp=getenv("WORMHOLE_NATIVE_MVP")!=NULL;MvpGraphics graphics={0};
+    int mvp=getenv("WORMHOLE_NATIVE_MVP")!=NULL;int xmem=getenv("WORMHOLE_NATIVE_MVP_XMEM")!=NULL;MvpGraphics graphics={0};
+    CHECK(!xmem||mvp);
     static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -158,11 +204,11 @@ static int table_compute(void){
     v=57;AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);
     if(mvp){mvp_draw(l,&graphics,1);mvp_readback(l,&graphics);}
     AT(l,15,Copy)(l,readback,0,x,0,512);CHECK(!AT(l,9,NoArg)(l));
-    AT(cpu,2,Release)(cpu);AT(gpu,2,Release)(gpu);AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(x,2,Release)(x);
+    AT(cpu,2,Release)(cpu);AT(gpu,2,Release)(gpu);AT(root,2,Release)(root);AT(pso,2,Release)(pso);if(!xmem)AT(x,2,Release)(x);
     void *lists[]={l};AT(q,10,Execute)(q,1,lists);
     D3D12_RANGE full={0,512},empty={0,0};uint32_t *mapped=NULL;CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped));
     for(unsigned i=0;i<128;i++)CHECK(mapped[i]==(i<64?17u:57u));
-    AT(readback,9,Unmap)(readback,0,&empty);if(mvp)CHECK(!mvp_verify_present(q,&graphics));AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
+    AT(readback,9,Unmap)(readback,0,&empty);if(mvp)CHECK(!mvp_verify_present(q,&graphics));if(xmem){CHECK(!mvp_xmem_publish(d,x,readback));AT(x,2,Release)(x);}AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
     CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);puts("V06 RAW TABLE PASS dispatches=2 words=128 snapshots=2 missing_rejected=1");
     if(mvp)puts("MVP CONSOLIDATED PASS devices=1 lists=1 dispatches=2 draws=2 words=128 pixels=64 presents=1");
     return 0;
