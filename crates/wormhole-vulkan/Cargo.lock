@@ -28,6 +28,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuxbox-xg-layout"
+version = "0.1.0"
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -38,4 +42,5 @@ name = "wormhole-vulkan"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "tuxbox-xg-layout",
 ]

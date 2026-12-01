@@ -9,3 +9,4 @@ publish = false
 
 [dependencies]
 ash = "=0.38.0"
+tuxbox-xg-layout = { path = "vendor/tuxbox-xg-layout" }

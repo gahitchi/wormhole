@@ -1,0 +1,85 @@
+{
+  "repository": "https://github.com/brcly/TuxBox",
+  "revision": "6e2c5dab406139014ed3f710151de023519c4265",
+  "tree": "6e2c5dab406139014ed3f710151de023519c4265",
+  "source_tree": "e25bf603f654a809f1d38c728acf2a8a1b83727c",
+  "files": [
+    {
+      "path": "src/addresses.rs",
+      "upstream_path": "runtime/xg-layout/src/addresses.rs",
+      "git_blob": "1d915f6fffbc1a5f518411b03d1eb54c54a1642f",
+      "bytes": 6577,
+      "modified": false
+    },
+    {
+      "path": "src/depth.rs",
+      "upstream_path": "runtime/xg-layout/src/depth.rs",
+      "git_blob": "bd7151a7afb18a954faf9a7d95585f9670b2f7e6",
+      "bytes": 9592,
+      "modified": true
+    },
+    {
+      "path": "src/element.rs",
+      "upstream_path": "runtime/xg-layout/src/element.rs",
+      "git_blob": "bda8853f9b703724db469beaf50337fca2d00bac",
+      "bytes": 11202,
+      "modified": false
+    },
+    {
+      "path": "src/lib.rs",
+      "upstream_path": "runtime/xg-layout/src/lib.rs",
+      "git_blob": "b4a92d2e6a590258816570ef1b154fd92122df73",
+      "bytes": 12851,
+      "modified": true
+    },
+    {
+      "path": "src/msaa_color.rs",
+      "upstream_path": "runtime/xg-layout/src/msaa_color.rs",
+      "git_blob": "ec3bb29a1d63b6d50fac6264c92e8b729d867008",
+      "bytes": 4388,
+      "modified": true
+    },
+    {
+      "path": "src/tests/addresses.rs",
+      "upstream_path": "runtime/xg-layout/src/tests/addresses.rs",
+      "git_blob": "d167f875d2a276b01d53b5857bf3faa19ad8431d",
+      "bytes": 10052,
+      "modified": false
+    },
+    {
+      "path": "src/tests/lib.rs",
+      "upstream_path": "runtime/xg-layout/src/tests/lib.rs",
+      "git_blob": "3338afebf77c9efb1136283b646f563fb4be1d9f",
+      "bytes": 15787,
+      "modified": false
+    },
+    {
+      "path": "src/tiled.rs",
+      "upstream_path": "runtime/xg-layout/src/tiled.rs",
+      "git_blob": "7711848ee373cefee0814675255b66ad979e19fc",
+      "bytes": 9836,
+      "modified": false
+    },
+    {
+      "path": "src/volume.rs",
+      "upstream_path": "runtime/xg-layout/src/volume.rs",
+      "git_blob": "adeb2b91c330e0e962eec82ec9584294bfc1db02",
+      "bytes": 5536,
+      "modified": false
+    },
+    {
+      "path": "LICENSE",
+      "upstream_path": "LICENSE",
+      "git_blob": "d645695673349e3947e8e5ae42332d0ac3164cd7",
+      "bytes": 11358,
+      "modified": false
+    },
+    {
+      "path": "licenses/tombox-Apache-2.0.txt",
+      "upstream_path": "docs/licenses/tombox/Apache-2.0.txt",
+      "git_blob": "137069b823873b8bcf42979bcf8e9371052d26a2",
+      "bytes": 10280,
+      "modified": false
+    }
+  ]
+}

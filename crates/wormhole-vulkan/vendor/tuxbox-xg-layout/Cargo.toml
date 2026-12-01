@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+# Wormhole portability modification: standalone host-only build metadata.
+[package]
+name = "tuxbox-xg-layout"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
