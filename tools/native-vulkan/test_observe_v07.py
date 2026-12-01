@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Observation wiring tests; no private application or physical GPU."""
+import argparse
+import pathlib
+import tempfile
+import unittest
+from unittest.mock import patch
+import observe_v07 as observation
+import launch_supervisor as sup
+
+class ObservationTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=pathlib.Path(tmp.name)
+
+    def test_explicit_authorization_before_inputs(self):
+        a=argparse.Namespace(revision="a"*40,authorize_initialization=False)
+        with patch("observe_v07.mvp.check_revision"),patch("observe_v07.load_inputs") as load:
+            with self.assertRaisesRegex(RuntimeError,"explicit authorized"):
+                observation.launch(a)
+            load.assert_not_called()
+
+    def test_private_namespace_command(self):
+        records=[{"name":"example.exe","source":"/local/application/example.exe"},
+                 {"name":"d3d12_xs.dll","source":"/local/provider/d3d12_xs.dll"}]
+        config=self.root/"private-config.json"
+        with patch("observe_v07.shutil.which",return_value="/usr/bin/bwrap"):
+            args=observation.mount_command(self.root,records,config,":0")
+        for flag in ("--unshare-net","--unshare-pid","--die-with-parent","--remount-ro","--authorize-initialization"):
+            self.assertIn(flag,args)
+        self.assertIn(str(self.root/"application/example.exe"),args)
+        self.assertIn(str(self.root/"application/d3d12_xs.dll"),args)
+        self.assertNotIn(["--dev-bind","/dev","/dev"],[args[i:i+3] for i in range(len(args)-2)])
+        self.assertEqual(args[-3:],["--worker",str(config),"--authorize-initialization"])
+
+    def test_log_guard(self):
+        from collections import namedtuple
+        Usage=namedtuple("Usage","total used free")
+        log=self.root/"guest.log"
+        with log.open("wb") as f:f.truncate(128*1024**2+1)
+        with patch("observe_v07.pathlib.Path.read_text",return_value="MemAvailable: 9999999 kB"),patch(
+                "observe_v07.shutil.disk_usage",return_value=Usage(100,0,10*1024**3)):
+            with self.assertRaisesRegex(sup.LaunchFailure,"diagnostic log limit"):
+                observation.guard(self.root)
+
+    def test_low_memory_guard(self):
+        with patch("observe_v07.pathlib.Path.read_text",return_value="MemAvailable: 1234 kB"):
+            with self.assertRaisesRegex(sup.LaunchFailure,"low available system RAM"):
+                observation.guard(self.root)
+
+if __name__=="__main__":
+    unittest.main()
