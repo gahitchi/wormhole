@@ -62,7 +62,7 @@ pub unsafe extern "C" fn wh_native_execute_v1(
 // V06B: opaque, never-reused IDs. Serialize entry into Vulkan and ensure
 // close cannot race a submission. This is a bounded experimental registry.
 use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
-struct Session{context:host::Context,shader_dir:std::path::PathBuf}
+struct Session{context:host::Context,shader_dir:std::path::PathBuf,failed:bool}
 struct Sessions{next:u64,live:BTreeMap<u64,Session>}
 fn sessions()->&'static Mutex<Sessions>{
     static LIVE:OnceLock<Mutex<Sessions>>=OnceLock::new();
@@ -84,7 +84,7 @@ pub unsafe extern "C" fn wh_native_open_v2(dir:*const u8,len:usize,features:u32,
         if registry.live.len()>=8{return Err(SIZE);}
         let id=registry.next;let next=id.checked_add(1).ok_or(SIZE)?;
         let context=host::Context::session(features).map_err(|e|{eprintln!("V06B open: {e}");BACKEND})?;
-        registry.live.insert(id,Session{context,shader_dir:path.into()});registry.next=next;
+        registry.live.insert(id,Session{context,shader_dir:path.into(),failed:false});registry.next=next;
         unsafe{out.write_unaligned(id)};Ok(())
     })
 }
@@ -100,8 +100,9 @@ pub unsafe extern "C" fn wh_native_submit_v2(id:u64,input:*const u8,len:usize,ou
         if plan.reads().iter().try_fold(0usize,|x,s|x.checked_add(s.size as usize)).ok_or(SIZE)?!=n{return Err(SIZE);}
         let mut registry=sessions().lock().map_err(|_|PANIC)?;
         let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
         if !session.context.supports(&plan){return Err(UNSUPPORTED);}
-        let receipt=session.context.execute(&session.shader_dir,&plan).map_err(|e|{eprintln!("V06B submit: {e}");BACKEND})?;
+        let receipt=match session.context.execute(&session.shader_dir,&plan){Ok(r)=>r,Err(e)=>{session.failed=true;eprintln!("V06B submit: {e}");return Err(BACKEND);}};
         if receipt.outputs.len()!=plan.reads().len()||receipt.outputs.iter().zip(plan.reads()).any(|(b,s)|b.len()!=s.size as usize){return Err(BACKEND);}
         let out=unsafe{slice::from_raw_parts_mut(output,n)};
         let mut offset=0;
@@ -116,7 +117,9 @@ pub unsafe extern "C" fn wh_native_timeline_v2(id:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
     status(||{
         let registry=sessions().lock().map_err(|_|PANIC)?;
-        let value=registry.live.get(&id).ok_or(INVALID)?.context.timeline().map_err(|_|BACKEND)?;
+        let session=registry.live.get(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let value=session.context.timeline().map_err(|_|BACKEND)?;
         unsafe{out.write_unaligned(value)};Ok(())
     })
 }
@@ -136,7 +139,11 @@ fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::resu
     use crate::persistent::Error;
     let mut registry=sessions().lock().map_err(|_|PANIC)?;
     let session=registry.live.get_mut(&id).ok_or(INVALID)?;
-    session.context.buffer_op(f).map_err(|e|match e{Error::Invalid=>INVALID,Error::Limit=>SIZE,Error::Backend=>BACKEND})
+    if session.failed{return Err(BACKEND);}
+    match session.context.buffer_op(f){
+        Ok(value)=>Ok(value),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
+        Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
+    }
 }
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64)->i32{
