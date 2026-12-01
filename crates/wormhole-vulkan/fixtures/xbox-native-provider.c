@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Experimental Xbox base-interface transfer subset, independently implemented.
  * Slot/signature facts reviewed against pinned TuxBox; see V06D document.
- * No host D3D12 object or Windows graphics library is used.
+ * No desktop D3D12 device or graphics execution path is used.
  */
 #include "rpc-client.h"
 #include "xmem-backing.h"
@@ -1398,6 +1398,35 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
     init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;*out=d;return S_OK;
+}
+/* Explicit CPU-only serialization service. The reference export delegates
+ * to this same standard ABI. Never create a desktop device or use a
+ * desktop graphics execution fallback. Keep the module reference alive
+ * for returned ID3DBlob objects. Only the ordinal-qualified build exports
+ * this adapter; older fixture links remain unchanged. */
+typedef HRESULT (WINAPI *SerializeRoot)(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *,ID3DBlob **,ID3DBlob **);
+static INIT_ONCE serializer_once=INIT_ONCE_STATIC_INIT;
+static SerializeRoot serialize_root;
+static BOOL CALLBACK init_serializer(PINIT_ONCE once,PVOID param,PVOID *context){
+    (void)once;(void)param;(void)context;
+    HMODULE module=LoadLibraryExW(L"d3d12.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if(module){
+        serialize_root=(SerializeRoot)(Slot)GetProcAddress(module,"D3D12SerializeVersionedRootSignature");
+        if(!serialize_root)FreeLibrary(module);
+    }
+    return TRUE;
+}
+HRESULT WINAPI wh_serialize_versioned_root_signature(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *desc,ID3DBlob **blob,ID3DBlob **error){
+    if(blob)*blob=NULL;
+    if(error)*error=NULL;
+    if(!blob)return E_POINTER;
+    if(!desc||blob==error)return E_INVALIDARG;
+    if(!InitOnceExecuteOnce(&serializer_once,init_serializer,NULL,NULL)||!serialize_root){
+        fprintf(stderr,"WORMHOLE_NATIVE_UNSUPPORTED root_signature_serializer_unavailable\n");
+        fflush(stderr);
+        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    return serialize_root(desc,blob,error);
 }
 __declspec(dllexport) HRESULT WINAPI D3D12XboxSetProcessDebugFlags(uint32_t flags){
     InterlockedExchange(&debug_flags,(LONG)(flags&0x83f00001u));return S_OK;
