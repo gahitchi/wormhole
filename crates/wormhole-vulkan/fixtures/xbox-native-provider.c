@@ -1421,15 +1421,36 @@ static int supported_profile(const uint32_t *params){
     if(params[0]==0x20004){uint32_t v[18];memcpy(v,params,sizeof(v));if(v[9]>1)return 0;v[9]=0;return memcmp(v,p4,sizeof(v))==0;}
     return 0;
 }
+static int capacity_number(const char *name,uint32_t *out){
+    const char *s=getenv(name);
+    if(!s||!*s||strlen(s)>4||(s[0]=='0'&&s[1]))return 0;
+    uint32_t n=0;
+    for(;*s;s++){if(*s<'0'||*s>'9')return 0;n=n*10+(unsigned)(*s-'0');}
+    *out=n;return 1;
+}
+static int mvp_capacity_ok(void){
+    const char *opt=getenv("WORMHOLE_NATIVE_MVP_CAPACITY");
+    const char *logical=getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB"),*arena=getenv("WORMHOLE_NATIVE_GPU_ARENA_MIB");
+    const char *physical=getenv("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB"),*reserve=getenv("WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB");
+    if(!opt)return logical&&!strcmp(logical,"128")&&arena&&!strcmp(arena,"32")&&!physical&&!reserve;
+    if(strcmp(opt,"1"))return 0;
+    uint32_t l,a,p,r;
+    if(!capacity_number("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB",&l)||
+       !capacity_number("WORMHOLE_NATIVE_GPU_ARENA_MIB",&a)||
+       !capacity_number("WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB",&p)||
+       l<128||l>8192||a<32||a>4095||p>l||a+64>p)return 0;
+    const char *cpu=getenv("WORMHOLE_REQUIRE_CPU");
+    if(cpu&&!strcmp(cpu,"1"))return !reserve;
+    return capacity_number("WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB",&r)&&r>=64&&r<=1024;
+}
 static int mvp_profile_ok(void){
     const char *mvp=getenv("WORMHOLE_NATIVE_MVP");if(!mvp)return 1;
-    if(strcmp(mvp,"1"))return 0;
+    if(strcmp(mvp,"1")||!mvp_capacity_ok())return 0;
     static const char *const required[][2]={
         {"WORMHOLE_NATIVE_GRAPHICS","1"},{"WORMHOLE_NATIVE_COMPUTE","1"},
         {"WORMHOLE_NATIVE_PRESENT","1"},{"WORMHOLE_NATIVE_INLINE_ROOTS","1"},
         {"WORMHOLE_NATIVE_DESCRIPTOR_HEAPS","1"},{"WORMHOLE_NATIVE_BUFFER_TABLES","1"},
-        {"WORMHOLE_NATIVE_TEXTURE_HEAPS","1"},{"WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB","128"},
-        {"WORMHOLE_NATIVE_GPU_ARENA_MIB","32"}
+        {"WORMHOLE_NATIVE_TEXTURE_HEAPS","1"}
     };
     static const char *const incompatible[]={
         "WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE","WORMHOLE_NATIVE_RESIDENCY",
