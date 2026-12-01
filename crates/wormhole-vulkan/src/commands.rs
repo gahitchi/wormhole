@@ -69,6 +69,7 @@ pub struct Lowered{pub wire:Vec<u8>,pub stats:Stats}
 struct Stream{
     resources:BTreeMap<u32,Resource>,active:BTreeSet<u32>,
     images:BTreeMap<u32,crate::texture::ImageDesc>,
+    xg_layouts:BTreeMap<u32,u32>,
     pending:BTreeMap<u32,(u32,u32)>,descriptor_uses:BTreeMap<(u32,u32),u64>,
     heaps:BTreeMap<u32,Heap>,pipelines:BTreeMap<u32,Pipeline>,allocators:BTreeMap<u32,Allocator>,
     lists:BTreeMap<u32,List>,fences:BTreeMap<u32,Fence>,
@@ -242,6 +243,14 @@ impl Stream{
                 if matches!(r[0],23|25){
                     let (_,_,size)=self.images.get(&r[1]).ok_or("unknown image")?.transfer(r[2],r[6])?;
                     self.access(r[4],r[5],size,if r[0]==23{COPY_SRC}else{COPY_DST})?;
+                }
+                if r[0]==28{
+                    let desc=*self.images.get(&r[1]).ok_or("unknown image")?;
+                    let layout=*self.xg_layouts.get(&r[1]).ok_or("image has no XG layout")?;
+                    let plane=crate::xg::plane(desc,layout)?;
+                    if r[3]>=desc.layers{return Err("XG layer out of range".into());}
+                    self.access(r[4],0,plane.size as u32,COPY_SRC)?;
+                    self.access(r[5],0,desc.bytes(r[2])?,COPY_DST)?;
                 }
                 self.work(r)?;
             },
@@ -425,11 +434,13 @@ impl Stream{
             35 if zero(2)=>self.reset_allocator(a)?,
             36 if zero(3)=>self.open_list(a,b,true)?,
             37 if (1..=6).contains(&a) && zero(2+a as usize)=>self.execute_group(&r[2..2+a as usize])?,
-            41 if zero(7)=>{
+            41=>{
                 if self.submitted!=0{return Err("allocation topology frozen".into());}
                 fresh(&self.images,a)?;
-                self.images.insert(a,crate::texture::ImageDesc::with_format(b,c,d,e,crate::texture::Format::parse(f)?)?);
-                self.append([5,a,b,c,d,e,f,0])?;
+                let desc=crate::texture::ImageDesc::with_format(b,c,d,e,crate::texture::Format::parse(f)?)?;
+                if g!=0{crate::xg::plane(desc,g)?;self.xg_layouts.insert(a,g);}
+                self.images.insert(a,desc);
+                self.append([5,a,b,c,d,e,f,g])?;
             },
             42 if zero(7)=>self.record(a,Record::Image([22,b,c,d,e,f,0,0]))?,
             43=>self.record(a,Record::Image([23,b,c,d,e,f,g,0]))?,
@@ -445,6 +456,7 @@ impl Stream{
                 if l.root!=2 || !matches!(l.pipeline,Some(Pipeline::Sampled)){return Err("image sample requires sampled graphics pipeline/root".into());}
                 self.record(a,Record::Image([27,b,c,d,e,f,g,0]))?;
             },
+            48 if zero(7)=>self.record(a,Record::Image([28,b,c,d,e,f,0,0]))?,
             40 if zero(4)=>{
                 if self.submitted==0{return Err("readback before submission".into());}
                 self.range(a,b,c)?;self.activate(a)?;

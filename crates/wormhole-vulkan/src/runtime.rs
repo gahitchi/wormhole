@@ -21,15 +21,17 @@ pub enum Command {
     ImageRead { sub:Subresource, dst:Span, pitch:u32 },
     ImageCopy { src:Subresource, dst:Subresource },
     ImageSample { src:Subresource, dst:Subresource },
+    Detile { src:Span, dst:Span, sub:Subresource },
     AddressAdd { src:Span, dst:Span, delta:u32 },
     Upload { dst:Span, seed:u32 },
     Barrier { span:Span },
     Translated { dst:Span, wave:u32 },
 }
-pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span>, submissions:Vec<(usize,bool)>, images:BTreeMap<u32,ImageDesc>, image_bytes:u64 }
+pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span>, submissions:Vec<(usize,bool)>, images:BTreeMap<u32,ImageDesc>, image_bytes:u64, xg:BTreeMap<Subresource,crate::xg::CopyPlan> }
 impl Plan {
     pub fn memory(&self)->&AddressSpace { &self.memory }
     pub fn images(&self)->&BTreeMap<u32,ImageDesc>{&self.images}
+    pub fn xg(&self)->&BTreeMap<Subresource,crate::xg::CopyPlan>{&self.xg}
     pub fn logical_bytes(&self)->u64{self.memory.resident_bytes()+self.image_bytes}
     pub fn commands(&self)->&[Command] { &self.commands }
     pub fn reads(&self)->&[Span] { &self.reads }
@@ -65,6 +67,9 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
     let mut submissions:Vec<(usize,bool)>=Vec::new();
     let mut frozen=false;
     let mut images=Tracker::default();
+    let mut layouts=BTreeMap::<u32,u32>::new();
+    let mut xg=BTreeMap::<Subresource,crate::xg::CopyPlan>::new();
+    let mut xg_runs=0usize;
     let mut read_bytes=0u64;
     let mut upload_bytes=0u64;
     let address=|handles:&BTreeMap<u32,u64>,h:u32,o:u32|->Result<u64>{
@@ -97,8 +102,10 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
             4 if !frozen && b==0 && c==0 && d==0 && e==0 && f==0 && g==0 => {
                 memory.unmap(address(&handles,a,0)?)?; handles.remove(&a); sizes.remove(&a);
             }
-            5 if !frozen && g==0 => {
-                images.create(a,ImageDesc::with_format(b,c,d,e,Format::parse(f)?)?)?;
+            5 if !frozen => {
+                let desc=ImageDesc::with_format(b,c,d,e,Format::parse(f)?)?;
+                if g!=0{crate::xg::plane(desc,g)?;layouts.insert(a,g);}
+                images.create(a,desc)?;
             }
             10 if reads.is_empty() && e==0 && f==0 && g==0 => {
                 frozen=true; commands.push(Command::Fill{dst:span(a,b,c)?,value:d});
@@ -214,6 +221,21 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 }
                 commands.push(Command::ImageSample{src,dst});
             },
+            28 if reads.is_empty() && f==0 && g==0=>{
+                frozen=true;
+                let sub=Subresource{id:a,mip:b,layer:c};
+                let desc=images.desc(sub)?;
+                let layout=*layouts.get(&a).ok_or("image has no XG layout")?;
+                if !xg.contains_key(&sub){xg.insert(sub,crate::xg::CopyPlan::build(desc,layout,b,c)?);}
+                let plan=&xg[&sub];
+                xg_runs=xg_runs.checked_add(plan.runs.len()).ok_or("XG run count overflow")?;
+                if xg_runs>crate::xg::MAX_TOTAL_RUNS{return Err("XG total run budget exceeded".into());}
+                let src=span(d,0,plan.source_bytes)?;let dst=span(e,0,plan.linear_bytes)?;
+                if src.backing==dst.backing && src.offset<dst.offset+dst.size && dst.offset<src.offset+src.size{
+                    return Err("overlapping XG detile ranges".into());
+                }
+                commands.push(Command::Detile{src,dst,sub});
+            },
             _=>return Err(format!("unsupported, malformed or out-of-order wire opcode {op}")),
         }
     }
@@ -221,7 +243,7 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
     if submissions.last().map_or(0,|x|x.0)<commands.len(){submissions.push((commands.len(),false));}
     let image_bytes=images.bytes();
     if memory.resident_bytes().checked_add(image_bytes).ok_or("logical budget overflow")?>BUDGET{return Err("combined image/buffer budget exceeded".into());}
-    Ok(Plan{memory,commands,reads,submissions,images:images.into_descs(),image_bytes})
+    Ok(Plan{memory,commands,reads,submissions,images:images.into_descs(),image_bytes,xg})
 }
 
 pub fn fixture()->Vec<u8> {
@@ -275,6 +297,10 @@ impl Backend for Reference {
                 Command::Translated{dst,wave}=>for (i,x) in write(&mut storage,dst).chunks_exact_mut(4).enumerate(){
                     let value=if wave==32{i as u32}else{40};
                     x.copy_from_slice(&value.to_le_bytes());
+                },
+                Command::Detile{src,dst,sub}=>{
+                    let source=read(&storage,src).to_vec();
+                    plan.xg[&sub].copy(&source,write(&mut storage,dst))?;
                 },
                 Command::ImageTransition{..}=>{},
                 Command::ImageUpload{sub,src,pitch}=>{

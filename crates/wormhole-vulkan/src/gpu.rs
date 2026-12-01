@@ -540,6 +540,14 @@ impl Native<'_> {
                     }
                     translated_dispatches+=1;
                 },
+                Command::Detile{src,dst,sub}=>{
+                    let copy=&plan.xg()[&sub];
+                    let regions:Vec<_>=copy.runs.iter().map(|run|vk::BufferCopy::default()
+                        .src_offset(src.offset+run.source).dst_offset(dst.offset+run.dest).size(run.bytes)).collect();
+                    unsafe{d.cmd_copy_buffer(cb,buffers[&src.backing].handle,buffers[&dst.backing].handle,&regions);}
+                    println!("V05_XG_DETILE image={} mip={} layer={} layout={} source_bytes={} linear_bytes={} runs={}",
+                        sub.id,sub.mip,sub.layer,copy.layout,copy.source_bytes,copy.linear_bytes,regions.len());
+                },
                 Command::ImageTransition{sub,before,after}=>{
                     transition_subresource(d,cb,persistent[&sub.id],sub,before,after);
                 },
