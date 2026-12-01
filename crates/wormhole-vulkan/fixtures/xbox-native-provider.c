@@ -475,7 +475,7 @@ static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TI
             while(k+run<n&&tiles[pos+k+run]==first+run)run++;
             for(unsigned i=pos+k;i<pos+k+run;i++){
                 if(f==D3D12_TILE_RANGE_FLAG_NULL){if(!next[i])fatal("invalid tile unmap");next[i]=NULL;}
-                else{if(next[i])fatal("invalid tile map");next[i]=h;}
+                else{next[i]=h;}
             }
             uint8_t *p=packet+8+records*32;
             wh_put64(p,(uint64_t)first*WH_PAGE);wh_put64(p+8,f==D3D12_TILE_RANGE_FLAG_NONE?h->id:0);
