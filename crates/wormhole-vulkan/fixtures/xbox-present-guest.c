@@ -40,6 +40,17 @@ typedef D3D12_RESOURCE_DESC *(WINAPI *Desc)(void *,D3D12_RESOURCE_DESC *);
 typedef struct { uint64_t token; uint32_t resource_count,padding; void *const *resources; } PresentPlane;
 typedef HRESULT (WINAPI *Present)(void *,UINT,const PresentPlane *,const void *);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"failed at line %d\n",__LINE__);return 1;}}while(0)
+/* The hosted control process receives the exact native window identity
+ * from the host receipt; no unrelated windows are inspected or changed. */
+static int handshake(const char *ready,const char *ack){
+    FILE *f=fopen(ready,"wb");if(!f)return 0;
+    if(fclose(f))return 0;
+    for(unsigned i=0;i<600;i++){
+        f=fopen(ack,"rb");if(f){fclose(f);return 1;}
+        Sleep(25);
+    }
+    return 0;
+}
 int main(void){
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -58,6 +69,7 @@ int main(void){
     CHECK(AT(q,30,Present)(q,1,&plane,NULL)==E_INVALIDARG);
     D3D12_RESOURCE_BARRIER b={0};b.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;b.Transition.pResource=(ID3D12Resource *)image;b.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;b.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     const char *flag=getenv("WORMHOLE_NATIVE_DYNAMIC_PRESENT");int dynamic=flag&&!strcmp(flag,"1");
+    int control=dynamic&&getenv("WORMHOLE_NATIVE_TEST_WSI_CONTROL")!=NULL;
     const UINT widths[]={64,96,96,32},heights[]={64,48,48,64};
     for(unsigned i=0;i<(dynamic?4u:2u);i++){
         if(i){
@@ -72,7 +84,14 @@ int main(void){
         }
         FLOAT color[4]={(FLOAT)i,1.0f-(FLOAT)i,0,1};AT(l,52,ClearRtv)(l,h,color,0,NULL);AT(l,26,Barrier)(l,1,&b);
         CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
+        if(control&&i==2)CHECK(handshake("wsi-resize-ready","wsi-resize-ack"));
         plane.token=11+i;CHECK(!AT(q,30,Present)(q,1,&plane,NULL));
+    }
+    if(control){
+        CHECK(handshake("wsi-close-ready","wsi-close-ack"));
+        plane.token=15;CHECK(AT(q,30,Present)(q,1,&plane,NULL)==E_INVALIDARG);
+        plane.token=16;CHECK(AT(q,30,Present)(q,1,&plane,NULL)==E_INVALIDARG);
+        puts("MVP WSI CONTROL PASS external_resize=1 close_rejected=2");
     }
     AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(dh,2,Release)(dh);AT(image,2,Release)(image);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
     if(dynamic)puts("MVP WSI DYNAMIC PASS frames=4 source_extents=3 tokens=11,12,13,14");
