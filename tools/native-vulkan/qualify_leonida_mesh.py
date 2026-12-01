@@ -23,6 +23,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
+    p.add_argument("--software",action="store_true")
     a=p.parse_args();source,out=a.source.resolve(),a.out.resolve()
     require(source!=out and source not in out.parents,"output inside source")
     out.mkdir(parents=True,exist_ok=False)
@@ -41,8 +42,10 @@ def main():
         (root/(name+".dxbc")).write_bytes(mesh_container() if wave==64 else b"DXBC"+bytes(28))
         (root/"fspx"/(name+".json")).write_text(json.dumps({"wave32":wave==32}))
     dest=out/"modules"
-    run([sys.executable,"-I",upstream/"tools/rdna2spirv.py",listings,"--out",dest,"--wave64-emulate",
-        "--wave64-graphics","error","--assembler","python","--pc-tail-ubo"],out/"compile.log")
+    args=[sys.executable,"-I",upstream/"tools/rdna2spirv.py",listings,"--out",dest,"--wave64-emulate",
+        "--wave64-graphics","error","--assembler","python","--pc-tail-ubo"]
+    if a.software:args.append("--no-float-controls")
+    run(args,out/"compile.log")
     index=json.loads((dest/"index.json").read_text());require(set(index)==set(sources),"unexpected module index")
     records=[]
     for name in sources:
@@ -50,7 +53,7 @@ def main():
         require("error" not in meta and meta.get("stage")==stage and meta.get("wave64") is (stage=="ms"),"wrong stage")
         require(meta.get("push_constant_bytes")==128 and not meta.get("pc_tail") and meta.get("bindings")==[],"wrong mesh ABI")
         require(set(meta.get("features",[]))==({"meshShader"} if stage=="ms" else set()),"unexpected features")
-        require(set(meta.get("float_controls",[]))=={"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"},"wrong float profile")
+        require(set(meta.get("float_controls",[]))==(set() if a.software else {"shaderSignedZeroInfNanPreserveFloat32","shaderDenormPreserveFloat16"}),"wrong float profile")
         require(meta["src_sha256"]==sha(listings/(name+".s")),"listing identity")
         if stage=="ms":
             require(meta.get("local_size")==[64,1,1] and meta.get("max_vertices")==3 and meta.get("max_primitives")==1
@@ -63,6 +66,6 @@ def main():
         records.append({"shader":name,"sha256":sha(mod),"code_sha256":sha(root/(name+".bin")),
             "container_sha256":sha(root/(name+".dxbc")),"metadata":meta})
     (out/"receipt.json").write_text(json.dumps({"scope":"synthetic_binary_mesh_graphics","upstream_commit":PIN,"upstream_tree":TREE,
-        "records":records,"gpu_execution_verified":False},indent=2)+"\n")
+        "software":a.software,"records":records,"gpu_execution_verified":False},indent=2)+"\n")
     print("V05 MESH COMPILER PASS wave64_emulated=1 local_size=64 vertices=3 primitives=1")
 if __name__=="__main__":main()

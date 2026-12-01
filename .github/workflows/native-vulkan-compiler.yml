@@ -17,6 +17,7 @@ on:
       - 'tools/native-vulkan/qualify_leonida_bindless_graphics.py'
       - 'tools/native-vulkan/test_bindless_graphics.py'
       - 'tools/native-vulkan/qualify_leonida_mesh.py'
+      - 'tools/native-vulkan/test_mesh_graphics.py'
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-compiler.yml'
   workflow_dispatch:
@@ -91,6 +92,20 @@ jobs:
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
+      - name: Validate mesh command replay and inventory software mesh support
+        run: |
+          python3 tools/native-vulkan/test_mesh_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-mesh" --out "$RUNNER_TEMP/graphics-mesh-lower" --lower-only
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          vulkaninfo > "$RUNNER_TEMP/graphics-mesh-features.log" 2>&1
+          if grep -Eq 'meshShader[[:space:]]*=[[:space:]]*true' "$RUNNER_TEMP/graphics-mesh-features.log"; then
+            python3 tools/native-vulkan/qualify_leonida_mesh.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/graphics-mesh-software" --software
+            python3 tools/native-vulkan/test_mesh_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-mesh-software" --out "$RUNNER_TEMP/graphics-mesh-test" --mode staged --software
+          else
+            echo "V05 MESH GPU NOT RUN: software device does not advertise meshShader"
+          fi
       - name: Preserve compiler receipts
         if: always()
         uses: actions/upload-artifact@v4
@@ -153,4 +168,10 @@ jobs:
             ${{ runner.temp }}/graphics-mesh/compile.log
             ${{ runner.temp }}/graphics-mesh/modules/
             ${{ runner.temp }}/graphics-mesh/inputs/
+            ${{ runner.temp }}/graphics-mesh-lower/
+            ${{ runner.temp }}/graphics-mesh-features.log
+            ${{ runner.temp }}/graphics-mesh-software/receipt.json
+            ${{ runner.temp }}/graphics-mesh-software/modules/
+            ${{ runner.temp }}/graphics-mesh-software/inputs/
+            ${{ runner.temp }}/graphics-mesh-test/
           if-no-files-found: warn
