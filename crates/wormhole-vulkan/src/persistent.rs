@@ -1356,8 +1356,7 @@ impl Store{
                 .map_err(|e|{eprintln!("V06S initialization: {e}");Error::Backend})?,
         };
         let result=(||->Result<()>{
-            let dynamic=std::env::var("WORMHOLE_NATIVE_DYNAMIC_PRESENT").as_deref()==Ok("1");
-            if !dynamic&&(presenter.width!=width||presenter.height!=height){return Err(Error::Invalid);}
+            if !presenter.dynamic()&&(presenter.width!=width||presenter.height!=height){return Err(Error::Invalid);}
             for _ in 0..2{
             if !presenter.prepare(width,height).map_err(|e|{eprintln!("MVP WSI prepare: {e}");Error::Backend})?{return Err(Error::Invalid);}
             let (index,dest,old,acquired,finished)=presenter.acquire().map_err(|e|{eprintln!("V06S acquire: {e}");Error::Backend})?;
