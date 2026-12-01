@@ -6,6 +6,9 @@ out="$(realpath -m "$1")"
 mkdir "$out"
 curl --fail --silent --show-error --location --proto '=https' https://packages.lunarg.com/lunarg-signing-key-pub.asc -o "$out/lunarg.asc"
 gpg --batch --show-keys --with-fingerprint "$out/lunarg.asc" | tee "$out/signing-key.txt"
+# Pin the primary fingerprint recorded by the prior signed archive run.
+fingerprint="$(gpg --batch --with-colons --show-keys "$out/lunarg.asc" | awk -F: '$1=="fpr"{print $10; exit}')"
+test "$fingerprint" = 03F5D621A3710FA95A93D89BAA8452080E383F7E
 gpg --batch --dearmor --output "$out/lunarg.gpg" "$out/lunarg.asc"
 printf 'deb [arch=amd64 signed-by=%s] https://packages.lunarg.com/vulkan/1.4.309 noble main\n' "$out/lunarg.gpg" > "$out/source.list"
 chmod 755 "$out"
@@ -15,11 +18,14 @@ mkdir -p "$out/lists/partial"
 opts=(-o "Dir::Etc::sourcelist=$out/source.list" -o Dir::Etc::sourceparts=- -o "Dir::State::lists=$out/lists" -o APT::Get::List-Cleanup=0)
 sudo apt-get "${opts[@]}" update
 apt-cache "${opts[@]}" madison vulkan-validationlayers | tee "$out/versions.txt"
-mapfile -t versions < <(awk -F'|' '{gsub(/^[ \t]+|[ \t]+$/,"",$2); if($2 ~ /^1\.4\.309([.~+-]|$)/) print $2}' "$out/versions.txt" | sort -u)
-test "${#versions[@]}" -eq 1
-(cd "$out"; apt-get "${opts[@]}" download "vulkan-validationlayers=${versions[0]}")
+version='1.4.309.0~rc3-1lunarg24.04-1'
+awk -F'|' -v v="$version" '{gsub(/^[ \t]+|[ \t]+$/,"",$2); if($2==v) found=1} END{exit !found}' "$out/versions.txt"
+(cd "$out"; apt-get "${opts[@]}" download "vulkan-validationlayers=$version")
 mapfile -t debs < <(find "$out" -maxdepth 1 -name '*.deb' -type f)
 test "${#debs[@]}" -eq 1
+test "$(dpkg-deb -f "${debs[0]}" Package)" = vulkan-validationlayers
+test "$(dpkg-deb -f "${debs[0]}" Version)" = "$version"
+test "$(dpkg-deb -f "${debs[0]}" Architecture)" = amd64
 dpkg-deb -f "${debs[0]}" Package Version Architecture | tee "$out/package.txt"
 sha256sum "${debs[0]}" | tee "$out/package.sha256"
 dpkg-deb -x "${debs[0]}" "$out/extracted"

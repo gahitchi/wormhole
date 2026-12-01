@@ -21,12 +21,17 @@ pub(crate) fn validate_dxbc(data:&[u8])->Result<(),String>{
     let floor=end(32,count*4,data.len())?;
     let mut spans=Vec::with_capacity(count);
     let mut native=false;
+    let mut root=false;
     for i in 0..count{
         let at=word(data,32+4*i)?;
         if at<floor{return Err("DXBC part overlaps directory".into());}
         let body=end(at,8,data.len())?;
         let limit=end(body,word(data,at+4)?,data.len())?;
         spans.push((at,limit));
+        if &data[at..at+4]==b"RTS0"{
+            if root{return Err("duplicate root signature part".into());}
+            root=true;crate::rootsig::parse(&data[body..limit])?;
+        }
         if &data[at..at+4]==b"FSPX"{
             if native{return Err("duplicate native program part".into());}
             native=true;validate_fspx(&data[body..limit])?;

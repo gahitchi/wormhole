@@ -8,6 +8,7 @@ pub mod provider;
 mod persistent;
 mod programs;
 mod containers;
+pub mod rootsig;
 mod presentation;
 pub mod memory;
 pub mod suballoc;

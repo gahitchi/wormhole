@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Independent RTS0 1.0/1.1 wire decoder. Binding locations are metadata,
+//! not Vulkan descriptor indices or a GPU execution authorization.
+//! Offsets are relative to the payload, not the enclosing DXBC header.
+const MAX_PARAMS:usize=4096;
+const MAX_RANGES:usize=16384;
+const MAX_SAMPLERS:usize=4096;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Range {
+    pub kind:u32,pub count:u32,pub register:u32,pub space:u32,
+    pub flags:u32,pub offset:u32,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum Binding {
+    Table(Vec<Range>),
+    Constants{register:u32,space:u32,words:u32},
+    Address{kind:u32,register:u32,space:u32,flags:u32},
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Parameter {pub visibility:u32,pub binding:Binding}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct Signature {
+    pub version:u32,pub flags:u32,pub parameters:Vec<Parameter>,
+    pub static_samplers:Vec<[u32;13]>,
+}
+fn read<const N:usize>(bytes:&[u8])->Result<[u32;N],String>{
+    let mut result=[0;N];
+    for (i,dst) in result.iter_mut().enumerate(){
+        let word=bytes.get(i*4..i*4+4).ok_or("truncated RTS0 word")?;
+        *dst=u32::from_le_bytes(word.try_into().map_err(|_|"invalid word")?);
+    }
+    Ok(result)
+}
+fn slice(bytes:&[u8],offset:u32,count:u32,stride:usize)->Result<&[u8],String>{
+    let start=offset as usize;
+    if count==0{return Ok(&[]);}
+    if start<24||start%4!=0{return Err("unaligned or header-overlapping RTS0 section".into());}
+    let length=(count as usize).checked_mul(stride).ok_or("RTS0 section overflow")?;
+    let end=start.checked_add(length).ok_or("RTS0 section overflow")?;
+    bytes.get(start..end).ok_or("RTS0 section outside payload".into())
+}
+pub fn parse(bytes:&[u8])->Result<Signature,String>{
+    let [version,np,po,ns,so,flags]=read::<6>(bytes)?;
+    let v11=match version{1=>false,2=>true,_=>return Err("unsupported RTS0 version".into())};
+    if np as usize>MAX_PARAMS||ns as usize>MAX_SAMPLERS{return Err("RTS0 record budget".into());}
+    let headers=slice(bytes,po,np,12)?;
+    let sampler_bytes=slice(bytes,so,ns,52)?;
+    let mut parameters=Vec::with_capacity(np as usize);
+    let mut remaining=MAX_RANGES;
+    for header in headers.chunks_exact(12){
+        let [tag,visibility,offset]=read::<3>(header)?;
+        if visibility>7{return Err("unknown RTS0 visibility".into());}
+        let binding=match tag{
+            0=>{
+                let [count,at]=read::<2>(slice(bytes,offset,1,8)?)?;
+                remaining=remaining.checked_sub(count as usize).ok_or("RTS0 decoded range budget")?;
+                let stride=if v11{24}else{20};
+                let records=slice(bytes,at,count,stride)?;
+                let mut ranges=Vec::with_capacity(count as usize);
+                for record in records.chunks_exact(stride){
+                    let [kind,count,register,space]=read::<4>(record)?;
+                    if kind>3{return Err("unknown RTS0 range kind".into());}
+                    let [offset]=read::<1>(&record[stride-4..])?;
+                    let flags=if v11{read::<1>(&record[16..])?[0]}else{0};
+                    ranges.push(Range{kind,count,register,space,flags,offset});
+                }
+                Binding::Table(ranges)
+            }
+            1=>{
+                let [register,space,words]=read::<3>(slice(bytes,offset,1,12)?)?;
+                Binding::Constants{register,space,words}
+            }
+            2..=4=>{
+                let body=slice(bytes,offset,1,if v11{12}else{8})?;
+                let [register,space]=read::<2>(body)?;
+                let flags=if v11{read::<1>(&body[8..])?[0]}else{0};
+                Binding::Address{kind:tag,register,space,flags}
+            }
+            _=>return Err("unknown RTS0 parameter kind".into()),
+        };
+        parameters.push(Parameter{visibility,binding});
+    }
+    let static_samplers=sampler_bytes.chunks_exact(52).map(read::<13>).collect::<Result<Vec<_>,_>>()?;
+    Ok(Signature{version,flags,parameters,static_samplers})
+}
+/// A finite table span is not a descriptor allocation request. Explicit
+/// offsets may follow unbounded ranges; APPEND after one is indeterminate.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct TableSpan {pub start:u32,pub count:Option<u32>}
+pub fn table_spans(ranges:&[Range])->Result<Vec<TableSpan>,String>{
+    let mut cursor=Some(0u32);
+    let mut spans=Vec::with_capacity(ranges.len());
+    for r in ranges{
+        if r.count==0{return Err("empty descriptor range".into());}
+        let start=if r.offset==u32::MAX{cursor.ok_or("APPEND after unbounded range")?}else{r.offset};
+        let count=(r.count!=u32::MAX).then_some(r.count);
+        cursor=match count{Some(n)=>Some(start.checked_add(n).ok_or("descriptor span overflow")?),None=>None};
+        if let Some(n)=count{r.register.checked_add(n-1).ok_or("register span overflow")?;}
+        spans.push(TableSpan{start,count});
+    }
+    Ok(spans)
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn bytes(w:&[u32])->Vec<u8>{w.iter().flat_map(|x|x.to_le_bytes()).collect()}
+    #[test]fn v10_constants_and_address(){
+        let b=bytes(&[1,2,24,0,0,0,1,5,48,4,0,60,3,2,4,9,1]);
+        let s=parse(&b).unwrap();
+        assert_eq!(s.parameters[0].binding,Binding::Constants{register:3,space:2,words:4});
+        assert_eq!(s.parameters[1].binding,Binding::Address{kind:4,register:9,space:1,flags:0});
+        for n in 0..b.len(){assert!(parse(&b[..n]).is_err());}
+        let mut bad=b.clone();bad[32]=23;assert!(parse(&bad).is_err());
+    }
+    #[test]fn v11_table_flags_and_append(){
+        let b=bytes(&[2,1,24,0,0,0x400,0,0,36,2,44,0,4,2,1,3,0,1,6,8,2,2,u32::MAX]);
+        let s=parse(&b).unwrap();
+        assert_eq!(s.flags,0x400);
+        let Binding::Table(r)=&s.parameters[0].binding else{panic!()};
+        assert_eq!(r[0].flags,3);assert_eq!(r[1].space,2);
+        assert_eq!(table_spans(r).unwrap(),vec![TableSpan{start:0,count:Some(4)},TableSpan{start:4,count:Some(6)}]);
+        let mut r=r.clone();r[0].count=u32::MAX;assert!(table_spans(&r).is_err());
+        r[1].offset=20;assert_eq!(table_spans(&r).unwrap()[0].count,None);
+        r[1].offset=u32::MAX-1;assert!(table_spans(&r).is_err());
+        let mut bad=b.clone();bad[36..40].copy_from_slice(&u32::MAX.to_le_bytes());assert!(parse(&bad).is_err());
+    }
+    #[test]fn static_sampler_raw_words(){
+        let mut w=vec![2,0,0,1,24,7];w.extend(0..13);
+        assert_eq!(parse(&bytes(&w)).unwrap().static_samplers[0][12],12);
+        w.pop();assert!(parse(&bytes(&w)).is_err());
+    }
+}
