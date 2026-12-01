@@ -301,12 +301,21 @@ fn run() -> Result<()> {
         },
         [flag,path] if flag=="--write-fixture"=>{std::fs::write(path,runtime::fixture())?;Ok(())},
         [flag,dir] if flag=="--foundation"=>probe(Some((Path::new(dir),&runtime::fixture())),false),
+        [flag,dir,path] if flag=="--heap-bridge"=>{
+            use std::io::Read;
+            let mut input=Vec::new();
+            std::fs::File::open(path)?.take((wormhole_vulkan::heap_bridge::MAX_INPUT+1) as u64).read_to_end(&mut input)?;
+            let wire=wormhole_vulkan::heap_bridge::lower(&input)?;
+            probe(Some((Path::new(dir),&wire)),false)?;
+            println!("V02 HEAP BRIDGE PASS scope=reviewed_default_buffer_subset");
+            Ok(())
+        },
         [flag,dir,path] if flag=="--foundation"=>{
             if std::fs::metadata(path)?.len()>8204 { return Err("wire fixture exceeds size limit".into()); }
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false)
         },
-        _=>Err("usage: wormhole-vulkan [--recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE]]".into()),
+        _=>Err("usage: wormhole-vulkan [--recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 fn main() {

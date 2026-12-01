@@ -6,4 +6,5 @@ pub mod placement;
 pub mod recycle;
 pub mod shader;
 pub mod runtime;
+pub mod heap_bridge;
 pub type Result<T> = std::result::Result<T, String>;
