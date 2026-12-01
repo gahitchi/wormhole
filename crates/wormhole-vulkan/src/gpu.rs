@@ -16,9 +16,22 @@ pub struct Native<'a> {
     pub queue:vk::Queue,
     pub semaphore:vk::Semaphore,
     pub shader_dir:&'a Path,
+    pub bda:bool,
 }
 #[derive(Clone,Copy)]
-struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, offset:u64 }
+struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, offset:u64, size:u64, address:u64 }
+impl Buffer {
+    fn address(&self,span:Span)->Result<u64>{
+        if self.address==0 || span.size==0 || span.offset%4!=0 || span.size%4!=0
+            || span.offset.checked_add(span.size).ok_or("address range overflow")?>self.size {
+            return Err("invalid device address span".into());
+        }
+        let address=self.address.checked_add(span.offset).ok_or("device address overflow")?;
+        address.checked_add(span.size-1).ok_or("device address end overflow")?;
+        if address%4!=0{return Err("unaligned device address".into());}
+        Ok(address)
+    }
+}
 
 struct Resources<'a> {
     d:&'a Device,
@@ -60,23 +73,26 @@ impl<'a> Resources<'a> {
                 self.placement_mode.accepts(if local{MemoryKind::DeviceLocal}else{MemoryKind::Host})
         }).ok_or_else(||format!("no compatible coherent buffer memory for placement={}",self.placement_mode.label()).into())
     }
-    fn allocate(&mut self,size:u64,index:u32,dedicated:Option<vk::MemoryDedicatedAllocateInfo<'_>>)->Result<vk::DeviceMemory>{
+    fn allocate(&mut self,size:u64,index:u32,dedicated:Option<vk::MemoryDedicatedAllocateInfo<'_>>,bda:bool)->Result<vk::DeviceMemory>{
         let total=self.allocated.checked_add(size).ok_or("allocation accounting overflow")?;
         if total>128*1024*1024 {return Err("physical fixture allocation budget exceeded".into());}
         let heap=self.memory_properties.memory_types[index as usize].heap_index as usize;
         self.heap_limits.check(heap,size)?;
         let mut info=vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index);
         let mut dedicated=dedicated;
+        let mut address_flags=vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        if bda {info=info.push_next(&mut address_flags);}
         if let Some(ref mut d)=dedicated { info=info.push_next(d); }
         let memory=unsafe{self.d.allocate_memory(&info,None)?};
         self.memory.push(memory);self.allocated=total;self.heap_limits.record(heap,size)?;Ok(memory)
     }
-    fn buffers(&mut self,backings:impl Iterator<Item=(u64,u64)>,max_allocations:u32)->Result<BTreeMap<u64,Buffer>>{
+    fn buffers(&mut self,backings:impl Iterator<Item=(u64,u64)>,max_allocations:u32,bda:bool)->Result<BTreeMap<u64,Buffer>>{
         let mut planner=PoolPlan::default();
         let mut pending=BTreeMap::new();
         for (id,size) in backings {
-            let info=vk::BufferCreateInfo::default().size(size)
-                .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER)
+            let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER;
+            if bda {usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;}
+            let info=vk::BufferCreateInfo::default().size(size).usage(usage)
                 .sharing_mode(vk::SharingMode::EXCLUSIVE);
             let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
             let mut dedicated=vk::MemoryDedicatedRequirements::default();
@@ -88,7 +104,7 @@ impl<'a> Resources<'a> {
             let index=self.buffer_memory_type(req)?;
             planner.insert(Request{id,size:req.size,alignment:req.alignment,memory_type:index,
                 dedicated:dedicated.requires_dedicated_allocation==vk::TRUE || dedicated.prefers_dedicated_allocation==vk::TRUE})?;
-            pending.insert(id,handle);
+            pending.insert(id,(handle,size));
         }
         let total=planner.total_bytes()?;
         if total>128*1024*1024 || planner.blocks().len()>max_allocations as usize{
@@ -96,8 +112,8 @@ impl<'a> Resources<'a> {
         }
         let mut buffers=BTreeMap::new();
         for block in planner.blocks(){
-            let dedicated=block.dedicated.map(|id|vk::MemoryDedicatedAllocateInfo::default().buffer(pending[&id]));
-            let memory=self.allocate(block.size,block.memory_type,dedicated)?;
+            let dedicated=block.dedicated.map(|id|vk::MemoryDedicatedAllocateInfo::default().buffer(pending[&id].0));
+            let memory=self.allocate(block.size,block.memory_type,dedicated,bda)?;
             let heap=self.memory_properties.memory_types[block.memory_type as usize].heap_index;
             let local=self.memory_properties.memory_heaps[heap as usize].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
             println!("V02_PLACEMENT mode={} memory_type={} heap={} device_local={} bytes={}",self.placement_mode.label(),block.memory_type,heap,local,block.size);
@@ -107,9 +123,14 @@ impl<'a> Resources<'a> {
                 self.d.unmap_memory(memory);
             }
             for placement in &block.placements {
-                let handle=pending[&placement.id];
+                let (handle,size)=pending[&placement.id];
                 unsafe{self.d.bind_buffer_memory(handle,memory,placement.offset)?;}
-                buffers.insert(placement.id,Buffer{handle,memory,offset:placement.offset});
+                let address=if bda {
+                    let a=unsafe{self.d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle))};
+                    if a==0 || a%4!=0{return Err("invalid Vulkan buffer address".into());}
+                    a
+                }else{0};
+                buffers.insert(placement.id,Buffer{handle,memory,offset:placement.offset,size,address});
             }
         }
         println!("V02_POOL buffers={} blocks={} buffer_allocation_bytes={} dedicated_blocks={}",
@@ -131,7 +152,7 @@ impl<'a> Resources<'a> {
             out.memory_requirements
         };
         let index=self.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
-        let memory=self.allocate(req.size,index,Some(vk::MemoryDedicatedAllocateInfo::default().image(image)))?;
+        let memory=self.allocate(req.size,index,Some(vk::MemoryDedicatedAllocateInfo::default().image(image)),false)?;
         unsafe{self.d.bind_image_memory(image,memory,0)?};
         let info=vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
             .format(FORMAT).subresource_range(color_range());
@@ -298,7 +319,7 @@ impl Native<'_> {
         let mut r=Resources::new(d,memory,HeapLimits::new(caps),mode);
         let image_count=plan.commands().iter().filter(|c|matches!(c,Command::Draw{..})).count() as u32;
         let buffer_limit=limits.max_memory_allocation_count.checked_sub(image_count).ok_or("image allocation count exceeds device limit")?;
-        let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit)?;
+        let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit,self.bda)?;
         r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};
         let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -326,6 +347,16 @@ impl Native<'_> {
             let layout=r.layout(&[],&push)?;
             Some((make_graphics(&mut r,layout,self.shader_dir)?,layout))
         }else{None};
+        let address_compute=if self.bda {
+            let push=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(20)];
+            let layout=r.layout(&[],&push)?;
+            let module=r.shader(&read_words(&self.shader_dir.join("address-add.comp.spv"))?)?;
+            let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let info=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+            let result=unsafe{d.create_compute_pipelines(r.cache,&info,None)};
+            Some((r.save_pipeline(result)?,layout))
+        }else{None};
+        let mut address_dispatches=0;
         let mut compute_cache=HashMap::<ScalarAdd,vk::Pipeline>::new();
         unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;}
         global_barrier(d,cb);
@@ -355,6 +386,24 @@ impl Native<'_> {
                         d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
                         d.cmd_dispatch(cb,(dst.size/4) as u32,1,1);
                     }
+                },
+                Command::AddressAdd{src,dst,delta}=>{
+                    let (pipeline,layout)=address_compute.ok_or("buffer device addressing not enabled")?;
+                    if src.size!=dst.size || dst.size/4>limits.max_compute_work_group_count[0] as u64 {
+                        return Err("address dispatch range or group limit".into());
+                    }
+                    let source=buffers[&src.backing].address(src)?;
+                    let destination=buffers[&dst.backing].address(dst)?;
+                    let mut push=[0u8;20];
+                    push[..8].copy_from_slice(&source.to_ne_bytes());
+                    push[8..16].copy_from_slice(&destination.to_ne_bytes());
+                    push[16..20].copy_from_slice(&delta.to_ne_bytes());
+                    unsafe{
+                        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
+                        d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
+                        d.cmd_dispatch(cb,(dst.size/4) as u32,1,1);
+                    }
+                    address_dispatches+=1;
                 },
                 Command::Draw{dst,width,height,rgba}=>{
                     if width>limits.max_image_dimension2_d || height>limits.max_image_dimension2_d ||
@@ -390,6 +439,7 @@ impl Native<'_> {
             unsafe{d.unmap_memory(b.memory);}
             outputs.push(data);
         }
+        if self.bda {println!("V02_ADDRESS dispatches={} addressed_buffers={}",address_dispatches,buffers.len());}
         for (i,used) in r.heap_limits.used().iter().enumerate(){println!("V02_HEAP_USED heap={i} bytes={used}");}
         Ok(Receipt{outputs,elapsed_ns:start.elapsed().as_nanos(),logical_resident_bytes:plan.memory().resident_bytes(),
             physical_allocation_bytes:Some(r.allocated),commands:plan.commands().len(),pipeline_builds:r.pipelines.len()})

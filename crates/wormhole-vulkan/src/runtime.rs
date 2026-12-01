@@ -13,6 +13,7 @@ pub enum Command {
     Copy { src:Span, dst:Span },
     Dispatch { dst:Span, shader:ScalarAdd },
     Draw { dst:Span, width:u32, height:u32, rgba:u32 },
+    AddressAdd { src:Span, dst:Span, delta:u32 },
 }
 pub struct Plan { memory:AddressSpace, commands:Vec<Command>, reads:Vec<Span> }
 impl Plan {
@@ -98,6 +99,15 @@ pub fn decode(bytes:&[u8])->Result<Plan> {
                 if c==0 || d==0 || c>2048 || d>2048 { return Err("invalid draw dimensions".into()); }
                 commands.push(Command::Draw{dst:span(a,b,c*d*4)?,width:c,height:d,rgba:e});
             }
+            14 if reads.is_empty() && g==0 => {
+                frozen=true;
+                if e/4>65535 {return Err("address dispatch exceeds portable group count".into());}
+                let src=span(a,b,e)?;let dst=span(c,d,e)?;
+                if src.backing==dst.backing && src.offset<dst.offset+dst.size && dst.offset<src.offset+src.size {
+                    return Err("overlapping address dispatch".into());
+                }
+                commands.push(Command::AddressAdd{src,dst,delta:f});
+            }
             20 if d==0 && e==0 && f==0 && g==0 => {
                 frozen=true; read_bytes+=c as u64;
                 if read_bytes>BUDGET { return Err("readback budget exceeded".into()); }
@@ -141,6 +151,13 @@ impl Backend for Reference {
                 Command::Dispatch{dst,shader}=>for x in write(&mut storage,dst).chunks_exact_mut(4){
                     let old=u32::from_le_bytes(x.try_into().unwrap()); x.copy_from_slice(&shader.evaluate(old).to_le_bytes());
                 },
+                Command::AddressAdd{src,dst,delta}=>{
+                    let data=read(&storage,src).to_vec();
+                    for (input,output) in data.chunks_exact(4).zip(write(&mut storage,dst).chunks_exact_mut(4)){
+                        let value=u32::from_le_bytes(input.try_into().unwrap()).wrapping_add(delta);
+                        output.copy_from_slice(&value.to_le_bytes());
+                    }
+                },
                 Command::Draw{dst,rgba,..}=>for x in write(&mut storage,dst).chunks_exact_mut(4){x.copy_from_slice(&rgba.to_le_bytes())},
             }
         }
@@ -164,6 +181,17 @@ mod tests {
         assert_eq!(r.outputs,vec![[3,0,0,0].repeat(64),[7,0,0,0].repeat(64),[0,255,0,255].repeat(64)]);
         assert_eq!(r.logical_resident_bytes,768);
         assert_eq!(r.commands,6);
+    }
+    #[test] fn address_dispatch_checks() {
+        let alloc=[1,1,64,0,0,0,0,0];
+        let read=[20,1,0,64,0,0,0,0];
+        for bad in [[14,1,0,1,4,16,5,0],[14,1,1,1,32,4,5,0],[14,1,0,1,64,4,5,0],[14,2,0,1,32,4,5,0],[14,1,0,1,32,4,5,1]] {
+            assert!(decode(&encode(&[alloc,bad,read])).is_err());
+        }
+        let p=decode(&encode(&[alloc,[10,1,0,16,u32::MAX,0,0,0],[14,1,0,1,32,16,2,0],read])).unwrap();
+        let data=Reference.execute(&p).unwrap().outputs.remove(0);
+        assert_eq!(&data[32..48],&1u32.to_le_bytes().repeat(4));
+        assert_eq!(&data[48..64],&[0;16]);
     }
     #[test] fn invalid_packets() {
         let base=[1,1,64,0,0,0,0,0];

@@ -96,6 +96,8 @@ fn parse_device_id(raw: &str) -> Result<(u32,u32)> {
 }
 
 fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
+    let plan=foundation.map(|(_,wire)|runtime::decode(wire)).transpose()?;
+    let needs_bda=plan.as_ref().is_some_and(|p|p.commands().iter().any(|c|matches!(c,runtime::Command::AddressAdd{..})));
     let errors = AtomicUsize::new(0);
     // The callback's user pointer remains valid until after instance destruction.
     let entry = unsafe { Entry::load()? };
@@ -165,7 +167,7 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
         };
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
-        if !required.supported() || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU)
+        if !required.supported() || (needs_bda && f12.buffer_device_address!=vk::TRUE) || (require_cpu && props.device_type != vk::PhysicalDeviceType::CPU)
             || required_id.is_some_and(|id| id != (props.vendor_id,props.device_id)
                 || props.device_type == vk::PhysicalDeviceType::CPU) {
             continue;
@@ -219,7 +221,7 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
     let queues = [vk::DeviceQueueCreateInfo::default()
         .queue_family_index(family)
         .queue_priorities(&priorities)];
-    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true);
+    let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true).dynamic_rendering(true);
     let create = vk::DeviceCreateInfo::default()
@@ -252,11 +254,10 @@ fn probe(foundation: Option<(&Path, &[u8])>) -> Result<()> {
     if after != 1 {
         return Err(format!("timeline value was {after}, expected 1").into());
     }
-    let receipt = if let Some((shader_dir, wire)) = foundation {
-        let plan = runtime::decode(wire)?;
+    let receipt = if let (Some((shader_dir,_)),Some(plan)) = (foundation,plan) {
         let expected = Reference.execute(&plan)?;
         let mut backend = gpu::Native {
-            instance, device, physical, family, queue, semaphore, shader_dir,
+            instance, device, physical, family, queue, semaphore, shader_dir, bda:needs_bda,
         };
         let actual = backend.execute(&plan)?;
         runtime::compare(&expected,&actual)?;
