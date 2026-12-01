@@ -55,7 +55,8 @@ int main(void){
     if(AT(dev,73,CreateList)(dev,list_desc,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list))return 13;
     if(AT(dev,36,CreateFence)(dev,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,&fence))return 14;
     if(AT(list,9,NoArg)(list)||AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 15;
-    AT(list,15,Copy)(list,dst,0,src,0,64);
+    AT(list,15,Copy)(list,dst,0,src,0,32);
+    AT(list,15,Copy)(list,dst,32,src,32,32);
     if(AT(alloc,8,NoArg)(alloc)!=E_FAIL||AT(list,9,NoArg)(list))return 16;
     void *lists[]={list};AT(queue,10,Execute)(queue,1,lists);
     if(AT(queue,14,QueueFence)(queue,fence,0x100000007ull)||AT(fence,8,Completed)(fence)!=0x100000007ull)return 17;

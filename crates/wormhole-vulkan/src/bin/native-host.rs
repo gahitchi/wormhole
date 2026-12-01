@@ -43,6 +43,8 @@ fn dispatch(s:&mut Session,dir:&[u8],op:u32,b:&[u8])->Reply{
         13 if b.len()==28=>result(p::wh_native_buffer_fill_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u32_at(b,24)),vec![]),
         14 if b.len()==40=>result(p::wh_native_buffer_copy_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),u64_at(b,32)),vec![]),
         15 if b.len()==8=>result(p::wh_native_buffer_destroy_v2(id,u64_at(b,0)),vec![]),
+        16 if !b.is_empty()&&b.len()%40==0&&b.len()<=4096*40=>
+            result(unsafe{p::wh_native_buffer_copy_many_v2(id,b.as_ptr(),b.len())},vec![]),
         _=>Err(INVALID)
     }
 }

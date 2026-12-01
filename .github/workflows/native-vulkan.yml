@@ -96,6 +96,7 @@ jobs:
           grep -F 'V06A PROVIDER PASS calls=2 checked_bytes=544 negative_controls=3' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06B SESSION PASS calls=3 timeline=1->4 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06C BUFFER PASS gpu_submissions=2 persistent_bytes=64 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
+          grep -F 'V06C COPY_BATCH count=2 submissions=1' "$RUNNER_TEMP/native-provider.log"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -273,7 +274,7 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$RUNNER_TEMP/xbox-native-guest.exe"
           x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" | tee "$RUNNER_TEMP/xbox-native-imports.log"
           ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/xbox-native-imports.log"
-          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-native-test" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/rpc-shaders" --out "$RUNNER_TEMP/xbox-native-test" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --host-marker "V06C COPY_BATCH count=2 submissions=1"
       - name: Preserve PE transport evidence
         if: always()
         uses: actions/upload-artifact@v4

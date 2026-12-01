@@ -10,6 +10,7 @@ def main():
     p.add_argument("--out",type=pathlib.Path,required=True)
     p.add_argument("--marker",default="V06E PE RPC PASS bytes=64 batch_bytes=272 timeline=4 stale_rejected=1")
     p.add_argument("--wine",default="wine")
+    p.add_argument("--host-marker",help="Additional required native host log marker")
     p.add_argument("--require-device",help="Require exact Vulkan vendor:device in host log")
     a=p.parse_args()
     a.out.mkdir(parents=True,exist_ok=False)
@@ -35,6 +36,8 @@ def main():
         host=(a.out/"host.log").read_text()
         print(host,end="")
         assert "V06E HOST PASS" in host and "Vulkan validation ERROR" not in host
+    if a.host_marker:
+        assert a.host_marker in host
     if a.require_device:
         vendor,device=a.require_device.lower().split(":")
         assert f"selected_identity vendor={vendor} device={device} " in host

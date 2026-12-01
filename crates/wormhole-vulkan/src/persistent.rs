@@ -118,10 +118,42 @@ impl Store{
         self.submit(|d,cb|unsafe{d.cmd_fill_buffer(cb,handle,offset,size,value)})
     }
     pub(crate) fn copy(&mut self,src:u64,so:u64,dst:u64,doff:u64,size:u64)->Result<()>{
-        if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
-        let a=self.range(src,so,size)?.handle;let b=self.range(dst,doff,size)?.handle;
-        if src==dst&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
-        self.submit(|d,cb|unsafe{d.cmd_copy_buffer(cb,a,b,&[vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)])})
+        self.copy_many(&[[src,so,dst,doff,size]])
+    }
+    /// Validate every copy before recording or submitting any GPU work.
+    pub(crate) fn copy_many(&mut self,items:&[[u64;5]])->Result<()>{
+        if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
+        let mut native=Vec::with_capacity(items.len());
+        for &[src,so,dst,doff,size] in items{
+            if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
+            let a=self.range(src,so,size)?.handle;let b=self.range(dst,doff,size)?.handle;
+            if src==dst&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
+            native.push((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)));
+        }
+        // Only overlapping ranges with at least one write need a dependency.
+        // Track the outstanding copies since the last barrier; bounded at 4096.
+        let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
+        let mut first=0;
+        self.submit(|d,cb|unsafe{
+            for (i,&(src,dst,region)) in native.iter().enumerate(){
+                let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
+                    (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
+                    (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
+                    (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)));
+                if hazard{
+                    let barriers=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
+                    first=i;
+                }
+                d.cmd_copy_buffer(cb,src,dst,&[region]);
+            }
+        })?;
+        println!("V06C COPY_BATCH count={} submissions=1",native.len());
+        Ok(())
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;

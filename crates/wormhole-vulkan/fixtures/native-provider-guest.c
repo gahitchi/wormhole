@@ -80,7 +80,15 @@ int main(int argc,char **argv) {
     if(wh_native_buffer_read_v2(id,a,0,bytes,64)||!all(bytes,64,0))return 25;
     if(wh_native_buffer_write_v2(id,a,0,seed,16))return 26;
     if(wh_native_buffer_fill_v2(id,a,16,48,0x22222222))return 27;
-    if(wh_native_buffer_copy_v2(id,a,0,b,0,64))return 28;
+    /* A rejected second record must not perform the valid first one. */
+    uint8_t batch[80]={0};
+    uint64_t records[10]={a,0,b,0,32,a,32,b,32,36};
+    for(unsigned i=0;i<10;i++)for(unsigned j=0;j<8;j++)batch[i*8+j]=(uint8_t)(records[i]>>(j*8));
+    if(wh_native_buffer_copy_many_v2(id,batch,80)!=-1)return 37;
+    if(wh_native_buffer_read_v2(id,b,0,bytes,64)||!all(bytes,64,0))return 38;
+    if(wh_native_timeline_v2(id,&t)||t!=5)return 39;
+    batch[72]=32;
+    if(wh_native_buffer_copy_many_v2(id,batch,80))return 28;
     if(wh_native_buffer_read_v2(id,b,0,bytes,64)||!all(bytes,16,0x6a)||!all(bytes+16,48,0x22))return 29;
     if(wh_native_timeline_v2(id,&t)||t!=6)return 30;
     if(wh_native_buffer_copy_v2(id,b,0,b,4,32)!=-1||wh_native_buffer_fill_v2(id,b,4,64,0)!=-1)return 31;

@@ -191,11 +191,16 @@ static void WINAPI execute(Obj *q,UINT count,List *const *lists){
            l->generation!=l->allocator->generation)fatal("unclosed, invalid or stale list");
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->mapped||l->copies[j].dst->mapped)fatal("mapped resource in queue submission");
     }
+    size_t total=0;for(UINT i=0;i<count;i++)total+=lists[i]->count;
+    if(!total)return;
+    uint8_t *batch=malloc(total*40);if(!batch)fatal("copy batch allocation");
+    size_t next=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
-        Copy *c=&lists[i]->copies[j];uint8_t b[40];
+        Copy *c=&lists[i]->copies[j];uint8_t *b=batch+next;next+=40;
         wh_put64(b,c->src->id);wh_put64(b+8,c->so);wh_put64(b+16,c->dst->id);wh_put64(b+24,c->doff);wh_put64(b+32,c->n);
-        if(wh_rpc_call(&q->parent->rpc,14,b,40,NULL,0))fatal("native GPU copy failed");
     }
+    int32_t rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);
+    free(batch);if(rc)fatal("native GPU copy batch failed");
 }
 static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Fence,out);if(FAILED(hr))return hr;

@@ -31,3 +31,13 @@ resource and pipeline objects per submission. The bounded COM frontend
 supports copy only and the transport serializes GPU calls. No title
 initialization or native gameplay claim. The existing D3D12 backend
 is preserved. Continue V06 rather than declare V07 readiness.
+
+## Copy queue batching
+
+The Xbox Execute slot now marshals all recorded copy commands as a single
+bounded RPC request, validates all native resource ranges before issuing any
+work, and records the entire batch in one Vulkan command buffer and timeline
+submission. Transfer dependencies are emitted for overlapping ranges with at
+least one write; independent ranges share the command buffer without added
+barriers. A rejected second command must leave the first unexecuted.
+This is not asynchronous queue execution or a measured performance result.

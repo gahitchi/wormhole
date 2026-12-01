@@ -42,6 +42,9 @@ int32_t wh_native_buffer_read_v2(uint64_t id,uint64_t buffer,uint64_t offset,uin
 int32_t wh_native_buffer_fill_v2(uint64_t id,uint64_t buffer,uint64_t offset,uint64_t size,uint32_t value);
 int32_t wh_native_buffer_copy_v2(uint64_t id,uint64_t src,uint64_t so,uint64_t dst,uint64_t doff,uint64_t size);
 int32_t wh_native_buffer_destroy_v2(uint64_t id,uint64_t buffer);
+/* 1..4096 little-endian records of five u64s: src, so, dst, doff, size.
+ * The entire batch is validated before recording. Exactly one GPU submit. */
+int32_t wh_native_buffer_copy_many_v2(uint64_t id,const uint8_t *input,size_t len);
 #ifdef __cplusplus
 }
 #endif

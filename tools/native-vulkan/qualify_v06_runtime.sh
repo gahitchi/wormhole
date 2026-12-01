@@ -38,7 +38,7 @@ x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror fixtures/xbox-native-guest
 x86_64-w64-mingw32-objdump -p "$out/pe/d3d12_xs_native.dll" > "$out/pe-imports.log"
 ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$out/pe-imports.log"
 python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/native-host" --guest "$out/pe/rpc-guest.exe" --shaders "$out/shaders" --out "$out/rpc" --wine "$wine_bin" --require-device "$WORMHOLE_REQUIRE_DEVICE_ID"
-python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/native-host" --guest "$out/pe/xbox-native-guest.exe" --shaders "$out/shaders" --out "$out/xbox" --wine "$wine_bin" --require-device "$WORMHOLE_REQUIRE_DEVICE_ID" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1"
+python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/native-host" --guest "$out/pe/xbox-native-guest.exe" --shaders "$out/shaders" --out "$out/xbox" --wine "$wine_bin" --require-device "$WORMHOLE_REQUIRE_DEVICE_ID" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --host-marker "V06C COPY_BATCH count=2 submissions=1"
 python3 - "$out" "$rev" "$WORMHOLE_REQUIRE_DEVICE_ID" <<'PY'
 import hashlib,json,pathlib,sys
 out=pathlib.Path(sys.argv[1])
