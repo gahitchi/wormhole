@@ -35,6 +35,23 @@ class ObservationTests(unittest.TestCase):
         self.assertNotIn(["--dev-bind","/dev","/dev"],[args[i:i+3] for i in range(len(args)-2)])
         self.assertEqual(args[-3:],["--worker",str(config),"--authorize-initialization"])
 
+    def test_diagnostic_scratch_is_private(self):
+        env={"TUXBOX_WINE_TITLE_TEMP":"/external","TUXBOX_WINE_PACKAGE_DRIVE":"/package"}
+        observation.diagnostic_environment(self.root,env,True)
+        scratch=self.root/"diagnostics"
+        self.assertEqual(env["TUXBOX_WINE_TITLE_TEMP"],str(scratch))
+        self.assertNotIn("TUXBOX_WINE_PACKAGE_DRIVE",env)
+        self.assertTrue(scratch.is_dir())
+        self.assertEqual(scratch.stat().st_mode & 0o777,0o700)
+        with self.assertRaises(FileExistsError):
+            observation.diagnostic_environment(self.root,env,True)
+
+    def test_no_runtime_no_scratch(self):
+        env={"TUXBOX_WINE_TITLE_TEMP":"/external","TUXBOX_WINE_PACKAGE_DRIVE":"/package"}
+        observation.diagnostic_environment(self.root,env,False)
+        self.assertEqual(env,{})
+        self.assertFalse((self.root/"diagnostics").exists())
+
     def test_log_guard(self):
         from collections import namedtuple
         Usage=namedtuple("Usage","total used free")
