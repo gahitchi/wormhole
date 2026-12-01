@@ -62,7 +62,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<u64,crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -360,9 +360,18 @@ impl Store{
     }
     pub(crate) fn placed_destroy(&mut self,id:u64)->Result<()>{
         if self.tile_views.contains_key(&id){self.drain()?;let v=self.tile_views.remove(&id).ok_or(Error::Backend)?;unsafe{self.device.destroy_buffer(v.handle,None);}return Ok(());}
-        if self.table_snapshots.values().any(|&(backing,_,_)|backing==id){return Err(Error::Invalid);}
+        if self.table_snapshots.values().any(|&(backing,_,_,_)|backing==id){return Err(Error::Invalid);}
+        if let Some(&(_,_,_,slot))=self.table_snapshots.get(&id){
+            self.drain()?;
+            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let arena=self.arena.as_mut().ok_or(Error::Backend)?;
+            arena.ranges.retire(slot.id,done).map_err(|_|Error::Backend)?;
+            arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
+            self.table_snapshots.remove(&id);
+            self.logical-=slot.size;
+            return Ok(());
+        }
         let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
-        self.table_snapshots.remove(&id);
         let h=self.heaps.get_mut(&p.heap).ok_or(Error::Backend)?;
         h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
         self.release_heap_if_unused(p.heap)
@@ -373,23 +382,22 @@ impl Store{
         if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
         b.offset.checked_add(p.offset).and_then(|v|v.checked_add(offset)).filter(|&v|v>0&&v<u32::MAX as u64).ok_or(Error::Invalid)
     }
-    /// Immutable snapshot of one raw UAV, materialized with a bounded
-    /// transfer command. This is a trusted-input profile, not a sandbox.
+    /// Immutable snapshot of one raw UAV. Allocate only the descriptor bytes;
+    /// materialize them after whole-batch preflight, in the consuming command
+    /// buffer. This is a trusted-input profile, not a sandbox.
     pub(crate) fn table_snapshot(&mut self,backing:u64,offset:u64,size:u64)->Result<u64>{
         if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()!=Ok("1")||
             std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")||
             self.table_snapshots.contains_key(&backing){return Err(Error::Invalid);}
         if self.table_snapshots.len()>=256{return Err(Error::Limit);}
         let va=self.arena_offset(backing,offset,size)?;
-        let data=crate::descriptor::raw_buffer_vsharp(va,size).map_err(|_|Error::Invalid)?;
-        let id=self.committed_create(data.len() as u64)?;
-        let result=(||->Result<()>{
-            let (buffer,dst)=self.transfer_range(id,0,data.len() as u64)?;
-            self.submit(|d,cb|unsafe{d.cmd_update_buffer(cb,buffer,dst,&data)})?;
-            Ok(())
-        })();
-        if let Err(e)=result{self.drain()?;self.placed_destroy(id)?;return Err(e);}
-        self.table_snapshots.insert(id,(backing,offset,size));
+        crate::descriptor::raw_buffer_vsharp(va,size).map_err(|_|Error::Invalid)?;
+        let logical=self.logical.checked_add(32).filter(|&n|n<=self.logical_limit).ok_or(Error::Limit)?;
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let arena=self.arena.as_mut().ok_or(Error::Backend)?;
+        let slot=arena.ranges.allocate(32,32).map_err(|_|Error::Limit)?;
+        self.table_snapshots.insert(id,(backing,offset,size,slot));
+        self.next=next;self.logical=logical;
         println!("V06 TABLE_SNAPSHOT id={id} bytes=32 backing={backing} offset={offset} range={size}");
         Ok(id)
     }
@@ -1187,7 +1195,7 @@ impl Store{
         for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
         Ok(result)
     }
-    fn plan_inline(&self,pipeline:u64,args:&[[u64;7]])->Result<RootData>{
+    fn plan_inline(&self,pipeline:u64,args:&[[u64;7]],uploads:&mut BTreeMap<u64,[u8;32]>)->Result<RootData>{
         if args.len()!=32{return Err(Error::Invalid);}
         let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let layout=self.compute.get(identity).and_then(|p|p.0.inline.as_ref()).ok_or(Error::Invalid)?;
@@ -1197,10 +1205,12 @@ impl Store{
             let i=start as usize;used[i..i+count as usize].fill(true);
             if kind==0{
                 let a=args[i];if a[2]!=0||a[3]!=0{return Err(Error::Invalid);}
-                let &(backing,offset,size)=self.table_snapshots.get(&a[1]).ok_or(Error::Invalid)?;
-                self.arena_offset(backing,offset,size)?;
-                let va=self.arena_offset(a[1],0,32)?;
-                push[i*4..i*4+4].copy_from_slice(&(va as u32).to_le_bytes());
+                let &(backing,offset,size,slot)=self.table_snapshots.get(&a[1]).ok_or(Error::Invalid)?;
+                let va=self.arena_offset(backing,offset,size)?;
+                let data=crate::descriptor::raw_buffer_vsharp(va,size).map_err(|_|Error::Invalid)?;
+                let table_offset=u32::try_from(slot.offset).map_err(|_|Error::Invalid)?;
+                uploads.insert(slot.offset,data);
+                push[i*4..i*4+4].copy_from_slice(&table_offset.to_le_bytes());
             }else if kind==1{
                 for j in i..i+count as usize{
                     let a=args[j];if a[1]!=0||a[2]!=0||a[3]>u32::MAX as u64{return Err(Error::Invalid);}
@@ -1228,6 +1238,7 @@ impl Store{
             Image(Vec<ImageCommand>),
         }
         let mut plans=Vec::new();
+        let mut table_uploads=BTreeMap::new();
         let mut initialized=std::collections::BTreeSet::new();
         let (mut copies,mut computes,mut images)=(0usize,0usize,0usize);
         let mut start=0;
@@ -1236,7 +1247,7 @@ impl Store{
             if kind==42{
                 let head=items[start];let end=start.checked_add(33).filter(|&n|n<=items.len()).ok_or(Error::Invalid)?;
                 if computes>=64||head[2..].iter().any(|&v|v!=0){return Err(Error::Invalid);}
-                let data=self.plan_inline(head[1],&items[start+1..end])?;
+                let data=self.plan_inline(head[1],&items[start+1..end],&mut table_uploads)?;
                 plans.push(Plan::Compute(vec![[head[1],0,0]],vec![data],computes));computes+=1;start=end;continue;
             }
             let end=start+items[start..].iter().take_while(|r|r[0]==kind).count();
@@ -1269,7 +1280,19 @@ impl Store{
             Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
             Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
         }).collect::<Result<Vec<_>>>()?;
+        let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
         self.submit(|d,cb|{
+            if let Some(buffer)=table_buffer{
+                unsafe{
+                    for (&offset,data) in &table_uploads{d.cmd_update_buffer(cb,buffer,offset,data);}
+                    let barriers=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
+                }
+            }
             for (i,group) in native.iter().enumerate(){
                 if i!=0{
                     let barriers=[vk::MemoryBarrier2::default()
@@ -1287,6 +1310,9 @@ impl Store{
             }
         })?;
         for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        if !table_uploads.is_empty(){
+            println!("V06 TABLE_BATCH_UPLOAD snapshots={} bytes={} extra_submissions=0",table_uploads.len(),table_uploads.len()*32);
+        }
         println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
         Ok(())
     }
@@ -1374,5 +1400,27 @@ impl Drop for Store{
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}
             if let Some(a)=self.arena.take(){self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
         }
+    }
+}
+
+#[cfg(test)]
+mod descriptor_arena_tests {
+    use crate::recycle::Arena;
+    #[test]
+    fn compact_tables_share_alignment_gap_and_retire_safely(){
+        let mut a=Arena::new(3*65536).unwrap();
+        a.allocate(65536,65536).unwrap();
+        let tables:Vec<_>=(0..256).map(|_|a.allocate(32,32).unwrap()).collect();
+        assert_eq!(tables[0].offset,65536);
+        assert_eq!(tables[255].offset+32,65536+8192);
+        let resource=a.allocate(65536,65536).unwrap();
+        assert_eq!(resource.offset,2*65536);
+        for t in &tables{a.retire(t.id,4).unwrap();}
+        assert_eq!(a.collect(3,|_|panic!("premature table reuse")).unwrap(),0);
+        assert!(a.allocate(65536,65536).is_err());
+        assert_eq!(a.collect(4,|_|{}).unwrap(),256);
+        let replacement=a.allocate(65536,65536).unwrap();
+        assert_eq!(replacement.offset,65536);
+        assert!(a.resolve(tables[0].id).is_err());
     }
 }
