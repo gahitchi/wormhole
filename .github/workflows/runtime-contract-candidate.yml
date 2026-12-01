@@ -1,0 +1,49 @@
+name: Runtime contract candidate
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'integration/tuxbox/candidates/runtime-lifetime/**'
+      - '.github/workflows/runtime-contract-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: runtime-contract-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch exact public source and verify patch identities
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/runtime-contract-source"
+          git init -q "$root"
+          git -C "$root" fetch --depth=1 https://github.com/brcly/TuxBox.git 11a278a993652c6d0b39399531282d10705daddc
+          git -C "$root" checkout --detach FETCH_HEAD
+          test "$(git -C "$root" rev-parse HEAD)" = 11a278a993652c6d0b39399531282d10705daddc
+          test "$(git -C "$root" hash-object runtime/xgameruntime/src/lib.rs)" = 171d3faa46f1400146c6fd9bbd460f5c82b6d18e
+          test "$(git -C "$root" hash-object runtime/xgameruntime/src/services.rs)" = e94635ae64e6e150380a0857632c0bff12d412a5
+          patches="$GITHUB_WORKSPACE/integration/tuxbox/candidates/runtime-lifetime"
+          git -C "$root" apply --check "$patches/0001-checked-lifetime.patch" "$patches/0002-async-storage-contracts.patch"
+          git -C "$root" apply "$patches/0001-checked-lifetime.patch" "$patches/0002-async-storage-contracts.patch"
+          test "$(git -C "$root" hash-object runtime/xgameruntime/src/lib.rs)" = 9202c205a9acb465f8a80d262c216a5454ee5612
+          test "$(git -C "$root" hash-object runtime/xgameruntime/src/services.rs)" = 04a64d832f933d26030728cf952c96f609b41382
+          git -C "$root" diff --check
+      - name: Build and run narrow independent contract tests
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/runtime-contract-source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc lifetime_tests -- --test-threads=1
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc runtime_contract_tests -- --test-threads=1
+      - name: Qualification boundary
+        run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
