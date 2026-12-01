@@ -10,7 +10,6 @@ import os
 import pathlib
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -42,6 +41,10 @@ PROFILE = {
 }
 GUEST_MARKER = "MVP CONSOLIDATED PASS devices=1 lists=1 dispatches=2 draws=2 words=128 pixels=64 presents=1"
 HOST_MARKERS = (
+    "MVP PROFILE accepted mask=18 backend=native-vulkan",
+    "V02M IMAGE_PLACE ",
+    "V06 COMPUTE_JIT_COMPILE packages=1",
+    "V06 COMPUTE_DISK_CACHE hit=0",
     "V06 TABLE_BATCH_UPLOAD snapshots=2 bytes=64 extra_submissions=0",
     "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1",
     "V06S PRESENT PASS frame=1 token=11",
@@ -104,9 +107,11 @@ def environment(base, out, bundle, source, software, device):
     # No inherited experimental toggles, RPC credentials or DLL overrides.
     env = {k: v for k, v in base.items()
            if not k.startswith("WORMHOLE_") and k not in
-           ("WINEDLLOVERRIDES", "WINEDLLPATH", "WINEPREFIX", "WINEARCH", "WINEDEBUG")}
+           ("WINEDLLOVERRIDES", "WINEDLLPATH", "WINEPREFIX", "WINEARCH", "WINEDEBUG",
+            "PYTHONPATH", "PYTHONHOME")}
     env.update(PROFILE)
     env.update(WINEPREFIX=str(out / "wine-prefix"), WINEARCH="win64", WINEDEBUG="-all",
+               PYTHONDONTWRITEBYTECODE="1", PYTHONNOUSERSITE="1",
                VK_LAYER_ENABLES="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT",
                WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT=str(bundle / "bridge/compile_runtime_compute.py"),
                WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE=str(source),
@@ -193,10 +198,13 @@ def launch(a):
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    cmd = [sys.executable, bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
+    # Initialize the isolated prefix before opening the host's 60s accept window.
+    with (out / "wineboot.log").open("w") as log:
+        run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
+    cmd = [sys.executable, "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
            "--guest", bundle / "xbox-compute-guest.exe", "--shaders", bundle,
            "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
-           "--marker", GUEST_MARKER, "--host-marker", HOST_MARKERS[1]]
+            "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
     if not a.software:
         cmd.extend(["--require-device", a.device])
     run(cmd, env=env)
@@ -204,11 +212,13 @@ def launch(a):
     for marker in HOST_MARKERS:
         require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
     require("Vulkan validation ERROR" not in host, "Vulkan validation error")
+    verify_bundle(bundle, a.revision, a.software)
     receipt = {"passed": True, "scope": "synthetic_consolidated_mvp", "revision": a.revision,
                "backend": "native-vulkan", "software": a.software, "device": a.device,
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
-               "logs": {n: sha(out / "execution" / n) for n in ("host.log", "guest.log")}}
+               "logs": {n: sha(out / "execution" / n) for n in ("host.log", "guest.log")},
+               "wineboot_sha256": sha(out / "wineboot.log")}
     (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
     print("MVP LAUNCH PASS")
 
