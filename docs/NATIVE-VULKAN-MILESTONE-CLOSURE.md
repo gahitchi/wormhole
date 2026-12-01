@@ -1,0 +1,103 @@
+# Native Vulkan milestone closure — V00–V08
+
+Execution order adopted 2026-12-01 at the maintainer's request: complete the
+earliest unfinished milestone before extending higher milestones. This does
+not change the original roadmap, remove the existing implementation or
+invalidate accepted evidence. Existing D3D12 backend remains intact.
+Accepted native runtime source baseline: 045f5905027a4ef105ea88e9799b06094c7be545;
+foundation 46713105464 and compiler 46713105517 both passed. The multi-table
+extension is not included in this checkpoint.
+
+## V00 — architecture and source provenance (active)
+- Confirm the exact source identities and licenses of reused components.
+- Record the private launcher/provider interface inventory without exporting
+  private inputs, and identify the boundary contracts that V02–V06 must meet.
+- Reconcile native and reference backend responsibilities and release scope.
+- Exit: reviewed dependency/source manifest and interface inventory; any
+  unresolved evidence must be explicitly identified rather than guessed.
+
+### Verified source identities and dependency inventory (scoped)
+
+| Component | Pinned identity | Acquisition |
+|---|---|---|
+| Wormhole native runtime | 045f5905027a4ef105ea88e9799b06094c7be545 | GPL-3.0-only Rust/Ash executor and PE adapter |
+| TuxBox | 6e2c5dab406139014ed3f710151de023519c4265; tree 2973743849ba6563dbd3772cbcd8ddc889ada884 | Apache-2.0; vendored XG layout and isolated XDAT decoder |
+| XG layout | subtree e25bf603f654a809f1d38c728acf2a8a1b83727c | Vendor UPSTREAM.json, LICENSE, Tombox license |
+| TuxBox DXBC decoder | subtree 34f360cbd9a4370bdb27c7a3df3509a0a1ebbe72 | Exact Git archive and locked isolated build |
+| Leonida compiler | 05b8a67a96c16eb026177cc0d9278a9fba4d7a39; tree 0f038ae6c6fdb4fd2ef765367a7bd4593e05b997; translator blob 67b697aeca75d300b0c26f508d0e934c0d9d4e78 | Local pinned tools archive and LICENSE |
+
+Verified all eleven XG manifest upstream blob IDs and byte lengths against
+the TuxBox commit tree. The eight entries marked unmodified also match the
+tracked Wormhole blob IDs; the three modified source files are separately
+identified in the vendor manifest. Corrected its repository tree field:
+previously it incorrectly repeated the commit SHA. This does not change code.
+
+Native Rust lockfile: ash 0.38.0+1.3.281, libloading 0.8.9, cfg-if 1.0.5,
+windows-link 0.2.1, vendored tuxbox-xg-layout 0.1.0. XDAT isolated lockfile:
+miniz_oxide 0.8.9, adler2 2.0.1, local native-xdat-inspect and tuxbox-dxbc
+0.1.0. Registry packages have pinned checksums. Native build toolchain
+1.85.1; XDAT 1.95.0. External tools include Python, LLVM MC, SPIRV-Tools,
+Vulkan loader/ICD/validation layers, MinGW and Wine. Host system packages
+are not all locked to exact binary versions.
+
+This is an inventory, not a completed license clearance. Verify registry
+license texts, full exported Leonida dependency closure and redistribution
+notices before public binary distribution. Actual private launcher/provider
+inventory requires the maintainer's local source/receipt access. No title
+data or execution authorized.
+
+## V01 — foundation (accepted)
+Existing physical RTX 4050 receipt plus hosted CI. Reopen only on concrete
+regression or changed foundation contract.
+
+## V02 — memory engine (next implementation milestone)
+- Physical heap and resource allocation with checked requirements, correct
+  memory types, suballocation, alignment, and resource lifetime.
+- Actual guest virtual address and alias/page mapping contract, backing
+  holds, invalidation and ordered CPU/GPU visibility.
+- Dynamic budget accounting, pressure behavior, residency and sparse
+  requirements supported by reviewed ABI; bounded allocation failure.
+- Texture backing/placement and safe retirement at the memory boundary.
+- Exit: production memory APIs, host/guest integration and focused physical
+  evidence for changed paths. Do not equate synthetic address-space tests
+  with real XMem backing acceptance.
+
+## V03 — shader engine
+General supported container extraction, stage-specific root packing,
+descriptor/bindless access, code data/scratch/LDS and verified translation.
+Retain existing strict hardware receipts. Exit: production compiler and
+binding contract ready for consumers.
+
+## V04 — command engine
+General command recording and packet decoding, resource state tracking,
+ordered replay, async queues, fences and retirement. Exit: correct mixed
+command execution and lifetime behavior on supported hardware.
+
+## V05 — graphics engine
+Integrate general graphics state, resources and views, texture sampling,
+vertex/index/indirect drawing, depth/stencil, render targets, MSAA, mesh
+where required. Complete outstanding relevant hardware acceptance using
+existing receipts. Exit: general production graphics interfaces.
+
+## V06 — runtime integration
+Combine the completed subsystems in the real opt-in provider/launcher,
+accurate ABI/feature negotiation, presentation and release packaging.
+Exit: integrated non-title smoke and private launcher readiness; no
+unsupported behavior reported as success.
+
+## V07 — title initialization
+Explicit private inputs and controlled launch; diagnose remaining actual
+title requirements from receipts and revisit a base milestone only for
+concrete newly discovered requirements.
+
+## V08 — gameplay and optimization
+Measured performance, correctness, stability, resource pressure and
+expert code optimization on the real workload. No performance claim
+without matched evidence.
+
+## Working rules
+CI for portable correctness; physical laptop for hardware-dependent
+behavior. Reuse accepted receipts, maintain forward progression, and do
+not promote a milestone while its production exit requirements are open.
+No percentage estimate based on test counts. Completion is determined by
+the exit criteria, and title-specific unknowns are resolved during V07.
