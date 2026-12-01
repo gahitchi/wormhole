@@ -4,7 +4,7 @@
 //! correctness choices. No D3D12 calls or synthetic GPU completion.
 use ash::{vk,Device,Instance};
 use std::{collections::{BTreeMap,HashMap},error::Error,path::Path};
-use wormhole_vulkan::{memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
+use wormhole_vulkan::{suballoc::{PoolPlan,Request},memory::Span,runtime::{Backend,Command,Plan,Receipt},shader::ScalarAdd};
 type Result<T> = std::result::Result<T,Box<dyn Error>>;
 const FORMAT:vk::Format=vk::Format::R8G8B8A8_UNORM;
 
@@ -18,7 +18,7 @@ pub struct Native<'a> {
     pub shader_dir:&'a Path,
 }
 #[derive(Clone,Copy)]
-struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, size:u64 }
+struct Buffer { handle:vk::Buffer, memory:vk::DeviceMemory, offset:u64 }
 
 struct Resources<'a> {
     d:&'a Device,
@@ -43,32 +43,62 @@ impl<'a> Resources<'a> {
             pipelines:vec![],layouts:vec![],set_layouts:vec![],descriptor_pool:vk::DescriptorPool::null(),
             command_pool:vk::CommandPool::null(),cache:vk::PipelineCache::null(),allocated:0,submitted:false}
     }
-    fn allocate(&mut self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<vk::DeviceMemory>{
-        let index=(0..self.memory_properties.memory_type_count).find(|&i|
+    fn memory_type(&self,req:vk::MemoryRequirements,flags:vk::MemoryPropertyFlags)->Result<u32>{
+        (0..self.memory_properties.memory_type_count).find(|&i|
             req.memory_type_bits&(1u32<<i)!=0 &&
             self.memory_properties.memory_types[i as usize].property_flags.contains(flags))
-            .ok_or("no compatible Vulkan memory type")?;
-        let total=self.allocated.checked_add(req.size).ok_or("allocation accounting overflow")?;
-        // Bound total fixture allocations, including images and driver alignment.
+            .ok_or_else(||"no compatible Vulkan memory type".into())
+    }
+    fn allocate(&mut self,size:u64,index:u32,dedicated:Option<vk::MemoryDedicatedAllocateInfo<'_>>)->Result<vk::DeviceMemory>{
+        let total=self.allocated.checked_add(size).ok_or("allocation accounting overflow")?;
         if total>128*1024*1024 {return Err("physical fixture allocation budget exceeded".into());}
-        let info=vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(index);
+        let mut info=vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(index);
+        let mut dedicated=dedicated;
+        if let Some(ref mut d)=dedicated { info=info.push_next(d); }
         let memory=unsafe{self.d.allocate_memory(&info,None)?};
         self.memory.push(memory);self.allocated=total;Ok(memory)
     }
-    fn buffer(&mut self,size:u64)->Result<Buffer>{
-        let info=vk::BufferCreateInfo::default().size(size)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
-        let req=unsafe{self.d.get_buffer_memory_requirements(handle)};
-        let memory=self.allocate(req,vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT)?;
-        unsafe{
-            self.d.bind_buffer_memory(handle,memory,0)?;
-            let ptr=self.d.map_memory(memory,0,size,vk::MemoryMapFlags::empty())?;
-            std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
-            self.d.unmap_memory(memory);
+    fn buffers(&mut self,backings:impl Iterator<Item=(u64,u64)>,max_allocations:u32)->Result<BTreeMap<u64,Buffer>>{
+        let mut planner=PoolPlan::default();
+        let mut pending=BTreeMap::new();
+        for (id,size) in backings {
+            let info=vk::BufferCreateInfo::default().size(size)
+                .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::STORAGE_BUFFER)
+                .sharing_mode(vk::SharingMode::EXCLUSIVE);
+            let handle=unsafe{self.d.create_buffer(&info,None)?};self.buffers.push(handle);
+            let mut dedicated=vk::MemoryDedicatedRequirements::default();
+            let req={
+                let mut out=vk::MemoryRequirements2::default().push_next(&mut dedicated);
+                unsafe{self.d.get_buffer_memory_requirements2(&vk::BufferMemoryRequirementsInfo2::default().buffer(handle),&mut out);}
+                out.memory_requirements
+            };
+            let index=self.memory_type(req,vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT)?;
+            planner.insert(Request{id,size:req.size,alignment:req.alignment,memory_type:index,
+                dedicated:dedicated.requires_dedicated_allocation==vk::TRUE || dedicated.prefers_dedicated_allocation==vk::TRUE})?;
+            pending.insert(id,handle);
         }
-        Ok(Buffer{handle,memory,size})
+        let total=planner.total_bytes()?;
+        if total>128*1024*1024 || planner.blocks().len()>max_allocations as usize{
+            return Err("buffer pool size or allocation count exceeds limit".into());
+        }
+        let mut buffers=BTreeMap::new();
+        for block in planner.blocks(){
+            let dedicated=block.dedicated.map(|id|vk::MemoryDedicatedAllocateInfo::default().buffer(pending[&id]));
+            let memory=self.allocate(block.size,block.memory_type,dedicated)?;
+            unsafe{
+                let ptr=self.d.map_memory(memory,0,block.size,vk::MemoryMapFlags::empty())?;
+                std::ptr::write_bytes(ptr.cast::<u8>(),0,block.size as usize);
+                self.d.unmap_memory(memory);
+            }
+            for placement in &block.placements {
+                let handle=pending[&placement.id];
+                unsafe{self.d.bind_buffer_memory(handle,memory,placement.offset)?;}
+                buffers.insert(placement.id,Buffer{handle,memory,offset:placement.offset});
+            }
+        }
+        println!("V02_POOL buffers={} blocks={} buffer_allocation_bytes={} dedicated_blocks={}",
+            buffers.len(),planner.blocks().len(),total,planner.blocks().iter().filter(|b|b.dedicated.is_some()).count());
+        Ok(buffers)
     }
     fn color_image(&mut self,width:u32,height:u32)->Result<(vk::Image,vk::ImageView)> {
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(FORMAT)
@@ -77,8 +107,15 @@ impl<'a> Resources<'a> {
             .usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         let image=unsafe{self.d.create_image(&info,None)?};self.images.push(image);
-        let req=unsafe{self.d.get_image_memory_requirements(image)};
-        let memory=self.allocate(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        // Images stay separate from buffer pools to avoid buffer-image granularity hazards.
+        let mut dedicated=vk::MemoryDedicatedRequirements::default();
+        let req={
+            let mut out=vk::MemoryRequirements2::default().push_next(&mut dedicated);
+            unsafe{self.d.get_image_memory_requirements2(&vk::ImageMemoryRequirementsInfo2::default().image(image),&mut out);}
+            out.memory_requirements
+        };
+        let index=self.memory_type(req,vk::MemoryPropertyFlags::DEVICE_LOCAL)?;
+        let memory=self.allocate(req.size,index,Some(vk::MemoryDedicatedAllocateInfo::default().image(image)))?;
         unsafe{self.d.bind_image_memory(image,memory,0)?};
         let info=vk::ImageViewCreateInfo::default().image(image).view_type(vk::ImageViewType::TYPE_2D)
             .format(FORMAT).subresource_range(color_range());
@@ -218,8 +255,9 @@ impl Native<'_> {
         let limits=props.limits;
         let memory=unsafe{self.instance.get_physical_device_memory_properties(self.physical)};
         let mut r=Resources::new(d,memory);
-        let mut buffers=BTreeMap::new();
-        for (id,size) in plan.memory().resident_backings(){buffers.insert(id,r.buffer(size)?);}
+        let image_count=plan.commands().iter().filter(|c|matches!(c,Command::Draw{..})).count() as u32;
+        let buffer_limit=limits.max_memory_allocation_count.checked_sub(image_count).ok_or("image allocation count exceeds device limit")?;
+        let buffers=r.buffers(plan.memory().resident_backings(),buffer_limit)?;
         r.cache=unsafe{d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?};
         let pool_info=vk::CommandPoolCreateInfo::default().queue_family_index(self.family)
             .flags(vk::CommandPoolCreateFlags::TRANSIENT);
@@ -306,8 +344,8 @@ impl Native<'_> {
         for s in plan.reads(){
             let b=buffers[&s.backing];
             // Map from offset zero (minMemoryMapAlignment); read only resolved range.
-            let ptr=unsafe{d.map_memory(b.memory,0,b.size,vk::MemoryMapFlags::empty())?};
-            let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add(s.offset as usize),s.size as usize).to_vec()};
+            let ptr=unsafe{d.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?};
+            let data=unsafe{std::slice::from_raw_parts(ptr.cast::<u8>().add((b.offset+s.offset) as usize),s.size as usize).to_vec()};
             unsafe{d.unmap_memory(b.memory);}
             outputs.push(data);
         }

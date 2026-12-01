@@ -105,6 +105,9 @@ jobs:
               assert s["commands"]==6 and s["pipeline_builds"]==3
               assert s["physical_allocation_bytes"]>=768
           PY
+      - name: V02 pooled backing and offset isolation
+        run: |
+          python3 ../../tools/native-vulkan/test_pool_gpu.py --binary target/debug/wormhole-vulkan --shader-dir "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/pool-test" --require-shared
       - name: Reject a rendering mutation on real Vulkan
         run: |
           mkdir "$RUNNER_TEMP/mutation"
@@ -126,6 +129,7 @@ jobs:
             ${{ runner.temp }}/native-receipts/
             ${{ runner.temp }}/rdna-encodings.txt
             ${{ runner.temp }}/mutation.log
+            ${{ runner.temp }}/pool-test/
           if-no-files-found: warn
   wine-bridge:
     if: github.event_name != 'workflow_dispatch' || inputs.wine_bridge

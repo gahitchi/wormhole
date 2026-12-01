@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Backend-neutral foundation. The wire ABI is a test contract, not the Xbox ABI.
 pub mod memory;
+pub mod suballoc;
 pub mod shader;
 pub mod runtime;
 pub type Result<T> = std::result::Result<T, String>;
