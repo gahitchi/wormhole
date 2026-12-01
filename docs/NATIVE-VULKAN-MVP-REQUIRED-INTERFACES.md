@@ -71,3 +71,40 @@ the remaining source and address-range helpers before implementing.
 Do not claim the memory export works until the native VA paths enforce
 the published range and its lifecycle. Keep the accepted GPU profile
 and its receipt unchanged.
+
+
+## Virtual memory configuration implemented
+
+The full pinned exports.rs reference supplied by the maintainer resolved
+the previously missing state transitions and address-limit calculation.
+An independent C implementation in the native PE provider uses a
+process-lifetime SRW lock and three states (unused, implicit device,
+explicit upper limit). Invalid headers leave state and output untouched.
+The preservation request is recorded even on valid-header failures.
+Nonzero initial preservation fails without promising framebuffer storage.
+Explicit first configuration returns 0x10000000; later requests fail
+and report the existing or implicit default window. Default, one-entry
+and 33-entry exclusive limits are 0x27d8000000, 0x7f8000000 and
+0x10000000000 respectively; no physical allocation follows from the
+reported address space. The native buffer VA allocator and XMem range
+registration/placement now reject extents crossing an explicit upper
+limit, with checked arithmetic. Below-window guest addresses remain
+permitted, consistent with the reviewed reference. Existing unconfigured
+synthetic profiles retain their behavior.
+
+All three title-static D3D12 imports now have implementations in the
+ordinal-qualified DLL; the supporting framebuffer getter at ordinal 2
+brings the exact export contract to six names (2, 5, 11, 13, 15, 16).
+Legacy fixture DLL builds without the .def still expose only the
+original three exports, so no change to the already accepted binary.
+The new VM fixture checks name/ordinal resolution, three range profiles,
+invalid records, preserve failures and repeated requests. Focused
+lavapipe/PE cases check both device-created implicit configuration and
+explicit admission rejection; no physical GPU or compiler acquisition
+required. They do not prove general resource placement or title behavior.
+
+Prior serializer CI run 46743876203 emitted the positive fixture marker
+(versions 1.0/1.1, four invalid cases, no desktop device) and compiled
+successfully, but the workflow failed after the marker. Normalize Wine
+CRLF output before exact marker checks; do not mark the gate green until
+a complete rerun. Latest source qualification remains pending.
