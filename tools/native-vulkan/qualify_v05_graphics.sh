@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Focused remaining V05 gates. No repeats of V05A-D3 or title launch.
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "usage: $0 PINNED_LEONIDA_GIT_REPO PREVIOUS_QUALIFIED_SHADER_DIR" >&2
+    exit 2
+fi
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SOURCE="$(realpath "$1")"
+SHADERS="$(realpath "$2")"
+for tool in git cargo python3 llvm-mc spirv-val spirv-dis spirv-as glslangValidator; do
+    command -v "$tool" >/dev/null || { echo "missing dependency: $tool" >&2; exit 2; }
+done
+for module in fullscreen.vert.spv solid.frag.spv; do
+    test -s "$SHADERS/$module" || { echo "missing qualified shader: $module" >&2; exit 2; }
+done
+cd "$REPO"
+git diff --quiet && git diff --cached --quiet || { echo "tracked source modifications" >&2; exit 2; }
+OUT="$(mktemp -d "$HOME/wormhole-v05-graphics.XXXXXXXX")"
+echo "Receipts: $OUT"
+exec > >(tee "$OUT/qualification.log") 2>&1
+git rev-parse HEAD | tee "$OUT/revision.txt"
+export CARGO_TARGET_DIR="$OUT/target"
+export WORMHOLE_REQUIRE_DEVICE_ID="${WORMHOLE_HARDWARE_ID:-10de:28e1}"
+export __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only VK_LAYER_VALIDATE_SYNC=1
+unset WORMHOLE_REQUIRE_CPU VK_DRIVER_FILES VK_ICD_FILENAMES
+unset VK_LAYER_ENABLES WORMHOLE_HEAP_CAP_BYTES WORMHOLE_BUFFER_PLACEMENT
+echo "=== V05E1 STRICT GRAPHICS COMPILER ==="
+python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$SOURCE" --out "$OUT/compiler"
+echo "=== BUILD NATIVE RUNTIME ==="
+cargo build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml
+BIN="$CARGO_TARGET_DIR/debug/wormhole-vulkan"
+sha256sum "$BIN" "$SHADERS/fullscreen.vert.spv" "$SHADERS/solid.frag.spv" > "$OUT/binary-and-shaders.sha256"
+echo "=== V05D4 CONFIGURED GRAPHICS STATE ==="
+python3 tools/native-vulkan/test_graphics_state_gpu.py --binary "$BIN" --shader-dir "$SHADERS" --out "$OUT/state-test" --mode device
+echo "=== V05E1 TRANSLATED GRAPHICS ==="
+python3 tools/native-vulkan/test_translated_graphics.py --binary "$BIN" --compiler "$OUT/compiler" --out "$OUT/translated-test" --mode device
+rm -rf -- "$OUT/target"
+echo "V05 GRAPHICS HARDWARE PASS configured_state=1 binary_graphics=1"
+echo "Receipts: $OUT"
