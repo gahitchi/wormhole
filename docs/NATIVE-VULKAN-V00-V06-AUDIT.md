@@ -255,3 +255,13 @@ revision), and LLVM AMDGPUUsage GFX10 COMPUTE_PGM_RSRC1/2 tables.
 The current JIT gate uses independent ACCC bytes with configuration instead
 of the legacy tag. Other state profiles, FSPX hash prologue/padding handling,
 resource tables, slot 67 and production title shaders remain unresolved.
+
+## Runtime XDAT/FSSM compilation
+
+The existing compute PSO miss path now also accepts XDAT with explicit
+wave64/64x1x1 PSV0 metadata. The locally pinned decoder is checked against
+its build receipt; single layout-6 compute variant, zero LDS and no trailing
+ISA data are required before translating. The single-UAV two-SGPR profile
+remains an explicit limitation, not an inferred general FSSM binding ABI.
+CI uses an independent XDAT container without prepared packages. Ambiguous
+variants or missing wave metadata are rejected rather than guessed.

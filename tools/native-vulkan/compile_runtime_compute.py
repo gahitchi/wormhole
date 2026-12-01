@@ -22,11 +22,30 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source", type=pathlib.Path, required=True)
     p.add_argument("--software-integer", action="store_true")
+    p.add_argument("--xdat-helper", type=pathlib.Path)
     a = p.parse_args()
     raw = sys.stdin.buffer.read(MAX + 1)
-    require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime input size")
+    require(0 < len(raw) <= MAX, "invalid runtime input size")
     with tempfile.TemporaryDirectory(prefix="wormhole-runtime-compile-") as tmp:
         t = pathlib.Path(tmp)
+        if a.xdat_helper:
+            from build_xdat_helper import PIN as XDAT_PIN, TREE as XDAT_TREE, DXBC, sha
+            helper = a.xdat_helper.resolve()
+            receipt = json.loads((helper.parent / "build-receipt.json").read_text())
+            require(receipt["pin"] == XDAT_PIN and receipt["tree"] == XDAT_TREE and receipt["dxbc_tree"] == DXBC and
+                    receipt["binary_sha256"] == sha(helper), "XDAT decoder identity mismatch")
+            container, decoded = t / "input.dxbc", t / "decoded"
+            container.write_bytes(raw)
+            subprocess.run([str(helper), str(container), str(decoded)], check=True, stdout=sys.stderr, timeout=30)
+            manifest = json.loads((decoded / "manifest.json").read_text())
+            variants = manifest["variants"]
+            require(manifest["stage"] == 5 and len(variants) == 1, "ambiguous XDAT program")
+            v = variants[0]
+            require(v["layout"] == 6 and v["slot"] == 11 and v["threads"] == [64, 1, 1] and
+                    v["lds_bytes"] == 0 and v["isa_bytes"] == v["data_bytes"], "unsupported XDAT dispatch profile")
+            raw = (decoded / "0.isa.bin").read_bytes()
+            require(len(raw) == v["isa_bytes"], "XDAT decoded extent mismatch")
+        require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime ISA size")
         code, out = t / "code.bin", t / "package"
         code.write_bytes(raw)
         command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),

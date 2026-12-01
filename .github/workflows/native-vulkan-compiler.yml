@@ -223,6 +223,29 @@ jobs:
           test "$(grep -c 'V06 COMPUTE_JIT_COMPILE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
           test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 2
           test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/compute-jit-execution/host.log")" -eq 1
+      - name: Compile XDAT compute from the actual PSO request
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/wine-pso" WINEDEBUG=-all WINEARCH=win64
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT="$PWD/tools/native-vulkan/compile_runtime_compute.py" WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/leonida" WORMHOLE_NATIVE_COMPUTE_JIT_TEST=1
+          export WORMHOLE_NATIVE_XDAT_HELPER="$RUNNER_TEMP/xdat-decoder/native-xdat-inspect"
+          mkdir "$RUNNER_TEMP/compute-xdat-jit"
+          cp "$RUNNER_TEMP/compute-jit/"{root.guest,d3d12_xs_native.dll,xbox-compute-guest.exe,new.bin} "$RUNNER_TEMP/compute-xdat-jit/"
+          PYTHONPATH="$PWD/tools/native-vulkan" python3 - "$RUNNER_TEMP/compute-xdat-jit" <<'PY'
+          import pathlib,sys,struct
+          from test_xdat_helper import fssm,container
+          d=pathlib.Path(sys.argv[1])
+          blob=bytearray(container([fssm((d/"new.bin").read_bytes())]))
+          offset=struct.unpack_from("<I",blob,36)[0]
+          assert blob[offset:offset+4]==b"PSV0"
+          struct.pack_into("<2I",blob,offset+8+4+16,64,64)
+          (d/"cs.guest").write_bytes(blob)
+          PY
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-xdat-jit/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-xdat-jit" --out "$RUNNER_TEMP/compute-xdat-jit-execution" --guest-timeout 330 --marker "V06 XBOX JIT COMPUTE PASS dispatches=2 words=128 rejected=1 recompiled=0" --host-marker "V06 COMPUTE_JIT_COMPILE packages=1"
+          test "$(grep -c 'V06 COMPUTE_JIT_COMPILE' "$RUNNER_TEMP/compute-xdat-jit-execution/host.log")" -eq 1
       - name: Validate fragment bindless graphics lowering without GPU feature assumptions
         run: |
           python3 tools/native-vulkan/test_bindless_graphics.py --binary crates/wormhole-vulkan/target/debug/wormhole-vulkan --compiler "$RUNNER_TEMP/graphics-bindless" --out "$RUNNER_TEMP/graphics-bindless-lower" --lower-only
@@ -336,4 +359,5 @@ jobs:
             ${{ runner.temp }}/compute-mixed-execution/
             ${{ runner.temp }}/compute-direct-execution/
             ${{ runner.temp }}/compute-jit-execution/
+            ${{ runner.temp }}/compute-xdat-jit-execution/
           if-no-files-found: warn

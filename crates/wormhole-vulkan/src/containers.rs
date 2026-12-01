@@ -125,6 +125,21 @@ pub fn compute_container(data:&[u8])->Result<Compute<'_>,String>{
     }
     Ok(Compute{native,threads,waves})
 }
+/// XDAT must be a single native compute DXIL program container. Wave
+/// selection is only accepted when independently explicit in PSV0.
+pub(crate) fn xdat_compute_profile(data:&[u8])->Result<(),String>{
+    let p=parts(data)?;
+    if p.iter().any(|x|x.tag==*b"ACCC"||x.tag==*b"FSPX"){return Err("ambiguous native container".into());}
+    let dxil=single(&p,*b"DXIL")?;
+    if word(dxil,0)?>>16!=5||dxil.get(8..12)!=Some(b"DXIL")||dxil.get(24..28)!=Some(b"XDAT"){
+        return Err("not an XDAT compute program".into());
+    }
+    let psv=single(&p,*b"PSV0")?;
+    let runtime=&psv[4..end(4,word(psv,0)?,psv.len())?];
+    if runtime.len()<48||runtime[24]!=5||[word(runtime,36)?,word(runtime,40)?,word(runtime,44)?]!=[64,1,1]||
+        word(runtime,16)?!=64||word(runtime,20)?!=64{return Err("XDAT runtime ABI requires explicit wave64 and 64x1x1".into());}
+    Ok(())
+}
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
     if data.starts_with(b"DXBC"){validate_dxbc(data)}else{Ok(())}
 }

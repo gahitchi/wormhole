@@ -150,12 +150,15 @@ impl ComputeLibrary{
 }
 // The existing pipeline layout represents exactly one root UAV and its
 // two SGPR address words. Do not silently drop any additional user data.
-fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<&'a [u8],String>{
+fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool),String>{
     use crate::rootsig::Binding;
     let r=containers::root_signature(root)?;
     if r.version!=1||r.flags!=0||!r.static_samplers.is_empty()||r.parameters.len()!=1||
         r.parameters[0].visibility!=0||r.parameters[0].binding!=(Binding::Address{kind:4,register:0,space:0,flags:0}){
         return Err("unsupported runtime compute root ABI".into());
+    }
+    if containers::xdat_compute_profile(code).is_ok(){
+        return Ok((code,true));
     }
     let c=containers::compute_container(code)?;
     if c.threads!=[64,1,1]{return Err("unsupported runtime compute workgroup".into());}
@@ -174,11 +177,11 @@ fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<&'a [u8],String>{
         return Err("missing unambiguous wave metadata".into());
     }
     if c.native.code.len()>MAX_BLOB{return Err("runtime code limit".into());}
-    Ok(c.native.code)
+    Ok((c.native.code,false))
 }
 fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputePackage,String>{
     use std::{io::Write,process::{Command,Stdio},path::PathBuf};
-    let raw=runtime_compute_code(root,code)?;
+    let (raw,xdat)=runtime_compute_code(root,code)?;
     let script=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").ok_or("runtime compiler not configured")?);
     let source=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE").ok_or("runtime compiler source not configured")?);
     if !script.is_absolute()||!script.is_file()||!source.is_absolute()||!source.is_dir(){
@@ -187,6 +190,11 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
     let mut command=Command::new("python3");
     command.arg("-I").arg(script).arg("--source").arg(source);
     if software{command.arg("--software-integer");}
+    if xdat{
+        let helper=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_XDAT_HELPER").ok_or("runtime XDAT decoder not configured")?);
+        if !helper.is_absolute()||!helper.is_file(){return Err("XDAT decoder path must be absolute".into());}
+        command.arg("--xdat-helper").arg(helper);
+    }
     let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e|e.to_string())?;
     let written=child.stdin.take().ok_or("compiler stdin")?.write_all(raw);
     if let Err(e)=written{let _=child.kill();let _=child.wait();return Err(e.to_string());}
