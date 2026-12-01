@@ -102,17 +102,22 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
     reply(&mut stream,Ok(vec![]))?;
     let mut session=Session{id:None};
     let mut requests=0u64;
+    let runtime=std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some();
     loop{
         let mut head=[0;8];
+        // In runtime mode a quiet guest may be compiling shaders or loading assets.
+        // Bound partially delivered frames, not the idle time between requests.
+        if runtime{stream.set_read_timeout(None)?;}
         match stream.read(&mut head[..1])?{0=>break,1=>{},_=>unreachable!()}
+        if runtime{stream.set_read_timeout(Some(Duration::from_secs(30)))?;}
         stream.read_exact(&mut head[1..])?;
         let op=u32_at(&head,0);let n=u32_at(&head,4) as usize;
-        if n>MAX+16||requests>=4096{reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
+        if n>MAX+16||(!runtime&&requests>=4096){reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
         let mut body=vec![0;n];stream.read_exact(&mut body)?;
         let r=dispatch(&mut session,dir,arena,op,&body);
         let fatal=matches!(&r,Err(BACKEND|-4));
         reply(&mut stream,r)?;
-        requests+=1;
+        requests=requests.checked_add(1).ok_or_else(||io::Error::other("request counter overflow"))?;
         if fatal{return Err(io::Error::other("provider failure"));}
     }
     if session.id.is_some(){return Err(io::Error::other("peer disconnected with live session"));}

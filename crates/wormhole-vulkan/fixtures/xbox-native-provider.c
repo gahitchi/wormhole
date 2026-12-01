@@ -156,9 +156,16 @@ static HRESULT check_output(const GUID *iid,const GUID *expected,void **out){
     return equal(iid,expected)?S_OK:E_NOINTERFACE;
 }
 static int range(const Resource *r,uint64_t offset,uint64_t n){return n>0&&offset<=r->desc.Width&&n<=r->desc.Width-offset;}
+static uint64_t runtime_resource_limit(void){
+    const char *s=getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB");
+    if(!s||!*s)return 16u*1024u*1024u;
+    char *end=NULL;unsigned long mib=strtoul(s,&end,10);
+    if(*end||mib<64||mib>8192)return 16u*1024u*1024u;
+    return (uint64_t)(mib<1024?mib:1024)*1024*1024;
+}
 static int default_buffer_desc(const D3D12_RESOURCE_DESC *desc){
     return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&(!desc->Alignment||desc->Alignment==65536)&&
-        desc->Width&&desc->Width%4==0&&desc->Width<=16u*1024u*1024u&&desc->Height==1&&desc->DepthOrArraySize==1&&
+        desc->Width&&desc->Width%4==0&&desc->Width<=runtime_resource_limit()&&desc->Height==1&&desc->DepthOrArraySize==1&&
         desc->MipLevels==1&&desc->Format==DXGI_FORMAT_UNKNOWN&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&
         desc->Layout==D3D12_TEXTURE_LAYOUT_ROW_MAJOR&&desc->Flags==D3D12_RESOURCE_FLAG_NONE;
 }
@@ -171,7 +178,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
     for(UINT i=0;i<count;i++){
         if(!default_buffer_desc(&descs[i]))return out;
         uint64_t reserved=(descs[i].Width+65535)&~UINT64_C(65535);
-        if(reserved>16u*1024u*1024u-total)return out;
+        if(reserved>UINT64_MAX-total)return out;
         total+=reserved;
     }
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,65536};return out;
@@ -196,7 +203,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     if(heap->Type==D3D12_HEAP_TYPE_DEFAULT){
         D3D12_RESOURCE_DESC shape=*desc;int storage=desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         if(storage)shape.Flags=D3D12_RESOURCE_FLAG_NONE;
-        if(storage&&(!d->compute_enabled||d->next_va>UINT64_MAX-16u*1024u*1024u-65536))return E_NOTIMPL;
+        if(storage&&(!d->compute_enabled||d->next_va>UINT64_MAX-runtime_resource_limit()-65536))return E_NOTIMPL;
         if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
            heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
            state!=D3D12_RESOURCE_STATE_COMMON||!default_buffer_desc(&shape))return E_NOTIMPL;
@@ -210,7 +217,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     if(flags!=D3D12_HEAP_FLAG_NONE||clear||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
        heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
        desc->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||desc->Alignment!=0||desc->Width==0||desc->Width%4||
-       desc->Width>16u*1024u*1024u||desc->Height!=1||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
+       desc->Width>runtime_resource_limit()||desc->Height!=1||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
        desc->Format!=DXGI_FORMAT_UNKNOWN||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality!=0||
        desc->Layout!=D3D12_TEXTURE_LAYOUT_ROW_MAJOR||desc->Flags!=D3D12_RESOURCE_FLAG_NONE)return E_NOTIMPL;
     if(!((heap->Type==D3D12_HEAP_TYPE_UPLOAD&&state==D3D12_RESOURCE_STATE_GENERIC_READ)||
@@ -228,10 +235,11 @@ static HRESULT WINAPI map(Resource *r,UINT sub,const D3D12_RANGE *read,void **ou
     SIZE_T begin=read?read->Begin:0,end=read?read->End:(SIZE_T)r->desc.Width;
     if(begin>end||end>r->desc.Width)return E_INVALIDARG;
     uint8_t *bytes=calloc(1,(size_t)r->desc.Width);if(!bytes)return E_OUTOFMEMORY;
-    if(end>begin){
-        uint8_t b[20];wh_put64(b,r->id);wh_put64(b+8,begin);wh_put32(b+16,(uint32_t)(end-begin));
-        HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,12,b,20,bytes+begin,end-begin));
-        if(FAILED(hr)){free(bytes);return hr;}
+    for(SIZE_T pos=begin;pos<end;){
+        SIZE_T n=end-pos;if(n>16u*1024u*1024u)n=16u*1024u*1024u;
+        uint8_t b[20];wh_put64(b,r->id);wh_put64(b+8,pos);wh_put32(b+16,(uint32_t)n);
+        HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,12,b,20,bytes+pos,n));
+        if(FAILED(hr)){free(bytes);return hr;}pos+=n;
     }
     r->mapped=bytes;*out=bytes;return S_OK;
 }
@@ -240,9 +248,14 @@ static void WINAPI unmap(Resource *r,UINT sub,const D3D12_RANGE *written){
     if(sub||!r->mapped||begin>end||end>r->desc.Width)fatal("invalid Unmap");
     if(end>begin){
         if(r->heap.Type!=D3D12_HEAP_TYPE_UPLOAD)fatal("write to readback resource");
-        size_t n=end-begin;uint8_t *b=malloc(16+n);if(!b)fatal("Unmap allocation");
-        wh_put64(b,r->id);wh_put64(b+8,begin);memcpy(b+16,r->mapped+begin,n);
-        int32_t rc=wh_rpc_call(&r->obj.parent->rpc,11,b,16+n,NULL,0);free(b);if(rc)fatal("native upload failed");
+        size_t capacity=end-begin;if(capacity>16u*1024u*1024u)capacity=16u*1024u*1024u;
+        uint8_t *b=malloc(16+capacity);if(!b)fatal("Unmap allocation");
+        for(SIZE_T pos=begin;pos<end;){
+            size_t n=end-pos;if(n>capacity)n=capacity;
+            wh_put64(b,r->id);wh_put64(b+8,pos);memcpy(b+16,r->mapped+pos,n);
+            int32_t rc=wh_rpc_call(&r->obj.parent->rpc,11,b,16+n,NULL,0);if(rc){free(b);fatal("native upload failed");}pos+=n;
+        }
+        free(b);
     }
     free(r->mapped);r->mapped=NULL;
 }
@@ -277,7 +290,7 @@ static HRESULT WINAPI create_memory_heap(Device *d,const D3D12_HEAP_DESC *desc,c
     HRESULT hr=check_output(iid,&IID_ID3D12Heap,out);if(FAILED(hr))return hr;
     if(!desc)return E_INVALIDARG;
     const D3D12_HEAP_PROPERTIES *p=&desc->Properties;
-    if(!desc->SizeInBytes||desc->SizeInBytes%65536||desc->SizeInBytes>16u*1024u*1024u)return E_INVALIDARG;
+    if(!desc->SizeInBytes||desc->SizeInBytes%65536||desc->SizeInBytes>runtime_resource_limit())return E_INVALIDARG;
     if((desc->Alignment&&desc->Alignment!=65536)||desc->Flags!=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS||
        p->Type!=D3D12_HEAP_TYPE_DEFAULT||p->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
        p->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||p->CreationNodeMask>1||p->VisibleNodeMask>1)return E_NOTIMPL;
@@ -332,7 +345,7 @@ static void WINAPI unregister_pages(Device *d,SIZE_T token){
 }
 static HRESULT WINAPI create_virtual(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
-    if(!default_buffer_desc(desc)||clear||(state!=D3D12_RESOURCE_STATE_GENERIC_READ&&!(d->xmem_writeback&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
+    if(!default_buffer_desc(desc)||desc->Width>16u*1024u*1024u||clear||(state!=D3D12_RESOURCE_STATE_GENERIC_READ&&!(d->xmem_writeback&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
     if(!address||address%4||desc->Width>UINT64_MAX-address)return E_INVALIDARG;
     uint64_t start=address&~(WH_PAGE-1),end=address+desc->Width;
     if(end>UINT64_MAX-(WH_PAGE-1))return E_INVALIDARG;

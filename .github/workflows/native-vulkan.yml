@@ -101,6 +101,9 @@ jobs:
           grep -F 'V06J NATIVE HEAP PASS placed=2 allocations=1 submissions=1 stale_rejected=1' "$RUNNER_TEMP/native-provider.log"
           grep -F 'V06J HEAP_CLOSE' "$RUNNER_TEMP/native-provider.log" | grep -F 'retained_views=2'
           grep -F 'V06J HEAP_FREE' "$RUNNER_TEMP/native-provider.log"
+      - name: V06 scalable resource and transport capacity
+        run: |
+          python3 ../../tools/native-vulkan/runtime_capacity.py --host target/debug/native-host --shaders "$RUNNER_TEMP/shaders" --out "$RUNNER_TEMP/runtime-capacity"
       - name: V02–V08 native Vulkan execution and benchmark receipts
         run: |
           python3 ../../tools/native-vulkan/run.py synthetic \
@@ -207,6 +210,7 @@ jobs:
             ${{ runner.temp }}/rdna-encodings.txt
             ${{ runner.temp }}/mutation.log
             ${{ runner.temp }}/native-provider.log
+            ${{ runner.temp }}/runtime-capacity/
             ${{ runner.temp }}/native-provider-mutation.log
             ${{ runner.temp }}/pool-test/
             ${{ runner.temp }}/heap-budget.log

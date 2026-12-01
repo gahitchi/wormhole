@@ -166,3 +166,21 @@ slot before terminating, rather than a generic fatal message. No unsupported
 call is treated as successful. The mixed-command CI marker is emitted on
 stdout to match the existing runner contract. Hosted build pending; private
 launch and physical hardware are not authorized by this change.
+
+## Runtime capacity (opt-in)
+
+WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64..8192 replaces the smoke-only aggregate
+limits with an explicit resource allocation budget, up to 1 GiB per buffer,
+physical allocation-count headroom and per-heap accounting against 75% of
+advertised heap capacity. The budget covers persistent Store allocations,
+not all driver, pipeline, transient or other-process memory. This is a static
+capacity guard, not live VK_EXT_memory_budget or a residency manager.
+The PE provider accepts larger buffer/heap descriptions and chunks mapped
+transfers into the existing 16 MiB wire frames. XMem remains bounded separately.
+Runtime transport removes the 4096-request ceiling and idle read deadline;
+partial frames retain the 30-second limit. Smoke defaults are unchanged.
+The hosted gate creates two 20 MiB buffers, rejects aggregate budget overflow,
+copies data beyond the previous 16 MiB boundary, releases and reallocates,
+and crosses 4096 authenticated requests. Physical qualification, full PE
+large-map acceptance, suballocation and multi-device/global accounting remain
+open. No retail title data or execution claimed.
