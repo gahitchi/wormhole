@@ -90,7 +90,8 @@ def observe(out):
         for mode,args in (("connectivity",[]),("task-queue",["--task-queue"]),
                           ("user-capabilities",["--user-capabilities"]),
                           ("network-events",["--network-events"]),
-                          ("user-events",["--user-events"])):
+                          ("user-events",["--user-events"]),
+                          ("qualified-controls",["--qualified-controls"])):
             result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,err+all,+loaddll,+seh")}
             log = out/(mode+".log")
             if log.stat().st_size > 8*1024**2:
@@ -145,6 +146,13 @@ def observe(out):
                 if len(values)==1: result[field]=int(values[0])
             result["network_event_marker"]=lines.count("network_event_reference=pass")==1
             result["user_event_marker"]=lines.count("user_event_reference=pass")==1
+            if mode=="qualified-controls":
+                for field in ("combined_queue_exit","combined_user_exit","combined_user_events_exit",
+                              "combined_session_closed","combined_closed_dispatch_rejected"):
+                    values=[m.group(1) for line in lines if
+                            (m:=re.fullmatch(field+r"=(\d{1,3})",line))]
+                    if len(values)==1: result[field]=int(values[0])
+                result["combined_reference_marker"]=lines.count("combined_reference=pass")==1
             report[mode]=result
             if run(mode+"-wait",["wineserver","-w"],60):
                 raise RuntimeError("Wine process cleanup failed")
@@ -181,6 +189,15 @@ def observe(out):
             and e.get("user_event_post_unregister_quiet")==1
             and e.get("user_event_none_observed")==1)
         report["public_user_event_delivery_verified"]=False
+        combined=report["qualified-controls"]
+        report["public_combined_session_verified"]=(
+            combined["exact_native_load"] and combined["module_path_matches"]
+            and combined.get("runtime_initialize")=="0x00000000"
+            and combined["exit_code"]==0 and combined["combined_reference_marker"]
+            and all(combined.get(k)==0 for k in ("combined_queue_exit","combined_user_exit",
+                "combined_user_events_exit"))
+            and all(combined.get(k)==1 for k in ("combined_session_closed",
+                "combined_closed_dispatch_rejected")))
         report["observation_complete"]=True
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["observation_complete"]=False
