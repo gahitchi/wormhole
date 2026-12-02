@@ -130,12 +130,12 @@ impl CopyHazards{
 // Preserve the exact existing transfer dependency boundaries while grouping
 // consecutive independent copies with the same physical buffer pair.
 // A shared buffer's source and destination unions therefore cannot overlap.
-fn visit_copy_batches(native:&[NativeCopy],mut visit:impl FnMut(bool,&[NativeCopy])){
+fn visit_copy_batches(native:&[NativeCopy],indexed:bool,mut visit:impl FnMut(bool,&[NativeCopy])){
     let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
     let (mut first,mut start,mut barrier)=(0,0,false);
     // Keep the low-overhead allocation-free scan for small batches. Large
     // independent batches avoid the quadratic all-prior-record scan.
-    let mut ranges=(native.len()>64).then(CopyHazards::default);
+    let mut ranges=(indexed&&native.len()>64).then(CopyHazards::default);
     for (i,&(src,dst,region)) in native.iter().enumerate(){
         let hazard=if let Some(index)=&ranges{index.conflicts(src,dst,region)}else{
             native[first..i].iter().any(|&(ps,pd,pr)|
@@ -154,6 +154,38 @@ fn visit_copy_batches(native:&[NativeCopy],mut visit:impl FnMut(bool,&[NativeCop
     }
     if start<native.len(){visit(barrier,&native[start..]);}
 }
+// Only fuse within one already-proven independent physical-buffer group.
+// Both source and destination must be exactly adjacent in the same order.
+// Emit discontiguous ranges separately: large Vulkan region arrays can
+// impose substantial driver/validation overhead.
+fn visit_coalesced_regions(group:&[NativeCopy],mut emit:impl FnMut(vk::BufferCopy)){
+    let Some((_,_,mut current))=group.first().copied() else{return;};
+    for &(_,_,next) in &group[1..]{
+        if current.src_offset.checked_add(current.size)==Some(next.src_offset)&&
+            current.dst_offset.checked_add(current.size)==Some(next.dst_offset){
+            if let Some(size)=current.size.checked_add(next.size){current.size=size;continue;}
+        }
+        emit(current);current=next;
+    }
+    emit(current);
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CopyPolicy{ScanSingle,IndexedSingle,IndexedMulti,Coalesced}
+impl CopyPolicy{
+    fn configured()->Result<Self>{
+        match std::env::var("WORMHOLE_NATIVE_COPY_POLICY").as_deref(){
+            Ok("scan-single")=>Ok(Self::ScanSingle),
+            Ok("indexed-single")=>Ok(Self::IndexedSingle),
+            Ok("indexed-multi")=>Ok(Self::IndexedMulti),
+            Ok("coalesced")|Err(std::env::VarError::NotPresent)=>Ok(Self::Coalesced),
+            _=>Err(Error::Invalid),
+        }
+    }
+    fn label(self)->&'static str{match self{
+        Self::ScanSingle=>"scan-single",Self::IndexedSingle=>"indexed-single",
+        Self::IndexedMulti=>"indexed-multi",Self::Coalesced=>"coalesced",
+    }}
+}
 #[cfg(test)]
 mod copy_batch_tests{
     use super::*;
@@ -164,7 +196,7 @@ mod copy_batch_tests{
     }
     fn batches(copies:&[NativeCopy])->Vec<(bool,usize)>{
         let mut result=Vec::new();
-        visit_copy_batches(copies,|barrier,group|result.push((barrier,group.len())));
+        visit_copy_batches(copies,true,|barrier,group|result.push((barrier,group.len())));
         result
     }
     #[test]fn groups_independent_copies_and_preserves_hazards(){
@@ -205,7 +237,7 @@ mod copy_batch_tests{
                 }
             }
             let mut actual=Vec::new();let mut offset=0;
-            visit_copy_batches(&records,|barrier,group|{
+            visit_copy_batches(&records,true,|barrier,group|{
                 if barrier{actual.push(offset);}
                 assert!(group.iter().all(|r|r.0==group[0].0&&r.1==group[0].1));
                 offset+=group.len();
@@ -219,6 +251,34 @@ mod copy_batch_tests{
         assert_eq!(ranges.0.iter().map(|(&a,&b)|(a,b)).collect::<Vec<_>>(),[(0,16),(20,28)]);
         assert!(ranges.intersects(15,16));assert!(!ranges.intersects(16,20));
         assert!(ranges.intersects(19,21));assert!(!ranges.intersects(28,32));
+    }
+    #[test]fn coalescing_preserves_exact_bytes_and_hazard_boundaries(){
+        let records=[copy(1,2,0,16,4),copy(1,2,4,20,4),
+            copy(1,2,8,32,4),copy(1,2,12,36,4),
+            copy(2,1,16,0,4),copy(2,1,20,4,4),
+            copy(1,1,0,64,4),copy(1,1,4,68,4)];
+        let mut actual=Vec::new();
+        visit_copy_batches(&records,true,|barrier,group|{
+            let mut first=true;
+            visit_coalesced_regions(group,|r|{
+                actual.push((barrier&&first,group[0].0,group[0].1,r.src_offset,r.dst_offset,r.size));first=false;
+            });
+        });
+        let mut expected=Vec::new();
+        for (barrier,src,dst,so,doff,size) in actual{
+            for i in 0..size/4{expected.push((barrier&&i==0,src,dst,so+i*4,doff+i*4,4));}
+        }
+        let mut original=Vec::new();
+        visit_copy_batches(&records,false,|barrier,group|{
+            for (i,&(src,dst,r)) in group.iter().enumerate(){original.push((barrier&&i==0,src,dst,r.src_offset,r.dst_offset,r.size));}
+        });
+        assert_eq!(expected,original);
+        let contiguous:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
+        let mut merged=Vec::new();
+        visit_coalesced_regions(&contiguous,|r|merged.push((r.src_offset,r.dst_offset,r.size)));
+        assert_eq!(merged,[(0,0,16384)]);
+        let gapped=[copy(1,2,0,0,4),copy(1,2,4,8,4),copy(1,2,12,12,4)];
+        let mut count=0;visit_coalesced_regions(&gapped,|_|count+=1);assert_eq!(count,3);
     }
     #[test]fn large_independent_batch_collapses_to_one_call(){
         let records:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
@@ -326,7 +386,7 @@ pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
@@ -334,6 +394,8 @@ impl Store{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
         let runtime=runtime_budget()?;
+        let copy_policy=CopyPolicy::configured()?;
+        println!("V06 COPY_POLICY {}",copy_policy.label());
         let reuse=std::env::var("WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE").as_deref()==Ok("1");
         let arena_capacity=match std::env::var("WORMHOLE_NATIVE_GPU_ARENA_MIB"){
             Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|(16..=4095).contains(n)).ok_or(Error::Invalid)?*MIB;
@@ -377,7 +439,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1084,11 +1146,11 @@ impl Store{
         }
         Ok(native)
     }
-    fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy]){
+    fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy],policy:CopyPolicy){
         // One reusable scratch allocation only when a multi-region call is
         // actually possible. Single copies keep the original stack path.
         let mut regions=Vec::new();
-        visit_copy_batches(native,|barrier,group|unsafe{
+        visit_copy_batches(native,policy!=CopyPolicy::ScanSingle,|barrier,group|unsafe{
             if barrier{
                 let barriers=[vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
@@ -1100,16 +1162,21 @@ impl Store{
             let (src,dst,region)=group[0];
             if group.len()==1{
                 d.cmd_copy_buffer(cb,src,dst,&[region]);
-            }else{
+            }else if policy==CopyPolicy::IndexedMulti{
                 regions.clear();
                 regions.extend(group.iter().map(|&(_,_,region)|region));
                 d.cmd_copy_buffer(cb,src,dst,&regions);
+            }else if policy==CopyPolicy::Coalesced{
+                visit_coalesced_regions(group,|r|d.cmd_copy_buffer(cb,src,dst,&[r]));
+            }else{
+                for &(_,_,r) in group{d.cmd_copy_buffer(cb,src,dst,&[r]);}
             }
         });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         let native=self.plan_copies(items)?;
-        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native))?;
+        let policy=self.copy_policy;
+        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
         if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
@@ -1612,6 +1679,7 @@ impl Store{
             Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
         }).collect::<Result<Vec<_>>>()?;
         let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
+        let policy=self.copy_policy;
         self.submit(|d,cb|{
             if let Some(buffer)=table_buffer{
                 unsafe{
@@ -1634,7 +1702,7 @@ impl Store{
                     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
                 }
                 match group{
-                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p),
+                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
                     OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
                     OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
                 }
