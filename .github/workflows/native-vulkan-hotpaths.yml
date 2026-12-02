@@ -4,11 +4,13 @@ on:
     branches: [perf/native-vulkan-hotpaths]
     paths:
       - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-hotpaths.yml'
   pull_request:
     branches: [mvp/v07-initialization]
     paths:
       - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-hotpaths.yml'
   workflow_dispatch:
 permissions:
@@ -30,6 +32,8 @@ jobs:
         run: |
           cargo +1.85.1 check --locked --all-targets
           cargo +1.85.1 test --locked --release --lib
+      - name: Verify warm shader cache identity and subprocess elimination
+        run: python3 tools/native-vulkan/test_shader_cache_hotpath.py
   software-copy:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
