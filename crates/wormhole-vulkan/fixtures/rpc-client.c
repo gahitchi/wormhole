@@ -11,6 +11,23 @@ static int send_all(SOCKET s,const void *data,size_t n){
     const char *p=data;
     while(n){int r=send(s,p,(int)n,0);if(r<=0)return 0;p+=r;n-=(size_t)r;}return 1;
 }
+/* Scatter/gather keeps the existing wire bytes but avoids a separate
+ * send for the header. Winsock may report a partial write; advance across
+ * both buffers without duplicating or skipping bytes. */
+static int send_frame(SOCKET s,uint8_t head[8],const void *body,size_t n){
+    WSABUF buffers[2]={{8,(CHAR *)head},{(ULONG)n,(CHAR *)body}};
+    DWORD first=0,count=n?2:1;
+    while(first<count){
+        DWORD sent=0;
+        if(WSASend(s,buffers+first,count-first,&sent,0,NULL,NULL)||!sent)return 0;
+        while(first<count&&sent>=buffers[first].len){
+            sent-=buffers[first].len;first++;
+        }
+        if(first==count)return sent==0;
+        buffers[first].buf+=sent;buffers[first].len-=sent;
+    }
+    return 1;
+}
 static int recv_all(SOCKET s,void *data,size_t n){
     char *p=data;
     while(n){int r=recv(s,p,(int)n,0);if(r<=0)return 0;p+=r;n-=(size_t)r;}return 1;
@@ -24,10 +41,12 @@ static int32_t receive(WhRpc *rpc,void *out,size_t n){
     if(length!=n)goto broken;
     if(n){
         /* Commit caller memory only after the entire response arrives. */
-        void *tmp=malloc(n);if(!tmp)goto broken;
+        uint8_t small[256];
+        void *tmp=n<=sizeof(small)?small:malloc(n);if(!tmp)goto broken;
         int ok=recv_all(rpc->socket,tmp,n);
         if(ok)memcpy(out,tmp,n);
-        free(tmp);if(!ok)goto broken;
+        if(tmp!=small)free(tmp);
+        if(!ok)goto broken;
     }
     return 0;
 broken:
@@ -92,7 +111,7 @@ int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,s
             closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;LeaveCriticalSection(&rpc->lock);return -3;
         }
         wh_put32(head,op);wh_put32(head+4,(uint32_t)n);
-        if(send_all(rpc->socket,head,8)&&send_all(rpc->socket,body,n)){
+        if(send_frame(rpc->socket,head,body,n)){
             status=receive(rpc,shared_read?NULL:out,shared_read?0:out_n);
             if(!status&&shared_read){MemoryBarrier();memcpy(out,rpc->arena,out_n);}
         }else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
