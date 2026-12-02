@@ -1,7 +1,7 @@
 name: Public PC GDK reference
 on:
   pull_request:
-    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    branches: [mvp/consolidated-launch, experimental/native-vulkan, v07/metadata-audit]
     paths:
       - 'tests/gdk-service-reference/**'
       - '.github/workflows/gdk-public-reference.yml'
@@ -354,39 +354,9 @@ jobs:
               $process.WaitForExit()
               $report['probe_exit_code'] = $process.ExitCode
               $log = Get-Content -LiteralPath (Join-Path $out 'default-config-probe.log') -Raw
-              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
-              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
-              $query = [regex]::Matches([string]$log, '(?m)^connectivity_query=(0x[0-9a-fA-F]{8})[ \t\r]*
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
+              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?$)
+              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*$)
+              $query = [regex]::Matches([string]$log, '(?m)^connectivity_query=(0x[0-9a-fA-F]{8})[ \t\r]*$)
               if ($module.Count -eq 1) {
                 $report['app_local_module_observed'] = ($module[0].Groups[1].Value -ieq (Join-Path $app 'xgameruntime.dll'))
               }
@@ -455,39 +425,9 @@ jobs:
               $process.WaitForExit()
               $report['probe_exit_code'] = $process.ExitCode
               $log = Get-Content -LiteralPath (Join-Path $out 'task-queue-probe.log') -Raw
-              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
-              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
-              $marker = [regex]::Matches([string]$log, '(?m)^task_queue_reference=pass\r?
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: public-gdk-reference-evidence
-          path: |
-            ${{ runner.temp }}/public-gdk-reference/*.json
-            ${{ runner.temp }}/public-gdk-reference/*.log
-          if-no-files-found: warn
-          retention-days: 7
-)
+              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?$)
+              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*$)
+              $marker = [regex]::Matches([string]$log, '(?m)^task_queue_reference=pass\r?$)
               $report['app_local_module_observed'] = ($module.Count -eq 1 -and $module[0].Groups[1].Value -ieq (Join-Path $app 'xgameruntime.dll'))
               if ($init.Count -eq 1) {
                 $report['runtime_initialize_hresult'] = $init[0].Groups[1].Value.ToLowerInvariant()
