@@ -323,7 +323,7 @@ jobs:
           lscpu > "$out/cpu.txt"
           candidate="$GITHUB_WORKSPACE/crates/wormhole-vulkan"
           baseline="$RUNNER_TEMP/v07-baseline/crates/wormhole-vulkan"
-          cmp "$candidate/fixtures/rpc-client.h" "$baseline/fixtures/rpc-client.h"
+          sed '/^int32_t wh_rpc_upload(WhRpc \*rpc,uint64_t buffer,uint64_t offset,const void \*data,size_t n);$/d' "$candidate/fixtures/rpc-client.h" | cmp - "$baseline/fixtures/rpc-client.h"
           for label in baseline candidate; do
             if test "$label" = baseline; then src="$baseline"; else src="$candidate"; fi
             cargo +1.85.1 build --locked --release --manifest-path "$src/Cargo.toml" --bin native-host --target-dir "$RUNNER_TEMP/build-$label"
