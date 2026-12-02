@@ -268,6 +268,137 @@ jobs:
           }
           $appReceipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $appReceiptPath
           Get-Content -LiteralPath $appReceiptPath
+      - name: Isolate default development configuration and service availability
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $baseline = Get-Content -LiteralPath (Join-Path $out 'app-local-reference.json') -Raw | ConvertFrom-Json -AsHashtable
+          $report = [ordered]@{
+            scope = 'independent_public_pc_gdk_default_config_comparison'
+            sdk_version = $env:GDK_VERSION
+            baseline_initialize_hresult = $baseline['runtime_initialize_hresult']
+            baseline_connectivity_hresult = $baseline['connectivity_query_hresult']
+            configuration_has_service_identity = $false
+            runtime_initialized = $false
+            app_local_module_observed = $false
+            connectivity_query_verified = $false
+            console_abi_verified = $false
+            account_or_entitlement_verified = $false
+            title_execution_verified = $false
+          }
+          $reportPath = Join-Path $out 'default-config-reference.json'
+          # Read SCM status only; never install, start or configure services.
+          $report['service_inventory'] = @(foreach ($name in @('GamingServices','GamingServicesNet','XblAuthManager','XblGameSave','XboxNetApiSvc')) {
+            $service = Get-Service -Name $name -ErrorAction SilentlyContinue
+            [ordered]@{ name = $name; present = ($null -ne $service); status = if ($service) { $service.Status.ToString() } else { 'not_observed' } }
+          })
+          $headers = @(Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP 'public-gdk-packages') -Recurse -File -Filter XGameErr.h)
+          $report['baseline_hresult_header_matches'] = @(foreach ($header in $headers) {
+            Select-String -LiteralPath $header.FullName -Pattern '0x8924010d\b' | ForEach-Object {
+              [ordered]@{ header_sha256 = (Get-FileHash -LiteralPath $header.FullName -Algorithm SHA256).Hash; declaration = $_.Line.Trim() }
+            }
+          })
+          if (!$baseline['runtime_initialized'] -or !$baseline['app_local_module_observed']) {
+            $report['probe_outcome'] = 'skipped_unverified_app_local_baseline'
+            $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath
+            Get-Content -LiteralPath $reportPath
+            exit 0
+          }
+          $source = Join-Path $out 'app-local'
+          $app = Join-Path $out 'app-local-configured'
+          $inventory = Get-Content -LiteralPath (Join-Path $out 'app-local-inventory.json') -Raw | ConvertFrom-Json -AsHashtable
+          $config = Join-Path $env:GITHUB_WORKSPACE 'tests\gdk-service-reference\MicrosoftGame.config'
+          [xml]$xml = Get-Content -LiteralPath $config -Raw
+          if ($xml.Game.Identity.Name -cne 'Wormhole.GdkConnectivityProbe' -or
+              $xml.Game.ExecutableList.Executable.Name -cne 'connectivity.exe' -or
+              $xml.SelectNodes('//*[local-name()="TitleId" or local-name()="MSAAppId" or local-name()="StoreId" or local-name()="SCID" or local-name()="SandboxId"]').Count -ne 0) {
+            throw 'Unexpected independent configuration identity'
+          }
+          New-Item -ItemType Directory -Path $app | Out-Null
+          Copy-Item -LiteralPath (Join-Path $source 'connectivity.exe') -Destination $app
+          $report['executable_sha256'] = (Get-FileHash -LiteralPath (Join-Path $app 'connectivity.exe') -Algorithm SHA256).Hash
+          if ($report['executable_sha256'] -ine (Get-FileHash -LiteralPath (Join-Path $source 'connectivity.exe') -Algorithm SHA256).Hash) {
+            throw 'Reference executable changed'
+          }
+          foreach ($entry in $inventory['files']) {
+            $dll = Join-Path $source $entry['name']
+            if ((Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash -ine $entry['sha256']) {
+              throw 'Previously verified runtime dependency changed'
+            }
+            Copy-Item -LiteralPath $dll -Destination $app
+            if ((Get-FileHash -LiteralPath (Join-Path $app $entry['name']) -Algorithm SHA256).Hash -ine $entry['sha256']) {
+              throw 'Configured runtime dependency changed'
+            }
+          }
+          Copy-Item -LiteralPath $config -Destination $app
+          $report['config_sha256'] = (Get-FileHash -LiteralPath (Join-Path $app 'MicrosoftGame.config') -Algorithm SHA256).Hash
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $process = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -WorkingDirectory $app -RedirectStandardOutput (Join-Path $out 'default-config-probe.log') -RedirectStandardError (Join-Path $out 'default-config-probe-error.log') -PassThru
+            if (!$process.WaitForExit(30000)) {
+              $process.Kill()
+              $process.WaitForExit()
+              $report['probe_outcome'] = 'timeout'
+            } else {
+              $process.WaitForExit()
+              $report['probe_exit_code'] = $process.ExitCode
+              $log = Get-Content -LiteralPath (Join-Path $out 'default-config-probe.log') -Raw
+              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              $query = [regex]::Matches([string]$log, '(?m)^connectivity_query=(0x[0-9a-fA-F]{8})[ \t\r]*
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              if ($module.Count -eq 1) {
+                $report['app_local_module_observed'] = ($module[0].Groups[1].Value -ieq (Join-Path $app 'xgameruntime.dll'))
+              }
+              if ($init.Count -eq 1) {
+                $report['runtime_initialize_hresult'] = $init[0].Groups[1].Value.ToLowerInvariant()
+                $report['runtime_initialized'] = ($report['runtime_initialize_hresult'] -match '^0x[0-7]' -and $report['app_local_module_observed'])
+              }
+              if ($query.Count -eq 1) {
+                $report['connectivity_query_hresult'] = $query[0].Groups[1].Value.ToLowerInvariant()
+              }
+              $report['connectivity_query_verified'] = ($process.ExitCode -eq 0 -and $report['runtime_initialized'] -and $query.Count -eq 1 -and $report['connectivity_query_hresult'] -match '^0x[0-7]')
+              $report['probe_outcome'] = if ($report['connectivity_query_verified']) { 'query_completed' } elseif ($report['runtime_initialized'] -and $query.Count -eq 1 -and $process.ExitCode -eq 3) { 'query_failed' } elseif ($init.Count -eq 1 -and $report['runtime_initialize_hresult'] -match '^0x[89a-f]' -and $process.ExitCode -eq 2) { 'initialization_failed' } else { 'inconclusive' }
+              $report['same_connectivity_hresult'] = ($query.Count -eq 1 -and $report['connectivity_query_hresult'] -eq $report['baseline_connectivity_hresult'])
+              Write-Host $log
+            }
+          } finally {
+            $env:PATH = $oldPath
+            $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath
+            Get-Content -LiteralPath $reportPath
+          }
       - name: Preserve reference evidence only
         if: always()
         uses: actions/upload-artifact@v4
