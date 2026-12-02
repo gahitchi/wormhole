@@ -190,36 +190,94 @@ def build(a):
         stage.rename(out)
     print("MVP BUNDLE PASS revision=" + a.revision)
 
+def host_evidence(host, software, device, validation_spec=None):
+    """Require the actual selected device and validation layer in the receipt."""
+    for marker in HOST_MARKERS:
+        require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
+    require("Vulkan validation ERROR" not in host, "Vulkan validation error")
+    layers = re.findall(r"^validation_layer spec=(\d+\.\d+\.\d+) implementation=(\d+)\s*$",
+                        host, re.MULTILINE)
+    devices = re.findall(r"^selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) "
+                         r"type=(\w+) driver_version_raw=(\d+) api_version_raw=(\d+)\s*$",
+                         host, re.MULTILINE)
+    require(len(layers) == 1 and len(devices) == 1, "missing or ambiguous host identity")
+    spec, implementation = layers[0]
+    vendor, product, kind, driver, api = devices[0]
+    require(validation_spec is None or spec == validation_spec, "validation layer version mismatch")
+    require((kind == "CPU") if software else
+            (kind != "CPU" and device is not None and vendor + ":" + product == device.lower()),
+            "unexpected selected device")
+    return {"validation_layer": {"spec": spec, "implementation": int(implementation)},
+            "selected_device": {"id": vendor + ":" + product, "type": kind,
+                                "driver_version_raw": int(driver), "api_version_raw": int(api)}}
+
+
+def write_receipt(out, receipt):
+    # A failure is evidence, never a successful qualification. Preserve any
+    # logs that exist even when startup fails before the peer is launched.
+    receipt["logs"] = {n: sha(out / "execution" / n)
+                       for n in ("host.log", "guest.log")
+                       if (out / "execution" / n).is_file()}
+    if (out / "wineboot.log").is_file():
+        receipt["wineboot_sha256"] = sha(out / "wineboot.log")
+    with tempfile.NamedTemporaryFile(mode="w", dir=out, prefix=".receipt-",
+                                     delete=False) as tmp:
+        pending = pathlib.Path(tmp.name)
+        try:
+            tmp.write(json.dumps(receipt, indent=2) + "\n")
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        except BaseException:
+            pending.unlink(missing_ok=True)
+            raise
+    try:
+        pending.replace(out / "receipt.json")
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def launch(a):
     bundle, out, source = a.bundle.resolve(), a.out.resolve(), a.source.resolve()
     require(out != bundle and bundle not in out.parents and out not in bundle.parents,
             "receipt must be separate from bundle")
+    require(a.validation_spec is None or re.fullmatch(r"\d+\.\d+\.\d+", a.validation_spec),
+            "invalid required validation layer version")
     verify_bundle(bundle, a.revision, a.software)
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
+    manifest_identity = sha(bundle / "manifest.json")
     out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    # Initialize the isolated prefix before opening the host's 60s accept window.
-    with (out / "wineboot.log").open("w") as log:
-        run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
-    cmd = [sys.executable, "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
-           "--guest", bundle / "xbox-compute-guest.exe", "--shaders", bundle,
-           "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
-            "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
-    if not a.software:
-        cmd.extend(["--require-device", a.device])
-    run(cmd, env=env)
-    host = (out / "execution/host.log").read_text()
-    for marker in HOST_MARKERS:
-        require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
-    require("Vulkan validation ERROR" not in host, "Vulkan validation error")
-    verify_bundle(bundle, a.revision, a.software)
-    receipt = {"passed": True, "scope": "synthetic_consolidated_mvp", "revision": a.revision,
-               "backend": "native-vulkan", "software": a.software, "device": a.device,
+    receipt = {"passed": False, "scope": "synthetic_consolidated_mvp",
+               "revision": a.revision, "backend": "native-vulkan", "software": a.software,
+               "device": a.device, "required_validation_spec": a.validation_spec,
                "title_execution_authorized": False, "title_execution_verified": False,
-               "manifest_sha256": sha(bundle / "manifest.json"),
-               "logs": {n: sha(out / "execution" / n) for n in ("host.log", "guest.log")},
-               "wineboot_sha256": sha(out / "wineboot.log")}
-    (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+               "manifest_sha256": manifest_identity}
+    stage = "wineboot"
+    try:
+        # Initialize the isolated prefix before opening the host's 60s accept window.
+        with (out / "wineboot.log").open("w") as log:
+            run([a.wine, "wineboot.exe", "--init"], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=120)
+        stage = "native_peer_execution"
+        cmd = [sys.executable, "-B", bundle / "bridge/test_pe_rpc.py", "--host", bundle / "native-host",
+               "--guest", bundle / "xbox-compute-guest.exe", "--shaders", bundle,
+               "--out", out / "execution", "--wine", a.wine, "--guest-timeout", "330",
+               "--marker", GUEST_MARKER, "--host-marker", "V06 MIXED_NATIVE groups=5 dispatches=2 copies=1 image_ops=4 submissions=1"]
+        if not a.software:
+            cmd.extend(["--require-device", a.device])
+        run(cmd, env=env)
+        stage = "host_evidence"
+        host = (out / "execution/host.log").read_text()
+        receipt.update(host_evidence(host, a.software, a.device, a.validation_spec))
+        require((out / "execution/guest.log").is_file(), "missing guest log")
+        stage = "post_launch_bundle_identity"
+        verify_bundle(bundle, a.revision, a.software)
+        require(sha(bundle / "manifest.json") == manifest_identity, "manifest changed during launch")
+        receipt["passed"] = True
+    except Exception as exc:
+        receipt["failure"] = {"stage": stage, "type": type(exc).__name__, "message": str(exc)}
+        write_receipt(out, receipt)
+        raise
+    write_receipt(out, receipt)
     print("MVP LAUNCH PASS")
 
 def main():
@@ -232,6 +290,7 @@ def main():
     l = sub.add_parser("launch")
     l.add_argument("--bundle", type=pathlib.Path, required=True)
     l.add_argument("--wine", default="wine")
+    l.add_argument("--validation-spec", help="Require exact Vulkan validation layer spec version")
     g = l.add_mutually_exclusive_group(required=True)
     g.add_argument("--software", action="store_true")
     g.add_argument("--device")
