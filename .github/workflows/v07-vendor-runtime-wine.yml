@@ -230,6 +230,15 @@ jobs:
             -v "$RUNNER_TEMP/wine-reference:/work" \
             -v "$GITHUB_WORKSPACE/tests/gdk-service-reference/wine_reference.py:/reference.py:ro" \
             wormhole-wine-reference:arch python3 -B /reference.py observe --out /work
+      - name: Validate scoped public runtime evidence
+        run: |
+          set -euo pipefail
+          cd tests/gdk-service-reference
+          python3 -B -m unittest -v test_reference_capabilities
+          python3 -B reference_capabilities.py \
+            --observation "$RUNNER_TEMP/wine-reference/reference.json" \
+            --input "$RUNNER_TEMP/wine-reference/input.json" \
+            --out "$RUNNER_TEMP/wine-reference/capabilities.json"
       - name: Retain observations only
         if: always()
         uses: actions/upload-artifact@v4
