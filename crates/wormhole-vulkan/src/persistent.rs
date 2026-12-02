@@ -95,7 +95,9 @@ mod placement_index_tests{
         assert!(!placement_conflicts(&ranges,PLACEMENT_ALIGN,4*PLACEMENT_ALIGN));
     }
 }
-struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,views:usize}
+// Each image heap owns its nonoverlapping physical extents. The range
+// inventory is also the retention count; no separate counter can drift.
+struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,ranges:BTreeMap<u64,(u64,u64)>}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
 struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,texel:u64,allocated:u64,initialized:bool,heap:usize,placement:Option<(u64,u64,u64)>}
@@ -1268,14 +1270,14 @@ impl Store{
             .or_else(||(0..self.props.memory_type_count).find(|&i|local(i))).ok_or(Error::Backend)?;
         let heap=self.admit_allocation(bytes,ty)?;
         let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
-        self.image_heaps.insert(id,ImageHeap{memory,ty,heap,bytes,open:true,views:0});
+        self.image_heaps.insert(id,ImageHeap{memory,ty,heap,bytes,open:true,ranges:BTreeMap::new()});
         self.next=next;self.logical+=bytes;self.allocated+=bytes;self.heap_usage[heap]+=bytes;
         println!("V02M IMAGE_HEAP_CREATE id={id} bytes={bytes}");
         Ok(id)
     }
     fn release_image_heap_if_unused(&mut self,id:u64)->Result<()>{
         let p=self.image_heaps.get(&id).ok_or(Error::Backend)?;
-        if !p.open&&p.views==0{
+        if !p.open&&p.ranges.is_empty(){
             let p=self.image_heaps.remove(&id).ok_or(Error::Backend)?;
             unsafe{self.device.free_memory(p.memory,None);}
             self.logical-=p.bytes;self.allocated-=p.bytes;self.heap_usage[p.heap]-=p.bytes;
@@ -1285,7 +1287,7 @@ impl Store{
     }
     pub(crate) fn image_heap_destroy(&mut self,id:u64)->Result<()>{
         let p=self.image_heaps.get_mut(&id).filter(|p|p.open).ok_or(Error::Invalid)?;
-        p.open=false;println!("V02M IMAGE_HEAP_CLOSE id={id} retained={}",p.views);
+        p.open=false;println!("V02M IMAGE_HEAP_CLOSE id={id} retained={}",p.ranges.len());
         self.release_image_heap_if_unused(id)
     }
     pub(crate) fn image_create(&mut self,width:u32,height:u32,dxgi:u32)->Result<u64>{
@@ -1311,7 +1313,7 @@ impl Store{
                 let p=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Invalid)?;
                 let end=offset.checked_add(size).ok_or(Error::Invalid)?;
                 if dedicated||offset%align!=0||end>p.bytes||req.memory_type_bits&(1<<p.ty)==0||
-                    self.images.values().any(|img|img.placement.is_some_and(|(h,o,n)|h==pool&&offset<o+n&&o<end)){return Err(Error::Invalid);}
+                    placement_conflicts(&p.ranges,offset,end){return Err(Error::Invalid);}
                 memory=p.memory;(0,p.heap,Some((pool,offset,size)),offset)
             }else{
                 let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).ok_or(Error::Backend)?;
@@ -1329,7 +1331,11 @@ impl Store{
         })();
         let (view,allocated,heap,placement)=match result{Ok(v)=>v,Err(e)=>{unsafe{d.destroy_image(handle,None);if owns_memory{d.free_memory(memory,None);}}return Err(e);}};
         if let Some((pool,offset,size))=placement{
-            self.image_heaps.get_mut(&pool).ok_or(Error::Backend)?.views+=1;
+            // Commit the reserved extent only after image binding and view
+            // creation succeed. Earlier failures leave the index untouched.
+            let p=self.image_heaps.get_mut(&pool).expect("validated image heap retained");
+            debug_assert!(!placement_conflicts(&p.ranges,offset,offset+size));
+            p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
         self.images.insert(id,Image{handle,view,memory,width,height,format,texel,allocated,initialized:false,heap,placement});
@@ -1801,11 +1807,16 @@ impl Store{
         self.presenter=Some(presenter);result
     }
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
-        let img=self.images.remove(&id).ok_or(Error::Invalid)?;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if let Some((pool,offset,size))=img.placement{
+            let h=self.image_heaps.get(&pool).ok_or(Error::Backend)?;
+            if h.ranges.get(&offset).copied()!=Some((offset+size,id)){return Err(Error::Backend);}
+        }
+        let img=self.images.remove(&id).ok_or(Error::Backend)?;
         unsafe{self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);}
-        if let Some((pool,_,_))=img.placement{
+        if let Some((pool,offset,_))=img.placement{
             let h=self.image_heaps.get_mut(&pool).ok_or(Error::Backend)?;
-            h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
+            h.ranges.remove(&offset);
             self.release_image_heap_if_unused(pool)
         }else{
             unsafe{self.device.free_memory(img.memory,None);}
