@@ -95,7 +95,9 @@ def prepare_shared(source, revision, out):
     return expected, control_path
 
 
-def qualify(out, sdk, local_source, shared_ports=False):
+def qualify(out, sdk, local_source, shared_ports=False, error_diagnostics=False):
+    if error_diagnostics and not shared_ports:
+        raise ValueError("error diagnostics require the qualified shared-port base")
     if not sys.platform.startswith("linux"):
         raise ValueError("this procedure requires Linux")
     out = Path(out).absolute()
@@ -114,6 +116,20 @@ def qualify(out, sdk, local_source, shared_ports=False):
     expected_sources = dict(prepare.FINAL)
     if shared_ports:
         expected_sources, control_source = prepare_shared(source, prepared["wormhole_revision"], out)
+    if error_diagnostics:
+        import prepare_diagnostics as diagnostics
+        lib = source / diagnostics.LIB
+        after = diagnostics.transform(lib.read_bytes())
+        lib.write_bytes(after)
+        expected_sources[diagnostics.LIB] = prepare.blob(after)
+        prepare.verify_files(source, expected_sources)
+        prepare.git(source, "diff", "--check")
+        relative = "integration/tuxbox/candidates/runtime-lifetime/error-diagnostics-control.cpp"
+        diagnostic_control = out / "error-diagnostics-control.cpp"
+        control_bytes = prepare.git(prepare.REPO, "cat-file", "blob",
+                                    prepared["wormhole_revision"] + ":" + relative)
+        diagnostic_control.write_bytes(control_bytes)
+        diagnostic_control_blob = prepare.blob(control_bytes)
     env = os.environ.copy()
     # Do not inherit settings that select optional runtime services or
     # redirect a package drive. Use a fresh private Wine prefix.
@@ -152,6 +168,17 @@ def qualify(out, sdk, local_source, shared_ports=False):
                      str(builder), str(control_source), str(shared_guest)],
                     env, source, out / "shared-control-build.log", 120)
         shared_sha = digest(shared_guest)
+    if error_diagnostics:
+        diagnostic_guest = provider / "error-diagnostics-control.exe"
+        checked_run([sys.executable, "-I", "-B", "-c",
+                     "import runpy,sys; from pathlib import Path; "
+                     "b=runpy.run_path(sys.argv[1]); t=b['Toolchain'](); "
+                     "s=Path(sys.argv[2]); o=Path(sys.argv[3]); "
+                     "obj=t.compile(s,o.parent,'/W4','/WX'); "
+                     "t.link(o,obj,'xgameruntime.lib','kernel32.lib')",
+                     str(builder), str(diagnostic_control), str(diagnostic_guest)],
+                    env, source, out / "diagnostics-control-build.log", 120)
+        diagnostic_sha = digest(diagnostic_guest)
     dll_sha = digest(dll)
     guest_sha = digest(guest)
     data = dll.read_bytes()
@@ -171,6 +198,12 @@ def qualify(out, sdk, local_source, shared_ports=False):
             shared_log = out / "shared-ports-control.log"
             checked_run(["wine", str(shared_guest)], control_env, provider, shared_log, 90)
             checked_run(["wineserver", "-w"], env, out, out / "shared-control-wait.log", 60)
+        if error_diagnostics:
+            diagnostic_log = out / "error-diagnostics-control.log"
+            checked_run(["wine", str(diagnostic_guest)],
+                        dict(env, WINEDEBUG="-all,+loaddll,+seh"),
+                        provider, diagnostic_log, 90)
+            checked_run(["wineserver", "-w"], env, out, out / "diagnostics-control-wait.log", 60)
     finally:
         if (out / "prefix").is_dir():
             subprocess.run(["wineserver", "-k"], env=env, cwd=out, timeout=30,
@@ -221,6 +254,21 @@ def qualify(out, sdk, local_source, shared_ports=False):
                        shared_port_native_load_path=shared_loaded_path,
                        final_source_blobs=expected_sources)
         print(SHARED_MARKER, flush=True)
+    if error_diagnostics:
+        diagnostics.verify_log(diagnostic_log)
+        diagnostic_lines = diagnostic_log.read_text(errors="replace").splitlines()
+        if diagnostic_lines.count("V07 ERROR DIAGNOSTICS CONTROL PASS") != 1:
+            raise ValueError("missing or ambiguous DLL diagnostics marker")
+        diagnostic_loaded = verify_native_load(diagnostic_lines, dll)
+        if digest(diagnostic_guest) != diagnostic_sha or digest(dll) != dll_sha:
+            raise ValueError("diagnostics binary changed")
+        if prepare.blob(diagnostic_control.read_bytes()) != diagnostic_control_blob:
+            raise ValueError("diagnostics control source changed")
+        receipt.update(error_diagnostics_control_verified=True,
+                       error_diagnostics_control_blob=diagnostic_control_blob,
+                       error_diagnostics_guest_sha256=diagnostic_sha,
+                       error_diagnostics_log_sha256=digest(diagnostic_log),
+                       error_diagnostics_native_load_path=diagnostic_loaded)
     with (out / "qualification.json").open("x", encoding="utf-8") as file:
         json.dump(receipt, file, indent=2, sort_keys=True)
         file.write("\n")
@@ -234,9 +282,10 @@ def main():
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--local-source", type=Path)
     parser.add_argument("--shared-ports", action="store_true", help="qualify the separately pinned shared-port extension")
+    parser.add_argument("--error-diagnostics", action="store_true", help="qualify numeric diagnostics with the shared-port DLL")
     args = parser.parse_args()
     try:
-        print(json.dumps(qualify(args.out, args.sdk, args.local_source, args.shared_ports), indent=2))
+        print(json.dumps(qualify(args.out, args.sdk, args.local_source, args.shared_ports, args.error_diagnostics), indent=2))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Qualification failed: {error}\n")
 
