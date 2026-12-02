@@ -1,0 +1,94 @@
+name: Native Vulkan pipeline quality
+on:
+  push:
+    branches: [perf/native-vulkan-pipeline-quality]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-pipeline-quality.yml'
+  pull_request:
+    branches: [perf/native-vulkan-compiler-quality]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-pipeline-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-pipeline-quality-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked --release --lib
+  software-pipelines:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install software Vulkan and independent PE tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build exact standard release host and PE pipelines
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 build --locked --release --bin native-host
+          out="$RUNNER_TEMP/pipeline-quality"
+          mkdir "$out"
+          python3 ../../tools/native-vulkan/prepare_independent_compute.py --out "$out/compute"
+          python3 ../../tools/native-vulkan/prepare_independent_pso.py --out "$out/graphics"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/compute/d3d12_xs_native.dll"
+          cp "$out/compute/d3d12_xs_native.dll" "$out/graphics/"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-compute-guest.c -luuid -o "$out/compute/xbox-compute-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-pso-guest.c -luuid -o "$out/graphics/xbox-pso-guest.exe"
+      - name: Verify native pipeline creation, active reuse and idle retirement
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/pipeline-quality"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE=1 WORMHOLE_NATIVE_PIPELINE_TIMINGS=1
+          export WINEPREFIX="$RUNNER_TEMP/pipeline-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_TEST_COMPUTE_IDLE_CACHE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/compute/xbox-compute-guest.exe" --shaders "$out/compute" --out "$out/compute-run" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --guest-marker "V06 COMPUTE IDLE RECREATE PASS" --host-marker "V06 COMPUTE_IDLE_HIT"
+          WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/graphics/xbox-pso-guest.exe" --shaders "$out/graphics" --out "$out/graphics-run" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_IDLE_HIT"
+          for kind in compute graphics; do
+            log="$out/$kind-run/host.log"
+            grep -Eq '^selected_identity .*type=CPU' "$log"
+            grep -q '^validation_layer ' "$log"
+            for stage in resolve driver_create active_hit idle_hit; do
+              grep -E "^V06 PIPELINE_TIMING kind=$kind stage=$stage elapsed_ns=[0-9]+$" "$log"
+            done
+          done
+          test "$(grep -c '^V06Q COMPUTE_CREATE ' "$out/compute-run/host.log")" -eq 1
+          test "$(grep -c '^V06I PIPELINE_CREATE ' "$out/graphics-run/host.log")" -eq 2
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-pipeline-quality-evidence
+          path: |
+            ${{ runner.temp }}/pipeline-quality/*-run/*.log
+          if-no-files-found: warn
+          retention-days: 7
