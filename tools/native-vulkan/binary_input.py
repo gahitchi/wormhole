@@ -32,7 +32,7 @@ if invalid or not text.strip():
     raise SystemExit("RDNA2 decoder rejected instruction words")
 pathlib.Path(sys.argv[4]).write_text(text)
 """
-    subprocess.run([sys.executable,"-I","-c",snippet,str(upstream/"tools"),str(code),str(wave),str(listing)],
+    subprocess.run([sys.executable,"-I","-B","-c",snippet,str(upstream/"tools"),str(code),str(wave),str(listing)],
                    check=True,timeout=timeout)
     # Verify that the decoder's reported instruction encodings cover the
     # exact input byte sequence, including all literal/extension words.
