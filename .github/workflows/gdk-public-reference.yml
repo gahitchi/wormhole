@@ -1,11 +1,20 @@
 name: Public PC GDK reference
 on:
-  workflow_call:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'tests/gdk-service-reference/**'
+      - '.github/workflows/gdk-public-reference.yml'
+  push:
+    branches: [mvp/v07-initialization]
+    paths:
+      - 'tests/gdk-service-reference/**'
+      - '.github/workflows/gdk-public-reference.yml'
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: public-gdk-${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
+  group: public-gdk-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true
 jobs:
   public-reference:
