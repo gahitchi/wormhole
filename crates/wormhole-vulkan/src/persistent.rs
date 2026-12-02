@@ -35,7 +35,23 @@ fn runtime_budget()->Result<Option<u64>>{
 pub(crate) enum Error{Invalid,Limit,Backend}
 type Result<T>=std::result::Result<T,Error>;
 impl From<vk::Result> for Error{fn from(e:vk::Result)->Self{eprintln!("V06C Vulkan error: {e:?}");match e{vk::Result::ERROR_OUT_OF_DEVICE_MEMORY|vk::Result::ERROR_OUT_OF_HOST_MEMORY|vk::Result::ERROR_TOO_MANY_OBJECTS=>Self::Limit,_=>Self::Backend}}}
-struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64,heap:usize,offset:u64,arena_slot:Option<u64>}
+struct Buffer{handle:vk::Buffer,memory:vk::DeviceMemory,size:u64,allocated:u64,address:u64,heap:usize,offset:u64,arena_slot:Option<u64>,mapped:Option<std::ptr::NonNull<u8>>}
+// A dedicated coherent mapping belongs exclusively to this buffer and
+// remains valid until explicit destruction. Moving it between threads
+// does not move the underlying Vulkan allocation. The session registry
+// serializes Store access and drains pending GPU work before CPU access.
+// No reference into mapped memory escapes; Buffer is not Sync.
+unsafe impl Send for Buffer{}
+impl Buffer{
+    fn mapping(&self)->Result<*mut u8>{self.mapped.map(|p|p.as_ptr()).ok_or(Error::Invalid)}
+    // Caller owns this backing and has retired all GPU uses.
+    unsafe fn free_owned(&self,d:&Device){
+        debug_assert!(self.arena_slot.is_none());
+        if self.mapped.is_some(){d.unmap_memory(self.memory);}
+        d.destroy_buffer(self.handle,None);
+        d.free_memory(self.memory,None);
+    }
+}
 struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
 #[derive(Clone,Copy)]
 enum SparsePage{Owned(vk::DeviceMemory),Tile{pool:u64,index:u64}}
@@ -472,7 +488,7 @@ impl Store{
         let allocated=self.allocated.checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
         let usage=self.heap_usage[a.backing.heap].checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
         let a=self.arena.take().ok_or(Error::Backend)?;
-        unsafe{self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
+        unsafe{a.backing.free_owned(&self.device);}
         self.allocated=allocated;self.heap_usage[a.backing.heap]=usage;
         println!("V02L ARENA_TRIM bytes={} heap={}",a.backing.allocated,a.backing.heap);
         Ok(true)
@@ -486,7 +502,7 @@ impl Store{
     // Limited to direct host-coherent transfer buffers with no exposed
     // device address. Keep the logical handle and bytes across eviction.
     fn release_physical_buffer(&mut self,b:Buffer){
-        unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
+        unsafe{b.free_owned(&self.device);}
         self.allocated-=b.allocated;self.heap_usage[b.heap]-=b.allocated;
     }
     pub(crate) fn buffer_residency(&mut self,ids:&[u64],make:bool)->Result<()>{
@@ -525,14 +541,11 @@ impl Store{
                     let copied=(||->Result<()>{
                         let bytes=self.evicted.get(&id).ok_or(Error::Backend)?;
                         if bytes.len() as u64!=b.size{return Err(Error::Backend);}
-                        unsafe{
-                            let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
-                            std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
-                            self.device.unmap_memory(b.memory);
-                        }
+                        let ptr=b.mapping()?;
+                        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr,bytes.len());}
                         Ok(())
                     })();
-                    if let Err(e)=copied{unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}return Err(e);}
+                    if let Err(e)=copied{unsafe{b.free_owned(&self.device);}return Err(e);}
                     self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;
                     Ok(b)
                 })();
@@ -557,11 +570,8 @@ impl Store{
                 let mut bytes=Vec::new();
                 bytes.try_reserve_exact(size as usize).map_err(|_|Error::Limit)?;
                 bytes.resize(size as usize,0u8);
-                unsafe{
-                    let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
-                    std::ptr::copy_nonoverlapping(ptr.cast::<u8>(),bytes.as_mut_ptr(),bytes.len());
-                    self.device.unmap_memory(b.memory);
-                }
+                let ptr=b.mapping()?;
+                unsafe{std::ptr::copy_nonoverlapping(ptr,bytes.as_mut_ptr(),bytes.len());}
                 staged.push((id,bytes));
             }
             for (id,bytes) in staged{
@@ -601,18 +611,23 @@ impl Store{
             if self.bda{alloc=alloc.push_next(&mut address_flags);}
             if dedicated.requires_dedicated_allocation==vk::TRUE{alloc=alloc.push_next(&mut dedicated_info);}
             memory=unsafe{d.allocate_memory(&alloc,None)?};
-            unsafe{
-                d.bind_buffer_memory(handle,memory,0)?;
-                if !local&&zero{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
-                std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
-                d.unmap_memory(memory);}
-            }
+            unsafe{d.bind_buffer_memory(handle,memory,0)?;}
             Ok((req.size,heap))
         })();
         let (allocated,heap)=match result{Ok(n)=>n,Err(e)=>{unsafe{d.destroy_buffer(handle,None);if memory!=vk::DeviceMemory::null(){d.free_memory(memory,None);}}return Err(e);}};
         let address=if self.bda{unsafe{d.get_buffer_device_address(&vk::BufferDeviceAddressInfo::default().buffer(handle))}}else{0};
         if self.bda&&address==0{unsafe{d.destroy_buffer(handle,None);d.free_memory(memory,None);}return Err(Error::Backend);}
-        Ok(Buffer{handle,memory,size,allocated,address,heap,offset:0,arena_slot:None})
+        let mapped=if local{None}else{
+            let ptr=match unsafe{d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())}{
+                Ok(ptr)=>ptr,Err(e)=>{unsafe{d.destroy_buffer(handle,None);d.free_memory(memory,None);}return Err(e.into());}
+            };
+            let ptr=match std::ptr::NonNull::new(ptr.cast::<u8>()){
+                Some(ptr)=>ptr,None=>{unsafe{d.unmap_memory(memory);d.destroy_buffer(handle,None);d.free_memory(memory,None);}return Err(Error::Backend);}
+            };
+            if zero{unsafe{std::ptr::write_bytes(ptr.as_ptr(),0,size as usize);}}
+            Some(ptr)
+        };
+        Ok(Buffer{handle,memory,size,allocated,address,heap,offset:0,arena_slot:None,mapped})
     }
     fn ensure_arena(&mut self)->Result<()>{
         if self.arena.is_some(){return Ok(());}
@@ -638,7 +653,7 @@ impl Store{
             let slot=a.ranges.allocate(size,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
             let address=a.backing.address.checked_add(slot.offset).ok_or(Error::Backend)?;
             println!("V06 GPU_ARENA_SUBALLOC id={id} offset={} bytes={size}",slot.offset);
-            Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id)}
+            Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id),mapped:None}
         }else{
             let b=self.allocate_backing(size,local,true)?;
             self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;b
@@ -1027,20 +1042,21 @@ impl Store{
     }
     pub(crate) fn write(&mut self,id:u64,offset:u64,data:&[u8])->Result<()>{
         let b=self.range(id,offset,data.len() as u64)?;
-        unsafe{
-            let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>().add(offset as usize),data.len());
-            self.device.unmap_memory(b.memory);
-        }
+        let ptr=b.mapping()?;
+        unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.add(offset as usize),data.len());}
         Ok(())
     }
     pub(crate) fn read(&self,id:u64,offset:u64,size:usize)->Result<Vec<u8>>{
         let b=self.range(id,offset,size as u64)?;
-        let mut data=vec![0u8;size];
+        let ptr=b.mapping()?;
+        let mut data=Vec::new();
+        data.try_reserve_exact(size).map_err(|_|Error::Limit)?;
+        // The entire output is initialized by the copy before publishing
+        // its length. Retain the private result so ABI errors never modify
+        // caller memory.
         unsafe{
-            let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(ptr.cast::<u8>().add(offset as usize),data.as_mut_ptr(),size);
-            self.device.unmap_memory(b.memory);
+            std::ptr::copy_nonoverlapping(ptr.add(offset as usize),data.as_mut_ptr(),size);
+            data.set_len(size);
         }
         Ok(data)
     }
@@ -1784,7 +1800,7 @@ impl Store{
         }
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
         self.residency_refs.remove(&id);
-        if b.arena_slot.is_none(){unsafe{self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}}
+        if b.arena_slot.is_none(){unsafe{b.free_owned(&self.device);}}
         else{println!("V06 GPU_ARENA_RETIRE id={id} offset={}",b.offset);}
         self.logical-=b.size;self.allocated-=b.allocated;self.heap_usage[b.heap]-=b.allocated;Ok(())
     }
@@ -1798,14 +1814,14 @@ impl Drop for Store{
             self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
-            for b in self.live.values().filter(|b|b.arena_slot.is_none()){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
+            for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
             for b in self.sparse.values(){
                 self.device.destroy_buffer(b.handle,None);
                 for page in b.pages.values(){if let SparsePage::Owned(memory)=page{self.device.free_memory(*memory,None);}}
             }
             for v in self.tile_views.values(){self.device.destroy_buffer(v.handle,None);}
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}
-            if let Some(a)=self.arena.take(){self.device.destroy_buffer(a.backing.handle,None);self.device.free_memory(a.backing.memory,None);}
+            if let Some(a)=self.arena.take(){a.backing.free_owned(&self.device);}
         }
     }
 }
