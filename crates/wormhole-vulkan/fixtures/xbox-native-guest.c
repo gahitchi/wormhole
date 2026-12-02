@@ -313,6 +313,32 @@ int main(void){
         AT(large_src,2,Release)(large_src);AT(large_dst,2,Release)(large_dst);
         puts("V06 RUNTIME PE CAPACITY PASS bytes=20971520 upload_chunks=2 readback_chunks=2");
     }
+    if(getenv("WORMHOLE_NATIVE_TEST_COMMAND_STORAGE")){
+        void *extra_alloc=NULL,*extra_list=NULL;
+        uint32_t extra_desc[4]={D3D12_COMMAND_LIST_TYPE_COPY,0,1,0};
+        if(AT(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_COPY,&IID_ID3D12CommandAllocator,&extra_alloc)||
+           AT(dev,73,CreateList)(dev,extra_desc,extra_alloc,NULL,&IID_ID3D12GraphicsCommandList,&extra_list))return 100;
+        if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL))return 101;
+        for(unsigned i=0;i<64;i++)AT(list,15,Copy)(list,dst,(i%16)*4,src,(i%16)*4,4);
+        if(AT(list,9,NoArg)(list))return 102;
+        AT(extra_list,15,Copy)(extra_list,dst,60,src,0,4);
+        if(AT(extra_list,9,NoArg)(extra_list))return 103;
+        for(unsigned pass=0;pass<2;pass++){
+            if(AT(src,8,Map)(src,0,&empty,(void **)&mapped)||!mapped)return 104;
+            for(unsigned i=0;i<64;i++)mapped[i]=(uint8_t)(i^(pass?0x31:0x9b));
+            AT(src,9,Unmap)(src,0,&full);
+            void *batch[]={list,extra_list};AT(queue,10,Execute)(queue,pass?2:1,batch);
+            if(AT(dst,8,Map)(dst,0,&full,(void **)&mapped)||!mapped)return 105;
+            for(unsigned i=0;i<64;i++){
+                unsigned from=pass&&i>=60?i-60:i;
+                if(mapped[i]!=(uint8_t)(from^(pass?0x31:0x9b)))return 106;
+            }
+            AT(dst,9,Unmap)(dst,0,&empty);
+        }
+        AT(extra_list,2,Release)(extra_list);AT(extra_alloc,2,Release)(extra_alloc);
+        if(AT(alloc,8,NoArg)(alloc)||AT(list,10,ResetList)(list,alloc,NULL)||AT(list,9,NoArg)(list))return 107;
+        puts("V06 COPY PACKET PASS stack_records=64 heap_records=65 bytes=128");
+    }
     /* Children retain the device, and a recorded list retains resources. */
     if(AT(dev,2,Release)(dev)!=6)return 25;
     AT(src,2,Release)(src);AT(dst,2,Release)(dst);

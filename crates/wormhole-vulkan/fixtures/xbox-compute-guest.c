@@ -362,6 +362,31 @@ int main(void){
         CHECK(AT(memory,2,Release)(memory)==0);
         puts("V06 VA INDEX PASS live=24 stale=25 padding=1 retained=1");
     }
+    if(getenv("WORMHOLE_NATIVE_TEST_COMMAND_STORAGE")){
+        CHECK(!multi&&!jit);
+        const unsigned counts[]={1,5,17,64,1};
+        D3D12_RANGE empty={0,0};
+        for(unsigned pass=0;pass<sizeof(counts)/sizeof(counts[0]);pass++){
+            unsigned n=counts[pass];
+            CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+            AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);
+            for(unsigned i=0;i<n;i++){
+                unsigned offset=(i&1)*256;
+                AT(cl,45,BindUav)(cl,0,va+offset);AT(cl,14,Dispatch)(cl,1,1,1);
+                AT(cl,15,Copy)(cl,readback,i*4,out,offset,4);
+            }
+            CHECK(!AT(cl,9,NoArg)(cl));void *items[]={cl};AT(cq,10,Execute)(cq,1,items);
+            D3D12_RANGE written={0,n*4};uint32_t *values=NULL;
+            CHECK(!AT(readback,8,Map)(readback,0,&written,(void **)&values)&&values);
+            for(unsigned i=0;i<n;i++)CHECK(values[i]==40u);
+            AT(readback,9,Unmap)(readback,0,&empty);
+        }
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va);
+        for(unsigned i=0;i<65;i++)AT(cl,14,Dispatch)(cl,1,1,1);
+        CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+        puts("V06 COMMAND STORAGE PASS dispatches=88 reset_reuse=4 overflow_rejected=1 mixed_readback=88");
+    }
     if(multi){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,25,Bind)(cl,pso);AT(cl,45,BindUav)(cl,0,va);
