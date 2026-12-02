@@ -7,6 +7,7 @@
 #include <XGame.h>
 #include "vendor_runtime_backend.h"
 #include "vendor_network_events.h"
+#include "vendor_user_events.h"
 #include <cstdint>
 #include <XTaskQueue.h>
 #include <cstdio>
@@ -99,7 +100,8 @@ int main(int argc, char** argv)
     const bool queue_mode = argc == 2 && std::strcmp(argv[1], "--task-queue") == 0;
     const bool user_mode = argc == 2 && std::strcmp(argv[1], "--user-capabilities") == 0;
     const bool event_mode = argc == 2 && std::strcmp(argv[1], "--network-events") == 0;
-    if (argc != 1 && !queue_mode && !user_mode && !event_mode) return 64;
+    const bool user_event_mode = argc == 2 && std::strcmp(argv[1], "--user-events") == 0;
+    if (argc != 1 && !queue_mode && !user_mode && !event_mode && !user_event_mode) return 64;
     wormhole::public_runtime::VendorBackend backend;
     wormhole::public_runtime::Session session(backend);
     const auto init_result = session.open();
@@ -123,6 +125,7 @@ int main(int argc, char** argv)
 
     if (queue_mode) return task_queue_probe();
     if (event_mode) return wormhole::public_runtime::network_events_probe();
+    if (user_event_mode) return wormhole::public_runtime::user_events_probe();
     if (user_mode) {
         // Read-only platform capability observation. No user is acquired,
         // signed in or out, and no credentials or user identifiers are read.
