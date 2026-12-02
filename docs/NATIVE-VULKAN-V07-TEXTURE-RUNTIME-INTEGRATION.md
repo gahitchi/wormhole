@@ -33,3 +33,13 @@ The current candidate assumes typed single-layer, single-mip,
 single-sample optimal color images. Texture sampling/storage shader
 execution, typeless formats, additional subresources, and special Xbox
 tile layouts remain outside this gate.
+
+## External slot 25 consumer
+
+A separate PE executable loads the actual compiled provider DLL and calls
+slot 25 through its published base-device vtable, using an independently
+declared ABI. It checks the returned pointer, both result fields, guarded
+output, input immutability, mixed buffer/image aggregate arithmetic in
+both orders, and all-or-nothing invalid aggregate results. The test does
+not include provider source. This qualifies the published base interface,
+not the unpublished XboxDevice11 retail descriptor or calling convention.

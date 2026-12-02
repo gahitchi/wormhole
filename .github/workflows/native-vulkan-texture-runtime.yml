@@ -53,6 +53,16 @@ jobs:
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-allocate" --marker "V07 TEXTURE 4K CREATE PASS committed=1 placed=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V02M IMAGE_PLACE"
           grep -F 'V07 TEXTURE 4K RENDER PASS pixels=8294400 common=1 explicit_rtv=1 padded_rows=2160 fence=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
           grep -F 'V07 TEXTURE USAGE PASS variants=4 committed=4 placed=4 combined_render=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
+      - name: Qualify slot 25 through the actual provider DLL
+        working-directory: crates/wormhole-vulkan
+        run: |
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-texture-allocation-abi-guest.c -luuid -o "$RUNNER_TEMP/xbox-texture-allocation-abi-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT WORMHOLE_NATIVE_ALLOCATION_TRACE=1
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-abi-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-slot25" --marker "V07 SLOT25 ABI PASS external_dll=1 result_guard=1 input_immutable=1 mixed_order=2 invalid=4" --host-marker "V07 IMAGE_REQUIREMENTS width=3840 height=2160 format=28"
       - name: Shutdown Wine
         if: always()
         run: WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" timeout 20 wineserver -k || true
@@ -64,3 +74,4 @@ jobs:
             ${{ runner.temp }}/texture-runtime-imports.log
             ${{ runner.temp }}/texture-4k-metadata/*.log
             ${{ runner.temp }}/texture-4k-allocate/*.log
+            ${{ runner.temp }}/texture-slot25/*.log
