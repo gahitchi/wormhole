@@ -69,6 +69,31 @@ static int descriptor_metadata(void *dev){
     AT(dev,18,CreateSrv)(dev,buffer,&srv,entries[1]);
     D3D12_UNORDERED_ACCESS_VIEW_DESC uav={0};uav.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;uav.Buffer.FirstElement=16;uav.Buffer.NumElements=16;uav.Buffer.StructureByteStride=16;
     AT(dev,19,CreateUav)(dev,buffer,NULL,&uav,entries[2]);
+    /* Exercise contiguous overlap in both directions with distinguishable
+       resources and empty slots. Reference counts independently observe
+       snapshot semantics without relying on pointer identity of metadata. */
+    void *other=NULL;
+    if(AT(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&other))return 13;
+    D3D12_CPU_DESCRIPTOR_HANDLE slots[6];
+    for(unsigned i=0;i<6;i++)slots[i].ptr=base.ptr+(8+i)*stride;
+    AT(dev,24,CopySimple)(dev,1,slots[0],entries[0],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    D3D12_CONSTANT_BUFFER_VIEW_DESC ocb={AT(other,11,Address)(other),256};
+    if(!ocb.BufferLocation)return 14;
+    AT(dev,17,CreateCbv)(dev,&ocb,slots[1]);
+    AT(dev,24,CopySimple)(dev,3,slots[1],slots[0],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    /* [A,B,empty,empty] -> [A,A,B,empty] */
+    AT(buffer,1,Release)(buffer);AT(other,1,Release)(other);
+    if(AT(buffer,2,Release)(buffer)!=6||AT(other,2,Release)(other)!=2)return 15;
+    AT(dev,24,CopySimple)(dev,3,slots[0],slots[1],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    /* [A,A,B,empty] -> [A,B,empty,empty] */
+    AT(buffer,1,Release)(buffer);AT(other,1,Release)(other);
+    if(AT(buffer,2,Release)(buffer)!=5||AT(other,2,Release)(other)!=2)return 16;
+    AT(dev,24,CopySimple)(dev,2,slots[0],slots[0],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    AT(buffer,1,Release)(buffer);AT(other,1,Release)(other);
+    if(AT(buffer,2,Release)(buffer)!=5||AT(other,2,Release)(other)!=2)return 17;
+    AT(dev,24,CopySimple)(dev,2,slots[0],slots[4],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if(AT(other,2,Release)(other)!=0)return 18;
+    puts("V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact");
     UINT three=3;
     AT(dev,23,CopyDescriptors)(dev,1,&dest,&three,3,entries,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE s={AT(sampler,9,CpuHandle)(sampler)},s2={s.ptr+AT(dev,15,Increment)(dev,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)};
