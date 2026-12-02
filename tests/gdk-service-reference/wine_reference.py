@@ -89,7 +89,7 @@ def observe(out):
             raise RuntimeError("Wine prefix setup failed")
         for mode,args in (("connectivity",[]),("task-queue",["--task-queue"]),
                           ("user-capabilities",["--user-capabilities"])):
-            result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,+loaddll,+seh")}
+            result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,err+all,+loaddll,+seh")}
             log = out/(mode+".log")
             if log.stat().st_size > 8*1024**2:
                 raise ValueError("reference log exceeds limit")
