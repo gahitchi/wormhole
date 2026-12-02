@@ -221,6 +221,23 @@ static int native_roundtrip(void){
     copy_buffer(list,dst,0,src,0,1048576);CHECK(close_list(list)==S_OK);
     List *lists[]={list};execute(writer,1,lists);
     CHECK(writer->ticket!=0);
+    /* Submit independent wire batches without CPU access or full drains.
+     * Each copies a disjoint 128 KiB segment; force a ring wrap and prove
+     * exact intermediate ticket validation. Native queue ordering handles
+     * the dependency with the first full-buffer copy. */
+    uint64_t first=writer->ticket,last=first;
+    for(unsigned i=0;i<6;i++){
+        uint8_t body[40],reply[8];
+        wh_put64(body,src->id);wh_put64(body+8,(uint64_t)i*131072);
+        wh_put64(body+16,dst->id);wh_put64(body+24,(uint64_t)i*131072);
+        wh_put64(body+32,131072);
+        CHECK(wh_rpc_call(&d->rpc,32,body,sizeof(body),reply,sizeof(reply))==0);
+        uint64_t ticket=wh_get64(reply);CHECK(ticket==last+1);last=ticket;
+    }
+    CHECK(fence_wait_ticket(d,last+1)==E_INVALIDARG);
+    CHECK(fence_wait_ticket(d,first+2)==S_OK);
+    writer->ticket=last;
+    puts("V07 SUBMISSION RING PASS batches=7 wrap=1 intermediate-wait=1");
     uint64_t target=UINT64_C(0x100000001);
     CHECK(queue_signal(writer,f,target-1)==S_OK);
     CHECK(queue_signal(writer,alias,target)==S_OK);

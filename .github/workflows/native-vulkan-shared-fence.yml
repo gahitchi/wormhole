@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -48,7 +48,9 @@ jobs:
           grep -Fx 'V07 SHARED FENCE ORDERED PASS fifo=1 rewind=1 repeated-ticket=1 capacity=64 stale-wait=1' "$RUNNER_TEMP/shared-fence-controls.log"
       - name: Build native Vulkan host
         working-directory: crates/wormhole-vulkan
-        run: cargo +1.85.1 build --locked --bin native-host
+        run: |
+          cargo +1.85.1 test --locked --lib timeline_progress_tests
+          cargo +1.85.1 build --locked --bin native-host
       - name: Verify actual software Vulkan GPU completion through shared handle aliases
         working-directory: crates/wormhole-vulkan
         run: |
@@ -59,6 +61,9 @@ jobs:
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           mkdir "$RUNNER_TEMP/shared-fence-shaders"
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --shaders "$RUNNER_TEMP/shared-fence-shaders" --out "$RUNNER_TEMP/shared-fence-run" --marker "V07 SHARED FENCE VULKAN PASS bytes=1048576 aliases=1 queues=2 fence64=1" --guest-marker "V07 FUTURE QUEUE WAIT PASS copy=1048576 chained=1 immutable=1 no-early-execution=1" --host-marker "V06R COPY_ASYNC"
+          grep -F 'V07 SUBMISSION RING PASS batches=7 wrap=1 intermediate-wait=1' "$RUNNER_TEMP/shared-fence-run/guest.log"
+          grep -E 'V07 SUBMISSION_RING issued=[0-9]+ unretired=4 slots=4' "$RUNNER_TEMP/shared-fence-run/host.log"
+          grep -F 'V07 SUBMISSION_RING_REUSE' "$RUNNER_TEMP/shared-fence-run/host.log"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |

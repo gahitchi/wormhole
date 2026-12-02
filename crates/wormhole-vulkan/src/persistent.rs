@@ -372,6 +372,7 @@ mod idle_pipeline_tests{
 // successful wait proves completion; an issued ticket alone never does.
 // Context's independent batch backend invalidates the cached observation
 // before handing the same semaphore to another producer.
+const SUBMISSION_SLOTS:u64=4;
 #[derive(Debug)]
 struct TimelineProgress{completed:Option<u64>,pending:Option<u64>}
 impl TimelineProgress{
@@ -381,16 +382,27 @@ impl TimelineProgress{
         self.completed=Some(value);Ok(())
     }
     fn next(&self)->Result<(u64,u64)>{
-        if self.pending.is_some(){return Err(Error::Backend);}
-        let current=self.completed.ok_or(Error::Backend)?;
+        let current=self.pending.or(self.completed).ok_or(Error::Backend)?;
         Ok((current,current.checked_add(1).ok_or(Error::Backend)?))
     }
     fn issued(&mut self,ticket:u64){debug_assert_eq!(self.next().ok().map(|(_,n)|n),Some(ticket));self.pending=Some(ticket);}
-    fn finish(&mut self){if let Some(ticket)=self.pending.take(){self.completed=Some(ticket);}}
+    fn retire_through(&mut self,ticket:u64)->Result<()>{
+        let current=self.completed.ok_or(Error::Backend)?;
+        if ticket<=current{return Ok(());}
+        let last=self.pending.ok_or(Error::Backend)?;
+        if ticket>last{return Err(Error::Backend);}
+        self.completed=Some(ticket);
+        if ticket==last{self.pending=None;}
+        Ok(())
+    }
     fn needs_wait(&self,ticket:u64)->Result<bool>{
         let current=self.completed.ok_or(Error::Backend)?;
         if ticket==0||ticket>self.pending.unwrap_or(current){return Err(Error::Invalid);}
         Ok(ticket>current)
+    }
+    fn slot_wait(&self,next:u64)->Result<Option<u64>>{
+        let completed=self.completed.ok_or(Error::Backend)?;
+        Ok(next.checked_sub(SUBMISSION_SLOTS).filter(|old|*old>completed))
     }
 }
 #[cfg(test)]
@@ -399,11 +411,22 @@ mod timeline_progress_tests{
     #[test]fn issued_tickets_are_not_completed(){
         let mut p=TimelineProgress::new();
         assert!(p.next().is_err());p.observe(1).unwrap();
-        assert_eq!(p.next().unwrap(),(1,2));p.issued(2);
-        assert!(p.next().is_err());assert!(p.observe(2).is_err());
+        for n in 2..=5{
+            assert_eq!(p.next().unwrap(),(n-1,n));
+            assert_eq!(p.slot_wait(n).unwrap(),None);
+            p.issued(n);
+        }
+        assert_eq!(p.next().unwrap(),(5,6));assert!(p.observe(5).is_err());
+        assert_eq!(p.slot_wait(6).unwrap(),Some(2));
         assert!(!p.needs_wait(1).unwrap());assert!(p.needs_wait(2).unwrap());
-        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(3).is_err());
-        p.finish();assert!(!p.needs_wait(2).unwrap());assert_eq!(p.next().unwrap(),(2,3));
+        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(6).is_err());
+        assert!(p.retire_through(6).is_err());
+        p.retire_through(2).unwrap();assert_eq!(p.pending,Some(5));
+        assert_eq!(p.slot_wait(6).unwrap(),None);
+        p.issued(6);p.retire_through(5).unwrap();
+        assert!(!p.needs_wait(5).unwrap());assert!(p.needs_wait(6).unwrap());
+        p.retire_through(6).unwrap();assert_eq!(p.pending,None);
+        p.retire_through(2).unwrap();assert_eq!(p.completed,Some(6));
         assert!(p.observe(1).is_err());
         p.completed=None;assert!(p.next().is_err());p.observe(7).unwrap();
         assert_eq!(p.next().unwrap(),(7,8));assert!(!p.needs_wait(2).unwrap());
@@ -414,7 +437,7 @@ pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
@@ -463,11 +486,11 @@ impl Store{
             heap_limits[i]=if runtime.is_some(){(h.size-h.size/4).min(allocation_limit)}else{h.size.min(allocation_limit)};
         }
         if runtime.is_some(){println!("V06 RUNTIME_BUDGET bytes={allocation_limit} resource_limit={resource_limit} allocation_count={max_count}");}
-        let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),None)?};
-        let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
-            Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
+        let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT|vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),None)?};
+        let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
+            Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1080,11 +1103,12 @@ impl Store{
         self.progress.completed.ok_or(Error::Backend)
     }
     pub(crate) fn has_pending_submission(&self)->bool{self.progress.pending.is_some()}
+    fn wait_through(&mut self,ticket:u64)->Result<()>{
+        unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
+        self.progress.retire_through(ticket)
+    }
     pub(crate) fn drain(&mut self)->Result<()>{
-        if let Some(ticket)=self.progress.pending{
-            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-            self.progress.finish();
-        }
+        if let Some(ticket)=self.progress.pending{self.wait_through(ticket)?;}
         Ok(())
     }
     // A separate batch backend uses this semaphore only after draining.
@@ -1094,7 +1118,7 @@ impl Store{
     }
     pub(crate) fn wait_ticket(&mut self,ticket:u64)->Result<()>{
         self.completed_timeline()?;
-        if self.progress.needs_wait(ticket)?{self.drain()?;}
+        if self.progress.needs_wait(ticket)?{self.wait_through(ticket)?;}
         println!("V06R WAIT ticket={ticket}");
         Ok(())
     }
@@ -1106,12 +1130,18 @@ impl Store{
     }
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
-        self.drain()?;
+        // WSI and all synchronous callers keep their existing full drain.
+        // Only copy_many_async reaches here through the non-draining host path.
+        if wsi.is_some(){self.drain()?;}
         self.completed_timeline()?;
         let (current,next)=self.progress.next()?;
-        let d=&self.device;let cb=self.cb;
+        if let Some(old)=self.progress.slot_wait(next)?{
+            self.wait_through(old)?;
+            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
+        }
+        let d=&self.device;let cb=self.cbs[(next%SUBMISSION_SLOTS) as usize];
         unsafe{
-            d.reset_command_pool(self.pool,vk::CommandPoolResetFlags::empty())?;
+            d.reset_command_buffer(cb,vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             let barriers=[vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS|vk::PipelineStageFlags2::HOST)
@@ -1206,7 +1236,11 @@ impl Store{
         let native=self.plan_copies(items)?;
         let policy=self.copy_policy;
         let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
-        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
+        if asynchronous{
+            let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
+            println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());
+            println!("V07 SUBMISSION_RING issued={ticket} unretired={unretired} slots={SUBMISSION_SLOTS}");
+        }else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
     }

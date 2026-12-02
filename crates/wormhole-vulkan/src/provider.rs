@@ -277,7 +277,16 @@ pub unsafe extern "C" fn wh_native_buffer_copy_async_v2(id:u64,input:*const u8,l
     status(||{
         let items:Vec<[u64;5]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(40).map(|record|
             std::array::from_fn(|i|u64::from_le_bytes(record[i*8..i*8+8].try_into().unwrap()))).collect();
-        let ticket=buffer_call(id,|s|s.copy_many_async(&items))?;
+        // Do not route async copies through the full-drain buffer_call.
+        use crate::persistent::Error;
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let ticket=match session.context.copy_async_op(&items){
+            Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
+            Err(Error::Limit)=>return Err(SIZE),
+            Err(Error::Backend)=>{session.failed=true;return Err(BACKEND);}
+        };
         unsafe{out.write_unaligned(ticket)};Ok(())
     })
 }

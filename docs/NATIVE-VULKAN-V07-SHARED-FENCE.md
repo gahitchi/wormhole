@@ -73,3 +73,17 @@ behind a pending dependency reject, deferred XMem copies reject, and unresolved
 cycles are not detected. Pending operations retain queue/device references
 until resolved; shutdown/cancellation and independent hardware progress still
 require implementation. No physical GPU or title acceptance is claimed.
+
+## Native submission ring candidate
+
+The copy-only asynchronous RPC path bypasses the blanket host drain and
+uses four individually resettable Vulkan command buffers. Each slot is reused
+only after its previous timeline ticket completes. Explicit waits retire only
+through the requested ticket. CPU access, resource destruction, sparse
+operations, presentation and synchronous compute/graphics retain full drains.
+The host still uses one physical VkQueue, with a monotonic timeline and
+ordered submissions; multiple unretired tickets are not evidence of physical
+parallel execution. The guest fixture submits seven copy batches, verifies
+future-ticket rejection, intermediate waits, ring wrap and readback bytes.
+CI gates on the actual ring-depth and slot-reuse receipts. Physical device
+acceptance and broader async command submission remain outstanding.

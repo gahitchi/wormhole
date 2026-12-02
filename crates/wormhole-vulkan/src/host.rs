@@ -503,6 +503,17 @@ impl Context {
         }
         result
     }
+    // Only async copies use this entry: no CPU access, destruction, sparse
+    // mutation, or resource allocation is permitted before GPU retirement.
+    pub(crate) fn copy_async_op(&mut self,items:&[[u64;5]])->std::result::Result<u64,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=self.buffers.as_mut().ok_or(Error::Backend)?.copy_many_async(items);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
     // Only independent metadata operations may use this path. An immutable
     // Store borrow does not itself prove GPU independence: callers must
     // not read mapped memory, submit work or inspect in-flight resources.
