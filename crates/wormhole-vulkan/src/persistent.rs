@@ -53,7 +53,32 @@ fn tile_transition(id:u64,at:u64,pool:u64,index:u64,old:Option<SparsePage>,occup
 struct SparseBuffer{handle:vk::Buffer,size:u64,ty:u32,heap:usize,pages:BTreeMap<u64,SparsePage>}
 struct TilePool{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,mapped:BTreeMap<u64,(u64,u64)>}
 struct TileView{handle:vk::Buffer,pool:u64,offset:u64,size:u64,reserved:u64}
-struct Heap{open:bool,views:usize}
+struct Heap{open:bool,views:usize,ranges:BTreeMap<u64,(u64,u64)>}
+// Nonoverlapping half-open ranges: only the predecessor of end can overlap.
+fn placement_conflicts(ranges:&BTreeMap<u64,(u64,u64)>,offset:u64,end:u64)->bool{
+    ranges.range(..end).next_back().is_some_and(|(_, &(limit,_))|limit>offset)
+}
+#[cfg(test)]
+mod placement_index_tests{
+    use super::*;
+    #[test]fn indexed_placement_matches_scan(){
+        let mut ranges=BTreeMap::new();
+        for i in 0..4096u64{ranges.insert(i*4*PLACEMENT_ALIGN,(i*4*PLACEMENT_ALIGN+PLACEMENT_ALIGN,i));}
+        let mut seed=123u32;
+        for _ in 0..8192{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let start=(seed as u64%16384)*PLACEMENT_ALIGN;
+            let end=start+(1+(seed>>16) as u64%8)*PLACEMENT_ALIGN;
+            assert_eq!(placement_conflicts(&ranges,start,end),
+                ranges.iter().any(|(&base,&(limit,_))|base<end&&start<limit));
+        }
+        let base=4*PLACEMENT_ALIGN;
+        ranges.remove(&base);
+        assert!(!placement_conflicts(&ranges,base,base+PLACEMENT_ALIGN));
+        assert!(placement_conflicts(&ranges,0,PLACEMENT_ALIGN));
+        assert!(!placement_conflicts(&ranges,PLACEMENT_ALIGN,4*PLACEMENT_ALIGN));
+    }
+}
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
@@ -515,7 +540,7 @@ impl Store{
     pub(crate) fn heap_create(&mut self,size:u64)->Result<u64>{
         if size==0||size%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
         let id=self.allocate(size,true)?;
-        self.heaps.insert(id,Heap{open:true,views:0});
+        self.heaps.insert(id,Heap{open:true,views:0,ranges:BTreeMap::new()});
         println!("V06J HEAP_CREATE id={id} bytes={size} allocations=1");
         Ok(id)
     }
@@ -536,11 +561,12 @@ impl Store{
         let reserved=size.checked_add(PLACEMENT_ALIGN-1).ok_or(Error::Invalid)?/PLACEMENT_ALIGN*PLACEMENT_ALIGN;
         let end=offset.checked_add(reserved).ok_or(Error::Invalid)?;
         if end>self.live.get(&heap).ok_or(Error::Backend)?.size{return Err(Error::Invalid);}
-        if self.placed.values().any(|p|p.heap==heap&&offset<p.offset+p.reserved&&p.offset<end){return Err(Error::Invalid);}
+        if placement_conflicts(&h.ranges,offset,end){return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let count=h.views.checked_add(1).ok_or(Error::Limit)?;
         self.placed.insert(id,Placed{heap,offset,size,reserved});self.next=next;
-        self.heaps.get_mut(&heap).ok_or(Error::Backend)?.views=count;
+        let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
+        h.ranges.insert(offset,(end,id));h.views=count;
         println!("V06J PLACED_CREATE heap={heap} id={id} offset={offset} bytes={size}");
         Ok(id)
     }
@@ -571,10 +597,14 @@ impl Store{
             self.logical-=slot.size;
             return Ok(());
         }
-        let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
-        let h=self.heaps.get_mut(&p.heap).ok_or(Error::Backend)?;
-        h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
-        self.release_heap_if_unused(p.heap)
+        let p=self.placed.get(&id).ok_or(Error::Invalid)?;
+        let heap=p.heap;let offset=p.offset;
+        let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
+        if h.ranges.get(&offset).copied()!=Some((offset+p.reserved,id)){return Err(Error::Backend);}
+        let count=h.views.checked_sub(1).ok_or(Error::Backend)?;
+        h.ranges.remove(&offset);h.views=count;
+        self.placed.remove(&id);
+        self.release_heap_if_unused(heap)
     }
     fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
         let p=self.placed.get(&id).ok_or(Error::Invalid)?;
