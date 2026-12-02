@@ -20,13 +20,13 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from qualify_leonida_compiler import PIN, TREE, require
+from qualify_leonida_compiler import PIN, TREE, require, acquire_cache_lock
 
 MAX = 1024 * 1024
 CACHE_SCHEMA = 1
 
 @contextlib.contextmanager
-def cache_package(raw, software, temporary, source, user_sgprs):
+def cache_package(raw, software, temporary, source, user_sgprs, *, deadline):
     configured = os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE")
     if not configured:
         yield temporary / "package", False, None
@@ -40,11 +40,13 @@ def cache_package(raw, software, temporary, source, user_sgprs):
     # Include the exact tool implementation and compiler/validator identity.
     # The existing compile_rdna2 cache independently rechecks its receipt.
     from qualify_leonida_compiler import git, TRANSLATOR
-    require(git(source, "rev-parse", PIN + "^{tree}").decode().strip() == TREE and
-            git(source, "rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
-            "compiler source identity mismatch")
+    from compile_rdna2 import remaining
+    identities = git(source, "rev-parse", PIN + "^{tree}", PIN + ":tools/rdna2spirv.py",
+                     timeout=remaining(deadline, 15)).decode().splitlines()
+    require(identities == [TREE, TRANSLATOR], "compiler source identity mismatch")
     tool_dir = pathlib.Path(__file__).resolve().parent
-    validator = subprocess.check_output(["spirv-val", "--version"], text=True, timeout=15)
+    validator = subprocess.check_output(["spirv-val", "--version"], text=True,
+                                        timeout=remaining(deadline, 15))
     key = {
         "schema": CACHE_SCHEMA,
         "pin": PIN, "tree": TREE,
@@ -64,7 +66,8 @@ def cache_package(raw, software, temporary, source, user_sgprs):
         info = os.fstat(lock.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and
                 not info.st_mode & 0o077, "unsafe shader cache lock")
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        require(info.st_nlink == 1, "unsafe shader cache lock link count")
+        acquire_cache_lock(lock, fcntl.LOCK_EX, deadline)
         hit = package.exists()
         if hit:
             require(package.is_dir() and not package.is_symlink(), "invalid shader cache entry")
@@ -153,6 +156,14 @@ def main():
     else:
         require(a.user_sgprs == 2, "nonlegacy layout requires reflection contract")
     os.umask(0o077)
+    started = time.monotonic()
+    deadline = started + 240
+    from compile_rdna2 import remaining
+    profile = os.environ.get("WORMHOLE_NATIVE_COMPILER_TIMINGS") == "1"
+    def timing(stage, begin):
+        if profile:
+            print(f"V06 COMPILER_TIMING stage={stage} elapsed_us={round((time.monotonic()-begin)*1000000)}",
+                  file=sys.stderr, flush=True)
     raw = sys.stdin.buffer.read(MAX + 1)
     require(0 < len(raw) <= MAX, "invalid runtime input size")
     with tempfile.TemporaryDirectory(prefix="wormhole-runtime-compile-") as tmp:
@@ -165,7 +176,7 @@ def main():
                     receipt["binary_sha256"] == sha(helper), "XDAT decoder identity mismatch")
             container, decoded = t / "input.dxbc", t / "decoded"
             container.write_bytes(raw)
-            subprocess.run([str(helper), str(container), str(decoded)], check=True, stdout=sys.stderr, timeout=30)
+            subprocess.run([str(helper), str(container), str(decoded)], check=True, stdout=sys.stderr, timeout=remaining(deadline, 30))
             manifest = json.loads((decoded / "manifest.json").read_text())
             variants = manifest["variants"]
             require(manifest["stage"] == 5 and len(variants) == 1, "ambiguous XDAT program")
@@ -175,7 +186,12 @@ def main():
             raw = (decoded / "0.isa.bin").read_bytes()
             require(len(raw) == v["isa_bytes"], "XDAT decoded extent mismatch")
         require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime ISA size")
-        with cache_package(raw, a.software_integer, t, a.source.resolve(), a.user_sgprs) as (out, hit, validator):
+        timing("input", started)
+        begin = time.monotonic()
+        with cache_package(raw, a.software_integer, t, a.source.resolve(), a.user_sgprs,
+                           deadline=deadline) as (out, hit, validator):
+            timing("cache_identity_and_lock", begin)
+            begin = time.monotonic()
             if hit:
                 # The trusted sibling implements the very same key and
                 # validation used by its CLI. No secondary Python startup,
@@ -184,7 +200,7 @@ def main():
                 key = package_key(hashlib.sha256(raw).hexdigest(), 64, [64, 1, 1],
                                   a.user_sgprs, "tail", a.software_integer, validator)
                 with contextlib.redirect_stdout(sys.stderr):
-                    receipt = validate_cached_package(out, key)
+                    receipt = validate_cached_package(out, key, deadline=deadline)
             else:
                 # The bridge is already an isolated Python process. Invoke
                 # the trusted package builder directly rather than spawning
@@ -194,8 +210,10 @@ def main():
                     receipt = compile_package(a.source, raw, out, wave=64,
                                               threads=[64, 1, 1], user_sgprs=a.user_sgprs,
                                               abi="tail", software_integer=a.software_integer,
-                                              validator=validator, deadline=time.monotonic() + 240,
+                                              validator=validator, deadline=deadline,
                                               source_cache=out.parent if validator is not None else None)
+            timing("package_hit" if hit else "package_cold", begin)
+            begin = time.monotonic()
             module = (out / "shader.spv").read_bytes()
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
@@ -207,6 +225,9 @@ def main():
                 validate_root_reads(meta, a.root_kinds, (out / "shader.s").read_bytes(), raw)
             if os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE"):
                 print(f"V06 COMPUTE_DISK_CACHE hit={int(hit)}", file=sys.stderr, flush=True)
+            remaining(deadline, 1)
+            timing("final_validation", begin)
+            timing("total", started)
             sys.stdout.buffer.write(module)
 
 if __name__ == "__main__":

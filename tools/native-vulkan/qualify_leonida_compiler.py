@@ -41,10 +41,8 @@ def export(repo, target, *, deadline=None):
         timeout = None if deadline is None else deadline - time.monotonic()
         require(timeout is None or timeout > 0, "compiler export deadline exceeded")
         return git(repo, *args, timeout=timeout)
-    require(checked_git("rev-parse", PIN + "^{tree}").decode().strip() == TREE,
-            "upstream tree mismatch")
-    require(checked_git("rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
-            "translator blob mismatch")
+    identities = checked_git("rev-parse", PIN + "^{tree}", PIN + ":tools/rdna2spirv.py").decode().splitlines()
+    require(identities == [TREE, TRANSLATOR], "upstream tree or translator blob mismatch")
     data = checked_git("archive", "--format=tar", PIN, "tools", "LICENSE")
     require(len(data) <= 64 * 1024 * 1024, "upstream source export too large")
     target.mkdir()
@@ -120,6 +118,18 @@ def verify_source_export(target, inventory, deadline):
     require(observed == set(inventory), "compiler export inventory mismatch")
 
 
+def acquire_cache_lock(stream, mode, deadline):
+    """Bound cache contention by the caller's monotonic deadline."""
+    import fcntl
+    while True:
+        require(deadline is None or time.monotonic() < deadline, "compiler cache lock deadline exceeded")
+        try:
+            fcntl.flock(stream.fileno(), mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            time.sleep(0.01 if deadline is None else min(0.01, max(0, deadline - time.monotonic())))
+
+
 def reusable_export(repo, cache, *, deadline=None):
     """Share one verified source export per pin in a private local cache.
 
@@ -142,14 +152,17 @@ def reusable_export(repo, cache, *, deadline=None):
         info = os.fstat(stream.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
                 and info.st_nlink == 1 and not info.st_mode & 0o077, "invalid compiler cache lock")
-        while True:
-            try:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                require(deadline is None or time.monotonic() < deadline, "compiler cache lock deadline exceeded")
-                time.sleep(0.01)
+        # Git objects are immutable inputs to this operation; inventory
+        # construction does not need the publication lock.
         inventory = source_inventory(repo, deadline)
+        acquire_cache_lock(stream, fcntl.LOCK_SH, deadline)
+        if os.path.lexists(target):
+            verify_source_export(target, inventory, deadline)
+            return target, True
+        # Release the shared lock before taking exclusive ownership. Another
+        # publisher may win in between; repeat the existence/integrity check.
+        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        acquire_cache_lock(stream, fcntl.LOCK_EX, deadline)
         if os.path.lexists(target):
             verify_source_export(target, inventory, deadline)
             return target, True

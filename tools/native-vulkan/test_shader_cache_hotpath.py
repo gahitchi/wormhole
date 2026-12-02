@@ -53,7 +53,8 @@ class ShaderCacheHotpath(unittest.TestCase):
 
     def test_warm_bridge_does_not_spawn_nested_compiler(self):
         @contextlib.contextmanager
-        def cache(raw, software, temporary, source, sgprs):
+        def cache(raw, software, temporary, source, sgprs, *, deadline):
+            self.assertGreater(deadline, package.time.monotonic())
             self.assertEqual(raw, self.raw)
             self.assertFalse(software)
             self.assertEqual(sgprs, 2)
@@ -79,7 +80,8 @@ class ShaderCacheHotpath(unittest.TestCase):
     def test_cold_bridge_uses_raw_bytes_without_nested_wrapper(self):
         target = self.root / "cold"
         @contextlib.contextmanager
-        def cache(raw, software, temporary, source, sgprs):
+        def cache(raw, software, temporary, source, sgprs, *, deadline):
+            self.assertGreater(deadline, package.time.monotonic())
             self.assertEqual(raw, self.raw)
             self.assertFalse((temporary / "code.bin").exists())
             yield target, False, self.validator
@@ -220,6 +222,50 @@ class ReusableCompilerSource(unittest.TestCase):
             self.assertTrue(reused)
             self.assertEqual((target / "tools/support.py").read_text(), "# synthetic helper")
             export.assert_called_once()
+
+    def test_concurrent_first_publication_and_shared_verification(self):
+        import concurrent.futures
+        import threading
+        import time
+
+        def request():
+            return pinned.reusable_export(self.repo, self.cache, deadline=time.monotonic()+10)
+
+        with patch.object(pinned, "export", wraps=pinned.export) as export:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: request(), range(2)))
+            self.assertEqual(results[0][0], results[1][0])
+            self.assertEqual(sorted(hit for _, hit in results), [False, True])
+            export.assert_called_once()
+
+        # Both callers must enter actual integrity verification together.
+        # An exclusive warm lock would prevent the second from reaching
+        # the rendezvous and fail the bounded test.
+        barrier = threading.Barrier(2, timeout=5)
+        verify = pinned.verify_source_export
+
+        def parallel_verify(*args):
+            barrier.wait()
+            verify(*args)
+
+        with patch.object(pinned, "verify_source_export", side_effect=parallel_verify) as checked:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(lambda _: request(), range(2)))
+            self.assertTrue(all(hit for _, hit in results))
+            self.assertEqual(checked.call_count, 2)
+
+    def test_contended_package_lock_deadline(self):
+        import fcntl
+        import time
+        lock = self.cache / "contention.lock"
+        with lock.open("w+b") as owner, lock.open("r+b") as contender:
+            fcntl.flock(owner.fileno(), fcntl.LOCK_EX)
+            start = time.monotonic()
+            with self.assertRaisesRegex(RuntimeError, "cache lock deadline exceeded"):
+                pinned.acquire_cache_lock(contender, fcntl.LOCK_EX, start+0.05)
+            self.assertLess(time.monotonic()-start, 2)
+            fcntl.flock(owner.fileno(), fcntl.LOCK_UN)
+            pinned.acquire_cache_lock(contender, fcntl.LOCK_EX, time.monotonic()+2)
 
     def test_tampering_missing_extra_and_linked_files_fail_closed(self):
         target, _ = pinned.reusable_export(self.repo, self.cache)
