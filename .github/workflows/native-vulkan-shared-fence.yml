@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -58,7 +58,7 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           mkdir "$RUNNER_TEMP/shared-fence-shaders"
-          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --shaders "$RUNNER_TEMP/shared-fence-shaders" --out "$RUNNER_TEMP/shared-fence-run" --marker "V07 SHARED FENCE VULKAN PASS bytes=1048576 aliases=1 queues=2 fence64=1" --guest-marker "V07 SHARED FENCE CONTROL PASS" --host-marker "V06R COPY_ASYNC"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --shaders "$RUNNER_TEMP/shared-fence-shaders" --out "$RUNNER_TEMP/shared-fence-run" --marker "V07 SHARED FENCE VULKAN PASS bytes=1048576 aliases=1 queues=2 fence64=1" --guest-marker "V07 FUTURE QUEUE WAIT PASS copy=1048576 chained=1 immutable=1 no-early-execution=1" --host-marker "V06R COPY_ASYNC"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |

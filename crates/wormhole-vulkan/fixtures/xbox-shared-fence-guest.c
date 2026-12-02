@@ -235,6 +235,35 @@ static int native_roundtrip(void){
     CHECK(map(dst,0,&full,(void **)&mapped)==S_OK);
     for(unsigned i=0;i<1048576;i++)CHECK(mapped[i]==(uint8_t)(i^(i>>8)));
     unmap(dst,0,&empty);
+    /* Register a dependency before its producer signals; copy and signal
+     * behind it must remain blocked, even across original list reset. */
+    Fence *gate=NULL,*done=NULL,*chained=NULL;
+    CHECK(create_fence(d,0,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,(void **)&gate)==S_OK);
+    CHECK(create_fence(d,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void **)&done)==S_OK);
+    CHECK(create_fence(d,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,(void **)&chained)==S_OK);
+    CHECK(map(src,0,&empty,(void **)&mapped)==S_OK);
+    for(unsigned i=0;i<1048576;i++)mapped[i]=(uint8_t)~(i^(i>>8));
+    unmap(src,0,&full);
+    CHECK(queue_wait(reader,gate,4)==S_OK);
+    execute(reader,1,lists);
+    CHECK(queue_signal(reader,done,8)==S_OK);
+    CHECK(queue_wait(writer,done,8)==S_OK);
+    CHECK(queue_signal(writer,chained,12)==S_OK);
+    CHECK(completed(done)==0&&completed(chained)==0&&d->deferred_count==5);
+    CHECK(reset_allocator(alloc)==E_FAIL);
+    CHECK(reset_list(list,alloc,NULL)==S_OK);
+    CHECK(close_list(list)==S_OK);
+    CHECK(map(dst,0,&full,(void **)&mapped)==S_OK);
+    for(unsigned i=0;i<1048576;i++)CHECK(mapped[i]==(uint8_t)(i^(i>>8)));
+    unmap(dst,0,&empty);
+    CHECK(signal_fence(gate,4)==S_OK);
+    CHECK(completed(done)==8&&completed(chained)==12&&d->deferred_count==0);
+    CHECK(reset_allocator(alloc)==S_OK);
+    CHECK(map(dst,0,&full,(void **)&mapped)==S_OK);
+    for(unsigned i=0;i<1048576;i++)CHECK(mapped[i]==(uint8_t)~(i^(i>>8)));
+    unmap(dst,0,&empty);
+    release(&gate->obj);release(&done->obj);release(&chained->obj);
+    puts("V07 FUTURE QUEUE WAIT PASS copy=1048576 chained=1 immutable=1 no-early-execution=1");
     release(&list->obj);release(&alloc->obj);release(&src->obj);release(&dst->obj);
     release(&writer->obj);release(&reader->obj);release(&alias->obj);
     CHECK(release(&d->obj)==0);

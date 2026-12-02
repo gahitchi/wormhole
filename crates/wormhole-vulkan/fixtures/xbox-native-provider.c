@@ -18,17 +18,22 @@ typedef struct Device Device;
 typedef struct Heap Heap;
 typedef struct Resource Resource;
 typedef struct MemoryHeap MemoryHeap;
+typedef struct Queue Queue;
+typedef struct DeferredOp DeferredOp;
 typedef struct { Slot *vt; volatile LONG refs; unsigned kind; Device *parent; } Obj;
 enum {DEV,RES,ALLOC,LIST,QUEUE,FENCE,HEAP,ROOT,PIPELINE,MEMHEAP};
 enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; WhFenceDomain fence_domain; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; };
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
-typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
-typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
+typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; } Allocator;
+struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
+/* Serializes scheduler entry points. Native RPC already serializes the
+ * host session; no lock is held while waiting for an unknown future signal. */
+static SRWLOCK scheduler_lock=SRWLOCK_INIT;
 enum { VIEW_EMPTY, VIEW_CBV, VIEW_SRV, VIEW_UAV, VIEW_SAMPLER, VIEW_RTV };
 typedef struct {
     Resource *resource; unsigned kind;
@@ -408,7 +413,7 @@ static HRESULT WINAPI create_allocator(Device *d,D3D12_COMMAND_LIST_TYPE type,co
     init_obj(&a->obj,alloc_vt,ALLOC,d);a->generation=1;a->type=type;*out=a;return S_OK;
 }
 static HRESULT WINAPI reset_allocator(Allocator *a){
-    if(a->recording||a->generation==UINT64_MAX)return E_FAIL;
+    if(a->recording||InterlockedCompareExchange(&a->deferred,0,0)||a->generation==UINT64_MAX)return E_FAIL;
     a->generation++;return S_OK;
 }
 static int child(const Obj *o,const Device *d,unsigned kind){return o&&o->kind==kind&&o->parent==d;}
@@ -504,7 +509,7 @@ static void WINAPI resource_tiling(Device *d,Resource *r,UINT *tiles,D3D12_PACKE
     if(shape)*shape=(D3D12_TILE_SHAPE){65536,1,1};
     if(count&&*count){*count=1;*tilings=(D3D12_SUBRESOURCE_TILING){n,1,1,0};}
 }
-static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TILED_RESOURCE_COORDINATE *coord,const D3D12_TILE_REGION_SIZE *size,MemoryHeap *h,UINT ranges,const D3D12_TILE_RANGE_FLAGS *range_flags,const UINT *offsets,const UINT *counts,D3D12_TILE_MAPPING_FLAGS flags){
+static void update_tiles_now(Queue *q,Resource *r,UINT regions,const D3D12_TILED_RESOURCE_COORDINATE *coord,const D3D12_TILE_REGION_SIZE *size,MemoryHeap *h,UINT ranges,const D3D12_TILE_RANGE_FLAGS *range_flags,const UINT *offsets,const UINT *counts,D3D12_TILE_MAPPING_FLAGS flags){
     Device *d=q->obj.parent;
     if(!d->sparse_guest||!child(r?&r->obj:NULL,d,RES)||!r->reserved||
         q->type!=D3D12_COMMAND_LIST_TYPE_COPY||!regions||regions>64||!ranges||ranges>64||
@@ -1316,7 +1321,7 @@ static int virtual_batch_live(UINT count,List *const *lists){
     }
     return 1;
 }
-static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
+static void execute_now(Queue *queue,UINT count,List *const *lists){
     Obj *q=&queue->obj;
     if(count==0)return;
     if(count>64||!lists)fatal("invalid queue submission");
@@ -1417,8 +1422,13 @@ static uint64_t WINAPI completed(Fence *f){
         fatal("native fence poll failed");
     return value;
 }
+static HRESULT scheduler_drain(Device *d);
 static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
-    return wh_fence_signal(&f->backing,fence_poll_ticket,f->obj.parent,0,n);
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=wh_fence_signal(&f->backing,fence_poll_ticket,f->obj.parent,0,n);
+    if(SUCCEEDED(hr))hr=scheduler_drain(f->obj.parent);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    return hr;
 }
 /* Bounded asynchronous event registration for a known pending native
  * ticket. A waiter owns a duplicated handle and a fence reference (which
@@ -1484,21 +1494,188 @@ static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
     if(event)return fence_register_event(f,n,event,fence_poll_ticket,fence_wait_ticket,f->obj.parent);
     return wh_fence_on_completion(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,n,NULL);
 }
+/* Cooperative queue FIFO for wait-before-signal. Work blocked on an
+ * unknown value never enters the native host. A queued copy/compute/graphics
+ * list is snapshotted, including every owned reference. The host still has
+ * one in-flight native batch; deferred submissions retire synchronously
+ * before their snapshots are released. */
+#define WH_DEFERRED_LIMIT 128u
+enum { DEFER_WAIT,DEFER_SIGNAL,DEFER_EXECUTE };
+struct DeferredOp {
+    DeferredOp *next;
+    unsigned kind,count;
+    Fence *fence;
+    uint64_t value,ticket;
+    List *lists[];
+};
+static void retain_args(RootArgs *a){
+    for(unsigned i=0;i<32;i++)if(a->views[i])addref(&a->views[i]->obj);
+    if(a->table_backing)addref(&a->table_backing->obj);
+}
+static List *snapshot_list(List *l){
+    List *s=malloc(sizeof(*s));if(!s)return NULL;
+    *s=*l;s->dispatches=NULL;s->dispatch_capacity=l->dispatch_count;
+    if(l->dispatch_count){
+        s->dispatches=malloc((size_t)l->dispatch_count*sizeof(*s->dispatches));
+        if(!s->dispatches){free(s);return NULL;}
+        memcpy(s->dispatches,l->dispatches,(size_t)l->dispatch_count*sizeof(*s->dispatches));
+    }
+    init_obj(&s->obj,list_vt,LIST,l->obj.parent);
+    addref(&s->allocator->obj);
+    InterlockedIncrement(&s->allocator->deferred);
+    for(unsigned i=0;i<2;i++)if(s->bound_heaps[i])addref(&s->bound_heaps[i]->obj);
+    for(unsigned i=0;i<s->count;i++){addref(&s->copies[i].src->obj);addref(&s->copies[i].dst->obj);}
+    for(unsigned i=0;i<s->image_count;i++){
+        addref(&s->images[i].image->obj);
+        if(s->images[i].buffer)addref(&s->images[i].buffer->obj);
+        if(s->images[i].pipeline)addref(&s->images[i].pipeline->obj);
+    }
+    if(s->root)addref(&s->root->obj);
+    if(s->compute_root)addref(&s->compute_root->obj);
+    if(s->pipeline)addref(&s->pipeline->obj);
+    if(s->target)addref(&s->target->obj);
+    if(s->uav)addref(&s->uav->obj);
+    retain_args(&s->args);
+    for(unsigned i=0;i<s->dispatch_count;i++){
+        ComputeDispatch *c=&s->dispatches[i];
+        addref(&c->pipeline->obj);
+        if(c->uav)addref(&c->uav->obj);
+        retain_args(&c->args);
+    }
+    return s;
+}
+static void deferred_destroy(DeferredOp *op){
+    if(op->fence)release(&op->fence->obj);
+    for(unsigned i=0;i<op->count;i++){
+        List *l=op->lists[i];
+        InterlockedDecrement(&l->allocator->deferred);
+        release(&l->obj);
+    }
+    free(op);
+}
+/* Every active FIFO holds its queue alive, including when the application
+ * releases its own queue reference before an awaited signal arrives. */
+static void deferred_append(Queue *q,DeferredOp *op){
+    Device *d=q->obj.parent;
+    if(!q->head){
+        addref(&q->obj);
+        q->blocked_next=d->blocked_queues;d->blocked_queues=q;
+        q->head=op;
+    }else q->tail->next=op;
+    q->tail=op;++d->deferred_count;
+}
+/* Lock held. Process at most one head per queue per pass; repeat on
+ * progress to resolve chains. No fabricated completion or future wait RPC.
+ * A known native ticket can block until real GPU completion. */
+static HRESULT scheduler_drain(Device *d){
+    int progress;
+    do{
+        progress=0;
+        Queue **link=&d->blocked_queues;
+        while(*link){
+            Queue *q=*link;DeferredOp *op=q->head;
+            HRESULT hr=S_OK;
+            if(op->kind==DEFER_WAIT){
+                uint64_t ticket=0;
+                hr=wh_fence_prepare_wait(&op->fence->backing,fence_poll_ticket,d,op->value,&ticket);
+                if(hr==E_NOTIMPL){link=&q->blocked_next;continue;}
+                if(SUCCEEDED(hr))hr=wh_fence_finish_wait(&op->fence->backing,fence_wait_ticket,d,ticket);
+            }else if(op->kind==DEFER_SIGNAL){
+                hr=wh_fence_signal(&op->fence->backing,fence_poll_ticket,d,q->ticket,op->value);
+            }else{
+                execute_now(q,op->count,op->lists);
+                if(q->ticket)hr=fence_wait_ticket(d,q->ticket);
+            }
+            /* Failure of previously accepted work has no HRESULT return
+             * channel to its caller. Do not lose or falsely retire it. */
+            if(FAILED(hr))fatal("native deferred queue operation failed");
+            q->head=op->next;
+            --d->deferred_count;
+            if(!q->head){
+                q->tail=NULL;*link=q->blocked_next;q->blocked_next=NULL;
+                deferred_destroy(op);
+                release(&q->obj);
+            }else{
+                deferred_destroy(op);link=&q->blocked_next;
+            }
+            progress=1;
+        }
+    }while(progress);
+    return S_OK;
+}
+static HRESULT enqueue_fence(Queue *q,Fence *f,uint64_t n,unsigned kind){
+    if(q->obj.parent->deferred_count>=WH_DEFERRED_LIMIT)return E_OUTOFMEMORY;
+    DeferredOp *op=calloc(1,sizeof(*op));if(!op)return E_OUTOFMEMORY;
+    op->kind=kind;op->fence=f;op->value=n;
+    addref(&f->obj);deferred_append(q,op);
+    return S_OK;
+}
 static HRESULT WINAPI queue_signal(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
-    return wh_fence_signal(&f->backing,fence_poll_ticket,q->obj.parent,q->ticket,n);
+    Device *d=q->obj.parent;
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=q->head?enqueue_fence(q,f,n,DEFER_SIGNAL):
+        wh_fence_signal(&f->backing,fence_poll_ticket,d,q->ticket,n);
+    if(SUCCEEDED(hr))hr=scheduler_drain(d);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    return hr;
 }
 static HRESULT WINAPI queue_wait(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
-    return on_completion(f,n,NULL);
+    Device *d=q->obj.parent;
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=enqueue_fence(q,f,n,DEFER_WAIT);
+    if(SUCCEEDED(hr))hr=scheduler_drain(d);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    return hr;
+}
+static void WINAPI execute(Queue *q,UINT count,List *const *lists){
+    if(!count)return;
+    Device *d=q->obj.parent;
+    AcquireSRWLockExclusive(&scheduler_lock);
+    if(!q->head)execute_now(q,count,lists);
+    else{
+        if(count>64||!lists||d->deferred_count>=WH_DEFERRED_LIMIT)fatal("deferred submission capacity");
+        DeferredOp *op=calloc(1,sizeof(*op)+(size_t)count*sizeof(List *));
+        if(!op)fatal("deferred submission allocation");
+        op->kind=DEFER_EXECUTE;
+        for(UINT i=0;i<count;i++){
+            List *l=lists[i];
+            if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
+                l->generation!=l->allocator->generation||l->allocator->type!=q->type)
+                fatal("invalid deferred command list");
+            /* XMem backing can be invalidated independently of COM refs. */
+            for(unsigned j=0;j<l->count;j++)
+                if(l->copies[j].src->backing||l->copies[j].dst->backing)
+                    fatal("deferred XMem copy unsupported");
+            List *s=snapshot_list(l);
+            if(!s){deferred_destroy(op);fatal("deferred command snapshot allocation");}
+            op->lists[op->count++]=s;
+        }
+        deferred_append(q,op);
+    }
+    if(FAILED(scheduler_drain(d)))fatal("native scheduler drain failed");
+    ReleaseSRWLockExclusive(&scheduler_lock);
+}
+static void WINAPI update_tiles(Queue *q,Resource *r,UINT regions,const D3D12_TILED_RESOURCE_COORDINATE *coord,const D3D12_TILE_REGION_SIZE *size,MemoryHeap *h,UINT ranges,const D3D12_TILE_RANGE_FLAGS *range_flags,const UINT *offsets,const UINT *counts,D3D12_TILE_MAPPING_FLAGS flags){
+    AcquireSRWLockExclusive(&scheduler_lock);
+    if(q->head)fatal("tile update behind unresolved queue wait unsupported");
+    update_tiles_now(q,r,regions,coord,size,h,ranges,range_flags,offsets,counts,flags);
+    ReleaseSRWLockExclusive(&scheduler_lock);
 }
 typedef struct { uint64_t token; uint32_t resource_count,padding; Resource *const *resources; } PresentPlane;
-static HRESULT WINAPI present_x(Queue *q,UINT count,const PresentPlane *planes,const void *params){
+static HRESULT present_now(Queue *q,UINT count,const PresentPlane *planes,const void *params){
     if(q->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||count!=1||!planes||params||planes->resource_count!=1||!planes->resources)return E_NOTIMPL;
     Resource *r=planes->resources[0];
     if(!child(r?&r->obj:NULL,q->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||r->desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||r->state!=D3D12_RESOURCE_STATE_COPY_SOURCE)return E_INVALIDARG;
     uint8_t b[16];wh_put64(b,r->id);wh_put64(b+8,planes->token);
     return status(wh_rpc_call(&q->obj.parent->rpc,34,b,16,NULL,0));
+}
+static HRESULT WINAPI present_x(Queue *q,UINT count,const PresentPlane *planes,const void *params){
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=q->head?E_NOTIMPL:present_now(q,count,planes,params);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    return hr;
 }
 #define SLOT(table,i,fn) (table)[i]=(Slot)(fn)
 static void common(Slot *t,unsigned n,int child_object){

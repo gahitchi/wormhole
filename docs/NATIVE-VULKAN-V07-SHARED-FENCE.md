@@ -56,3 +56,20 @@ fence. Distinct guest queues are not evidence of distinct physical queues.
 Reconcile these changes with the published local checkpoint, retain its
 Device11 and package mapping changes, and validate on the target GPU before
 admitting the new provider. No title input is needed for hosted CI.
+
+## Deferred queue dependency candidate
+
+The provider now accepts queue waits for not-yet-signaled fence values and
+retains subsequent queue operations in a bounded per-device cooperative
+scheduler. It drains on queue/CPU signal and execute entry points; it never
+sends unknown tickets to the host. Deferred command lists own snapshots and
+references, and allocator reset rejects until deferred execution retires.
+Hosted qualification must prove real copy data remains unchanged until the
+producer signal, then validate a chained queue signal and list reset.
+
+This is not a general asynchronous scheduler: known native waits can block
+the caller, the host still runs one in-flight batch, tile updates/present
+behind a pending dependency reject, deferred XMem copies reject, and unresolved
+cycles are not detected. Pending operations retain queue/device references
+until resolved; shutdown/cancellation and independent hardware progress still
+require implementation. No physical GPU or title acceptance is claimed.
