@@ -114,15 +114,7 @@ def select_integrated(root,records):
                 "integrated provider ABI inventory mismatch")
     expected=("Z:"+str(dll).replace("/","\\")).casefold()
     expected_escaped=expected.replace("\\","\\\\")
-    pattern=re.compile(r'\btrace:loaddll:\S+ Loaded L"([^"]+)" at [0-9a-fA-F]+: (native|builtin)
-    # Disable unqualified offline user/service emulation and unknown-class
-    # probing even if ambient variables requested them. Do not impersonate
-    # identities, privileges, account or entitlement services.
-    env.update(TUXBOX_RUNTIME_SERVICES="0",TUXBOX_RUNTIME_PROBE="0")
-    if enabled:
-        env["WINEDLLOVERRIDES"]+=";xgameruntime=n"
-    return env
-,re.I)
+    pattern=re.compile(r'\btrace:loaddll:\S+ Loaded L"([^"]+)" at [0-9a-fA-F]+: (native|builtin)$',re.I)
     for name,key,digest,marker,pathkey in INTEGRATED_CONTROLS:
         log=integrated_file(root,name,8*1024*1024)
         raw=log.read_bytes()
