@@ -1,0 +1,132 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -482,6 +482,64 @@
+     result
+ }
+ 
++#[derive(Debug, Default, PartialEq, Eq)]
++struct LinkSummary {
++    non_loopback: usize,
++    operational: usize,
++    uncertain: usize,
++}
++
++impl LinkSummary {
++    fn observe(&mut self, kind: u32, status: i32) {
++        if kind == 24 { return; } // IF_TYPE_SOFTWARE_LOOPBACK
++        self.non_loopback += 1;
++        match status {
++            1 => self.operational += 1, // IfOperStatusUp
++            2 | 6 | 7 => (), // Down, NotPresent, LowerLayerDown
++            _ => self.uncertain += 1,
++        }
++    }
++
++    fn state(&self) -> &'static str {
++        if self.operational != 0 { "active_link_present" }
++        else if self.uncertain != 0 { "unknown" }
++        else { "no_active_non_loopback" }
++    }
++}
++
++/// Win32/Wine fallback observation. A link state is not a GDK connectivity
++/// level or proof of network initialization, so keep those unsupported.
++fn read_local_links(module: windows_sys::Win32::Foundation::HMODULE) -> Result<LinkSummary, i32> {
++    use windows_sys::Win32::NetworkManagement::IpHelper::{MIB_IF_TABLE2, MIB_IF_ROW2};
++    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
++    type Query = unsafe extern "system" fn(*mut *mut MIB_IF_TABLE2) -> u32;
++    type Free = unsafe extern "system" fn(*const c_void);
++    let query = unsafe { GetProcAddress(module, c"GetIfTable2".as_ptr().cast()) }.ok_or(super::NOT_IMPLEMENTED)?;
++    let free = unsafe { GetProcAddress(module, c"FreeMibTable".as_ptr().cast()) }.ok_or(super::NOT_IMPLEMENTED)?;
++    let query: Query = unsafe { std::mem::transmute(query) };
++    let free: Free = unsafe { std::mem::transmute(free) };
++    let mut table = std::ptr::null_mut();
++    let status = unsafe { query(&mut table) };
++    if status != 0 { return Err((0x8007_0000u32 | (status & 0xffff)) as i32); }
++    if table.is_null() { return Err(super::INVALID); }
++    struct Table(*mut MIB_IF_TABLE2, Free);
++    impl Drop for Table {
++        fn drop(&mut self) { unsafe { (self.1)(self.0.cast()) }; }
++    }
++    let table = Table(table, free);
++    let count = unsafe { std::ptr::addr_of!((*table.0).NumEntries).read() } as usize;
++    if count > 65536 { return Err(super::INVALID); }
++    let rows = unsafe { std::ptr::addr_of!((*table.0).Table).cast::<MIB_IF_ROW2>() };
++    let mut summary = LinkSummary::default();
++    for index in 0..count {
++        let row = unsafe { rows.add(index) };
++        let kind = unsafe { std::ptr::addr_of!((*row).Type).read() };
++        let status = unsafe { std::ptr::addr_of!((*row).OperStatus).read() };
++        summary.observe(kind, status);
++    }
++    Ok(summary)
++}
++
+ fn read_network_hint() -> Result<[u8; 16], i32> {
+     use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32};
+     use windows_sys::Win32::Foundation::FreeLibrary;
+@@ -499,6 +557,14 @@
+         if status == 0 { Ok(map_network_hint(&hint)) }
+         else { Err((0x8007_0000u32 | (status & 0xffff)) as i32) }
+     } else { Err(super::NOT_IMPLEMENTED) };
++    if matches!(result, Err(code) if code == super::NOT_IMPLEMENTED || code == 0x80070032u32 as i32 || code == 0x80070078u32 as i32) {
++        match read_local_links(module) {
++            Ok(links) => super::report(format_args!(
++                "network local links: {} non_loopback={} operational={} uncertain={}; GDK readiness unknown",
++                links.state(), links.non_loopback, links.operational, links.uncertain)),
++            Err(code) => super::report(format_args!("network local link observation failed {code:#x}")),
++        }
++    }
+     unsafe { FreeLibrary(module) };
+     result
+ }
+@@ -786,6 +852,39 @@
+     }
+ 
+     #[test]
++    fn local_link_summary_never_claims_endpoint_reachability() {
++        let mut summary = LinkSummary::default();
++        summary.observe(24, 1);
++        assert_eq!(summary.state(), "no_active_non_loopback");
++        assert_eq!(summary.non_loopback, 0);
++        summary.observe(6, 2);
++        summary.observe(71, 7);
++        assert_eq!(summary.state(), "no_active_non_loopback");
++        summary.observe(6, 4);
++        assert_eq!(summary.state(), "unknown");
++        summary.observe(71, 1);
++        assert_eq!(summary.state(), "active_link_present");
++        assert_eq!(summary.non_loopback, 4);
++        assert_eq!(summary.operational, 1);
++        assert_eq!(summary.uncertain, 1);
++    }
++
++    #[test]
++    fn real_local_link_observation() {
++        use windows_sys::Win32::Foundation::FreeLibrary;
++        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
++        let name: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
++        let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
++        assert!(!module.is_null());
++        let observation = read_local_links(module);
++        unsafe { FreeLibrary(module) };
++        let summary = observation.expect("GetIfTable2 supported on this validation host");
++        assert!(summary.operational + summary.uncertain <= summary.non_loopback);
++        println!("LOCAL_LINK_OBSERVATION {} non_loopback={} operational={} uncertain={} gdk_readiness=unknown",
++            summary.state(), summary.non_loopback, summary.operational, summary.uncertain);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];
+--- a/runtime/xgameruntime/Cargo.toml
++++ b/runtime/xgameruntime/Cargo.toml
+@@ -10,6 +10,7 @@
+ 
+ [dependencies]
+ windows-sys = { workspace = true, features = [
++    "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis",
+     "Win32_Storage_FileSystem", "Win32_System_Diagnostics_Debug", "Win32_System_IO",
+     "Win32_System_LibraryLoader", "Win32_System_WindowsProgramming",
+ ] }

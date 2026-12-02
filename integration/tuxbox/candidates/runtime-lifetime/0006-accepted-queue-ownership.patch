@@ -1,0 +1,117 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -64,16 +64,16 @@
+ 
+ /// Record a completed operation and run the block's callback on its queue.
+ unsafe fn complete(block: *mut c_void, status: i32, size: usize, payload: Payload) -> i32 {
+-    unsafe { complete_impl(block, status, size, payload, false) }
++    unsafe { complete_impl(block, status, size, payload, None) }
+ }
+ 
+-unsafe fn complete_impl(block: *mut c_void, status: i32, size: usize, payload: Payload, accepted_work: bool) -> i32 {
++unsafe fn complete_impl(block: *mut c_void, status: i32, size: usize, payload: Payload, accepted_queue: Option<usize>) -> i32 {
+     if block.is_null() {
+         return INVALID;
+     }
+     // Read all guest memory before publishing a terminal status. Poll-only
+     // callers may release their block as soon as the status is terminal.
+-    let queue = unsafe { block.cast::<usize>().read() };
++    let queue = accepted_queue.unwrap_or_else(|| unsafe { block.cast::<usize>().read() });
+     let has_callback = unsafe { block.cast::<usize>().add(2).read() } != 0;
+     OPERATIONS
+         .lock()
+@@ -81,7 +81,7 @@
+         .insert(block as usize, Operation { status, size, payload });
+     OPERATIONS_CHANGED.notify_all();
+     if !has_callback { return OK; }
+-    let submitted = if accepted_work {
++    let submitted = if accepted_queue.is_some() {
+         unsafe { queue::submit_accepted_work_completion(queue, block, deliver) }
+     } else {
+         unsafe { queue::submit_completion(queue, block, deliver) }
+@@ -101,25 +101,44 @@
+         return INVALID;
+     }
+     type Work = unsafe extern "system" fn(*mut c_void) -> i32;
++    struct AcceptedWork {
++        block: usize,
++        work: Work,
++        queue: usize,
++    }
++    impl Drop for AcceptedWork {
++        fn drop(&mut self) {
++            if self.queue != 0 { queue::close(&super::THREAD_OBJECT, self.queue); }
++        }
++    }
+     unsafe extern "system" fn run(record: *mut c_void, canceled: bool) {
+         // SAFETY: allocated below and consumed exactly once.
+-        let record = unsafe { Box::from_raw(record.cast::<(usize, usize)>()) };
+-        let block = record.0 as *mut c_void;
+-        let work: Work = unsafe { core::mem::transmute(record.1) };
+-        // A queue-termination callback must not execute canceled pending work.
+-        let status = if canceled { ABORT } else { unsafe { work(block) } };
+-        unsafe { complete_impl(block, status, 0, Payload::Empty, true) };
++        let record = unsafe { Box::from_raw(record.cast::<AcceptedWork>()) };
++        let block = record.block as *mut c_void;
++        let status = if canceled { ABORT } else { unsafe { (record.work)(block) } };
++        unsafe { complete_impl(block, status, 0, Payload::Empty, Some(record.queue)) };
+     }
++    let supplied_queue = unsafe { block.cast::<usize>().read() };
++    let mut retained_queue = 0;
+     {
+         let mut operations = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+         if operations.get(&(block as usize)).is_some_and(|op| op.status == E_PENDING) {
+             return INVALID;
+         }
++        // Keep a private reference until accepted work has scheduled completion.
++        // Null denotes the immortal process queue.
++        if supplied_queue != 0 {
++            let status = unsafe { queue::duplicate(&super::THREAD_OBJECT, supplied_queue, &mut retained_queue) };
++            if status != OK { return status; }
++        }
+         operations.insert(block as usize, Operation { status: E_PENDING, size: 0, payload: Payload::Empty });
+     }
+-    let queue = unsafe { block.cast::<usize>().read() };
+-    let record = Box::into_raw(Box::new((block as usize, work as usize)));
+-    let status = unsafe { queue::submit_port(queue, 0, record.cast(), run, std::time::Duration::ZERO) };
++    let record = Box::into_raw(Box::new(AcceptedWork {
++        block: block as usize,
++        work: unsafe { core::mem::transmute::<*mut c_void, Work>(work) },
++        queue: retained_queue,
++    }));
++    let status = unsafe { queue::submit_port(retained_queue, 0, record.cast(), run, std::time::Duration::ZERO) };
+     if status != OK {
+         unsafe { drop(Box::from_raw(record)) };
+         OPERATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(block as usize));
+@@ -660,6 +679,31 @@
+     }
+ 
+     #[test]
++    fn accepted_work_survives_original_queue_handle_close() {
++        let this = &super::super::THREAD_OBJECT;
++        let (mut original, mut dispatch_handle) = (0, 0);
++        assert_eq!(unsafe { queue::create(this, 0, 0, &mut original) }, OK);
++        assert_eq!(unsafe { queue::duplicate(this, original, &mut dispatch_handle) }, OK);
++        let count = AtomicUsize::new(0);
++        unsafe extern "system" fn finished(block: *mut c_void) {
++            let count = unsafe { &*(block.cast::<usize>().add(1).read() as *const AtomicUsize) };
++            assert_eq!(count.fetch_add(1, Ordering::SeqCst), 1);
++        }
++        let mut block = [original, std::ptr::from_ref(&count) as usize, finished as *const () as usize, 0, 0, 0, 0, 0];
++        let raw = block.as_mut_ptr().cast::<c_void>();
++        assert_eq!(unsafe { async_run(this, raw, work as *const () as *mut c_void) }, OK);
++        queue::close(this, original);
++        assert!(queue::dispatch(this, dispatch_handle, 0, 0));
++        assert_eq!(count.load(Ordering::SeqCst), 1);
++        assert!(queue::dispatch(this, dispatch_handle, 1, 0));
++        assert_eq!(count.load(Ordering::SeqCst), 2);
++        assert!(!queue::dispatch(this, dispatch_handle, 1, 0));
++        assert_eq!(unsafe { async_status(this, raw, false) }, 0x80004005u32 as i32);
++        OPERATIONS.lock().unwrap().remove(&(raw as usize));
++        queue::close(this, dispatch_handle);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];

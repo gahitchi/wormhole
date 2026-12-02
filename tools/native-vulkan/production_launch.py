@@ -81,7 +81,7 @@ def prepare(a):
         stage.rename(out)
     print("MVP PRODUCTION PLAN PASS title_execution=0")
 
-def verify_plan(root):
+def verify_plan(root, *, accepted_revision=None):
     root=root.resolve(strict=True)
     mvp.require(set(p.name for p in root.iterdir())=={"providers","plan.json"},"unexpected plan contents")
     path=resolved_file(root/"plan.json")
@@ -91,7 +91,15 @@ def verify_plan(root):
                 p.get("title_execution_authorized") is False and p.get("title_execution_verified") is False
                 and p.get("dynamic_present") is True and type(p.get("software")) is bool,
                 "invalid plan identity")
-    mvp.check_revision(p["revision"])
+    if accepted_revision is None:
+        mvp.check_revision(p["revision"])
+    else:
+        # A later preparation tool can explicitly reuse already-qualified
+        # binaries. Never silently reinterpret a bundle as the current HEAD.
+        mvp.require(re.fullmatch(r"[0-9a-f]{40}",accepted_revision) is not None
+                    and p["revision"]==accepted_revision,"accepted plan revision mismatch")
+        mvp.require(mvp.git(mvp.ROOT,"cat-file","-t",accepted_revision).decode().strip()=="commit",
+                    "accepted revision unavailable")
     bundle=pathlib.Path(p["bundle"]).resolve(strict=True)
     source=pathlib.Path(p["source"]).resolve(strict=True)
     mvp.compiler_identity(source)

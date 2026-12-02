@@ -32,6 +32,8 @@ x86_64-w64-mingw32-objdump -p "$out/pe/d3d12_xs_native.dll" > "$out/pe-imports.l
 "$wine_bin" wineboot.exe --init
 python3 "$root/tools/native-vulkan/test_pe_rpc.py" --host "$out/target/debug/native-host" --guest "$out/pe/xbox-pso-guest.exe" --shaders "$out/pe" --out "$out/pso" --wine "$wine_bin" --require-device "$WORMHOLE_REQUIRE_DEVICE_ID" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --host-marker "V06I PIPELINE_CREATE"
 test "$(grep -c 'V06I PIPELINE_CREATE' "$out/pso/host.log")" -eq 1
+test "$(grep -c 'V06I PIPELINE_REUSE' "$out/pso/host.log")" -eq 1
+grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$out/pso/guest.log"
 python3 - "$out" "$rev" "$WORMHOLE_REQUIRE_DEVICE_ID" <<'PY'
 import hashlib,json,pathlib,sys
 out=pathlib.Path(sys.argv[1])

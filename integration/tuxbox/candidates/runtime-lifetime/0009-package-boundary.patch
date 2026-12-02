@@ -1,0 +1,170 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -320,102 +320,52 @@
+ // ---------------------------------------------------------------------------
+ // XPackage (class af406016)
+ 
+-fn package_name() -> String {
+-    let config = std::env::current_exe().ok()
+-        .and_then(|exe| std::fs::read_to_string(exe.with_file_name("MicrosoftGame.Config")).ok())
+-        .unwrap_or_default();
+-    config.split_once("<Identity Name=\"")
+-        .and_then(|(_, rest)| rest.split_once('"'))
+-        .map_or_else(|| format!("{:08X}", title_id()), |(name, _)| name.to_owned())
+-}
+-
+-/// XPackageGetCurrentProcessPackageIdentifier(size, buffer).
++// Package-manager installation identity is not interchangeable with a
++// manifest name or the presence of files. This candidate intentionally
++// withholds the XPackage class until a real installation provider exists.
+ pub(super) unsafe extern "system" fn package_identifier(_: &Object, size: usize, buffer: *mut u8) -> i32 {
+-    super::report(format_args!("called package_identifier"));
+     if buffer.is_null() { return POINTER; }
+-    let mut name = package_name().into_bytes();
+-    name.truncate(32);
+-    if size <= name.len() { return INSUFFICIENT_BUFFER; }
+-    unsafe {
+-        core::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len());
+-        buffer.add(name.len()).write(0);
+-    }
+-    OK
++    if size != 0 { unsafe { buffer.write(0) }; }
++    super::NOT_IMPLEMENTED
+ }
+-/// XPackageIsPackagedProcess.
++
++/// This slot is unreachable through the candidate's withheld XPackage class.
++/// Never use the negative value as a successful loose-install classification.
+ pub(super) extern "system" fn package_is_packaged(_: &Object) -> bool {
+-    super::report(format_args!("called package_is_packaged"));
+-    // TUXBOX_PACKAGED=1 reports a packaged process (bisecting the packaged path).
+-    std::env::var_os("TUXBOX_PACKAGED").is_some_and(|v| v == "1")
++    super::report(format_args!("XPackage installation identity unavailable"));
++    false
+ }
+-// Installation monitors report a complete, launchable package. Their
+-// notifications run on the queue named at creation.
+-static MONITOR: u8 = 0;
+-static MONITOR_QUEUE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+ 
+-/// XPackageCreateInstallationMonitor(identifier, selectorCount, selectors,
+-/// minimumUpdateIntervalMs, queue, monitor*).
+ pub(super) unsafe extern "system" fn package_create_monitor(
+     _: &Object, _identifier: *const u8, _count: u32, _selectors: *const c_void, _interval: u32,
+-    queue: usize, out: *mut *const u8,
++    _queue: usize, out: *mut *const u8,
+ ) -> i32 {
+-    MONITOR_QUEUE.store(queue, std::sync::atomic::Ordering::Relaxed);
+-    super::report(format_args!("called package_create_monitor"));
+     if out.is_null() { return POINTER; }
+-    unsafe { out.write(&raw const MONITOR) };
+-    OK
++    unsafe { out.write(std::ptr::null()) };
++    super::NOT_IMPLEMENTED
+ }
+-/// XPackageCloseInstallationMonitorHandle.
+-pub(super) extern "system" fn package_close_monitor(_: &Object, _monitor: *const u8) { super::report(format_args!("called package_close_monitor")); }
+-/// XPackageGetInstallationProgress: { installedBytes, totalBytes: u64;
+-/// launchable, completed: bool }.
++
++pub(super) extern "system" fn package_close_monitor(_: &Object, _monitor: *const u8) {}
++
+ pub(super) unsafe extern "system" fn package_progress(_: &Object, _monitor: *const u8, out: *mut u8) {
+-    super::report(format_args!("called package_progress"));
+-    if out.is_null() { return; }
+-    unsafe {
+-        out.write_bytes(0, 24);
+-        out.cast::<u64>().write_unaligned(1);
+-        out.add(8).cast::<u64>().write_unaligned(1);
+-        out.add(16).write(1);
+-        out.add(17).write(1);
+-    }
++    // No installation monitor can be created. Defensively clear any output
++    // of an invalid direct call, never claim launchability or completion.
++    if !out.is_null() { unsafe { out.write_bytes(0, 24) }; }
+ }
+-/// XPackageRegisterInstallationProgressChanged(monitor, context, callback, token):
+-/// the package is already complete, so report that once on the process queue.
++
+ pub(super) unsafe extern "system" fn package_register_progress(
+-    _: &Object, monitor: *const u8, context: *mut c_void, callback: *mut c_void, token: *mut u64,
++    _: &Object, _monitor: *const u8, _context: *mut c_void, _callback: *mut c_void, token: *mut u64,
+ ) -> i32 {
+-    super::report(format_args!("called package_register_progress"));
+-    if callback.is_null() || token.is_null() { return POINTER; }
+-    type Changed = unsafe extern "system" fn(*mut c_void, *const u8);
+-    unsafe extern "system" fn notify(record: *mut c_void, _canceled: bool) {
+-        // SAFETY: allocated below and consumed exactly once.
+-        let record = unsafe { Box::from_raw(record.cast::<(usize, usize, usize)>()) };
+-        let callback: Changed = unsafe { core::mem::transmute(record.0) };
+-        super::report(format_args!("delivering installation progress to callback {:#x}", record.0));
+-        unsafe { callback(record.1 as *mut c_void, record.2 as *const u8) };
+-        super::report(format_args!("installation progress callback returned"));
+-    }
+-    unsafe { token.write(next_token()) };
+-    let record = Box::into_raw(Box::new((callback as usize, context as usize, monitor as usize)));
+-    // Deliver after the title has recorded this registration's token.
+-    let queue = MONITOR_QUEUE.load(std::sync::atomic::Ordering::Relaxed);
+-    super::report(format_args!("installation progress queued on queue {queue:#x}"));
+-    if unsafe { queue::submit_completion_after(queue, record.cast(), notify, std::time::Duration::from_millis(100)) } != OK {
+-        unsafe { drop(Box::from_raw(record)) };
+-    }
+-    OK
++    if token.is_null() { return POINTER; }
++    unsafe { token.write(0) };
++    super::NOT_IMPLEMENTED
+ }
+ 
+-/// XPackageEnumeratePackages(kind, scope, context, callback). Offline there is
+-/// no installed DLC or related package to report; the title enumerates
+-/// Content/ThisOnly and an empty, successful enumeration means "none owned".
+ pub(super) extern "system" fn package_enumerate(
+-    _: &Object, kind: u32, scope: u32, _context: *mut c_void, callback: *mut c_void,
++    _: &Object, _kind: u32, _scope: u32, _context: *mut c_void, callback: *mut c_void,
+ ) -> i32 {
+-    super::report(format_args!("called package_enumerate kind {kind} scope {scope}"));
+     if callback.is_null() { return POINTER; }
+-    OK
++    super::NOT_IMPLEMENTED
+ }
+ 
+ /// XUserGetGamertag(user, component, size, buffer, used) on interface cef4fac0.
+@@ -815,6 +765,27 @@
+     }
+ 
+     #[test]
++    fn unavailable_package_contract_never_reports_installation_success() {
++        let this = &super::super::THREAD_OBJECT;
++        assert!(!super::super::probe::available(2));
++        let mut name = [0xA5; 8];
++        assert_eq!(unsafe { package_identifier(this, name.len(), name.as_mut_ptr()) }, super::super::NOT_IMPLEMENTED);
++        assert_eq!(name, [0,0xA5,0xA5,0xA5,0xA5,0xA5,0xA5,0xA5]);
++        let mut monitor = std::ptr::dangling::<u8>();
++        assert_eq!(unsafe { package_create_monitor(this, std::ptr::null(), 0, std::ptr::null(), 0, 0, &mut monitor) }, super::super::NOT_IMPLEMENTED);
++        assert!(monitor.is_null());
++        let mut progress = [0xA5;26];
++        unsafe { package_progress(this, monitor, progress.as_mut_ptr().add(1)) };
++        assert_eq!(progress[0], 0xA5);
++        assert_eq!(progress[25], 0xA5);
++        assert_eq!(progress[1..25], [0;24]);
++        let mut token = u64::MAX;
++        assert_eq!(unsafe { package_register_progress(this, monitor, std::ptr::null_mut(), std::ptr::null_mut(), &mut token) }, super::super::NOT_IMPLEMENTED);
++        assert_eq!(token, 0);
++        assert_eq!(package_enumerate(this, 0, 0, std::ptr::null_mut(), std::ptr::dangling_mut::<c_void>()), super::super::NOT_IMPLEMENTED);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];
+--- a/runtime/xgameruntime/src/probe.rs
++++ b/runtime/xgameruntime/src/probe.rs
+@@ -119,6 +119,8 @@
+ /// TUXBOX_RUNTIME_SERVICES=0 withholds all of them; a comma-separated list of
+ /// class names (for example `XUser,XGame`) offers only those.
+ pub(super) fn available(index: usize) -> bool {
++    // No validated installation provider exists, even in diagnostic mode.
++    if index == 2 { return false; }
+     let selected = match std::env::var("TUXBOX_RUNTIME_SERVICES") {
+         Err(_) => true,
+         Ok(list) if list == "0" => false,

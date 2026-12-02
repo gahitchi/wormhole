@@ -1,0 +1,90 @@
+name: Native Vulkan V07 Preparation
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'tools/native-vulkan/**'
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-v07.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-vulkan-v07-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Portable import, receipt and mount-layout correctness
+        run: |
+          python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
+          python3 -m compileall -q tools/native-vulkan
+      - name: Real isolated Linux network observation
+        run: |
+          sudo unshare --net -- python3 tools/native-vulkan/runtime_network_status.py > network.json
+          python3 - <<'PY'
+          import json
+          with open("network.json") as f:
+              result = json.load(f)
+          assert result["inspection_complete"] is True, result
+          assert result["active_non_loopback_interfaces"] == 0, result
+          assert result["link_state"] == "no_active_non_loopback", result
+          assert result["internet_reachability"] == "unknown", result
+          assert result["authenticated_user_verified"] is False, result
+          assert result["entitlements_verified"] is False, result
+          print("REAL NAMESPACE OBSERVATION PASS")
+          PY
+      - name: Compile native engine and verify exact graphics package identity
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib graphics_identity_exact_all_three_parts
+          cargo +1.85.1 check --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bins
+      - name: Explicit preparation scope
+        run: echo 'No private application inputs, GPU execution or title launch in this gate.'
+
+  software-graphics:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install independent software graphics fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools gcc-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build native host and independent PE fixture
+        run: |
+          cargo +1.85.1 build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host
+          python3 tools/native-vulkan/prepare_independent_pso.py --out "$RUNNER_TEMP/independent-pso"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared crates/wormhole-vulkan/fixtures/xbox-native-provider.c crates/wormhole-vulkan/fixtures/rpc-client.c crates/wormhole-vulkan/fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/independent-pso/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/xbox-pso-guest.c -luuid -o "$RUNNER_TEMP/independent-pso/xbox-pso-guest.exe"
+      - name: Execute independent graphics reuse and retirement gate
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1
+          export WINEPREFIX="$RUNNER_TEMP/wine-independent-pso" WINEDEBUG=-all WINEARCH=win64
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/independent-pso/xbox-pso-guest.exe" --shaders "$RUNNER_TEMP/independent-pso" --out "$RUNNER_TEMP/independent-execution" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_REUSE"
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/independent-execution/host.log")" -eq 3
+          test "$(grep -c 'V06I PIPELINE_REUSE' "$RUNNER_TEMP/independent-execution/host.log")" -eq 1
+          test "$(grep -c 'V06I PIPELINE_CREATE .*live=2$' "$RUNNER_TEMP/independent-execution/host.log")" -eq 2
+          grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$RUNNER_TEMP/independent-execution/guest.log"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/independent-execution/host.log"
+          timeout 60s wineserver -w
+      - name: Retain independent software test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-software-graphics
+          path: |
+            ${{ runner.temp }}/independent-pso/receipt.json
+            ${{ runner.temp }}/independent-execution/
+          if-no-files-found: warn

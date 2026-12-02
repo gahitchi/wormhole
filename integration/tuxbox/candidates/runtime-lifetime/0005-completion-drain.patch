@@ -1,0 +1,129 @@
+--- a/runtime/xgameruntime/src/queue.rs
++++ b/runtime/xgameruntime/src/queue.rs
+@@ -361,6 +361,41 @@
+     unsafe { submit_port(handle, 1, context, callback, Duration::ZERO) }
+ }
+ 
++/// Internal completion of an already accepted work item. During termination,
++/// the work port must drain before completion callbacks can be dispatched.
++/// This is not a public submission API and never admits new work.
++pub(super) unsafe fn submit_accepted_work_completion(handle: Handle, context: *mut c_void, callback: Callback) -> i32 {
++    let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
++    let Some(q) = queue else { return INVALID };
++    let mut s = lock(&q.state);
++    match s.ending {
++        Ending::Open => {
++            let job = Job { callback, context: context as usize, due: Instant::now() };
++            if q.modes[1] == IMMEDIATE {
++                s.ports[1].running += 1;
++                drop(s);
++                q.execute(1, Run::Job(job, false));
++            } else {
++                if q.modes[1] != MANUAL && q.worker(1).is_err() { return OUT_OF_MEMORY; }
++                s.ports[1].pending.push_back(job);
++                q.changed.notify_all();
++            }
++            OK
++        }
++        Ending::Draining(_) if s.ports[0].running != 0 => {
++            // The completion must wait behind all running and pending work,
++            // even if the configured completion mode is immediate.
++            if q.modes[1] != MANUAL && q.worker(1).is_err() { return OUT_OF_MEMORY; }
++            s.ports[1].pending.push_back(Job {
++                callback, context: context as usize, due: Instant::now(),
++            });
++            q.changed.notify_all();
++            OK
++        }
++        _ => ABORT,
++    }
++}
++
+ /// As `submit_completion`, due after `delay`.
+ pub(super) unsafe fn submit_completion_after(handle: Handle, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
+     unsafe { submit_port(handle, 1, context, callback, delay) }
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -64,6 +64,10 @@
+ 
+ /// Record a completed operation and run the block's callback on its queue.
+ unsafe fn complete(block: *mut c_void, status: i32, size: usize, payload: Payload) -> i32 {
++    unsafe { complete_impl(block, status, size, payload, false) }
++}
++
++unsafe fn complete_impl(block: *mut c_void, status: i32, size: usize, payload: Payload, accepted_work: bool) -> i32 {
+     if block.is_null() {
+         return INVALID;
+     }
+@@ -77,7 +81,12 @@
+         .insert(block as usize, Operation { status, size, payload });
+     OPERATIONS_CHANGED.notify_all();
+     if !has_callback { return OK; }
+-    if unsafe { queue::submit_completion(queue, block, deliver) } != OK {
++    let submitted = if accepted_work {
++        unsafe { queue::submit_accepted_work_completion(queue, block, deliver) }
++    } else {
++        unsafe { queue::submit_completion(queue, block, deliver) }
++    };
++    if submitted != OK {
+         // No usable queue: deliver synchronously, as the console does when the
+         // completion port is immediate.
+         unsafe { deliver(block, false) };
+@@ -99,7 +108,7 @@
+         let work: Work = unsafe { core::mem::transmute(record.1) };
+         // A queue-termination callback must not execute canceled pending work.
+         let status = if canceled { ABORT } else { unsafe { work(block) } };
+-        unsafe { complete(block, status, 0, Payload::Empty) };
++        unsafe { complete_impl(block, status, 0, Payload::Empty, true) };
+     }
+     {
+         let mut operations = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+@@ -609,6 +618,48 @@
+     }
+ 
+     #[test]
++    fn canceled_work_completes_on_manual_completion_port_before_termination() {
++        let this = &super::super::THREAD_OBJECT;
++        let mut handle = 0usize;
++        assert_eq!(unsafe { queue::create(this, 0, 0, &mut handle) }, OK);
++        let work_count = AtomicUsize::new(0);
++        let order = AtomicUsize::new(0);
++        struct Context<'a> { work_count: &'a AtomicUsize, order: &'a AtomicUsize }
++        let context = Context { work_count: &work_count, order: &order };
++        unsafe extern "system" fn canceled_work(block: *mut c_void) -> i32 {
++            let ctx = unsafe { &*(block.cast::<usize>().add(1).read() as *const Context<'_>) };
++            ctx.work_count.fetch_add(1, Ordering::SeqCst);
++            OK
++        }
++        unsafe extern "system" fn completed(block: *mut c_void) {
++            let ctx = unsafe { &*(block.cast::<usize>().add(1).read() as *const Context<'_>) };
++            assert_eq!(unsafe { async_status(&super::super::THREAD_OBJECT, block, false) }, ABORT);
++            assert_eq!(ctx.order.swap(1, Ordering::SeqCst), 0);
++        }
++        unsafe extern "system" fn terminated(context: *mut c_void) {
++            let ctx = unsafe { &*context.cast::<Context<'_>>() };
++            assert_eq!(ctx.order.swap(2, Ordering::SeqCst), 1);
++        }
++        let ctx = std::ptr::from_ref(&context) as usize;
++        let mut block = [handle, ctx, completed as *const () as usize, 0, 0, 0, 0, 0];
++        let raw = block.as_mut_ptr().cast::<c_void>();
++        assert_eq!(unsafe { async_run(this, raw, canceled_work as *const () as *mut c_void) }, OK);
++        assert_eq!(queue::terminate(this, handle, false, ctx as *mut c_void, Some(terminated)), OK);
++        assert!(!queue::dispatch(this, handle, 1, 0));
++        assert!(queue::dispatch(this, handle, 0, 0));
++        assert_eq!(work_count.load(Ordering::SeqCst), 0);
++        assert_eq!(order.load(Ordering::SeqCst), 0);
++        assert_eq!(unsafe { async_status(this, raw, false) }, ABORT);
++        assert!(queue::dispatch(this, handle, 1, 0));
++        assert_eq!(order.load(Ordering::SeqCst), 1);
++        assert!(queue::dispatch(this, handle, 1, 0));
++        assert_eq!(order.load(Ordering::SeqCst), 2);
++        assert!(!queue::dispatch(this, handle, 1, 0));
++        OPERATIONS.lock().unwrap().remove(&(raw as usize));
++        queue::close(this, handle);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];

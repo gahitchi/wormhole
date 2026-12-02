@@ -1,0 +1,83 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -46,6 +46,7 @@
+     status: i32,
+     size: usize,
+     payload: Payload,
++    generic_callback_pending: bool,
+ }
+ 
+ static OPERATIONS: LazyLock<Mutex<HashMap<usize, Operation>>> = LazyLock::new(Default::default);
+@@ -56,6 +57,11 @@
+ unsafe extern "system" fn deliver(block: *mut c_void, _canceled: bool) {
+     // SAFETY: the guest keeps its XAsyncBlock alive until completion.
+     let callback = unsafe { block.cast::<usize>().add(2).read() };
++    // A generic operation's block may be reused by its own completion
++    // routine, but not while that routine is still waiting in the queue.
++    if let Some(operation) = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&(block as usize)) {
++        operation.generic_callback_pending = false;
++    }
+     if callback != 0 {
+         let callback: Completion = unsafe { core::mem::transmute(callback) };
+         unsafe { callback(block) };
+@@ -78,7 +84,7 @@
+     OPERATIONS
+         .lock()
+         .unwrap_or_else(|e| e.into_inner())
+-        .insert(block as usize, Operation { status, size, payload });
++        .insert(block as usize, Operation { status, size, payload, generic_callback_pending: accepted_queue.is_some() && has_callback });
+     OPERATIONS_CHANGED.notify_all();
+     if !has_callback { return OK; }
+     let submitted = if accepted_queue.is_some() {
+@@ -122,7 +128,7 @@
+     let mut retained_queue = 0;
+     {
+         let mut operations = OPERATIONS.lock().unwrap_or_else(|e| e.into_inner());
+-        if operations.get(&(block as usize)).is_some_and(|op| op.status == E_PENDING) {
++        if operations.get(&(block as usize)).is_some_and(|op| op.status == E_PENDING || op.generic_callback_pending) {
+             return INVALID;
+         }
+         // Keep a private reference until accepted work has scheduled completion.
+@@ -131,7 +137,7 @@
+             let status = unsafe { queue::duplicate(&super::THREAD_OBJECT, supplied_queue, &mut retained_queue) };
+             if status != OK { return status; }
+         }
+-        operations.insert(block as usize, Operation { status: E_PENDING, size: 0, payload: Payload::Empty });
++        operations.insert(block as usize, Operation { status: E_PENDING, size: 0, payload: Payload::Empty, generic_callback_pending: false });
+     }
+     let record = Box::into_raw(Box::new(AcceptedWork {
+         block: block as usize,
+@@ -704,6 +710,33 @@
+     }
+ 
+     #[test]
++    fn terminal_status_does_not_allow_reuse_before_callback_dispatch() {
++        let this = &super::super::THREAD_OBJECT;
++        let mut handle = 0;
++        assert_eq!(unsafe { queue::create(this, 0, 0, &mut handle) }, OK);
++        let count = AtomicUsize::new(0);
++        unsafe extern "system" fn finished(block: *mut c_void) {
++            let count = unsafe { &*(block.cast::<usize>().add(1).read() as *const AtomicUsize) };
++            count.fetch_add(1, Ordering::SeqCst);
++        }
++        let mut block = [handle, std::ptr::from_ref(&count) as usize, finished as *const () as usize, 0, 0, 0, 0, 0];
++        let raw = block.as_mut_ptr().cast::<c_void>();
++        let function = work as *const () as *mut c_void;
++        for cycle in 0..2 {
++            assert_eq!(unsafe { async_run(this, raw, function) }, OK);
++            assert!(queue::dispatch(this, handle, 0, 0));
++            assert_eq!(unsafe { async_status(this, raw, false) }, 0x80004005u32 as i32);
++            assert_eq!(unsafe { async_run(this, raw, function) }, INVALID);
++            assert_eq!(count.load(Ordering::SeqCst), cycle * 2 + 1);
++            assert!(queue::dispatch(this, handle, 1, 0));
++            assert_eq!(count.load(Ordering::SeqCst), cycle * 2 + 2);
++            assert!(!queue::dispatch(this, handle, 1, 0));
++        }
++        OPERATIONS.lock().unwrap().remove(&(raw as usize));
++        queue::close(this, handle);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];

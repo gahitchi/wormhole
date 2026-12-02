@@ -1,0 +1,129 @@
+name: Runtime contract candidate
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'integration/tuxbox/candidates/runtime-lifetime/**'
+      - '.github/workflows/runtime-contract-candidate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: runtime-contract-candidate-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Fetch exact public source and verify patch identities
+        run: |
+          set -euo pipefail
+          python3 integration/tuxbox/candidates/runtime-lifetime/prepare.py --out "$RUNNER_TEMP/runtime-contract-source"
+          python3 -m py_compile integration/tuxbox/candidates/runtime-lifetime/qualify_wine.py
+          python3 integration/tuxbox/candidates/runtime-lifetime/qualify_wine.py --help
+          python3 integration/tuxbox/candidates/runtime-lifetime/test_native_load.py
+      - name: Build and run narrow independent contract tests
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/runtime-contract-source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc lifetime_tests -- --test-threads=1
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc runtime_contract_tests -- --test-threads=1
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc queue_boundary_tests -- --test-threads=1
+      - name: Link actual DLL and execute existing independent lifecycle control
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+          TUXBOX_RUNTIME_SERVICES: '0'
+          TUXBOX_RUNTIME_PROBE: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'runtime-contract-source'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC installation not found' }
+          $dev = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (!(Test-Path -LiteralPath $dev)) { throw 'MSVC setup script not found' }
+          Remove-Item Env:TUXBOX_WINE_TITLE_TEMP,Env:TUXBOX_WINE_PACKAGE_DRIVE -ErrorAction SilentlyContinue
+          $batch = Join-Path $env:RUNNER_TEMP 'runtime-contract-link.cmd'
+          @"
+          @echo off
+          call "$dev" || exit /b 1
+          cd /d "$root" || exit /b 1
+          python build.py xgameruntime || exit /b 1
+          dumpbin /exports build\xgameruntime\xgameruntime.dll > "$root\exports.txt" || exit /b 1
+          build\xgameruntime\runtime-control.exe "$root\control.txt" || exit /b 1
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0) { throw "DLL build or control failed: $LASTEXITCODE" }
+          $exports = Get-Content -LiteralPath (Join-Path $root 'exports.txt') -Raw
+          $expected = @{
+            1 = 'InitializeApiImpl'
+            2 = 'InitializeApiImplEx'
+            3 = 'QueryApiImpl'
+            4 = 'UninitializeApiImpl'
+            5 = 'XErrorReport'
+          }
+          $actual = [regex]::Matches($exports, '(?m)^\s*(\d+)\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)[ \t\r]*$')
+          if ($actual.Count -ne 5) { throw 'Unexpected export count' }
+          foreach ($entry in $actual) {
+            $ordinal = [int]$entry.Groups[1].Value
+            if ($expected[$ordinal] -cne $entry.Groups[2].Value) { throw "Unexpected export at ordinal $ordinal" }
+          }
+          $control = (Get-Content -LiteralPath (Join-Path $root 'control.txt') -Raw).Trim()
+          if ($control -cne 'xgameruntime PASS init=balanced interfaces=checked manual=ordered termination=canceled automatic=3 stale=rejected') {
+            throw 'Unexpected lifecycle control result'
+          }
+          Write-Host $control
+          Write-Host 'DLL export and independent lifecycle control PASS; no optional services or title execution'
+      - name: Independent Wine local-network observation
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-gnu
+          export WINEPREFIX="$RUNNER_TEMP/wine-runtime-contracts" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          cd "$RUNNER_TEMP/runtime-contract-source"
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu local_link -- --nocapture --test-threads=1
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu network_mapping_and_real_os_query -- --nocapture --test-threads=1
+          timeout 60s wineserver -w
+      - name: Link actual GNU DLL and execute existing independent control under Wine
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python3 integration/tuxbox/candidates/runtime-lifetime/qualify_hosted_wine.py --source "$RUNNER_TEMP/runtime-contract-source" --out "$RUNNER_TEMP/runtime-gnu-dll"
+      - name: Preserve diagnostic logs and qualification receipt
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hosted-wine-runtime-evidence
+          path: |
+            ${{ runner.temp }}/runtime-gnu-dll/*.log
+            ${{ runner.temp }}/runtime-gnu-dll/qualification.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Qualification boundary
+        run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."

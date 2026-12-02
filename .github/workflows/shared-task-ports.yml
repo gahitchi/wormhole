@@ -1,0 +1,121 @@
+name: Shared task port foundation
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'integration/tuxbox/candidates/shared-task-ports/**'
+      - '.github/workflows/shared-task-ports.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: shared-task-ports-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    env:
+      TUXBOX_RUNTIME_SERVICES: '0'
+      TUXBOX_RUNTIME_PROBE: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Apply separately staged shared-port candidate to qualified base
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/shared-port-source"
+          python3 integration/tuxbox/candidates/runtime-lifetime/prepare.py --out "$root"
+          patch="$RUNNER_TEMP/shared-ports.patch"
+          git cat-file blob HEAD:integration/tuxbox/candidates/shared-task-ports/0001-shared-task-ports.patch > "$patch"
+          test "$(git hash-object --no-filters "$patch")" = f2ecb885ac5ca9f55552cfbb59c71eeeca681c29
+          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/queue.rs)" = 43f9f8584f89e7de9f3e1d9c30b56396da852c82
+          git -C "$root" apply --check "$patch"
+          git -C "$root" apply "$patch"
+          git -C "$root" diff --check
+          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/queue.rs)" = cb4797c6ad4731f85f61230260571a40c25989a9
+      - name: Full independent runtime regression with shared port tests
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/shared-port-source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc -- --test-threads=1
+      - name: Full independent runtime regression under Wine
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-gnu
+          export WINEPREFIX="$RUNNER_TEMP/shared-port-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          cd "$RUNNER_TEMP/shared-port-source"
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu -- --test-threads=1
+          timeout 60s wineserver -w
+      - name: Link MSVC DLL and exercise independent lifecycle and shared-port ABI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'shared-port-source'
+          $control = Join-Path $env:GITHUB_WORKSPACE 'integration\tuxbox\candidates\shared-task-ports\shared-ports-control.cpp'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC not found' }
+          $dev = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $batch = Join-Path $env:RUNNER_TEMP 'shared-port-link.cmd'
+          Remove-Item Env:TUXBOX_WINE_TITLE_TEMP,Env:TUXBOX_WINE_PACKAGE_DRIVE -ErrorAction SilentlyContinue
+          @"
+          @echo off
+          call "$dev" || exit /b 1
+          cd /d "$root" || exit /b 1
+          python build.py xgameruntime || exit /b 1
+          cd build\xgameruntime || exit /b 1
+          cl /nologo /std:c++17 /EHsc /O2 /MT /W4 /WX "$control" xgameruntime.lib /Fe:shared-ports-control.exe || exit /b 1
+          runtime-control.exe > "$root\lifecycle.log" || exit /b 1
+          shared-ports-control.exe > "$root\shared-ports.log" || exit /b 1
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0) { throw 'Shared-port DLL link/control failed' }
+          $baseline = (Get-Content -LiteralPath (Join-Path $root 'lifecycle.log') -Raw).Trim()
+          $shared = (Get-Content -LiteralPath (Join-Path $root 'shared-ports.log') -Raw).Trim()
+          if ($baseline -cne 'xgameruntime PASS init=balanced interfaces=checked manual=ordered termination=canceled automatic=3 stale=rejected') { throw 'Lifecycle marker mismatch' }
+          if ($shared -cne 'SHARED TASK PORT DLL PASS routing=exact cancellation=isolated nested=retained stale=rejected') { throw 'Shared-port marker mismatch' }
+          Write-Host $baseline
+          Write-Host $shared
+      - name: Link GNU DLL and exercise both independent controls under Wine
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          python3 integration/tuxbox/candidates/runtime-lifetime/qualify_hosted_wine.py --source "$RUNNER_TEMP/shared-port-source" --out "$RUNNER_TEMP/shared-port-dll" --shared-ports
+      - name: Preserve shared-port control evidence
+        if: always() && runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shared-port-dll-evidence
+          path: |
+            ${{ runner.temp }}/shared-port-dll/*.log
+            ${{ runner.temp }}/shared-port-dll/qualification.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Explicit qualification scope
+        run: echo "Independent candidate task queue foundation only; no launcher admission, game inputs, platform identity, or entitlement services."
