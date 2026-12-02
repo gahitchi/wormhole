@@ -5,15 +5,22 @@ on:
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
+      - 'tools/native-vulkan/prepare_independent_compute.py'
+      - 'tools/native-vulkan/prepare_pso_library.py'
       - '.github/workflows/native-vulkan-shared-fence.yml'
   pull_request:
     paths:
-      - 'crates/wormhole-vulkan/fixtures/fence-state.h'
-      - 'crates/wormhole-vulkan/fixtures/xbox-shared-fence-guest.c'
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/test_pe_rpc.py'
+      - 'tools/native-vulkan/prepare_independent_compute.py'
+      - 'tools/native-vulkan/prepare_pso_library.py'
       - '.github/workflows/native-vulkan-shared-fence.yml'
   workflow_dispatch:
 permissions:
   contents: read
+defaults:
+  run:
+    shell: bash
 concurrency:
   group: shared-fence-${{ github.ref }}
   cancel-in-progress: true
