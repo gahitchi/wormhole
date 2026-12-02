@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 from binary_input import decode_binary, MAX_CODE
-from qualify_leonida_compiler import PIN,TREE,export,require,run,sha
+from qualify_leonida_compiler import PIN,TREE,export,reusable_export,require,run,sha
 
 def package_key(code_sha256, wave, threads, user_sgprs, abi, software_integer, validator):
     return {"schema":1,"pin":PIN,"tree":TREE,"code_sha256":code_sha256,"wave":wave,
@@ -47,7 +47,7 @@ def validate_cached_package(out, key, *, deadline=None):
     return r
 
 def compile_package(source, raw, out, *, wave, threads, user_sgprs, abi,
-                    software_integer=False, validator=None, deadline=None):
+                    software_integer=False, validator=None, deadline=None, source_cache=None):
     """Compile or validate one exact package from bounded bytes.
 
     The caller may reuse a validator version obtained for the outer cache key.
@@ -72,7 +72,11 @@ def compile_package(source, raw, out, *, wave, threads, user_sgprs, abi,
     # Publish only a fully validated package; failed builds remain uncommitted.
     with tempfile.TemporaryDirectory(prefix=".wormhole-compile-",dir=out.parent) as temp:
         t=pathlib.Path(temp)
-        upstream=t/"upstream";export(source,upstream,deadline=deadline)
+        if source_cache is None:
+            upstream=t/"upstream";export(source,upstream,deadline=deadline)
+        else:
+            upstream,reused=reusable_export(source,source_cache,deadline=deadline)
+            print("V06 COMPILER_SOURCE_REUSE hit="+str(int(reused)))
         root=t/"input";root.mkdir()
         listings=root/"disasm";listings.mkdir()
         (root/"fspx").mkdir()
@@ -82,7 +86,7 @@ def compile_package(source, raw, out, *, wave, threads, user_sgprs, abi,
         (root/"fspx/cs_shader.json").write_text(json.dumps({"rsrc2":user_sgprs<<1,"threads":threads,"wave32":wave==32}))
         (root/"cs_shader.dxbc").write_bytes(b"DXBC"+bytes(28))
         dest=t/"compiled"
-        cmd=[sys.executable,"-I",upstream/"tools/rdna2spirv.py",listings,"--out",dest,
+        cmd=[sys.executable,"-I","-B",upstream/"tools/rdna2spirv.py",listings,"--out",dest,
              "--wave64-emulate","--wave64-graphics","error","--assembler","python"]
         if abi=="tail":cmd.append("--pc-tail-ubo")
         if software_integer:cmd.append("--no-float-controls")
