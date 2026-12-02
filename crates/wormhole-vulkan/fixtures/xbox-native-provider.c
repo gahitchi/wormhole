@@ -4,6 +4,7 @@
  * No desktop D3D12 device or graphics execution path is used.
  */
 #include "rpc-client.h"
+#include "va-index.h"
 #include "xmem-backing.h"
 #include <initguid.h>
 #include <d3d12.h>
@@ -22,8 +23,8 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; Resource *va_resources; uint64_t next_va; };
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; Resource *va_next; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 typedef struct { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; } Queue;
@@ -193,8 +194,8 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
-    case RES:{Resource *r=(Resource *)o;if(r->va){Resource **link=&parent->va_resources;while(*link&&*link!=r)link=&(*link)->va_next;if(!*link)fatal("VA resource missing");*link=r->va_next;}if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);break;}
+    case DEV:{Device *d=(Device *)o;if(d->va_index.count)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
+    case RES:{Resource *r=(Resource *)o;if(r->va&&!wh_va_remove(&parent->va_index,r->va,r))fatal("VA resource missing");if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
@@ -261,14 +262,14 @@ static int shader_buffer_desc(const Device *d,const D3D12_RESOURCE_DESC *desc){
     if(shape.Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&d->compute_enabled)shape.Flags=D3D12_RESOURCE_FLAG_NONE;
     return default_buffer_desc(&shape);
 }
-static int can_assign_va(const Device *d,const D3D12_RESOURCE_DESC *desc){
+static int can_assign_va(Device *d,const D3D12_RESOURCE_DESC *desc){
     if(desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return 1;
-    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&vm_range_fits(d->next_va,(desc->Width+65535)&~UINT64_C(65535));
+    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&vm_range_fits(d->next_va,(desc->Width+65535)&~UINT64_C(65535))&&wh_va_reserve(&d->va_index);
 }
 static void assign_va(Device *d,Resource *r){
     if(r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return;
     r->va=d->next_va;d->next_va+=(r->desc.Width+65535)&~UINT64_C(65535);
-    r->va_next=d->va_resources;d->va_resources=r;
+    if(!wh_va_append(&d->va_index,r->va,r->desc.Width,r))fatal("VA index publication failed");
 }
 static unsigned color_texel(DXGI_FORMAT format);
 static int texture_desc(const D3D12_RESOURCE_DESC *desc){
@@ -867,8 +868,7 @@ static void WINAPI create_rtv(Device *d,Resource *r,const D3D12_RENDER_TARGET_VI
 static void WINAPI create_cbv(Device *d,const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *slot=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,handle.ptr,1);
     if(!slot||!desc||!desc->BufferLocation||desc->BufferLocation%256||!desc->SizeInBytes||desc->SizeInBytes%256||desc->SizeInBytes>65536)fatal("unsupported CBV descriptor");
-    Resource *r=d->va_resources;
-    while(r&&!(desc->BufferLocation>=r->va&&range(r,desc->BufferLocation-r->va,desc->SizeInBytes)))r=r->va_next;
+    Resource *r=wh_va_find(&d->va_index,desc->BufferLocation,desc->SizeInBytes);
     if(!r||!r->placed||r->backing)fatal("invalid CBV backing");
     Descriptor view={.resource=r,.kind=VIEW_CBV};view.data.cbv=*desc;store_descriptor(slot,view);
 }
@@ -1059,8 +1059,7 @@ static void compute_view(List *l,UINT index,uint64_t address,unsigned kind){
     int in=l->compute_root->inline_abi;
     if((in&&!inline_param(l,index,kind,&start,&count))||(!in&&(kind!=4||index))||address%align){l->error=E_INVALIDARG;return;}
     uint64_t minimum=in?(kind==2?256:4):256;
-    Resource *r=l->obj.parent->va_resources;
-    while(r&&!(address>=r->va&&range(r,address-r->va,minimum)))r=r->va_next;
+    Resource *r=wh_va_find(&l->obj.parent->va_index,address,minimum);
     if(!r||(kind==4&&r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)){l->error=E_INVALIDARG;return;}
     addref(&r->obj);
     if(in){
