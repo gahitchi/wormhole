@@ -25,6 +25,26 @@ jobs:
       - uses: actions/checkout@v4
       - name: Verify isolated texture integration helper
         run: python3 tools/native-vulkan/test_stage_v07_texture.py -v
+      - name: Verify the exact published texture patch against its original base
+        run: |
+          set -euo pipefail
+          source=f817161cd0317ee7b011490b7a6bddaadd11ebdd
+          parent=86a97ef69f38dcfbec14d310b74b3c16b2e543a3
+          git fetch --no-tags --depth=2 origin "$source"
+          test "$(git rev-parse "$source^")" = "$parent"
+          git worktree add --detach "$RUNNER_TEMP/texture-stage-base" "$parent"
+          python3 tools/native-vulkan/stage_v07_texture.py --repo "$RUNNER_TEMP/texture-stage-base" --checkpoint "$parent" --out "$RUNNER_TEMP/texture-stage-proof"
+          python3 - "$RUNNER_TEMP/texture-stage-proof" <<'PY'
+          import json, pathlib, subprocess, sys
+          root = pathlib.Path(sys.argv[1])
+          r = json.loads((root / "receipt.json").read_text())
+          assert r["status"] == "staged_for_review"
+          assert len(r["paths"]) == 4 and r["paths"] == r["staged"]
+          assert r["source_head_unchanged"] and r["source_status_unchanged"]
+          assert not r["launch_performed"] and not r["hardware_qualified"]
+          subprocess.run(["git", "-C", r["worktree"], "diff", "--cached", "--exit-code", r["source"], "--", *r["paths"]], check=True)
+          print("V07 TEXTURE EXACT PATCH PASS paths=4 source_blobs=identical isolated=1")
+          PY
       - name: Install independent dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
@@ -79,3 +99,5 @@ jobs:
             ${{ runner.temp }}/texture-4k-metadata/*.log
             ${{ runner.temp }}/texture-4k-allocate/*.log
             ${{ runner.temp }}/texture-slot25/*.log
+            ${{ runner.temp }}/texture-stage-proof/receipt.json
+            ${{ runner.temp }}/texture-stage-proof/apply.log

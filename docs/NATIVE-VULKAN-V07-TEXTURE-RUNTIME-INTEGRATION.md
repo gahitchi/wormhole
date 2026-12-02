@@ -58,3 +58,15 @@ semantic correctness or resolve local Xbox ABI conflicts automatically.
 Independent tests cover isolation, unrelated file exclusion, clean and
 conflicting three-way application, dirty/wrong checkpoints and invalid
 output placement. The original checkout must remain the source of truth.
+
+## Exact-patch CI qualification
+
+In addition to the synthetic three-way merge controls, the workflow fetches
+the pinned published source commit with its sole parent and stages the
+actual four-file patch against a detached worktree at that parent. It
+compares the staged source blobs against the qualified published commit,
+checks that only the four intended paths were staged, and archives the
+receipt and merge log. This is a reproducibility check against the public
+base, not an integration test against the unpublished retail checkpoint.
+The external slot 25 fixture's missing GUID definition was corrected with
+initguid.h; the original linker failure did not execute the fixture.
