@@ -28,7 +28,7 @@ CACHE_SCHEMA = 1
 def cache_package(raw, software, temporary, source, user_sgprs):
     configured = os.environ.get("WORMHOLE_NATIVE_SHADER_CACHE")
     if not configured:
-        yield temporary / "package", False
+        yield temporary / "package", False, None
         return
     root = pathlib.Path(configured)
     require(root.is_absolute(), "shader cache must be absolute")
@@ -43,13 +43,14 @@ def cache_package(raw, software, temporary, source, user_sgprs):
             git(source, "rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
             "compiler source identity mismatch")
     tool_dir = pathlib.Path(__file__).resolve().parent
+    validator = subprocess.check_output(["spirv-val", "--version"], text=True, timeout=15)
     key = {
         "schema": CACHE_SCHEMA,
         "pin": PIN, "tree": TREE,
         "code": hashlib.sha256(raw).hexdigest(),
         "software": software, "user_sgprs": user_sgprs,
         "python": sys.version,
-        "validator": subprocess.check_output(["spirv-val", "--version"], text=True, timeout=15),
+        "validator": validator,
         "bridge": {name: hashlib.sha256((tool_dir / name).read_bytes()).hexdigest()
                    for name in ("compile_runtime_compute.py", "compile_rdna2.py", "binary_input.py",
                                 "qualify_leonida_compiler.py")},
@@ -71,7 +72,7 @@ def cache_package(raw, software, temporary, source, user_sgprs):
             for name in ("receipt.json", "shader.spv", "shader.s"):
                 p = package / name
                 require(p.is_file() and not p.is_symlink(), "invalid shader cache file")
-        yield package, hit
+        yield package, hit, validator
 
 # Older pinned compiler revisions omit uses_code_base. Never interpret
 # absence as false for arbitrary code. This bounded, straight-line opcode
@@ -173,25 +174,35 @@ def main():
             raw = (decoded / "0.isa.bin").read_bytes()
             require(len(raw) == v["isa_bytes"], "XDAT decoded extent mismatch")
         require(0 < len(raw) <= MAX and len(raw) % 4 == 0, "invalid runtime ISA size")
-        code = t / "code.bin"
-        code.write_bytes(raw)
-        with cache_package(raw, a.software_integer, t, a.source.resolve(), a.user_sgprs) as (out, hit):
-            command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
-                       "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
-                       "--threads", "64", "1", "1", "--user-sgprs", str(a.user_sgprs), "--abi", "tail", "--out", str(out)]
-            # compile_rdna2 imports its sibling modules; isolated mode requires
-            # inserting the trusted script directory explicitly.
-            script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
-            command = [sys.executable, "-I", "-B", "-c",
-                       "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
-                       str(script)] + command[3:]
-            if a.software_integer:
-                command.append("--software-integer")
-            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, check=False)
-            if result.returncode:
-                sys.stderr.buffer.write(result.stdout[-4096:])
-                raise RuntimeError("runtime compiler failed")
-            receipt = json.loads((out / "receipt.json").read_text())
+        with cache_package(raw, a.software_integer, t, a.source.resolve(), a.user_sgprs) as (out, hit, validator):
+            if hit:
+                # The trusted sibling implements the very same key and
+                # validation used by its CLI. No secondary Python startup,
+                # duplicate validator version query or temporary ISA file.
+                from compile_rdna2 import package_key, validate_cached_package
+                key = package_key(hashlib.sha256(raw).hexdigest(), 64, [64, 1, 1],
+                                  a.user_sgprs, "tail", a.software_integer, validator)
+                with contextlib.redirect_stdout(sys.stderr):
+                    receipt = validate_cached_package(out, key)
+            else:
+                code = t / "code.bin"
+                code.write_bytes(raw)
+                command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
+                           "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
+                           "--threads", "64", "1", "1", "--user-sgprs", str(a.user_sgprs), "--abi", "tail", "--out", str(out)]
+                # compile_rdna2 imports its sibling modules; isolated mode requires
+                # inserting the trusted script directory explicitly.
+                script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
+                command = [sys.executable, "-I", "-B", "-c",
+                           "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
+                           str(script)] + command[3:]
+                if a.software_integer:
+                    command.append("--software-integer")
+                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, check=False)
+                if result.returncode:
+                    sys.stderr.buffer.write(result.stdout[-4096:])
+                    raise RuntimeError("runtime compiler failed")
+                receipt = json.loads((out / "receipt.json").read_text())
             module = (out / "shader.spv").read_bytes()
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
