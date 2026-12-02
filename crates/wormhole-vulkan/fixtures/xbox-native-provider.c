@@ -854,8 +854,10 @@ static Resource **rtv_slot(Device *d,uint64_t handle){
     return s?&s->resource:NULL;
 }
 static void store_descriptor(Descriptor *dst,Descriptor src){
-    if(src.resource)addref(&src.resource->obj);
-    if(dst->resource)release(&dst->resource->obj);
+    if(src.resource!=dst->resource){
+        if(src.resource)addref(&src.resource->obj);
+        if(dst->resource)release(&dst->resource->obj);
+    }
     *dst=src;
 }
 static void WINAPI create_rtv(Device *d,Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
@@ -913,6 +915,24 @@ static void WINAPI copy_descriptors(Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR
     for(UINT i=0;i<ns;i++)sn+=ss?ss[i]:1;
     if(dn!=sn||dn>WH_DESCRIPTOR_MAX)fatal("descriptor copy length");
     if(!dn)return;
+    /* One contiguous range needs no snapshot or target-pointer allocation.
+       Resolve both complete spans before mutating anything. Opaque heap
+       handles are monotonic, disjoint, and spaced by the same 32-byte stride.
+       Reverse traversal preserves the original snapshot semantics when the
+       destination starts inside the source; forward traversal handles the
+       opposite overlap. Exact self-copies perform no reference operations. */
+    if(nd==1&&ns==1){
+        Descriptor *target=descriptor_span(d,type,dst[0].ptr,(UINT)dn);
+        Descriptor *source=descriptor_span(d,type,src[0].ptr,(UINT)dn);
+        if(!target||!source)fatal("invalid contiguous descriptor range");
+        if(target==source)return;
+        if(dst[0].ptr>src[0].ptr&&dst[0].ptr-src[0].ptr<dn*32){
+            for(size_t i=(size_t)dn;i>0;i--)store_descriptor(target+i-1,source[i-1]);
+        }else{
+            for(size_t i=0;i<dn;i++)store_descriptor(target+i,source[i]);
+        }
+        return;
+    }
     Descriptor *snapshot=calloc((size_t)dn,sizeof(*snapshot));Descriptor **targets=calloc((size_t)dn,sizeof(*targets));
     if(!snapshot||!targets)fatal("descriptor copy allocation");
     size_t at=0;
@@ -927,7 +947,13 @@ static void WINAPI copy_descriptors(Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR
         Descriptor *p=descriptor_span(d,type,src[i].ptr,n);if(!p)fatal("descriptor source range");
         for(UINT j=0;j<n;j++){snapshot[at]=p[j];if(snapshot[at].resource)addref(&snapshot[at].resource->obj);at++;}
     }
-    for(size_t i=0;i<dn;i++){store_descriptor(targets[i],snapshot[i]);if(snapshot[i].resource)release(&snapshot[i].resource->obj);}
+    /* Every snapshot already owns a resource reference. Transfer it to
+       the destination rather than acquiring and dropping a second one.
+       Repeated destination slots remain ordered exactly as before. */
+    for(size_t i=0;i<dn;i++){
+        if(targets[i]->resource)release(&targets[i]->resource->obj);
+        *targets[i]=snapshot[i];
+    }
     free(targets);free(snapshot);
 }
 static void WINAPI copy_descriptors_simple(Device *d,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){
