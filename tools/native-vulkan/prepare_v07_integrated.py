@@ -88,9 +88,9 @@ def replace_providers(records, providers):
     mvp.require(replaced == overlay.FILES, "incomplete core provider replacement")
     return result
 
-def prepare(a):
-    mvp.check_revision(a.revision)
-    a.runtime_control = None
+def resolve_inputs(a):
+    mvp.require(a.runtime_control is None and a.runtime_qualification is not None,
+                "optimized bundle requires the qualified integrated runtime")
     prior,entry,records,old_bundle,old_compiler,old_hashes = observation.load_inputs(a)
     old_plan,_,_,_ = v07.verify_baseline(a.accepted_run.resolve(strict=True))
     plan,bundle,compiler,providers = verify_optimized(a.optimized_run)
@@ -112,8 +112,15 @@ def prepare(a):
                 "integrated dependency identity mismatch")
     for name,digest in hashes.items():
         v07.require_hash(by_name[name],digest)
+    return prior,entry,new_records,bundle,compiler,hashes,deps
+
+def prepare(a):
+    mvp.check_revision(a.revision)
+    a.runtime_control = None
+    prior,entry,new_records,bundle,compiler,hashes,deps = resolve_inputs(a)
+    by_name = {r["name"]:Path(r["source"]) for r in new_records}
     out = a.out.resolve()
-    for p in (entry.parent,old_bundle,old_compiler,bundle,compiler,mvp.ROOT,
+    for p in (entry.parent,bundle,compiler,mvp.ROOT,
               a.accepted_run.resolve(),a.optimized_run.resolve(),
               a.runtime_qualification.resolve(),a.support_root.resolve(),
               a.preparation.resolve().parent,a.support_receipt.resolve().parent):
