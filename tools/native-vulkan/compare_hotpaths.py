@@ -3,6 +3,7 @@
 """Matched V07 versus optimized WHR2 benchmark, independent of title data."""
 import argparse
 import pathlib
+import os
 import re
 import statistics
 import sys
@@ -51,29 +52,48 @@ def compare(args):
     inputs = {key: (getattr(args, key + "_host").resolve(strict=True),
                     getattr(args, key + "_guest").resolve(strict=True))
               for key in ("baseline", "candidate")}
+    policies = {"baseline": None, "candidate": "coalesced"}
+    if args.isolate_copy:
+        for policy in ("scan-single", "indexed-single", "indexed-multi"):
+            inputs[policy] = inputs["candidate"]
+            policies[policy] = policy
     report = {"scope": "matched_synthetic_whole_stack",
               "status": "failed", "baseline_revision": args.baseline_revision,
               "candidate_revision": args.candidate_revision,
               "profile": "release", "pairs": args.pairs,
               "physical_gpu_verified": False, "gameplay_verified": False,
               "profiles": {key: {"host_sha256": digest(host), "guest_sha256": digest(guest),
-                                 "samples": []}
+                                 "copy_policy": policies[key], "samples": []}
                            for key, (host, guest) in inputs.items()}}
     identity = None
     try:
-        # A warmup pair is checked but excluded from the measured samples.
+        # Rotate the starting configuration and alternate direction to
+        # reduce order bias. Check but exclude the initial warmup round.
+        keys = list(inputs)
         for pair in range(-1, args.pairs):
-            order = ("baseline", "candidate") if pair % 2 == 0 else ("candidate", "baseline")
+            shift = (pair + 1) % len(keys)
+            order = keys[shift:] + keys[:shift]
+            if pair % 2:
+                order.reverse()
             for key in order:
                 host, guest = inputs[key]
                 name = f"{key}-{pair+1:02}"
+                env = dict(os.environ)
+                env.pop("WORMHOLE_NATIVE_COPY_POLICY", None)
+                if policies[key] is not None:
+                    env["WORMHOLE_NATIVE_COPY_POLICY"] = policies[key]
                 result = run_process([sys.executable, str(runner), "--host", str(host),
                                       "--guest", str(guest), "--shaders", str(shaders),
                                       "--out", str(out / name), "--marker", MARKER],
-                                     out, out / (name + ".log"), 150)
+                                     out, out / (name + ".log"), 150, env=env)
                 if result["timed_out"] or result["exit_code"] != 0:
                     raise RuntimeError("execution rejected: " + name)
                 row = parse_sample(out / name)
+                policy_lines = [line for line in (out / name / "host.log").read_text().splitlines()
+                                if line.startswith("V06 COPY_POLICY ")]
+                expected = [] if policies[key] is None else ["V06 COPY_POLICY " + policies[key]]
+                if policy_lines != expected:
+                    raise ValueError("unexpected copy policy")
                 observed = (row["device"], row["validation"])
                 if identity is None:
                     identity = observed
@@ -90,6 +110,18 @@ def compare(args):
                     "min_ns": min(values), "median_ns": statistics.median(values), "max_ns": max(values)}
                 medians[key] = statistics.median(values)
             report["candidate_to_baseline"][phase] = medians["candidate"] / medians["baseline"]
+        report["copy_policy_to_baseline"] = {
+            key: record["summary"]["copy_batch"]["median_ns"] /
+                 report["profiles"]["baseline"]["summary"]["copy_batch"]["median_ns"]
+            for key, record in report["profiles"].items()
+        }
+        # A correctness pass must not hide a substantial performance
+        # regression. Allow 25% hosted measurement noise for this fixture.
+        report["copy_regression_limit"] = 1.25
+        report["copy_regression_gate_passed"] = (
+            report["candidate_to_baseline"]["copy_batch"] <= report["copy_regression_limit"])
+        if not report["copy_regression_gate_passed"]:
+            raise RuntimeError("coalesced copy benchmark exceeds regression limit")
         report["status"] = "passed"
         return 0
     except (OSError, ValueError, RuntimeError) as error:
@@ -99,9 +131,10 @@ def compare(args):
     finally:
         write_json(out / "receipt.json", report)
         print("matched hotpaths status=" + report["status"])
-        if report["status"] == "passed":
-            for phase, ratio in report["candidate_to_baseline"].items():
-                print(f"HOTPATH RATIO phase={phase} candidate_to_baseline={ratio:.6f}")
+        for phase, ratio in report.get("candidate_to_baseline", {}).items():
+            print(f"HOTPATH RATIO phase={phase} candidate_to_baseline={ratio:.6f}")
+        for policy, ratio in report.get("copy_policy_to_baseline", {}).items():
+            print(f"HOTPATH COPY POLICY mode={policy} candidate_to_baseline={ratio:.6f}")
 
 
 def main():
@@ -111,6 +144,7 @@ def main():
     for name in ("baseline-revision", "candidate-revision"):
         parser.add_argument("--" + name, required=True)
     parser.add_argument("--pairs", type=int, default=4)
+    parser.add_argument("--isolate-copy", action="store_true")
     args = parser.parse_args()
     if not 2 <= args.pairs <= 8:
         parser.error("pairs must be in 2..8")
