@@ -36,7 +36,7 @@ jobs:
           # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
           patches="$RUNNER_TEMP/runtime-contract-patches"
           mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch; do
+          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch; do
             git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
           done
           test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
@@ -45,6 +45,9 @@ jobs:
           git -C "$root" apply "$patches/0001-checked-lifetime.patch" "$patches/0002-async-storage-contracts.patch"
           test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/lib.rs)" = 9202c205a9acb465f8a80d262c216a5454ee5612
           test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/services.rs)" = 04a64d832f933d26030728cf952c96f609b41382
+          test "$(git hash-object --no-filters "$patches/0003-canceled-work.patch")" = 5fd273d62e94276dd9e3eb5525995d3e1476a51b
+          git -C "$root" apply --check "$patches/0003-canceled-work.patch"
+          git -C "$root" apply "$patches/0003-canceled-work.patch"
           git -C "$root" diff --check
       - name: Build and run narrow independent contract tests
         run: |
