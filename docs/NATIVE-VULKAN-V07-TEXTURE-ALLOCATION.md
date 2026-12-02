@@ -48,3 +48,22 @@ clears to magenta using real dynamic rendering, transitions to COPY_SOURCE,
 copies to a padded readback buffer, restores COMMON, checks fence completion
 and compares all 8,294,400 pixels. No implicit state promotion, texture SRV,
 UAV, additional mips, depth/stencil or retail ABI is claimed.
+
+## Usage-aware 4K image requirements and binding
+
+The previous wire format discarded resource flags, so a valid shader-only
+or combined render/storage allocation could be rejected or queried using
+the wrong Vulkan usage. Extended opcodes 20/53/56 records carry the supported
+D3D12 color, unordered-access and deny-SRV bits. The host checks both format
+features and the exact Vulkan image-format properties before creation, then
+uses the same create info for requirements and allocation. Legacy packet
+lengths retain their previous color-only usage. Native replay also rejects
+clear/draw on images without COLOR_ATTACHMENT usage.
+
+The fixture checks four additional 4K RGBA8 usage combinations, committed
+and placed allocation for each, and a real second full-resolution clear and
+readback on the combined render/storage texture. Texture SRV/UAV execution,
+shader layouts, typeless reinterpretation, depth and additional subresources
+are still not admitted. No retail descriptor flags are inferred; this is a
+candidate for a plausible allocation-path limitation, not a confirmed fix
+for aa1a4d6. Matching PE and host binaries are required for new wire records.

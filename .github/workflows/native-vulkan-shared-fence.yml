@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events, v07/async-inline-compute, v07/async-descriptor-tables, v07/texture-allocation-4k, v07/texture-render-target-4k]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events, v07/async-inline-compute, v07/async-descriptor-tables, v07/texture-allocation-4k, v07/texture-render-target-4k, v07/texture-usage-requirements]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -143,6 +143,7 @@ jobs:
           export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=256 WORMHOLE_NATIVE_TEXTURE_HEAPS=1
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-allocate" --marker "V07 TEXTURE 4K CREATE PASS committed=1 placed=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V02M IMAGE_PLACE"
           grep -F 'V07 TEXTURE 4K RENDER PASS pixels=8294400 common=1 explicit_rtv=1 padded_rows=2160 fence=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
+          grep -F 'V07 TEXTURE USAGE PASS variants=4 committed=4 placed=4 combined_render=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |

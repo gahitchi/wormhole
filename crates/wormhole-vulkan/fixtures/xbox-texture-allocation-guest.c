@@ -85,6 +85,28 @@ int main(void){
         CHECK(create_placed(d,pool,0,&im,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&resource)==S_OK&&resource);
         CHECK(!verify_render_target(d,resource));
         CHECK(release(&resource->obj)==0);CHECK(release(&pool->obj)==0);
+        /* Query and bind the actual usage variants independently. Do not
+           assert identical size across usages: native requirements may differ. */
+        const D3D12_RESOURCE_FLAGS flags[]={D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE};
+        for(unsigned i=0;i<4;i++){
+            im.Flags=flags[i];D3D12_RESOURCE_ALLOCATION_INFO shape={0};
+            CHECK(allocation_info(&shape,d,1,1,&im)==&shape&&shape.SizeInBytes>=UINT64_C(33177600)&&shape.SizeInBytes!=UINT64_MAX&&shape.Alignment>=65536);
+            resource=NULL;
+            CHECK(create_resource(d,&heap,0,&im,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&resource)==S_OK&&resource);
+            CHECK(release(&resource->obj)==0);resource=NULL;
+            hd.SizeInBytes=shape.SizeInBytes;hd.Flags=(flags[i]&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)?D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES:D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
+            pool=NULL;CHECK(create_memory_heap(d,&hd,&IID_ID3D12Heap,(void **)&pool)==S_OK&&pool);
+            CHECK(create_placed(d,pool,0,&im,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&resource)==S_OK&&resource);
+            if(i==2)CHECK(!verify_render_target(d,resource));
+            CHECK(release(&resource->obj)==0);CHECK(release(&pool->obj)==0);
+        }
+        /* Unsupported storage sRGB must be rejected if the native driver
+           does not advertise that usage. Unknown flags always reject. */
+        im.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        CHECK(allocation_info(&bad,d,1,1,&im)==&bad&&bad.SizeInBytes==UINT64_MAX);
+        puts("V07 TEXTURE USAGE PASS variants=4 committed=4 placed=4 combined_render=1");
         puts("V07 TEXTURE 4K CREATE PASS committed=1 placed=1");
     }else{
         CHECK(FAILED(create_resource(d,&heap,0,&im,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&resource))&&!resource);
