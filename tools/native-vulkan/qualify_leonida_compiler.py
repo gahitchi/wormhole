@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 from binary_input import assemble_fixture, decode_binary
 
 PIN = "05b8a67a96c16eb026177cc0d9278a9fba4d7a39"
@@ -21,8 +22,8 @@ TREE = "0f038ae6c6fdb4fd2ef765367a7bd4593e05b997"
 TRANSLATOR = "67b697aeca75d300b0c26f508d0e934c0d9d4e78"
 
 
-def git(repo, *args):
-    return subprocess.check_output(["git", "-C", str(repo), *args])
+def git(repo, *args, timeout=None):
+    return subprocess.check_output(["git", "-C", str(repo), *args], timeout=timeout)
 
 
 def require(condition, msg):
@@ -34,12 +35,16 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def export(repo, target):
-    require(git(repo, "rev-parse", PIN + "^{tree}").decode().strip() == TREE,
+def export(repo, target, *, deadline=None):
+    def checked_git(*args):
+        timeout = None if deadline is None else deadline - time.monotonic()
+        require(timeout is None or timeout > 0, "compiler export deadline exceeded")
+        return git(repo, *args, timeout=timeout)
+    require(checked_git("rev-parse", PIN + "^{tree}").decode().strip() == TREE,
             "upstream tree mismatch")
-    require(git(repo, "rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
+    require(checked_git("rev-parse", PIN + ":tools/rdna2spirv.py").decode().strip() == TRANSLATOR,
             "translator blob mismatch")
-    data = git(repo, "archive", "--format=tar", PIN, "tools", "LICENSE")
+    data = checked_git("archive", "--format=tar", PIN, "tools", "LICENSE")
     require(len(data) <= 64 * 1024 * 1024, "upstream source export too large")
     target.mkdir()
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
