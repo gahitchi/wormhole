@@ -5,6 +5,8 @@ import json
 import pathlib
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mvp_runtime as mvp
 
@@ -100,6 +102,75 @@ class BundleTests(unittest.TestCase):
         self.write_manifest()
         with self.assertRaisesRegex(RuntimeError, "profile mismatch"):
             self.verify()
+
+
+class EvidenceTests(unittest.TestCase):
+    def setUp(self):
+        self.host = "\n".join((*mvp.HOST_MARKERS,
+                               "validation_layer spec=1.4.309 implementation=1",
+                               "selected_identity vendor=10de device=28e1 type=DISCRETE_GPU driver_version_raw=42 api_version_raw=43")) + "\n"
+
+    def test_exact_hardware_and_validation_identity(self):
+        evidence = mvp.host_evidence(self.host, False, "10DE:28E1", "1.4.309")
+        self.assertEqual(evidence["selected_device"]["id"], "10de:28e1")
+        self.assertEqual(evidence["selected_device"]["driver_version_raw"], 42)
+        self.assertEqual(evidence["validation_layer"]["spec"], "1.4.309")
+
+    def test_wrong_version_and_device_rejected(self):
+        for software, device, spec in ((False, "10de:9999", None),
+                                       (True, None, None),
+                                       (False, "10de:28e1", "1.4.308")):
+            with self.subTest(software=software, device=device, spec=spec):
+                with self.assertRaises(RuntimeError):
+                    mvp.host_evidence(self.host, software, device, spec)
+        cpu = self.host.replace("DISCRETE_GPU", "CPU")
+        self.assertEqual(mvp.host_evidence(cpu, True, None)["selected_device"]["type"], "CPU")
+        with self.assertRaises(RuntimeError):
+            mvp.host_evidence(cpu, False, "10de:28e1")
+
+    def test_missing_duplicate_and_error_markers_rejected(self):
+        for host in (self.host.replace("validation_layer", "missing_layer"),
+                     self.host + "validation_layer spec=1.4.309 implementation=1\n",
+                     self.host.replace(mvp.HOST_MARKERS[0], ""),
+                     self.host + mvp.HOST_MARKERS[0],
+                     self.host + "Vulkan validation ERROR\n"):
+            with self.subTest(host=host):
+                with self.assertRaises(RuntimeError):
+                    mvp.host_evidence(host, False, "10de:28e1")
+
+    def test_failure_receipt_preserves_partial_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bundle, out = root / "bundle", root / "run"
+            bundle.mkdir()
+            (bundle / "manifest.json").write_text("{}")
+            args = SimpleNamespace(bundle=bundle, out=out, source=root / "source",
+                                   software=False, device="10de:28e1", validation_spec=None,
+                                   revision="a" * 40, wine="wine")
+            with patch.object(mvp, "verify_bundle"), patch.object(mvp, "compiler_identity"), \
+                 patch.object(mvp, "run", side_effect=RuntimeError("wineboot failure")):
+                with self.assertRaisesRegex(RuntimeError, "wineboot failure"):
+                    mvp.launch(args)
+            receipt = json.loads((out / "receipt.json").read_text())
+            self.assertFalse(receipt["passed"])
+            self.assertFalse(receipt["title_execution_verified"])
+            self.assertEqual(receipt["failure"]["stage"], "wineboot")
+            self.assertEqual(receipt["wineboot_sha256"], mvp.sha(out / "wineboot.log"))
+            self.assertEqual(receipt["logs"], {})
+            self.assertEqual(list(out.glob(".receipt-*")), [])
+
+    def test_preflight_refusal_creates_no_run_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            args = SimpleNamespace(bundle=root / "bundle", out=root / "run",
+                                   source=root / "source", software=True, device=None,
+                                   validation_spec=None, revision="a" * 40, wine="wine")
+            with patch.object(mvp, "verify_bundle", side_effect=RuntimeError("bad bundle")), \
+                 patch.object(mvp, "run") as run:
+                with self.assertRaisesRegex(RuntimeError, "bad bundle"):
+                    mvp.launch(args)
+                run.assert_not_called()
+            self.assertFalse(args.out.exists())
 
 
 if __name__ == "__main__":
