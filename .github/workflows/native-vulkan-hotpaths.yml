@@ -144,6 +144,26 @@ jobs:
             grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-idle-$kind/host.log"
           done
           timeout 60s wineserver -w
+      - name: Verify native buffer residency restoration and image heap lifetime
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-memory-guest.c -luuid -o "$out/xbox-memory-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-memory-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-memory" --marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --guest-marker "V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4" --host-marker "V02M IMAGE_HEAP_CLOSE"
+          test "$(grep -c 'V02M IMAGE_PLACE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 2
+          test "$(grep -c 'V02M IMAGE_HEAP_FREE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 1
+          test "$(grep -c 'V02L RESIDENT_RESTORE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 3
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-memory/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-memory/host.log"
+          timeout 60s wineserver -w
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -156,5 +176,6 @@ jobs:
             ${{ runner.temp }}/hotpaths-compute-execution/*.log
             ${{ runner.temp }}/hotpaths-idle-graphics/*.log
             ${{ runner.temp }}/hotpaths-idle-compute/*.log
+            ${{ runner.temp }}/hotpaths-memory/*.log
           if-no-files-found: warn
           retention-days: 7
