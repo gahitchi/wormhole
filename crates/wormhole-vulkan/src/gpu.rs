@@ -1864,6 +1864,7 @@ impl Drop for PersistentGraphics{
 
 // V06Q: persistent split-user-data compute pipeline. The guest supplies
 // a checked virtual buffer range, never a Vulkan physical address.
+pub(crate) const COMPUTE_ROOT_SLOTS:u32=256;
 pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
     pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,mapped:std::ptr::NonNull<u8>,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
@@ -1871,7 +1872,7 @@ pub(crate) struct PersistentCompute{
 // SAFETY: this object exclusively owns the mapped Vulkan allocation. The
 // mapping is valid until Drop, can move across host threads, and is never
 // exposed as a Rust reference. The provider registry serializes Store
-// operations; Store drains prior GPU work before writing dynamic slots.
+// operations; Store retires the owning submission bank before writing dynamic slots.
 // Do not implement Sync: mapped writes require exclusive host access.
 unsafe impl Send for PersistentCompute {}
 impl PersistentCompute{
@@ -1890,7 +1891,7 @@ impl PersistentCompute{
         let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};r.set_layouts.push(set_layout);
         let stride=u32::try_from(props.limits.min_uniform_buffer_offset_alignment.max(16)).map_err(|_|"compute UBO alignment")?;
-        let ubo_bytes=u64::from(stride)*64;
+        let ubo_bytes=u64::from(stride)*u64::from(COMPUTE_ROOT_SLOTS);
         if ubo_bytes>1024*1024{return Err("compute batch UBO budget".into());}
         let ubo=r.staging_usage(ubo_bytes,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1)];
@@ -1905,7 +1906,7 @@ impl PersistentCompute{
         let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(r.cache,&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None)})?;
         // Map only after every fallible Vulkan construction step succeeds.
         // staging_usage requires HOST_VISIBLE | HOST_COHERENT. Store drains
-        // prior GPU use before writing any dynamic UBO slot.
+        // the owning bank before writing any dynamic UBO slot.
         let ptr=unsafe{d.map_memory(ubo.memory,0,ubo_bytes,vk::MemoryMapFlags::empty())?};
         let mapped=match std::ptr::NonNull::new(ptr.cast::<u8>()){
             Some(p)=>p,None=>{unsafe{d.unmap_memory(ubo.memory);}return Err("null compute UBO mapping".into());}
@@ -1913,14 +1914,14 @@ impl PersistentCompute{
         let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
         let sets=std::mem::take(&mut r.set_layouts);
         r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
-        println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots=64");
+        println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots={COMPUTE_ROOT_SLOTS}");
         Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,mapped,inline})
     }
     pub(crate) fn bind_address(&mut self,slot:u32,address:u64)->Result<u32>{
-        if slot>=64{return Err("compute batch slot".into());}
+        if slot>=COMPUTE_ROOT_SLOTS{return Err("compute batch slot".into());}
         let offset=self.stride.checked_mul(slot).ok_or("compute dynamic offset overflow")?;
         let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
-        // Offset is checked against the 64-slot allocation made at creation.
+        // Offset is checked against the banked allocation made at creation.
         // Coherent memory requires no explicit flush; queue submission and
         // the existing host-write dependency publish it to the device.
         unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),self.mapped.as_ptr().add(offset as usize),16);}

@@ -350,6 +350,28 @@ pub unsafe extern "C" fn wh_native_ordered_batch_v2(id:u64,input:*const u8,len:u
     })
 }
 
+/// # Safety
+/// input points to immutable little-endian 56-byte tagged records and out
+/// points to a writable u64. No output is published on failure.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
+    if input.is_null()||out.is_null()||len==0||len%56!=0||len>6464*56{return INVALID;}
+    status(||{
+        use crate::persistent::Error;
+        let items:Vec<[u64;7]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(56)
+            .map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let ticket=match session.context.compute_async_op(&items){
+            Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
+            Err(Error::Limit)=>return Err(SIZE),
+            Err(Error::Backend)=>{session.failed=true;return Err(BACKEND);}
+        };
+        unsafe{out.write_unaligned(ticket)};Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:usize,out:*mut u8)->i32{
     if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}

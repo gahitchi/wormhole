@@ -26,7 +26,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; };
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; } Allocator;
@@ -1247,7 +1247,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // Mixed operations travel as one ordered wire packet. The host
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
-    if(kinds>1||inline_count){
+    int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count;
+    if(kinds>1||inline_count||asynchronous){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count;
         // Call-local storage: no queue-shared scratch or new lock ordering.
         // Every transmitted record, including unused wire words, is zeroed.
@@ -1279,12 +1280,14 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
             n++;
         }
-        int32_t rc=n?wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0):0;if(packet!=local)free(packet);
+        uint8_t reply[8];
+        int32_t rc=n?wh_rpc_call(&d->rpc,asynchronous?59:40,packet,n*56,asynchronous?reply:NULL,asynchronous?sizeof(reply):0):0;
+        if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
-        queue->ticket=0;return;
+        queue->ticket=asynchronous&&n?wh_get64(reply):0;return;
     }
     uint8_t b[256*48];size_t n=0;unsigned kind=0,groups=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -1738,7 +1741,7 @@ static int mvp_profile_ok(void){
     };
     static const char *const incompatible[]={
         "WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE","WORMHOLE_NATIVE_RESIDENCY",
-        "WORMHOLE_NATIVE_ASYNC_COPY",
+        "WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE",
         "WORMHOLE_NATIVE_XDAT_HELPER"
     };
     for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++){
@@ -1763,7 +1766,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
     uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
-    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;vm_device_created();*out=d;return S_OK;
+    init_obj(&d->obj,dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *async_compute=getenv("WORMHOLE_NATIVE_ASYNC_COMPUTE");d->async_compute=d->compute_enabled&&async_compute&&strcmp(async_compute,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;vm_device_created();*out=d;return S_OK;
 }
 /* Explicit CPU-only serialization service. The reference export delegates
  * to this same standard ABI. Never create a desktop device or use a

@@ -169,7 +169,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
         if (xmem&&value.as_deref()!=Some("1"))||(!xmem&&value.is_some()){return Err(format!("MVP invalid {name}").into());}
     }
     for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE",
-        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XDAT_HELPER"]{
+        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE","WORMHOLE_NATIVE_XDAT_HELPER"]{
         if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
     }
     for name in ["WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT","WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE",
@@ -509,6 +509,15 @@ impl Context {
         use crate::persistent::Error;
         if self.failed{return Err(Error::Backend);}
         let result=self.buffers.as_mut().ok_or(Error::Backend)?.copy_many_async(items);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
+    pub(crate) fn compute_async_op(&mut self,items:&[[u64;7]])->std::result::Result<u64,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=self.buffers.as_mut().ok_or(Error::Backend)?.ordered_compute_async(items);
         if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
             self.failed=true;return Err(Error::Backend);
         }

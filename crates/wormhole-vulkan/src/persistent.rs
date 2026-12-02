@@ -1128,6 +1128,18 @@ impl Store{
         if self.progress.completed!=Some(ticket){return Err(Error::Backend);}
         Ok(())
     }
+    // Reserve the next timeline bank before touching its mapped root data.
+    // The registry lock prevents another producer from changing the ticket
+    // between this reservation and enqueue.
+    fn reserve_submission_bank(&mut self)->Result<(u64,usize)>{
+        self.completed_timeline()?;
+        let (_,next)=self.progress.next()?;
+        if let Some(old)=self.progress.slot_wait(next)?{
+            self.wait_through(old)?;
+            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
+        }
+        Ok((next,(next%SUBMISSION_SLOTS) as usize*64))
+    }
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
         // WSI and all synchronous callers keep their existing full drain.
@@ -1441,7 +1453,7 @@ impl Store{
         Ok(addresses)
     }
     fn prepare_compute(&mut self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
-        if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
+        if items.len()>64||base.checked_add(items.len()).filter(|&n|n<=crate::gpu::COMPUTE_ROOT_SLOTS as usize).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
         for (i,(&[pipeline,_,_],(address,push))) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
@@ -1710,6 +1722,15 @@ impl Store{
         Ok((arena.backing.address,push))
     }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
+        self.ordered_batch_inner(items,false).map(|_|())
+    }
+    pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
+        // Admit only non-inline compute/copy packets in this gate. Images
+        // and inline table updates keep their synchronous path.
+        if !items.iter().any(|r|r[0]==38)||items.iter().any(|r|r[0]!=16&&r[0]!=38){return Err(Error::Invalid);}
+        self.ordered_batch_inner(items,true)
+    }
+    fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
         enum Plan{
             Copy(Vec<NativeCopy>),
@@ -1753,15 +1774,17 @@ impl Store{
             }
             start=end;
         }
-        self.drain()?;
+        let (expected,bank)=if asynchronous{
+            self.reserve_submission_bank()?
+        }else{self.drain()?;(0,0)};
         let native=plans.into_iter().map(|plan|match plan{
             Plan::Copy(p)=>Ok(OrderedGroup::Copy(p)),
             Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
-            Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
+            Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,bank+base)?)),
         }).collect::<Result<Vec<_>>>()?;
         let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
         let policy=self.copy_policy;
-        self.submit(|d,cb|{
+        let ticket=self.enqueue(|d,cb|{
             if let Some(buffer)=table_buffer{
                 unsafe{
                     for (&offset,data) in &table_uploads{d.cmd_update_buffer(cb,buffer,offset,data);}
@@ -1789,12 +1812,17 @@ impl Store{
                 }
             }
         })?;
+        if asynchronous{
+            if ticket!=expected{return Err(Error::Backend);}
+            let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
+            println!("V07 COMPUTE_ASYNC ticket={ticket} bank={bank} unretired={unretired} dispatches={computes}");
+        }else{self.drain()?;}
         for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
         if !table_uploads.is_empty(){
             println!("V06 TABLE_BATCH_UPLOAD snapshots={} bytes={} extra_submissions=0",table_uploads.len(),table_uploads.len()*32);
         }
         println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
-        Ok(())
+        Ok(ticket)
     }
     pub(crate) fn present(&mut self,id:u64,token:u64)->Result<()>{
         let image=self.images.get(&id).filter(|i|i.initialized&&i.format==vk::Format::R8G8B8A8_UNORM).ok_or(Error::Invalid)?;

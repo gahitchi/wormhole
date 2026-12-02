@@ -87,3 +87,16 @@ parallel execution. The guest fixture submits seven copy batches, verifies
 future-ticket rejection, intermediate waits, ring wrap and readback bytes.
 CI gates on the actual ring-depth and slot-reuse receipts. Physical device
 acceptance and broader async command submission remain outstanding.
+
+## Banked asynchronous compute candidate
+
+Opt-in WORMHOLE_NATIVE_ASYNC_COMPUTE=1 admits non-inline compute queues
+with compute/copy ordered packets to the same four-slot native submission
+ring. Opcode 59 returns a real native timeline ticket. The mapped root UBO
+now contains four 64-entry banks; a bank is writable only after its owning
+native ticket retires. Synchronous resource operations still fully drain.
+Inline roots, image work and production MVP profiles remain synchronous or
+reject this experimental flag. No cross-device execution is introduced.
+The focused independent SPIR-V qualification submits seven batches with
+seven distinct addresses, checks 448 output words, fence completion and
+ring wrap under hosted Vulkan. It is not translated-title qualification.

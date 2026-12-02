@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -26,7 +26,7 @@ jobs:
       - name: Install independent dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
       - name: Compile production provider and independent shared-fence fixture
         working-directory: crates/wormhole-vulkan
@@ -64,6 +64,24 @@ jobs:
           grep -F 'V07 SUBMISSION RING PASS batches=7 wrap=1 intermediate-wait=1' "$RUNNER_TEMP/shared-fence-run/guest.log"
           grep -E 'V07 SUBMISSION_RING issued=[0-9]+ unretired=4 slots=4' "$RUNNER_TEMP/shared-fence-run/host.log"
           grep -F 'V07 SUBMISSION_RING_REUSE' "$RUNNER_TEMP/shared-fence-run/host.log"
+      - name: Verify banked asynchronous compute and copy with independent SPIR-V
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -o pipefail
+          out="$RUNNER_TEMP/async-compute-fixture"
+          python3 ../../tools/native-vulkan/prepare_independent_compute.py --out "$out"
+          cp "$RUNNER_TEMP/d3d12_xs_native.dll" "$out/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -o "$out/xbox-compute-guest.exe" fixtures/xbox-compute-guest.c -luuid
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export WORMHOLE_NATIVE_ASYNC_COMPUTE=1 WORMHOLE_NATIVE_TEST_ASYNC_COMPUTE_RING=1
+          export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/async-compute-run" --marker "V07 ASYNC COMPUTE RING PASS batches=7 words=448 distinct-addresses=7 fence=7" --host-marker "V07 COMPUTE_ASYNC"
+          test "$(grep -c 'V07 COMPUTE_ASYNC' "$RUNNER_TEMP/async-compute-run/host.log")" -eq 7
+          grep -E 'V07 COMPUTE_ASYNC ticket=[0-9]+ bank=[0-9]+ unretired=4 dispatches=1' "$RUNNER_TEMP/async-compute-run/host.log"
+          grep -F 'V07 SUBMISSION_RING_REUSE' "$RUNNER_TEMP/async-compute-run/host.log"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |
@@ -78,4 +96,6 @@ jobs:
             ${{ runner.temp }}/shared-fence-controls.log
             ${{ runner.temp }}/shared-fence-imports.log
             ${{ runner.temp }}/shared-fence-run/*.log
+            ${{ runner.temp }}/async-compute-run/*.log
+            ${{ runner.temp }}/async-compute-fixture/receipt.json
           if-no-files-found: warn
