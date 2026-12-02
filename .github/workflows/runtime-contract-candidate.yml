@@ -30,6 +30,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 integration/tuxbox/candidates/runtime-lifetime/prepare.py --out "$RUNNER_TEMP/runtime-contract-source"
+          python3 -m py_compile integration/tuxbox/candidates/runtime-lifetime/qualify_wine.py
+          python3 integration/tuxbox/candidates/runtime-lifetime/qualify_wine.py --help
       - name: Build and run narrow independent contract tests
         if: runner.os == 'Windows'
         run: |
