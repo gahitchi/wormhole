@@ -503,6 +503,25 @@ impl Context {
         }
         result
     }
+    // Only independent metadata operations may use this path. An immutable
+    // Store borrow does not itself prove GPU independence: callers must
+    // not read mapped memory, submit work or inspect in-flight resources.
+    // Keep the registry lock and the same context failure semantics.
+    pub(crate) fn metadata_op<T>(&mut self,f:impl FnOnce(&crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=(||{
+            let buffers=self.buffers.as_ref().ok_or(Error::Backend)?;
+            if std::env::var("WORMHOLE_NATIVE_TEST_METADATA_SCHEDULING").as_deref()==Ok("1"){
+                println!("V06 METADATA_QUERY pending={}",buffers.has_pending_submission() as u8);
+            }
+            f(buffers)
+        })();
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
     pub(crate) fn wait_ticket(&mut self,ticket:u64)->std::result::Result<(),crate::persistent::Error>{
         use crate::persistent::Error;
         if self.failed{return Err(Error::Backend);}
