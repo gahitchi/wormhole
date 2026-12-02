@@ -62,6 +62,23 @@ int main(void){
         uint8_t copy[40];
         wh_put64(copy,c);wh_put64(copy+8,0);wh_put64(copy+16,d);wh_put64(copy+24,0);wh_put64(copy+32,64);
         if(wh_rpc_call(&rpc,32,copy,sizeof(copy),out,8)||wh_get64(out)!=6)return 26;
+        if(getenv("WORMHOLE_NATIVE_TEST_METADATA_SCHEDULING")){
+            uint8_t query[12],requirements[16],again[16],layout[128];
+            wh_put32(query,4);wh_put32(query+4,4);wh_put32(query+8,28);
+            if(wh_rpc_call(&rpc,53,query,sizeof(query),requirements,sizeof(requirements)))return 44;
+            uint64_t size=wh_get64(requirements),alignment=wh_get64(requirements+8);
+            if(!size||!alignment||(alignment&(alignment-1))||size%alignment)return 45;
+            wh_put32(query,0);memset(again,0xa5,sizeof(again));
+            if(wh_rpc_call(&rpc,53,query,sizeof(query),again,sizeof(again))!=-1)return 46;
+            for(unsigned i=0;i<sizeof(again);i++)if(again[i]!=0xa5)return 47;
+            memset(layout,0x39,sizeof(layout));uint8_t malformed[4]={0};
+            if(wh_rpc_call(&rpc,41,malformed,sizeof(malformed),layout,sizeof(layout))!=-1)return 48;
+            for(unsigned i=0;i<sizeof(layout);i++)if(layout[i]!=0x39)return 49;
+            wh_put32(query,4);
+            if(wh_rpc_call(&rpc,53,query,sizeof(query),again,sizeof(again))||memcmp(requirements,again,sizeof(again)))return 50;
+            if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)<5||wh_get64(out)>6)return 51;
+            puts("V06 METADATA SCHEDULING PASS queries=4 invalid_unchanged=2 timeline_range=5..6");
+        }
         wh_put64(b,7);if(wh_rpc_call(&rpc,33,b,8,NULL,0)!=-1)return 27;
         wh_put64(b,0);if(wh_rpc_call(&rpc,33,b,8,NULL,0)!=-1)return 28;
         wh_put64(b,5);if(wh_rpc_call(&rpc,33,b,8,NULL,0))return 29;
