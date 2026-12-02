@@ -2,7 +2,7 @@
 //! V06C: bounded persistent coherent buffers on one Vulkan device.
 //! The buffer API is independent of the batch-local V04 fixture handles.
 use ash::{vk,Device,Instance};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,VecDeque};
 pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
 const MIB:u64=1024*1024;
@@ -205,10 +205,60 @@ type RootData=(u64,[u8;128]);
 enum OrderedGroup{
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
 }
+// Idle objects have no guest handle. Retain only a small bounded FIFO of
+// recently retired identities; taking a hit transfers exclusive ownership.
+struct IdlePipelines<K,V>{limit:usize,entries:VecDeque<(K,V)>}
+impl<K:Eq,V> IdlePipelines<K,V>{
+    fn new(limit:usize)->Self{Self{limit,entries:VecDeque::new()}}
+    fn len(&self)->usize{self.entries.len()}
+    fn take(&mut self,key:&K)->Option<V>{
+        let index=self.entries.iter().position(|(k,_)|k==key)?;
+        self.entries.remove(index).map(|(_,value)|value)
+    }
+    fn retire(&mut self,key:K,value:V){
+        if self.limit==0{return;}
+        debug_assert!(!self.entries.iter().any(|(k,_)|k==&key));
+        if self.entries.len()==self.limit{self.entries.pop_front();}
+        self.entries.push_back((key,value));
+    }
+    fn evict_oldest(&mut self){self.entries.pop_front();}
+    fn clear(&mut self){self.entries.clear();}
+}
+#[cfg(test)]
+mod idle_pipeline_tests{
+    use super::*;
+    #[test]fn bounded_fifo_and_exclusive_reactivation(){
+        let mut idle=IdlePipelines::new(2);
+        idle.retire(1,10);idle.retire(2,20);
+        assert_eq!(idle.take(&1),Some(10));
+        assert_eq!(idle.take(&1),None);
+        idle.retire(1,11);idle.retire(3,30);
+        assert_eq!(idle.take(&2),None);
+        assert_eq!(idle.len(),2);
+        idle.evict_oldest();
+        assert_eq!(idle.take(&1),None);
+        assert_eq!(idle.take(&3),Some(30));
+        assert_eq!(idle.len(),0);
+    }
+    #[test]fn disabled_and_drop_boundaries(){
+        use std::{cell::Cell,rc::Rc};
+        struct Probe(Rc<Cell<usize>>);
+        impl Drop for Probe{fn drop(&mut self){self.0.set(self.0.get()+1);}}
+        let drops=Rc::new(Cell::new(0));
+        let mut disabled=IdlePipelines::new(0);
+        disabled.retire(1,Probe(drops.clone()));
+        assert_eq!(drops.get(),1);
+        let mut idle=IdlePipelines::new(1);
+        idle.retire(1,Probe(drops.clone()));idle.retire(2,Probe(drops.clone()));
+        assert_eq!(drops.get(),2);
+        let live=idle.take(&2).unwrap();idle.clear();assert_eq!(drops.get(),2);
+        drop(live);assert_eq!(drops.get(),3);
+    }
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
@@ -217,6 +267,7 @@ impl Store{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
         let runtime=runtime_budget()?;
+        let reuse=std::env::var("WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE").as_deref()==Ok("1");
         let arena_capacity=match std::env::var("WORMHOLE_NATIVE_GPU_ARENA_MIB"){
             Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|(16..=4095).contains(n)).ok_or(Error::Invalid)?*MIB;
                 if !bda||runtime.is_none_or(|budget|n>=budget){return Err(Error::Invalid);}Some(n)},
@@ -259,7 +310,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1120,8 +1171,14 @@ impl Store{
         if let Some((_,refs))=self.compute.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06 COMPUTE_REUSE id={id} refs={refs}");
+        }else if let Some(pipeline)=self.idle_compute.take(&identity){
+            self.compute.insert(identity,(pipeline,1));
+            println!("V06 COMPUTE_IDLE_HIT id={id}");
         }else{
             if self.compute.len()>=8{return Err(Error::Limit);}
+            // Idle compute allocations count against the existing eight-object
+            // cap. Evict before constructing another Vulkan allocation.
+            while self.compute.len()+self.idle_compute.len()>=8{self.idle_compute.evict_oldest();}
             let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words,package.inline.clone()).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
             self.compute.insert(identity,(pipeline,1));
             println!("V06Q COMPUTE_CREATE id={id}");
@@ -1134,7 +1191,10 @@ impl Store{
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
         let last=*refs==0;
         self.compute_handles.remove(&id);
-        if last{self.compute.remove(&identity);}
+        if last{
+            let (pipeline,_)=self.compute.remove(&identity).ok_or(Error::Backend)?;
+            self.idle_compute.retire(identity,pipeline);
+        }
         Ok(())
     }
     pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{self.compute_batch(&[[pipeline,buffer,offset]])}
@@ -1210,7 +1270,12 @@ impl Store{
         if let Some((_,refs))=self.pipelines.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06I PIPELINE_REUSE id={id} refs={refs}");
+        }else if let Some(pipeline)=self.idle_graphics.take(&identity){
+            self.pipelines.insert(identity,(pipeline,1));
+            println!("V06I PIPELINE_IDLE_HIT id={id}");
         }else{
+            // The original active graphics handle cap remains unchanged;
+            // idle objects never consume an active guest handle.
             let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
                 .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
             self.pipelines.insert(identity,(pipeline,1));
@@ -1225,7 +1290,10 @@ impl Store{
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
         let last=*refs==0;
         self.graphics_handles.remove(&id);
-        if last{self.pipelines.remove(&identity);}
+        if last{
+            let (pipeline,_)=self.pipelines.remove(&identity).ok_or(Error::Backend)?;
+            self.idle_graphics.retire(identity,pipeline);
+        }
         Ok(())
     }
     fn image_range()->vk::ImageSubresourceRange{
@@ -1574,7 +1642,7 @@ impl Drop for Store{
             let _=self.device.device_wait_idle();
             self.presenter.take();
             self.device.destroy_command_pool(self.pool,None);
-            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();
+            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}
