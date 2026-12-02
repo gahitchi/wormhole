@@ -87,13 +87,14 @@ def observe(out):
     try:
         if run("wineboot",["wineboot","--init"],120) or run("wineboot-wait",["wineserver","-w"],60):
             raise RuntimeError("Wine prefix setup failed")
-        for mode,args in (("connectivity",[]),("task-queue",["--task-queue"])):
-            result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,+loaddll")}
+        for mode,args in (("connectivity",[]),("task-queue",["--task-queue"]),
+                          ("user-capabilities",["--user-capabilities"])):
+            result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,+loaddll,+seh")}
             log = out/(mode+".log")
             if log.stat().st_size > 8*1024**2:
                 raise ValueError("reference log exceeds limit")
             lines = log.read_text(errors="replace").splitlines()
-            for field in ("runtime_initialize","title_id_query","connectivity_query"):
+            for field in ("runtime_initialize","title_id_query","connectivity_query","user_max_query"):
                 values = [m.group(1).lower() for line in lines if
                           (m:=re.fullmatch(field+r"=(0x[0-9a-fA-F]{8})",line))]
                 if len(values)==1: result[field]=values[0]
@@ -109,6 +110,31 @@ def observe(out):
             result["exact_native_load"] = (len(loaded)==1 and loaded[0][1].casefold()=="native"
                 and loaded[0][0].replace("\\\\","\\").casefold()==expected)
             result["task_queue_contract_marker"] = lines.count("task_queue_reference=pass")==1
+            # Preserve the specific first loader/exception boundary without
+            # publishing arbitrary process output or full debug traces.
+            result["initialization_returned"]="runtime_initialize" in result
+            diagnostic_patterns=(
+                ("missing_import",r"Library [A-Za-z0-9_.-]+\.dll .* not found"),
+                ("unimplemented_function",r"unimplemented function [A-Za-z0-9_.-]+(?:\.[A-Za-z0-9_@?]+)?"),
+                ("loader_error",r"(?:status|error|code)[ =:]+(?:0x)?[0-9a-fA-F]{8}\b"),
+                ("exception",r"(?:exception code|code=|code )0x[0-9a-fA-F]{8}\b"),
+            )
+            diagnostics=[]
+            for line in lines:
+                for kind,pattern_text in diagnostic_patterns:
+                    match=re.search(pattern_text,line,re.I)
+                    if match:
+                        # Keep only allowlisted technical characters and a
+                        # bounded diagnostic extent (independent app only).
+                        value=re.sub(r"[^A-Za-z0-9_.@? :()=-]","?",match.group(0))[:240]
+                        record={"kind":kind,"detail":value}
+                        if record not in diagnostics and len(diagnostics)<24:
+                            diagnostics.append(record)
+            result["loader_diagnostics"]=diagnostics
+            for field in ("user_max_available","user_signout_supported"):
+                values=[line.split("=",1)[1] for line in lines
+                        if re.fullmatch(field+r"=[01]",line)]
+                if len(values)==1: result[field]=int(values[0])
             report[mode]=result
             if run(mode+"-wait",["wineserver","-w"],60):
                 raise RuntimeError("Wine process cleanup failed")
@@ -118,6 +144,13 @@ def observe(out):
         report["connectivity_query_verified"]=report["runtime_initialized"] and c["exit_code"]==0 and c.get("connectivity_query")=="0x00000000"
         q=report["task-queue"]
         report["public_queue_control_verified"]=q["exact_native_load"] and q["module_path_matches"] and q["exit_code"]==0 and q["task_queue_contract_marker"]
+        u=report["user-capabilities"]
+        report["public_user_capabilities_observed"]=(
+            u["exact_native_load"] and u["module_path_matches"]
+            and u.get("runtime_initialize")=="0x00000000"
+            and u.get("user_max_query")=="0x00000000"
+            and u.get("user_max_available")==1
+            and u.get("user_signout_supported") in (0,1))
         report["observation_complete"]=True
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["observation_complete"]=False
