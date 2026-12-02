@@ -1,0 +1,121 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -503,23 +503,76 @@
+ // ---------------------------------------------------------------------------
+ // XNetworking (class 37e56907) and XDisplay (class 03f0fe74)
+ 
+-/// XNetworkingGetConnectivityHint: initialized, no connectivity.
++// Public Win32 NL_NETWORK_CONNECTIVITY_HINT (nldef.h). Use integers for
++// BOOLEAN/enum fields; neither an unexpected enum nor a noncanonical BOOL
++// should create an invalid Rust value.
++#[repr(C)]
++#[derive(Default)]
++struct Win32ConnectivityHint {
++    level: u32,
++    cost: u32,
++    approaching: u8,
++    over: u8,
++    roaming: u8,
++}
++const _: () = assert!(std::mem::size_of::<Win32ConnectivityHint>() == 12);
++
++fn map_network_hint(hint: &Win32ConnectivityHint) -> [u8; 16] {
++    let mut result = [0; 16];
++    // Win32 also defines Hidden (5), which has no GDK equivalent.
++    let level = if hint.level <= 4 { hint.level } else { 0 };
++    let cost = if hint.cost <= 3 { hint.cost } else { 0 };
++    result[0..4].copy_from_slice(&level.to_le_bytes());
++    result[4..8].copy_from_slice(&cost.to_le_bytes());
++    // Aggregate hint does not identify a specific network interface.
++    result[12] = u8::from(level != 0);
++    result[13] = u8::from(hint.approaching != 0);
++    result[14] = u8::from(hint.over != 0);
++    result[15] = u8::from(hint.roaming != 0);
++    result
++}
++
++fn read_network_hint() -> Result<[u8; 16], i32> {
++    use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32};
++    use windows_sys::Win32::Foundation::FreeLibrary;
++    type Query = unsafe extern "system" fn(*mut Win32ConnectivityHint) -> u32;
++    // Load only from the OS system directory; older Windows/Wine builds may
++    // lack this function. Do not introduce a mandatory import for it.
++    let name: Vec<u16> = "iphlpapi.dll\0".encode_utf16().collect();
++    let module = unsafe { LoadLibraryExW(name.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
++    if module.is_null() { return Err(super::NOT_IMPLEMENTED); }
++    let proc = unsafe { GetProcAddress(module, c"GetNetworkConnectivityHint".as_ptr().cast()) };
++    let result = if let Some(proc) = proc {
++        let query: Query = unsafe { std::mem::transmute(proc) };
++        let mut hint = Win32ConnectivityHint::default();
++        let status = unsafe { query(&mut hint) };
++        if status == 0 { Ok(map_network_hint(&hint)) }
++        else { Err((0x8007_0000u32 | (status & 0xffff)) as i32) }
++    } else { Err(super::NOT_IMPLEMENTED) };
++    unsafe { FreeLibrary(module) };
++    result
++}
++
++/// Report OS-provided aggregate hints, never a hard-coded connectivity state.
++/// This is not a test of reachability to a specific service.
+ pub(super) unsafe extern "system" fn network_hint(_: &Object, out: *mut u8) -> i32 {
+     if out.is_null() { return POINTER; }
+-    // { level, cost, ianaInterfaceType: u32; networkInitialized,
+-    //   approachingDataLimit, overDataLimit, roaming: bool } = 16 bytes.
+-    unsafe {
+-        out.write_bytes(0, 16);
+-        out.cast::<u32>().write_unaligned(1); // XNetworkingConnectivityLevelHint::None
+-        out.add(12).write(1); // networkInitialized
++    unsafe { out.write_bytes(0, 16) };
++    match read_network_hint() {
++        Ok(hint) => {
++            unsafe { std::ptr::copy_nonoverlapping(hint.as_ptr(), out, hint.len()) };
++            OK
++        }
++        Err(status) => status,
+     }
+-    OK
+ }
+ pub(super) unsafe extern "system" fn network_register(
+     _: &Object, _queue: usize, _context: *mut c_void, _callback: *mut c_void, token: *mut u64,
+ ) -> i32 {
+-    if !token.is_null() { unsafe { token.write(next_token()) } };
+-    OK
++    // No registration exists until real change notifications are implemented.
++    if token.is_null() { return POINTER; }
++    unsafe { token.write(0) };
++    super::NOT_IMPLEMENTED
+ }
+ 
+ /// XDisplayTryEnableHdrMode: XDisplayHdrModeResult::Disabled (2).
+@@ -737,6 +790,31 @@
+     }
+ 
+     #[test]
++    fn network_mapping_and_real_os_query() {
++        let h = Win32ConnectivityHint { level: 2, cost: 3, approaching: 1, over: 0, roaming: 255 };
++        let bytes = map_network_hint(&h);
++        assert_eq!(bytes, [2,0,0,0,3,0,0,0,0,0,0,0,1,1,0,1]);
++        let unknown = map_network_hint(&Win32ConnectivityHint { level: 5, cost: 99, ..Default::default() });
++        assert_eq!(unknown, [0;16]);
++        let this = &super::super::THREAD_OBJECT;
++        let mut buffer = [0xA5; 18];
++        let status = unsafe { network_hint(this, buffer.as_mut_ptr().add(1)) };
++        assert_eq!(buffer[0], 0xA5);
++        assert_eq!(buffer[17], 0xA5);
++        if status == OK {
++            assert!(buffer[1] <= 4 && buffer[5] <= 3);
++            assert_eq!(buffer[9..13], [0;4]);
++            assert_eq!(buffer[13], u8::from(buffer[1] != 0));
++        } else {
++            assert!(status < 0);
++            assert_eq!(buffer[1..17], [0;16]);
++        }
++        let mut token = u64::MAX;
++        assert_eq!(unsafe { network_register(this, 0, std::ptr::null_mut(), std::ptr::null_mut(), &mut token) }, super::super::NOT_IMPLEMENTED);
++        assert_eq!(token, 0);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];
