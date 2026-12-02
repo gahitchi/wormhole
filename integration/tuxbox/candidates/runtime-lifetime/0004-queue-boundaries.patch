@@ -1,0 +1,153 @@
+--- a/runtime/xgameruntime/src/queue.rs
++++ b/runtime/xgameruntime/src/queue.rs
+@@ -3,7 +3,7 @@
+ use super::{ABORT, INVALID, OK, Object, POINTER};
+ use std::collections::{HashMap, VecDeque};
+ use std::ffi::c_void;
+-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
++use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+ use std::time::{Duration, Instant};
+ 
+ type Callback = unsafe extern "system" fn(*mut c_void, bool);
+@@ -72,6 +72,7 @@
+     if out.is_null() {
+         return POINTER;
+     }
++    unsafe { out.write(0) };
+     let mut registry = lock(&HANDLES);
+     let Some(id) = registry.last.checked_add(1) else {
+         return OUT_OF_MEMORY;
+@@ -367,6 +368,7 @@
+ 
+ /// Queue `callback(context, false)` on port 0 (work) or 1 (completion).
+ pub(super) unsafe fn submit_port(handle: Handle, port: usize, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
++    if port > 1 { return INVALID; }
+     let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
+     let Some(q) = queue else { return INVALID };
+     let mut s = lock(&q.state);
+@@ -389,21 +391,36 @@
+     OK
+ }
+ 
+-// Port handles name one port of one queue. A composite queue built from two
+-// ports of the same queue is that queue; ports of different queues use the
+-// work port's queue for both (completions then run on its completion port).
+-static PORTS: LazyLock<Mutex<HashMap<usize, (Arc<Queue>, u32)>>> = LazyLock::new(Default::default);
++// Port handles identify a queue's port without owning the queue. Do not retain
++// dead queues indefinitely or recycle a stale token for an unrelated port.
++struct PortHandles {
++    last: usize,
++    entries: HashMap<usize, (Weak<Queue>, u32)>,
++}
++static PORTS: LazyLock<Mutex<PortHandles>> = LazyLock::new(|| Mutex::new(PortHandles {
++    last: 0x5000_0000, entries: HashMap::new(),
++}));
+ 
+ /// XTaskQueueGetPort (threading slot 14).
+ pub(super) unsafe extern "system" fn get_port(_: &Object, handle: Handle, port: u32, out: *mut usize) -> i32 {
+     if out.is_null() {
+         return POINTER;
+     }
++    unsafe { out.write(0) };
+     let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
+     let (Some(q), true) = (queue, port <= 1) else { return INVALID };
+     let mut ports = lock(&PORTS);
+-    let id = 0x5000_0000 + ports.len() * 2 + port as usize;
+-    ports.insert(id, (q, port));
++    ports.entries.retain(|_, (weak, _)| weak.strong_count() != 0);
++    let weak = Arc::downgrade(&q);
++    let id = if let Some((&id, _)) = ports.entries.iter()
++        .find(|(_, (existing, p))| *p == port && Weak::ptr_eq(existing, &weak)) {
++        id
++    } else {
++        let Some(id) = ports.last.checked_add(1) else { return OUT_OF_MEMORY };
++        ports.last = id;
++        ports.entries.insert(id, (weak, port));
++        id
++    };
+     unsafe { out.write(id) };
+     OK
+ }
+@@ -415,13 +432,77 @@
+     }
+     unsafe { out.write(0) };
+     let ports = lock(&PORTS);
+-    let (Some((work_queue, _)), Some((completion_queue, _))) = (ports.get(&work), ports.get(&completion)) else {
++    let (Some((work_queue, work_port)), Some((completion_queue, completion_port))) =
++        (ports.entries.get(&work), ports.entries.get(&completion)) else {
+         return INVALID;
+     };
+-    if !Arc::ptr_eq(work_queue, completion_queue) {
+-        super::report(format_args!("composite queue from ports of two queues uses the work queue for both"));
++    let (Some(work_queue), Some(completion_queue)) =
++        (work_queue.upgrade(), completion_queue.upgrade()) else { return INVALID };
++    // Retain the existing same-queue work/completion alias subset only.
++    // Other compositions require independent port routing and lifecycle.
++    if *work_port != 0 || *completion_port != 1 || !Arc::ptr_eq(&work_queue, &completion_queue) {
++        return super::NOT_IMPLEMENTED;
+     }
+-    let queue = Arc::clone(work_queue);
+     drop(ports);
+-    unsafe { publish(out, queue) }
++    unsafe { publish(out, work_queue) }
+ }
++
++#[cfg(test)]
++mod queue_boundary_tests {
++    use super::*;
++    use super::super::{NOT_IMPLEMENTED, THREAD_OBJECT};
++
++    #[test]
++    fn port_identity_and_stale_handle_lifetime() {
++        let this = &THREAD_OBJECT;
++        let (mut h, mut duplicate_handle) = (0, 0);
++        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut h) }, OK);
++        assert_eq!(unsafe { duplicate(this, h, &mut duplicate_handle) }, OK);
++        let (mut work, mut completion, mut again) = (0, 0, 0);
++        assert_eq!(unsafe { get_port(this, h, 0, &mut work) }, OK);
++        assert_eq!(unsafe { get_port(this, h, 1, &mut completion) }, OK);
++        assert_ne!(work, completion);
++        assert_eq!(unsafe { get_port(this, duplicate_handle, 0, &mut again) }, OK);
++        assert_eq!(work, again);
++        close(this, h);
++        assert_eq!(unsafe { get_port(this, duplicate_handle, 0, &mut again) }, OK);
++        assert_eq!(work, again);
++        close(this, duplicate_handle);
++        let mut output = usize::MAX;
++        assert_eq!(unsafe { create_composite(this, work, completion, &mut output) }, INVALID);
++        assert_eq!(output, 0);
++        let mut new_handle = 0;
++        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut new_handle) }, OK);
++        assert_eq!(unsafe { get_port(this, new_handle, 0, &mut again) }, OK);
++        assert_ne!(work, again);
++        close(this, new_handle);
++    }
++
++    #[test]
++    fn unsupported_compositions_and_invalid_ports_fail_without_outputs() {
++        let this = &THREAD_OBJECT;
++        let (mut a, mut b) = (0, 0);
++        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut a) }, OK);
++        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut b) }, OK);
++        let (mut aw, mut ac, mut bc) = (0, 0, 0);
++        assert_eq!(unsafe { get_port(this, a, 0, &mut aw) }, OK);
++        assert_eq!(unsafe { get_port(this, a, 1, &mut ac) }, OK);
++        assert_eq!(unsafe { get_port(this, b, 1, &mut bc) }, OK);
++        let mut out = usize::MAX;
++        assert_eq!(unsafe { get_port(this, a, 2, &mut out) }, INVALID);
++        assert_eq!(out, 0);
++        out = usize::MAX;
++        assert_eq!(unsafe { create_composite(this, aw, bc, &mut out) }, NOT_IMPLEMENTED);
++        assert_eq!(out, 0);
++        assert_eq!(unsafe { create_composite(this, aw, aw, &mut out) }, NOT_IMPLEMENTED);
++        assert_eq!(out, 0);
++        assert_eq!(unsafe { create_composite(this, ac, aw, &mut out) }, NOT_IMPLEMENTED);
++        assert_eq!(out, 0);
++        assert_eq!(unsafe { create_composite(this, aw, ac, &mut out) }, OK);
++        close(this, out);
++        unsafe extern "system" fn never(_: *mut c_void, _: bool) { panic!("unexpected callback") }
++        assert_eq!(unsafe { submit_port(a, 2, std::ptr::null_mut(), never, Duration::ZERO) }, INVALID);
++        close(this, a);
++        close(this, b);
++    }
++}
