@@ -9,23 +9,23 @@ const MAX_PACKAGE:usize=5*MAX_BLOB+28;
 const MAX_LIBRARY:usize=64*1024*1024;
 #[derive(Debug)]
 pub(crate) struct Package{pub root:Vec<u8>,pub vs_code:Vec<u8>,pub ps_code:Vec<u8>,pub vs:Vec<u32>,pub ps:Vec<u32>}
-fn split(data:&[u8],count:usize,limit:usize)->Result<Vec<&[u8]>,String>{
-    let header=count.checked_mul(4).ok_or("header overflow")?;
+fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
+    let header=N.checked_mul(4).ok_or("header overflow")?;
     if data.len()<header{return Err("truncated lengths".into());}
-    let mut at=header;let mut parts=Vec::with_capacity(count);
-    for field in data[..header].chunks_exact(4){
+    let mut at=header;let mut parts=[&data[..0];N];
+    for (part,field) in parts.iter_mut().zip(data[..header].chunks_exact(4)){
         let size=u32::from_le_bytes(field.try_into().unwrap()) as usize;
         if size==0||size>limit{return Err("blob size limit".into());}
         let end=at.checked_add(size).ok_or("blob length overflow")?;
-        parts.push(data.get(at..end).ok_or("truncated blob")?);at=end;
+        *part=data.get(at..end).ok_or("truncated blob")?;at=end;
     }
     if at!=data.len(){return Err("unexpected trailing bytes".into());}
     Ok(parts)
 }
-pub(crate) fn request(data:&[u8])->Result<Vec<&[u8]>,String>{let p=split(data,3,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
+pub(crate) fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
 fn parse(data:&[u8])->Result<Package,String>{
     if !data.starts_with(b"WHPSO1\0\0"){return Err("invalid package magic".into());}
-    let p=split(&data[8..],5,MAX_BLOB)?;
+    let p=split::<5>(&data[8..],MAX_BLOB)?;
     for blob in &p[..3]{containers::validate_if_container(blob)?;}
     let vs=ash::util::read_spv(&mut Cursor::new(p[3])).map_err(|e|e.to_string())?;
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
@@ -73,7 +73,7 @@ mod tests{
         let mut packet=Vec::new();
         for n in [2u32,1,3]{packet.extend(n.to_le_bytes());}
         packet.extend(b"abcdef");
-        assert_eq!(request(&packet).unwrap(),vec![&b"ab"[..],&b"c"[..],&b"def"[..]]);
+        assert_eq!(request(&packet).unwrap(),[&b"ab"[..],&b"c"[..],&b"def"[..]]);
         for i in 0..packet.len(){assert!(request(&packet[..i]).is_err());}
         packet.push(0);assert!(request(&packet).is_err());
     }
@@ -84,7 +84,7 @@ const MAX_COMPUTE_PACKAGE:usize=3*MAX_BLOB+20;
 impl ComputePackage{
     fn parse(data:&[u8])->Result<Self,String>{
         if data.len()>MAX_COMPUTE_PACKAGE||!data.starts_with(b"WHCPSO1\0"){return Err("invalid compute package magic/size".into());}
-        let p=split(&data[8..],3,MAX_BLOB)?;
+        let p=split::<3>(&data[8..],MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
         Ok(Self{root:p[0].to_vec(),code:p[1].to_vec(),words:ash::util::read_spv(&mut Cursor::new(p[2])).map_err(|e|e.to_string())?,inline:None})
     }
@@ -99,12 +99,15 @@ impl ComputeLibrary{
     fn key(&self,root:&[u8],code:&[u8])->u64{self.hasher.hash_one((root,code))}
     fn insert(&mut self,package:ComputePackage)->Result<(),String>{
         let key=self.key(&package.root,&package.code);
+        self.insert_keyed(key,package).map(|_|())
+    }
+    fn insert_keyed(&mut self,key:u64,package:ComputePackage)->Result<usize,String>{
         let bucket=self.entries.entry(key).or_default();
         if bucket.iter().any(|p|p.root==package.root&&p.code==package.code){return Err("duplicate compute pipeline identity".into());}
         let size=package.root.len().checked_add(package.code.len()).and_then(|n|n.checked_add(package.words.len().checked_mul(4)?)).ok_or("compute package overflow")?;
         let bytes=self.bytes.checked_add(size).filter(|&n|n<=MAX_LIBRARY).ok_or("compute library byte budget")?;
         if self.count>=1024{return Err("compute library count budget".into());}
-        bucket.push(package);self.bytes=bytes;self.count+=1;Ok(())
+        let index=bucket.len();bucket.push(package);self.bytes=bytes;self.count+=1;Ok(index)
     }
     pub(crate) fn load(dir:&Path)->Result<Self,String>{
         let mut files=Vec::new();
@@ -140,23 +143,39 @@ impl ComputeLibrary{
         }
         Ok(result)
     }
-    pub(crate) fn resolve(&mut self,data:&[u8],software:bool)->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
-        if self.lookup(data)?.is_none(){
-            if std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").is_none(){return Ok(None);}
-            if self.count>=1024{return Err("compute library count budget".into());}
-            let p=split(data,2,MAX_BLOB)?;
-            let package=compile_runtime_compute(p[0],p[1],software)?;
-            self.insert(package)?;
-            println!("V06 COMPUTE_JIT_COMPILE packages={}",self.count);
-        }
-        self.lookup(data)
-    }
-    pub(crate) fn lookup(&self,data:&[u8])->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
-        let p=split(data,2,MAX_BLOB)?;
+    fn validated_request(data:&[u8])->Result<[&[u8];2],String>{
+        let p=split::<2>(data,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
-        let key=self.key(p[0],p[1]);
-        Ok(self.entries.get(&key).and_then(|bucket|bucket.iter().enumerate()
-            .find(|(_,e)|e.root==p[0]&&e.code==p[1]).map(|(index,e)|((key,index),e))))
+        Ok(p)
+    }
+    fn find(&self,key:u64,root:&[u8],code:&[u8])->Option<usize>{
+        self.entries.get(&key)?.iter().position(|e|e.root==root&&e.code==code)
+    }
+    pub(crate) fn resolve(&mut self,data:&[u8],software:bool)->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
+        let [root,code]=Self::validated_request(data)?;
+        let key=self.key(root,code);
+        let index=match self.find(key,root,code){
+            Some(index)=>index,
+            None=>{
+                if std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").is_none(){return Ok(None);}
+                if self.count>=1024{return Err("compute library count budget".into());}
+                let package=compile_runtime_compute(root,code,software)?;
+                // Compiler returns owned copies of the validated identity.
+                // Keep full-byte equality even if that implementation changes.
+                if package.root!=root||package.code!=code{return Err("compiled identity mismatch".into());}
+                let index=self.insert_keyed(key,package)?;
+                println!("V06 COMPUTE_JIT_COMPILE packages={}",self.count);
+                index
+            }
+        };
+        let package=self.entries.get(&key).and_then(|b|b.get(index)).ok_or("compute index missing")?;
+        Ok(Some(((key,index),package)))
+    }
+    #[cfg(test)]
+    pub(crate) fn lookup(&self,data:&[u8])->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
+        let [root,code]=Self::validated_request(data)?;
+        let key=self.key(root,code);
+        Ok(self.find(key,root,code).map(|index|((key,index),&self.entries[&key][index])))
     }
 }
 // The existing pipeline layout represents exactly one root UAV and its
@@ -245,6 +264,13 @@ mod compute_library_tests{
             assert_eq!(p.words,[i]);assert!(identities.insert(identity));
             assert_eq!(l.lookup(&request).unwrap().unwrap().0,identity);
         }
+        for i in [0u32,511,1023]{
+            let data=packet(&[1],&i.to_le_bytes());
+            let identity=l.lookup(&data).unwrap().unwrap().0;
+            let (resolved,p)=l.resolve(&data,false).unwrap().unwrap();
+            assert_eq!(resolved,identity);assert_eq!(p.words,[i]);
+        }
+        assert_eq!(l.count,1024);
         assert!(l.lookup(&packet(&[2],&3u32.to_le_bytes())).unwrap().is_none());
         assert!(l.lookup(&packet(&[1],&1024u32.to_le_bytes())).unwrap().is_none());
         assert!(l.insert(ComputePackage{root:vec![1],code:3u32.to_le_bytes().to_vec(),words:vec![999],inline:None}).is_err());
