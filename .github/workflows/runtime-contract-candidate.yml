@@ -29,54 +29,7 @@ jobs:
       - name: Fetch exact public source and verify patch identities
         run: |
           set -euo pipefail
-          root="$RUNNER_TEMP/runtime-contract-source"
-          git init -q "$root"
-          git -C "$root" config core.autocrlf false
-          git -C "$root" fetch --depth=1 https://github.com/brcly/TuxBox.git 11a278a993652c6d0b39399531282d10705daddc
-          git -C "$root" checkout --detach FETCH_HEAD
-          test "$(git -C "$root" rev-parse HEAD)" = 11a278a993652c6d0b39399531282d10705daddc
-          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/lib.rs)" = 171d3faa46f1400146c6fd9bbd460f5c82b6d18e
-          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/services.rs)" = e94635ae64e6e150380a0857632c0bff12d412a5
-          # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
-          patches="$RUNNER_TEMP/runtime-contract-patches"
-          mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch 0008-network-hint.patch 0009-package-boundary.patch 0010-local-link-observation.patch; do
-            git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
-          done
-          test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
-          test "$(git hash-object --no-filters "$patches/0002-async-storage-contracts.patch")" = ec496908b62d7f70fbd9a60ede654774004b3b2a
-          git -C "$root" apply --check "$patches/0001-checked-lifetime.patch" "$patches/0002-async-storage-contracts.patch"
-          git -C "$root" apply "$patches/0001-checked-lifetime.patch" "$patches/0002-async-storage-contracts.patch"
-          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/lib.rs)" = 9202c205a9acb465f8a80d262c216a5454ee5612
-          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/services.rs)" = 04a64d832f933d26030728cf952c96f609b41382
-          test "$(git hash-object --no-filters "$patches/0003-canceled-work.patch")" = 5fd273d62e94276dd9e3eb5525995d3e1476a51b
-          git -C "$root" apply --check "$patches/0003-canceled-work.patch"
-          git -C "$root" apply "$patches/0003-canceled-work.patch"
-          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/src/queue.rs")" = 91fce485f8db4987d1c9b132c9bed06e917372db
-          test "$(git hash-object --no-filters "$patches/0004-queue-boundaries.patch")" = f564ec0a969c952df37ce23dab6d0eaace7d75ac
-          git -C "$root" apply --check "$patches/0004-queue-boundaries.patch"
-          git -C "$root" apply "$patches/0004-queue-boundaries.patch"
-          test "$(git hash-object --no-filters "$patches/0005-completion-drain.patch")" = 6f04c1ec370039074ddd2266402bfe9a0230e866
-          git -C "$root" apply --check "$patches/0005-completion-drain.patch"
-          git -C "$root" apply "$patches/0005-completion-drain.patch"
-          test "$(git hash-object --no-filters "$patches/0006-accepted-queue-ownership.patch")" = 69130b0a0aa34958d0919982ea32063dfefde977
-          git -C "$root" apply --check "$patches/0006-accepted-queue-ownership.patch"
-          git -C "$root" apply "$patches/0006-accepted-queue-ownership.patch"
-          test "$(git hash-object --no-filters "$patches/0007-callback-pending.patch")" = 8baea7151c8fe843a98ab84e56ce4a671f13b6ff
-          git -C "$root" apply --check "$patches/0007-callback-pending.patch"
-          git -C "$root" apply "$patches/0007-callback-pending.patch"
-          test "$(git hash-object --no-filters "$patches/0008-network-hint.patch")" = 2c362d2d4f1c7a3c74e261f29519af95a967ea9c
-          git -C "$root" apply --check "$patches/0008-network-hint.patch"
-          git -C "$root" apply "$patches/0008-network-hint.patch"
-          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/src/probe.rs")" = 144dc043f8018e55ec2662b7e2e8153c0b933cc2
-          test "$(git hash-object --no-filters "$patches/0009-package-boundary.patch")" = ea5b20130a50848342343f2ee8df7dd56dad0181
-          git -C "$root" apply --check "$patches/0009-package-boundary.patch"
-          git -C "$root" apply "$patches/0009-package-boundary.patch"
-          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/Cargo.toml")" = 8d346f101d46402b50012bb34178d05f697cb905
-          test "$(git hash-object --no-filters "$patches/0010-local-link-observation.patch")" = 87e249881b5c4fd91d7b91b90f60753153aa68da
-          git -C "$root" apply --check "$patches/0010-local-link-observation.patch"
-          git -C "$root" apply "$patches/0010-local-link-observation.patch"
-          git -C "$root" diff --check
+          python3 integration/tuxbox/candidates/runtime-lifetime/prepare.py --out "$RUNNER_TEMP/runtime-contract-source"
       - name: Build and run narrow independent contract tests
         if: runner.os == 'Windows'
         run: |
