@@ -138,11 +138,11 @@ def prepare(a):
             v07.require_hash(by_name[name],digest)
         verify_optimized(a.optimized_run)
         runtime.select_integrated(a.runtime_qualification,[])
-        report.update(passed=True,staged_entries=len(new_records),
-                      reachable_modules=len(deps["modules"]))
         # Private metadata remains local. This is not a launch authorization.
         sup.atomic_json(out/"private-layout.json",{"layout":new_records,"hashes":hashes,
                         "bundle":str(bundle),"compiler":str(compiler),"entry":entry.name})
+        report.update(passed=True,staged_entries=len(new_records),
+                      reachable_modules=len(deps["modules"]))
     finally:
         sup.atomic_json(out/"preflight.json",report)
     print(json.dumps(report,indent=2))
