@@ -70,3 +70,49 @@ receipt and merge log. This is a reproducibility check against the public
 base, not an integration test against the unpublished retail checkpoint.
 The external slot 25 fixture's missing GUID definition was corrected with
 initguid.h; the original linker failure did not execute the fixture.
+
+## Next title run: local handoff
+
+Remote source qualification is distinct from the local retail runtime.
+The production texture-only patch is pinned to f817161, with parent
+86a97ef. Hosted runs 46941301381 and 46941981546 passed. The earlier
+standalone slot-25 test failed to link; its GUID declaration was corrected.
+The additional qualification workflow emits a hosted readiness receipt
+only after all tests and exact-patch staging succeed. Never treat that
+receipt as a hardware or title admission receipt.
+
+When the laptop is available, use the actual checkout whose HEAD is
+ aa1a4d6 (not a fresh clone of the public branch). From that checkout:
+
+```bash
+set -euo pipefail
+test "$(git rev-parse HEAD)" = "$(git rev-parse aa1a4d6)"
+git fetch --no-tags https://github.com/gahitchi/wormhole.git v07/texture-launch-ready
+helper=$(mktemp)
+trap 'rm -f "$helper"' EXIT
+git show FETCH_HEAD:tools/native-vulkan/stage_v07_texture.py > "$helper"
+out="$HOME/leonida-lab/texture-v07-stage.$(date +%Y%m%d-%H%M%S)"
+python3 "$helper" --repo "$PWD" --out "$out"
+printf 'STAGED_WORKTREE=%s/worktree\n' "$out"
+cat "$out/receipt.json"
+```
+
+Stop if the merge reports a conflict. Review the staged diff, preserving
+retail device interfaces and shared-fence semantics. Do not copy the public
+base DLL into the retail runtime. After review, create a local commit in
+that detached worktree only, then use the exact previous successful local
+build recipe to produce a matched provider DLL and native host, preserving
+any retail-specific exports, runtime controls, paths and flags. The public
+smoke-bundle builder is not automatically interchangeable with that recipe.
+Recompute the local bundle manifest and meet the existing qualification and
+launch checks; do not relabel an unqualified revision or reuse mismatched
+receipts. Keep experimental async flags disabled. Check RTX identity
+10de:28e1 and the existing memory/headroom gates. Run the same read-only
+package and prior launch profile with allocation tracing enabled. Preserve
+logs, full descriptor fields, result size/alignment, frame and stop reason.
+Success for this pass means actual progression beyond 0x344196, not merely
+returning a non-sentinel allocation size. Do not suppress the breakpoint.
+
+The local build and launch recipe was not included in the checkpoint report
+available remotely, so this runbook intentionally stops before building or
+launching. No title files or local binaries are present in hosted CI.

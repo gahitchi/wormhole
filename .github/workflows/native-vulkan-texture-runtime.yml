@@ -1,7 +1,7 @@
 name: V07 texture runtime integration
 on:
   push:
-    branches: [v07/texture-runtime-integration]
+    branches: [v07/texture-runtime-integration, v07/texture-launch-ready]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -94,6 +94,32 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" WINEARCH=win64 WINEDEBUG=-all
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT WORMHOLE_NATIVE_ALLOCATION_TRACE=1
           python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-abi-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-slot25" --marker "V07 SLOT25 ABI PASS external_dll=1 result_guard=1 input_immutable=1 mixed_order=2 invalid=4" --host-marker "V07 IMAGE_REQUIREMENTS width=3840 height=2160 format=28"
+      - name: Record qualified build identities
+        working-directory: crates/wormhole-vulkan
+        run: |
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import hashlib, json, os, pathlib, subprocess, sys
+          tmp=pathlib.Path(sys.argv[1])
+          inputs={
+              "provider": tmp/"d3d12_xs_native.dll",
+              "host": pathlib.Path("target/debug/native-host"),
+              "external_abi_guest": tmp/"xbox-texture-allocation-abi-guest.exe",
+              "texture_guest": tmp/"xbox-texture-allocation-guest.exe",
+              "stage_receipt": tmp/"texture-stage-proof/receipt.json",
+              "metadata_log": tmp/"texture-4k-metadata/guest.log",
+              "allocation_log": tmp/"texture-4k-allocate/guest.log",
+              "abi_log": tmp/"texture-slot25/guest.log",
+          }
+          r={"format":"wormhole-v07-hosted-texture-readiness-v1",
+             "revision":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+             "run_id":os.environ["GITHUB_RUN_ID"],
+             "scope":"hosted_software_vulkan_and_published_base_abi",
+             "hardware_qualified":False,"retail_checkpoint_integrated":False,
+             "title_execution_authorized":False,
+             "sha256":{k:hashlib.sha256(p.read_bytes()).hexdigest() for k,p in inputs.items()}}
+          (tmp/"texture-readiness.json").write_text(json.dumps(r,indent=2)+"\n")
+          print("V07 HOSTED TEXTURE READINESS PASS retail=0 hardware=0")
+          PY
       - name: Shutdown Wine
         if: always()
         run: WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" timeout 20 wineserver -k || true
@@ -108,3 +134,4 @@ jobs:
             ${{ runner.temp }}/texture-slot25/*.log
             ${{ runner.temp }}/texture-stage-proof/receipt.json
             ${{ runner.temp }}/texture-stage-proof/apply.log
+            ${{ runner.temp }}/texture-readiness.json
