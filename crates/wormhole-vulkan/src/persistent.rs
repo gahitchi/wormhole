@@ -280,11 +280,53 @@ mod idle_pipeline_tests{
         drop(live);assert_eq!(drops.get(),3);
     }
 }
+// The Store owns the queue's timeline during persistent operations. A
+// successful wait proves completion; an issued ticket alone never does.
+// Context's independent batch backend invalidates the cached observation
+// before handing the same semaphore to another producer.
+#[derive(Debug)]
+struct TimelineProgress{completed:Option<u64>,pending:Option<u64>}
+impl TimelineProgress{
+    fn new()->Self{Self{completed:None,pending:None}}
+    fn observe(&mut self,value:u64)->Result<()>{
+        if self.pending.is_some()||self.completed.is_some_and(|old|value<old){return Err(Error::Backend);}
+        self.completed=Some(value);Ok(())
+    }
+    fn next(&self)->Result<(u64,u64)>{
+        if self.pending.is_some(){return Err(Error::Backend);}
+        let current=self.completed.ok_or(Error::Backend)?;
+        Ok((current,current.checked_add(1).ok_or(Error::Backend)?))
+    }
+    fn issued(&mut self,ticket:u64){debug_assert_eq!(self.next().ok().map(|(_,n)|n),Some(ticket));self.pending=Some(ticket);}
+    fn finish(&mut self){if let Some(ticket)=self.pending.take(){self.completed=Some(ticket);}}
+    fn needs_wait(&self,ticket:u64)->Result<bool>{
+        let current=self.completed.ok_or(Error::Backend)?;
+        if ticket==0||ticket>self.pending.unwrap_or(current){return Err(Error::Invalid);}
+        Ok(ticket>current)
+    }
+}
+#[cfg(test)]
+mod timeline_progress_tests{
+    use super::*;
+    #[test]fn issued_tickets_are_not_completed(){
+        let mut p=TimelineProgress::new();
+        assert!(p.next().is_err());p.observe(1).unwrap();
+        assert_eq!(p.next().unwrap(),(1,2));p.issued(2);
+        assert!(p.next().is_err());assert!(p.observe(2).is_err());
+        assert!(!p.needs_wait(1).unwrap());assert!(p.needs_wait(2).unwrap());
+        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(3).is_err());
+        p.finish();assert!(!p.needs_wait(2).unwrap());assert_eq!(p.next().unwrap(),(2,3));
+        assert!(p.observe(1).is_err());
+        p.completed=None;assert!(p.next().is_err());p.observe(7).unwrap();
+        assert_eq!(p.next().unwrap(),(7,8));assert!(!p.needs_wait(2).unwrap());
+        p.observe(u64::MAX).unwrap();assert!(p.next().is_err());
+    }
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
@@ -335,7 +377,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -594,7 +636,7 @@ impl Store{
         if self.table_snapshots.values().any(|&(backing,_,_,_)|backing==id){return Err(Error::Invalid);}
         if let Some(&(_,_,_,slot))=self.table_snapshots.get(&id){
             self.drain()?;
-            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
             arena.ranges.retire(slot.id,done).map_err(|_|Error::Backend)?;
             arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
@@ -671,14 +713,14 @@ impl Store{
     }
     fn enqueue_sparse_binds(&mut self,handle:vk::Buffer,binds:&[vk::SparseMemoryBind])->Result<u64>{
         self.drain()?;
-        let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
-        let next=current.checked_add(1).ok_or(Error::Backend)?;
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
         let sem=[self.timeline];let waits=[current];let signals=[next];
         let buffers=[vk::SparseBufferMemoryBindInfo::default().buffer(handle).binds(binds)];
         let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits).signal_semaphore_values(&signals);
         let info=vk::BindSparseInfo::default().wait_semaphores(&sem).signal_semaphores(&sem).buffer_binds(&buffers).push_next(&mut timeline);
         unsafe{self.device.queue_bind_sparse(self.queue,&[info],vk::Fence::null())?;}
-        self.pending=Some(next);Ok(next)
+        self.progress.issued(next);Ok(next)
     }
     pub(crate) fn sparse_set(&mut self,id:u64,offset:u64,resident:bool)->Result<()>{
         let b=self.sparse.get(&id).ok_or(Error::Invalid)?;
@@ -940,32 +982,42 @@ impl Store{
         }
         Ok(data)
     }
+    fn completed_timeline(&mut self)->Result<u64>{
+        if self.progress.completed.is_none(){
+            let observed=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            self.progress.observe(observed)?;
+        }
+        self.progress.completed.ok_or(Error::Backend)
+    }
     pub(crate) fn drain(&mut self)->Result<()>{
-        if let Some(ticket)=self.pending{
+        if let Some(ticket)=self.progress.pending{
             unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-            self.pending=None;
+            self.progress.finish();
         }
         Ok(())
     }
+    // A separate batch backend uses this semaphore only after draining.
+    // Re-observe the actual counter on the next persistent operation.
+    pub(crate) fn invalidate_timeline(&mut self)->Result<()>{
+        self.drain()?;self.progress.completed=None;Ok(())
+    }
     pub(crate) fn wait_ticket(&mut self,ticket:u64)->Result<()>{
-        let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
-        if ticket==0||ticket>current.max(self.pending.unwrap_or(0)){return Err(Error::Invalid);}
-        if ticket>current{
-            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-        }
-        if self.pending.is_some_and(|p|p<=ticket){self.pending=None;}
+        self.completed_timeline()?;
+        if self.progress.needs_wait(ticket)?{self.drain()?;}
         println!("V06R WAIT ticket={ticket}");
         Ok(())
     }
     fn submit(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<()>{
         let ticket=self.enqueue(record)?;
         self.drain()?;
-        if unsafe{self.device.get_semaphore_counter_value(self.timeline)?}!=ticket{return Err(Error::Backend);}
+        if self.progress.completed!=Some(ticket){return Err(Error::Backend);}
         Ok(())
     }
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
         self.drain()?;
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
         let d=&self.device;let cb=self.cb;
         unsafe{
             d.reset_command_pool(self.pool,vk::CommandPoolResetFlags::empty())?;
@@ -984,8 +1036,6 @@ impl Store{
                 .dst_access_mask(vk::AccessFlags2::HOST_READ|vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             d.end_command_buffer(cb)?;
-            let current=d.get_semaphore_counter_value(self.timeline)?;
-            let next=current.checked_add(1).ok_or(Error::Backend)?;
             let commands=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
             if let Some((acquired,finished))=wsi{
                 // Keep the WSI handoff in one queue-ordered chain. The legacy
@@ -1004,7 +1054,7 @@ impl Store{
                 let signals=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
                 d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
             }
-            self.pending=Some(next);
+            self.progress.issued(next);
             Ok(next)
         }
     }
@@ -1659,7 +1709,7 @@ impl Store{
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
         if let Some(slot)=slot{
             self.drain()?;
-            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
             arena.ranges.retire(slot,done).map_err(|_|Error::Backend)?;
             arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
