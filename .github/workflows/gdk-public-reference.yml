@@ -171,13 +171,110 @@ jobs:
           }
           $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
           Get-Content -LiteralPath $receiptPath
+      - name: Observe official app-local PC runtime with independent reference executable
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $receipt = Get-Content -LiteralPath (Join-Path $out 'reference.json') -Raw | ConvertFrom-Json -AsHashtable
+          $appReceipt = [ordered]@{
+            scope = 'independent_public_pc_gdk_app_local_reference'
+            sdk_version = $env:GDK_VERSION
+            runtime_initialized = $false
+            app_local_module_observed = $false
+            connectivity_query_verified = $false
+            account_or_entitlement_verified = $false
+            console_abi_verified = $false
+            title_execution_verified = $false
+          }
+          $appReceiptPath = Join-Path $out 'app-local-reference.json'
+          if ($receipt['runtime_availability'] -ne 'not_present') {
+            $appReceipt['probe_outcome'] = 'skipped_system_runtime_present'
+            $appReceipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $appReceiptPath
+            Get-Content -LiteralPath $appReceiptPath
+            exit 0
+          }
+          $sdk = Join-Path $env:RUNNER_TEMP "public-gdk-packages\Microsoft.GDK.Windows.$env:GDK_VERSION\native\261000\windows\bin\x64"
+          $runtime = Join-Path $sdk 'xgameruntime.dll'
+          $expected = '7852DFD8DAE0D74D82419A9740AF7996725DD8CC2AEE0D32BA7E145E8DCB0AC3'
+          if ((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash -cne $expected) {
+            throw 'Unexpected public x64 runtime identity'
+          }
+          $inventorySource = Join-Path $env:GITHUB_WORKSPACE 'tests\gdk-service-reference\app_local_inventory.py'
+          $inventoryJson = python $inventorySource --sdk-bin $sdk | Out-String
+          if ($LASTEXITCODE -ne 0) { throw 'Official SDK static dependency inventory failed' }
+          $inventory = $inventoryJson | ConvertFrom-Json -AsHashtable
+          $inventoryJson | Set-Content -LiteralPath (Join-Path $out 'app-local-inventory.json')
+          foreach ($entry in $inventory['files']) {
+            $candidate = Join-Path $sdk $entry['name']
+            $signature = Get-AuthenticodeSignature -LiteralPath $candidate
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+              throw "SDK dependency signature not verified: $($entry['name'])"
+            }
+            if ((Get-FileHash -LiteralPath $candidate -Algorithm SHA256).Hash -ine $entry['sha256']) {
+              throw "SDK dependency identity changed: $($entry['name'])"
+            }
+          }
+          # Microsoft's app-local PC deployment is exercised only with our
+          # own public-SDK reference executable, never another application.
+          $app = Join-Path $out 'app-local'
+          New-Item -ItemType Directory -Path $app | Out-Null
+          Copy-Item -LiteralPath (Join-Path $out 'connectivity.exe') -Destination $app
+          foreach ($entry in $inventory['files']) {
+            Copy-Item -LiteralPath (Join-Path $sdk $entry['name']) -Destination $app
+            if ((Get-FileHash -LiteralPath (Join-Path $app $entry['name']) -Algorithm SHA256).Hash -ine $entry['sha256']) {
+              throw "Copied reference dependency identity mismatch: $($entry['name'])"
+            }
+          }
+          $appReceipt['staged_dlls'] = @($inventory['files'] | ForEach-Object { $_['name'] })
+          $appReceipt['external_imports'] = $inventory['external_imports']
+          $appReceipt['dynamic_dependencies_verified'] = $false
+          $appReceipt['vendor_runtime_sha256'] = $expected
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $process = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -WorkingDirectory $app -RedirectStandardOutput (Join-Path $out 'app-local-probe.log') -RedirectStandardError (Join-Path $out 'app-local-probe-error.log') -PassThru
+            if (!$process.WaitForExit(30000)) {
+              $process.Kill()
+              $appReceipt['probe_outcome'] = 'timeout'
+            } else {
+              $process.WaitForExit()
+              $appReceipt['probe_exit_code'] = $process.ExitCode
+              $log = Get-Content -LiteralPath (Join-Path $out 'app-local-probe.log') -Raw
+              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?$')
+              if ($module.Count -eq 1) {
+                $appReceipt['runtime_module_path'] = $module[0].Groups[1].Value
+                $appReceipt['app_local_module_observed'] = ($module[0].Groups[1].Value -ieq (Join-Path $app 'xgameruntime.dll'))
+              }
+              $result = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})\s*$')
+              if ($result.Count -eq 1) {
+                $hr = $result[0].Groups[1].Value.ToLowerInvariant()
+                $appReceipt['runtime_initialize_hresult'] = $hr
+                $appReceipt['runtime_initialized'] = ($hr -match '^0x[0-7]')
+                $appReceipt['probe_outcome'] = if ($appReceipt['runtime_initialized']) { 'initialized' } else { 'initialization_failed' }
+                $query = [regex]::Matches([string]$log, '(?m)^connectivity_query=(0x[0-9a-fA-F]{8})\s*$')
+                if ($query.Count -eq 1) {
+                  $appReceipt['connectivity_query_hresult'] = $query[0].Groups[1].Value.ToLowerInvariant()
+                }
+                $appReceipt['connectivity_query_verified'] = ($process.ExitCode -eq 0 -and $appReceipt['runtime_initialized'] -and $appReceipt['app_local_module_observed'] -and $query.Count -eq 1 -and $query[0].Groups[1].Value -match '^0x[0-7]')
+              } else {
+                $appReceipt['probe_outcome'] = 'no_unique_initializer_result'
+              }
+              Write-Host $log
+            }
+          } finally {
+            $env:PATH = $oldPath
+          }
+          $appReceipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $appReceiptPath
+          Get-Content -LiteralPath $appReceiptPath
       - name: Preserve reference evidence only
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: public-gdk-reference-evidence
           path: |
-            ${{ runner.temp }}/public-gdk-reference/reference.json
+            ${{ runner.temp }}/public-gdk-reference/*.json
             ${{ runner.temp }}/public-gdk-reference/*.log
           if-no-files-found: warn
           retention-days: 7
