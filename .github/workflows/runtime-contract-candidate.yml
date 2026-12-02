@@ -13,8 +13,12 @@ concurrency:
   cancel-in-progress: true
 jobs:
   contracts:
-    runs-on: windows-2025
-    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
@@ -36,7 +40,7 @@ jobs:
           # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
           patches="$RUNNER_TEMP/runtime-contract-patches"
           mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch 0008-network-hint.patch 0009-package-boundary.patch; do
+          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch 0008-network-hint.patch 0009-package-boundary.patch 0010-local-link-observation.patch; do
             git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
           done
           test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
@@ -68,8 +72,13 @@ jobs:
           test "$(git hash-object --no-filters "$patches/0009-package-boundary.patch")" = ea5b20130a50848342343f2ee8df7dd56dad0181
           git -C "$root" apply --check "$patches/0009-package-boundary.patch"
           git -C "$root" apply "$patches/0009-package-boundary.patch"
+          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/Cargo.toml")" = 8d346f101d46402b50012bb34178d05f697cb905
+          test "$(git hash-object --no-filters "$patches/0010-local-link-observation.patch")" = 87e249881b5c4fd91d7b91b90f60753153aa68da
+          git -C "$root" apply --check "$patches/0010-local-link-observation.patch"
+          git -C "$root" apply "$patches/0010-local-link-observation.patch"
           git -C "$root" diff --check
       - name: Build and run narrow independent contract tests
+        if: runner.os == 'Windows'
         run: |
           set -euo pipefail
           rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
@@ -78,6 +87,7 @@ jobs:
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc runtime_contract_tests -- --test-threads=1
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc queue_boundary_tests -- --test-threads=1
       - name: Link actual DLL and execute existing independent lifecycle control
+        if: runner.os == 'Windows'
         shell: pwsh
         timeout-minutes: 5
         env:
@@ -124,5 +134,24 @@ jobs:
           }
           Write-Host $control
           Write-Host 'DLL export and independent lifecycle control PASS; no optional services or title execution'
+      - name: Independent Wine local-network observation
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-gnu
+          export WINEPREFIX="$RUNNER_TEMP/wine-runtime-contracts" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          cd "$RUNNER_TEMP/runtime-contract-source"
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu local_link -- --nocapture --test-threads=1
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu network_mapping_and_real_os_query -- --nocapture --test-threads=1
+          timeout 60s wineserver -w
       - name: Qualification boundary
         run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
