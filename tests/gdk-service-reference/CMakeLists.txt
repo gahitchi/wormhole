@@ -15,5 +15,5 @@ target_compile_definitions(wormhole-gdk-connectivity PRIVATE
   _GAMING_DESKTOP WINAPI_FAMILY=WINAPI_FAMILY_DESKTOP_APP)
 target_include_directories(wormhole-gdk-connectivity PRIVATE "${GDK_GAMEKIT}/Include")
 target_link_libraries(wormhole-gdk-connectivity PRIVATE
-  "${GDK_GAMEKIT}/Lib/amd64/xgameruntime.lib")
+  "${GDK_GAMEKIT}/Lib/amd64/xgameruntime.lib" Advapi32)
 target_compile_options(wormhole-gdk-connectivity PRIVATE /W4 /WX)
