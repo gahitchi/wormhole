@@ -68,9 +68,9 @@ jobs:
           @echo off
           call "$dev" || exit /b 1
           cd /d "$out" || exit /b 1
-          cl /nologo /std:c++17 /EHsc /W4 /WX /D_GAMING_DESKTOP /DWINAPI_FAMILY=WINAPI_FAMILY_DESKTOP_APP /I"$inc" "$source" "$lib" /Fe:"$exe" || exit /b 1
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_GAMING_DESKTOP /DWINAPI_FAMILY=WINAPI_FAMILY_DESKTOP_APP /I"$inc" "$source" "$lib" Advapi32.lib /Fe:"$exe" || exit /b 1
           "@ | Set-Content -LiteralPath $batch -Encoding ascii
-          & cmd.exe /d /c $batch
+          & cmd.exe /d /c $batch 2>&1 | Tee-Object -FilePath (Join-Path $out 'build.log')
           if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $exe)) { throw 'Public SDK reference build failed' }
           $receipt = [ordered]@{
             scope = 'independent_public_pc_gdk_reference'
@@ -127,6 +127,6 @@ jobs:
           name: public-gdk-reference-evidence
           path: |
             ${{ runner.temp }}/public-gdk-reference/reference.json
-            ${{ runner.temp }}/public-gdk-reference/probe*.log
+            ${{ runner.temp }}/public-gdk-reference/*.log
           if-no-files-found: warn
           retention-days: 7
