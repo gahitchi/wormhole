@@ -17,7 +17,7 @@ import subprocess
 import sys
 
 import prepare
-from qualify_wine import EXPORTS, MARKER, checked_run, digest, exports, imports
+from qualify_wine import EXPORTS, MARKER, checked_run, digest, exports, imports, verify_native_load
 
 TARGET = "x86_64-pc-windows-gnu"
 TOOLCHAIN = "1.95.0"
@@ -107,11 +107,7 @@ def run(source, out):
     lines = log.read_text(errors="replace").splitlines()
     if lines.count(MARKER) != 1:
         raise ValueError("independent control marker missing or ambiguous")
-    loaded = [line for line in lines if "trace:loaddll:" in line and
-              re.search(r'\\xgameruntime\.dll" at [0-9a-fA-F]+: native$', line, re.I)]
-    expected = '"Z:' + str(dll).replace("/", "\\") + '"'
-    if len(loaded) != 1 or expected.casefold() not in loaded[0].casefold():
-        raise ValueError("native load did not resolve the qualified DLL")
+    loaded_path = verify_native_load(lines, dll)
     if digest(dll) != dll_sha or digest(guest) != guest_sha:
         raise ValueError("candidate binary changed")
     prepare.verify_files(source, prepare.FINAL)
@@ -127,6 +123,7 @@ def run(source, out):
         "exports": EXPORTS,
         "imported_dlls": dependencies,
         "native_load_verified": True,
+        "native_load_path": loaded_path,
         "lifecycle_control_verified": True,
         "local_msvc_binary_verified": False,
         "optional_services_enabled": False,
