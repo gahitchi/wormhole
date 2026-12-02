@@ -64,7 +64,38 @@ def verify_native_load(lines, dll):
     return observed
 
 
-def qualify(out, sdk, local_source):
+SHARED_PATCH = "f2ecb885ac5ca9f55552cfbb59c71eeeca681c29"
+SHARED_QUEUE = "cb4797c6ad4731f85f61230260571a40c25989a9"
+SHARED_CONTROL = "e364688133a9ac9a6c8b0d574491ebe4991eb94c"
+SHARED_MARKER = "SHARED TASK PORT DLL PASS routing=exact cancellation=isolated nested=retained stale=rejected"
+
+
+def prepare_shared(source, revision, out):
+    """Apply the exact hosted-qualified shared-port extension, separately."""
+    root = "integration/tuxbox/candidates/shared-task-ports/"
+    patch = prepare.git(prepare.REPO, "cat-file", "blob",
+                        revision + ":" + root + "0001-shared-task-ports.patch")
+    control = prepare.git(prepare.REPO, "cat-file", "blob",
+                          revision + ":" + root + "shared-ports-control.cpp")
+    if prepare.blob(patch) != SHARED_PATCH or prepare.blob(control) != SHARED_CONTROL:
+        raise ValueError("shared-port candidate identity mismatch")
+    prepare.verify_files(source, prepare.FINAL)
+    prepare.git(source, "apply", "--check", "-", data=patch)
+    prepare.git(source, "apply", "-", data=patch)
+    expected = dict(prepare.FINAL)
+    expected["runtime/xgameruntime/src/queue.rs"] = SHARED_QUEUE
+    prepare.verify_files(source, expected)
+    prepare.git(source, "diff", "--check")
+    changed = prepare.git(source, "diff", "--name-only", "-z").decode().split("\0")
+    if set(filter(None, changed)) != set(expected):
+        raise ValueError("unexpected shared-port changed source inventory")
+    control_path = out / "shared-ports-control.cpp"
+    with control_path.open("xb") as stream:
+        stream.write(control)
+    return expected, control_path
+
+
+def qualify(out, sdk, local_source, shared_ports=False):
     if not sys.platform.startswith("linux"):
         raise ValueError("this procedure requires Linux")
     out = Path(out).absolute()
@@ -80,6 +111,9 @@ def qualify(out, sdk, local_source):
     print(f"RUN_DIRECTORY={out}", flush=True)
     source = out / "source"
     prepared = prepare.prepare(source, local_source)
+    expected_sources = dict(prepare.FINAL)
+    if shared_ports:
+        expected_sources, control_source = prepare_shared(source, prepared["wormhole_revision"], out)
     env = os.environ.copy()
     # Do not inherit settings that select optional runtime services or
     # redirect a package drive. Use a fresh private Wine prefix.
@@ -102,6 +136,22 @@ def qualify(out, sdk, local_source):
     provider = source / "build/xgameruntime"
     dll = provider / "xgameruntime.dll"
     guest = provider / "runtime-control.exe"
+    if shared_ports:
+        # Use the pinned upstream cross-MSVC toolchain exactly as build.py
+        # uses it for the original independent runtime-control executable.
+        builder = source / "build.py"
+        if builder.read_bytes() != prepare.git(source, "cat-file", "blob", prepare.REVISION + ":build.py"):
+            raise ValueError("upstream build helper identity mismatch")
+        shared_guest = provider / "shared-ports-control.exe"
+        checked_run([sys.executable, "-I", "-B", "-c",
+                     "import runpy,sys; from pathlib import Path; "
+                     "b=runpy.run_path(sys.argv[1]); t=b['Toolchain'](); "
+                     "s=Path(sys.argv[2]); o=Path(sys.argv[3]); "
+                     "obj=t.compile(s,o.parent,'/W4','/WX'); "
+                     "t.link(o,obj,'xgameruntime.lib','kernel32.lib')",
+                     str(builder), str(control_source), str(shared_guest)],
+                    env, source, out / "shared-control-build.log", 120)
+        shared_sha = digest(shared_guest)
     dll_sha = digest(dll)
     guest_sha = digest(guest)
     data = dll.read_bytes()
@@ -117,6 +167,10 @@ def qualify(out, sdk, local_source):
         control_log = out / "runtime-control.log"
         checked_run(["wine", str(guest)], control_env, provider, control_log, 90)
         checked_run(["wineserver", "-w"], env, out, out / "control-wait.log", 60)
+        if shared_ports:
+            shared_log = out / "shared-ports-control.log"
+            checked_run(["wine", str(shared_guest)], control_env, provider, shared_log, 90)
+            checked_run(["wineserver", "-w"], env, out, out / "shared-control-wait.log", 60)
     finally:
         if (out / "prefix").is_dir():
             subprocess.run(["wineserver", "-k"], env=env, cwd=out, timeout=30,
@@ -129,7 +183,7 @@ def qualify(out, sdk, local_source):
     loaded_path = verify_native_load(lines, dll)
     if digest(dll) != dll_sha or digest(guest) != guest_sha:
         raise ValueError("candidate binary changed during validation")
-    prepare.verify_files(source, prepare.FINAL)
+    prepare.verify_files(source, expected_sources)
     receipt = {
         "scope": "independent_wine_dll_lifecycle_control",
         "source_preparation": prepared,
@@ -148,6 +202,25 @@ def qualify(out, sdk, local_source):
         "title_execution_verified": False,
         "gameplay_verified": False,
     }
+    if shared_ports:
+        if shared_log.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("shared-port log exceeds reviewed limit")
+        shared_lines = shared_log.read_text(errors="replace").splitlines()
+        if shared_lines.count(SHARED_MARKER) != 1:
+            raise ValueError("missing or ambiguous shared-port control marker")
+        shared_loaded_path = verify_native_load(shared_lines, dll)
+        if digest(shared_guest) != shared_sha:
+            raise ValueError("shared-port executable changed during validation")
+        if prepare.blob(control_source.read_bytes()) != SHARED_CONTROL:
+            raise ValueError("shared-port control source changed")
+        receipt.update(shared_port_control_verified=True,
+                       shared_port_patch_blob=SHARED_PATCH,
+                       shared_port_control_blob=SHARED_CONTROL,
+                       shared_port_guest_sha256=shared_sha,
+                       shared_port_log_sha256=digest(shared_log),
+                       shared_port_native_load_path=shared_loaded_path,
+                       final_source_blobs=expected_sources)
+        print(SHARED_MARKER, flush=True)
     with (out / "qualification.json").open("x", encoding="utf-8") as file:
         json.dump(receipt, file, indent=2, sort_keys=True)
         file.write("\n")
@@ -160,9 +233,10 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--sdk", type=Path, required=True)
     parser.add_argument("--local-source", type=Path)
+    parser.add_argument("--shared-ports", action="store_true", help="qualify the separately pinned shared-port extension")
     args = parser.parse_args()
     try:
-        print(json.dumps(qualify(args.out, args.sdk, args.local_source), indent=2))
+        print(json.dumps(qualify(args.out, args.sdk, args.local_source, args.shared_ports), indent=2))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Qualification failed: {error}\n")
 
