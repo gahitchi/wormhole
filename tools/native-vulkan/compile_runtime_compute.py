@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from qualify_leonida_compiler import PIN, TREE, require
@@ -185,24 +186,15 @@ def main():
                 with contextlib.redirect_stdout(sys.stderr):
                     receipt = validate_cached_package(out, key)
             else:
-                code = t / "code.bin"
-                code.write_bytes(raw)
-                command = [sys.executable, "-I", str(pathlib.Path(__file__).with_name("compile_rdna2.py")),
-                           "--source", str(a.source.resolve()), "--code", str(code), "--wave", "64",
-                           "--threads", "64", "1", "1", "--user-sgprs", str(a.user_sgprs), "--abi", "tail", "--out", str(out)]
-                # compile_rdna2 imports its sibling modules; isolated mode requires
-                # inserting the trusted script directory explicitly.
-                script = pathlib.Path(__file__).with_name("compile_rdna2.py").resolve()
-                command = [sys.executable, "-I", "-B", "-c",
-                           "import runpy,sys; from pathlib import Path; p=Path(sys.argv.pop(1)); sys.path.insert(0,str(p.parent)); sys.argv[0]=str(p); runpy.run_path(str(p),run_name='__main__')",
-                           str(script)] + command[3:]
-                if a.software_integer:
-                    command.append("--software-integer")
-                result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=240, check=False)
-                if result.returncode:
-                    sys.stderr.buffer.write(result.stdout[-4096:])
-                    raise RuntimeError("runtime compiler failed")
-                receipt = json.loads((out / "receipt.json").read_text())
+                # The bridge is already an isolated Python process. Invoke
+                # the trusted package builder directly rather than spawning
+                # another interpreter and writing a second copy of the ISA.
+                from compile_rdna2 import compile_package
+                with contextlib.redirect_stdout(sys.stderr):
+                    receipt = compile_package(a.source, raw, out, wave=64,
+                                              threads=[64, 1, 1], user_sgprs=a.user_sgprs,
+                                              abi="tail", software_integer=a.software_integer,
+                                              validator=validator, deadline=time.monotonic() + 240)
             module = (out / "shader.spv").read_bytes()
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
