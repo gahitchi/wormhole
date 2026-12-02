@@ -5,7 +5,7 @@
 #include <XGameRuntime.h>
 #include <XNetworking.h>
 #include <XGame.h>
-#include <XUser.h>
+#include "vendor_runtime_backend.h"
 #include <cstdint>
 #include <XTaskQueue.h>
 #include <cstdio>
@@ -98,7 +98,11 @@ int main(int argc, char** argv)
     const bool queue_mode = argc == 2 && std::strcmp(argv[1], "--task-queue") == 0;
     const bool user_mode = argc == 2 && std::strcmp(argv[1], "--user-capabilities") == 0;
     if (argc != 1 && !queue_mode && !user_mode) return 64;
-    const HRESULT init = XGameRuntimeInitialize();
+    wormhole::public_runtime::VendorBackend backend;
+    wormhole::public_runtime::Session session(backend);
+    const auto init_result = session.open();
+    if (!init_result) return 65;
+    const HRESULT init = static_cast<HRESULT>(*init_result);
     std::printf("runtime_initialize=0x%08lx\n", static_cast<unsigned long>(init));
     // Observe the module selected by the documented public initializer.
     // A failed initialization may unload the DLL; absence is not proof
@@ -114,36 +118,38 @@ int main(int argc, char** argv)
     if (FAILED(init)) {
         return 2;
     }
-    struct RuntimeGuard {
-        ~RuntimeGuard() { XGameRuntimeUninitialize(); }
-    } guard;
 
     if (queue_mode) return task_queue_probe();
     if (user_mode) {
         // Read-only platform capability observation. No user is acquired,
         // signed in or out, and no credentials or user identifiers are read.
-        std::uint32_t maximum = 0;
-        const HRESULT hr = XUserGetMaxUsers(&maximum);
+        const auto capacity = session.user_capacity_available();
+        const auto signout = session.signout_supported();
+        if (!capacity.status || !signout) return 65;
+        const HRESULT hr = static_cast<HRESULT>(*capacity.status);
         report_hr("user_max_query", hr);
-        std::printf("user_max_available=%u\n", static_cast<unsigned>(SUCCEEDED(hr) && maximum != 0));
-        std::printf("user_signout_supported=%u\n", static_cast<unsigned>(XUserIsSignOutPresent()));
+        std::printf("user_max_available=%u\n", static_cast<unsigned>(capacity.value.value_or(false)));
+        std::printf("user_signout_supported=%u\n", static_cast<unsigned>(*signout));
         return SUCCEEDED(hr) ? 0 : 5;
     }
 
     // Observe the public metadata contract without printing the identifier.
-    std::uint32_t title_id = 0;
-    const HRESULT metadata = XGameGetXboxTitleId(&title_id);
+    const auto title = session.title_available();
+    if (!title.status) return 65;
+    const HRESULT metadata = static_cast<HRESULT>(*title.status);
     report_hr("title_id_query", metadata);
-    std::printf("title_id_available=%u\n", static_cast<unsigned>(SUCCEEDED(metadata)));
+    std::printf("title_id_available=%u\n", static_cast<unsigned>(title.value.value_or(false)));
 
-    XNetworkingConnectivityHint hint{};
-    const HRESULT result = XNetworkingGetConnectivityHint(&hint);
+    const auto network = session.connectivity();
+    if (!network.status) return 65;
+    const HRESULT result = static_cast<HRESULT>(*network.status);
     std::printf("connectivity_query=0x%08lx\n", static_cast<unsigned long>(result));
     if (FAILED(result)) {
         return 3;
     }
-    std::printf("network_initialized=%u\n", static_cast<unsigned>(hint.networkInitialized));
-    std::printf("connectivity_level_hint=%u\n", static_cast<unsigned>(hint.connectivityLevel));
+    if (!network.value) return 65;
+    std::printf("network_initialized=%u\n", static_cast<unsigned>(network.value->initialized));
+    std::printf("connectivity_level_hint=%u\n", network.value->level);
     std::printf("endpoint_reachability=not_tested\n");
     std::printf("identity_and_entitlements=not_tested\n");
     // A successful query does not mean the network is ready or connected.
