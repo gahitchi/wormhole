@@ -14,9 +14,8 @@ static int send_all(SOCKET s,const void *data,size_t n){
 /* Scatter/gather keeps the existing wire bytes but avoids a separate
  * send for the header. Winsock may report a partial write; advance across
  * both buffers without duplicating or skipping bytes. */
-static int send_frame(SOCKET s,uint8_t head[8],const void *body,size_t n){
-    WSABUF buffers[2]={{8,(CHAR *)head},{(ULONG)n,(CHAR *)body}};
-    DWORD first=0,count=n?2:1;
+static int send_parts(SOCKET s,WSABUF *buffers,DWORD count){
+    DWORD first=0;
     while(first<count){
         DWORD sent=0;
         if(WSASend(s,buffers+first,count-first,&sent,0,NULL,NULL)||!sent)return 0;
@@ -27,6 +26,10 @@ static int send_frame(SOCKET s,uint8_t head[8],const void *body,size_t n){
         buffers[first].buf+=sent;buffers[first].len-=sent;
     }
     return 1;
+}
+static int send_frame(SOCKET s,uint8_t head[8],const void *body,size_t n){
+    WSABUF buffers[2]={{8,(CHAR *)head},{(ULONG)n,(CHAR *)body}};
+    return send_parts(s,buffers,n?2:1);
 }
 static int recv_all(SOCKET s,void *data,size_t n){
     char *p=data;
@@ -88,19 +91,46 @@ int wh_rpc_connect(WhRpc *rpc){
 fail:
     wh_rpc_disconnect(rpc);return 0;
 }
+/* Upload directly from caller-owned bytes. The entire transfer remains
+ * synchronous under the same channel lock. No pointer crosses the wire,
+ * and the socket-only path sends the exact original opcode 11 frame. */
+int32_t wh_rpc_upload(WhRpc *rpc,uint64_t buffer,uint64_t offset,const void *data,size_t n){
+    if(!rpc->ready||!data||!n||n>MAX_BYTES)return -1;
+    EnterCriticalSection(&rpc->lock);
+    int32_t status=-3;
+    if(rpc->socket!=INVALID_SOCKET){
+        uint8_t head[8],meta[20];
+        wh_put64(meta,buffer);wh_put64(meta+8,offset);
+        int sent;
+        if(rpc->arena){
+            memcpy(rpc->arena,data,n);
+            MemoryBarrier();
+            wh_put32(meta+16,(uint32_t)n);
+            wh_put32(head,30);wh_put32(head+4,20);
+            sent=send_frame(rpc->socket,head,meta,20);
+        }else{
+            wh_put32(head,11);wh_put32(head+4,(uint32_t)(n+16));
+            WSABUF parts[3]={{8,(CHAR *)head},{16,(CHAR *)meta},{(ULONG)n,(CHAR *)data}};
+            sent=send_parts(rpc->socket,parts,3);
+        }
+        if(sent)status=receive(rpc,NULL,0);
+        else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
+    }
+    LeaveCriticalSection(&rpc->lock);return status;
+}
 int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n){
     if(!rpc->ready||n>MAX_BYTES+16||out_n>MAX_BYTES||(!body&&n)||(!out&&out_n))return -1;
-    uint8_t head[8],arena_body[20];int shared_read=0;
+    if(op==11&&n>16&&!out_n){
+        const uint8_t *bytes=body;
+        return wh_rpc_upload(rpc,wh_get64(bytes),wh_get64(bytes+8),bytes+16,n-16);
+    }
+    uint8_t head[8];int shared_read=0;
     EnterCriticalSection(&rpc->lock);
     int32_t status=-3;
     if(rpc->socket!=INVALID_SOCKET){
         /* Transfer only payload bytes through the file-backed mapping.
            The control socket serializes access and acknowledges ownership. */
-        if(rpc->arena&&op==11&&n>16&&!out_n){
-            memcpy(arena_body,body,16);wh_put32(arena_body+16,(uint32_t)(n-16));
-            memcpy(rpc->arena,(const uint8_t *)body+16,n-16);
-            MemoryBarrier();body=arena_body;n=20;op=30;
-        }else if(rpc->arena&&op==12&&n==20&&out_n&&wh_get32((const uint8_t *)body+16)==out_n){
+        if(rpc->arena&&op==12&&n==20&&out_n&&wh_get32((const uint8_t *)body+16)==out_n){
             op=31;shared_read=1;
         }
         // On-demand compilation is synchronous; only the pipeline-create
