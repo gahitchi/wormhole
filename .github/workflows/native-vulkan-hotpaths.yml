@@ -32,7 +32,7 @@ jobs:
         run: |
           cargo +1.85.1 check --locked --all-targets
           cargo +1.85.1 test --locked --release --lib
-      - name: Verify warm shader cache identity and subprocess elimination
+      - name: Verify cold and warm shader package paths and integrity
         run: python3 tools/native-vulkan/test_shader_cache_hotpath.py
   software-copy:
     runs-on: ubuntu-24.04
@@ -44,7 +44,7 @@ jobs:
       - name: Install software Vulkan and independent PE fixture tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
       - name: Build exact release engine and PE copy/readback fixture
         working-directory: crates/wormhole-vulkan
@@ -72,10 +72,37 @@ jobs:
           grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-execution/host.log"
           grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-execution/host.log"
           timeout 60s wineserver -w
+      - name: Verify indexed graphics identities, pipeline reuse and retirement
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pso"
+          python3 ../../tools/native-vulkan/prepare_independent_pso.py --out "$out"
+          cp "$RUNNER_TEMP/hotpaths-pe/d3d12_xs_native.dll" "$out/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-pso-guest.c -luuid -o "$out/xbox-pso-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-pso-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-graphics" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_REUSE"
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 3
+          test "$(grep -c 'V06I PIPELINE_REUSE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 1
+          test "$(grep -c 'V06I PIPELINE_CREATE .*live=2$' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 2
+          grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$RUNNER_TEMP/hotpaths-graphics/guest.log"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-graphics/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-graphics/host.log"
+          timeout 60s wineserver -w
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: native-hotpaths-software-evidence
-          path: ${{ runner.temp }}/hotpaths-execution/*.log
+          path: |
+            ${{ runner.temp }}/hotpaths-execution/*.log
+            ${{ runner.temp }}/hotpaths-graphics/*.log
+            ${{ runner.temp }}/hotpaths-pso/receipt.json
           if-no-files-found: warn
           retention-days: 7
