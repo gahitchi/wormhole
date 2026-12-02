@@ -1,0 +1,71 @@
+name: Shared task port foundation
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'integration/tuxbox/candidates/shared-task-ports/**'
+      - '.github/workflows/shared-task-ports.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: shared-task-ports-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  contracts:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      TUXBOX_RUNTIME_SERVICES: '0'
+      TUXBOX_RUNTIME_PROBE: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Apply separately staged shared-port candidate to qualified base
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/shared-port-source"
+          python3 integration/tuxbox/candidates/runtime-lifetime/prepare.py --out "$root"
+          patch="$RUNNER_TEMP/shared-ports.patch"
+          git cat-file blob HEAD:integration/tuxbox/candidates/shared-task-ports/0001-shared-task-ports.patch > "$patch"
+          test "$(git hash-object --no-filters "$patch")" = f2ecb885ac5ca9f55552cfbb59c71eeeca681c29
+          test "$(git -C "$root" hash-object --no-filters runtime/xgameruntime/src/queue.rs)" = 43f9f8584f89e7de9f3e1d9c30b56396da852c82
+          git -C "$root" apply --check "$patch"
+          git -C "$root" apply "$patch"
+          git -C "$root" diff --check
+          git -C "$root" hash-object --no-filters runtime/xgameruntime/src/queue.rs
+      - name: Full independent runtime regression with shared port tests
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/shared-port-source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc -- --test-threads=1
+      - name: Full independent runtime regression under Wine
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-gnu
+          export WINEPREFIX="$RUNNER_TEMP/shared-port-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          cd "$RUNNER_TEMP/shared-port-source"
+          timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu -- --test-threads=1
+          timeout 60s wineserver -w
+      - name: Explicit qualification scope
+        run: echo "Independent candidate task queue foundation only; no launcher admission, game inputs, platform identity, or entitlement services."
