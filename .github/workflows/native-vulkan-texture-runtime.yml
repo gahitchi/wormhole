@@ -8,6 +8,13 @@ on:
       - 'tools/native-vulkan/stage_v07_texture.py'
       - 'tools/native-vulkan/test_stage_v07_texture.py'
       - '.github/workflows/native-vulkan-texture-runtime.yml'
+  pull_request:
+    branches: [v07/runtime-candidate-integration]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/stage_v07_texture.py'
+      - 'tools/native-vulkan/test_stage_v07_texture.py'
+      - '.github/workflows/native-vulkan-texture-runtime.yml'
   workflow_dispatch:
 permissions:
   contents: read
