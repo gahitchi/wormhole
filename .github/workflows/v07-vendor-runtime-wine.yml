@@ -1,0 +1,265 @@
+name: Official PC runtime Wine reference
+on:
+  pull_request:
+    branches: [v07/runtime-candidate-integration]
+    paths:
+      - 'tests/gdk-service-reference/**'
+      - '.github/workflows/v07-vendor-runtime-wine.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-reference:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      GDK_VERSION: '2610.0.9661'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Restore pinned official public PC SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Join-Path $env:RUNNER_TEMP 'public-gdk-packages'
+          New-Item -ItemType Directory -Path $packages | Out-Null
+          nuget install Microsoft.GDK.Windows -Version $env:GDK_VERSION -OutputDirectory $packages -Source https://api.nuget.org/v3/index.json -DependencyVersion Lowest -NonInteractive -DirectDownload
+          if ($LASTEXITCODE -ne 0) { throw 'Official public PC SDK restore failed' }
+          foreach ($name in @('Microsoft.GDK.Windows','Microsoft.GDK.Core')) {
+            if (!(Test-Path -LiteralPath (Join-Path $packages "$name.$env:GDK_VERSION"))) {
+              throw "Missing pinned SDK package $name"
+            }
+          }
+      - name: Compile independent public API reference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Join-Path $env:RUNNER_TEMP 'public-gdk-packages'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $headers = @(Get-ChildItem -LiteralPath $packages -Recurse -File -Filter XGameRuntime.h | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.DirectoryName 'XNetworking.h')
+          })
+          $libraries = @(Get-ChildItem -LiteralPath $packages -Recurse -File -Filter xgameruntime.lib | Where-Object {
+            $_.FullName -match '[\\/](x64|amd64)[\\/]'
+          })
+          # Prefer the Windows package if it contains both platform-specific
+          # files; otherwise accept a unique candidate across the public SDK.
+          $windows = @($headers | Where-Object { $_.FullName -match '[\\/]Microsoft\.GDK\.Windows\.' })
+          if ($windows.Count -gt 0) { $headers = $windows }
+          $windows = @($libraries | Where-Object { $_.FullName -match '[\\/]Microsoft\.GDK\.Windows\.' })
+          if ($windows.Count -gt 0) { $libraries = $windows }
+          if ($headers.Count -ne 1 -or $libraries.Count -ne 1) {
+            $headers | ForEach-Object { Write-Host $_.FullName }
+            $libraries | ForEach-Object { Write-Host $_.FullName }
+            throw 'Cannot uniquely identify public Windows GDK headers and x64 library'
+          }
+          $inc = $headers[0].DirectoryName
+          $lib = $libraries[0].FullName
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC not found' }
+          $dev = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'tests\gdk-service-reference\connectivity.cpp'
+          $exe = Join-Path $out 'connectivity.exe'
+          $batch = Join-Path $out 'build.cmd'
+          @"
+          @echo off
+          call "$dev" || exit /b 1
+          cd /d "$out" || exit /b 1
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_GAMING_DESKTOP /DWINAPI_FAMILY=WINAPI_FAMILY_DESKTOP_APP /I"$inc" "$source" "$lib" Advapi32.lib /Fe:"$exe" || exit /b 1
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch 2>&1 | Tee-Object -FilePath (Join-Path $out 'build.log')
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $exe)) { throw 'Public SDK reference build failed' }
+          $receipt = [ordered]@{
+            scope = 'independent_public_pc_gdk_reference'
+            sdk_version = $env:GDK_VERSION
+            header_sha256 = (Get-FileHash -LiteralPath $headers[0].FullName -Algorithm SHA256).Hash
+            library_sha256 = (Get-FileHash -LiteralPath $lib -Algorithm SHA256).Hash
+            build_verified = $true
+            runtime_initialized = $false
+            connectivity_query_verified = $false
+            console_abi_verified = $false
+            account_or_entitlement_verified = $false
+            title_execution_verified = $false
+          }
+          $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'reference.json')
+          Write-Host 'PUBLIC PC GDK REFERENCE BUILD PASS'
+      - name: Authenticate exact official PC runtime and package reference executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $sdk = Join-Path $env:RUNNER_TEMP "public-gdk-packages\Microsoft.GDK.Windows.$env:GDK_VERSION\native\261000\windows\bin\x64"
+          $runtime = Join-Path $sdk 'xgameruntime.dll'
+          $expected = '7852dfd8dae0d74d82419a9740af7996725dd8cc2aee0d32ba7e145e8dcb0ac3'
+          $signature = Get-AuthenticodeSignature -LiteralPath $runtime
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
+            throw 'Official runtime signature not verified'
+          }
+          if ((Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected) {
+            throw 'Unexpected official PC runtime identity'
+          }
+          $inventory = python tests/gdk-service-reference/app_local_inventory.py --sdk-bin $sdk | Out-String | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or @($inventory.files).Count -ne 1 -or $inventory.files[0].name -ine 'xgameruntime.dll') {
+            throw 'Static SDK runtime closure changed'
+          }
+          $receipt = [ordered]@{
+            sdk_version = $env:GDK_VERSION
+            runtime_sha256 = $expected
+            microsoft_signature_verified = $true
+            executable_sha256 = (Get-FileHash -LiteralPath (Join-Path $out 'connectivity.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+          }
+          $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'reference-input.json')
+          python -B tests/gdk-service-reference/vendor_export_comparison.py --runtime $runtime --out (Join-Path $out 'vendor-export-comparison.json')
+          if ($LASTEXITCODE -ne 0) { throw 'Static vendor export comparison failed' }
+          Push-Location tests/gdk-service-reference
+          try {
+            python -B -m unittest -v test_vendor_export_comparison
+            if ($LASTEXITCODE -ne 0) { throw 'Static export reporting tests failed' }
+          } finally { Pop-Location }
+      - name: Observe read-only user capabilities on Windows
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $app = Join-Path $env:RUNNER_TEMP 'public-gdk-user-control'
+          New-Item -ItemType Directory -Path $app | Out-Null
+          $receipt = Get-Content -LiteralPath (Join-Path $out 'reference-input.json') -Raw | ConvertFrom-Json
+          $dll = Join-Path $env:RUNNER_TEMP "public-gdk-packages\Microsoft.GDK.Windows.$env:GDK_VERSION\native\261000\windows\bin\x64\xgameruntime.dll"
+          Copy-Item -LiteralPath $dll -Destination (Join-Path $app 'xgameruntime.dll')
+          Copy-Item -LiteralPath (Join-Path $out 'connectivity.exe') -Destination (Join-Path $app 'connectivity.exe')
+          if ((Get-FileHash -LiteralPath (Join-Path $app 'xgameruntime.dll') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $receipt.runtime_sha256) {
+            throw 'Runtime bytes changed'
+          }
+          if ((Get-FileHash -LiteralPath (Join-Path $app 'connectivity.exe') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $receipt.executable_sha256) {
+            throw 'Reference executable changed'
+          }
+          $log = Join-Path $out 'windows-user-capabilities.log'
+          $err = Join-Path $out 'windows-user-capabilities.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--user-capabilities' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Public user capability query timed out'
+          }
+          Get-Content -LiteralPath $log
+          Write-Host "user_capability_exit=$($p.ExitCode)"
+          Write-Host 'No sign-in, sign-out or entitlement request issued.'
+          $log = Join-Path $out 'windows-network-events.log'
+          $err = Join-Path $out 'windows-network-events.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--network-events' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Public network notification control timed out'
+          }
+          Get-Content -LiteralPath $log
+          Write-Host "network_event_exit=$($p.ExitCode)"
+          Write-Host 'No endpoint connection or service authentication requested.'
+          $log = Join-Path $out 'windows-user-events.log'
+          $err = Join-Path $out 'windows-user-events.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--user-events' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Public user notification control timed out'
+          }
+          Get-Content -LiteralPath $log
+          Write-Host "user_event_exit=$($p.ExitCode)"
+          Write-Host 'No user added; event delivery and account interoperability remain untested.'
+          $log = Join-Path $out 'windows-combined-controls.log'
+          $err = Join-Path $out 'windows-combined-controls.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--qualified-controls' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Combined public runtime control timed out'
+          }
+          Get-Content -LiteralPath $log
+          if ($p.ExitCode -ne 0 -or @(Get-Content -LiteralPath $log | Where-Object { $_ -ceq 'combined_reference=pass' }).Count -ne 1) {
+            throw 'Combined public runtime control failed'
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: independent-gdk-reference-input
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/connectivity.exe
+            ${{ runner.temp }}/public-gdk-reference/reference-input.json
+          if-no-files-found: error
+          retention-days: 1
+  arch-wine-reference:
+    needs: build-reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: independent-gdk-reference-input
+          path: ${{ runner.temp }}/reference-input
+      - name: Restore exact authenticated public SDK inputs
+        run: |
+          set -euo pipefail
+          curl --fail --location --retry 2 --max-time 180 --max-filesize 536870912 \
+            https://api.nuget.org/v3-flatcontainer/microsoft.gdk.windows/2610.0.9661/microsoft.gdk.windows.2610.0.9661.nupkg \
+            --output "$RUNNER_TEMP/public-sdk.nupkg"
+          python3 -B tests/gdk-service-reference/wine_reference.py stage \
+            --package "$RUNNER_TEMP/public-sdk.nupkg" \
+            --evidence "$RUNNER_TEMP/reference-input" \
+            --out "$RUNNER_TEMP/wine-reference"
+      - name: Prepare disposable Arch Wine environment
+        run: |
+          set -euo pipefail
+          docker pull docker.io/library/archlinux:base
+          IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' docker.io/library/archlinux:base)
+          test -n "$IMAGE"
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/wine-reference/arch-image.txt"
+          # Arch's signed package repository, no arbitrary installation scripts.
+          # Package installation is separate from network-isolated execution.
+          cat > "$RUNNER_TEMP/arch-wine.Dockerfile" <<'DOCKER'
+          ARG BASE_IMAGE
+          FROM $BASE_IMAGE
+          ARG RUNNER_UID
+          ARG RUNNER_GID
+          RUN pacman -Syu --noconfirm --needed wine python shadow \
+              && groupadd -g "$RUNNER_GID" reference \
+              && useradd -m -u "$RUNNER_UID" -g "$RUNNER_GID" reference \
+              && pacman -Scc --noconfirm
+          USER reference
+          WORKDIR /work
+          DOCKER
+          docker build --pull=false --build-arg BASE_IMAGE="$IMAGE" \
+            --build-arg RUNNER_UID="$(id -u)" --build-arg RUNNER_GID="$(id -g)" \
+            -f "$RUNNER_TEMP/arch-wine.Dockerfile" -t wormhole-wine-reference:arch "$RUNNER_TEMP/reference-input"
+          docker run --rm --network none wormhole-wine-reference:arch \
+            sh -ec 'wine --version; pacman -Q wine python glibc' | tee "$RUNNER_TEMP/wine-reference/arch-packages.txt"
+      - name: Observe public APIs with Arch Wine and no network
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/wine-reference:/work" \
+            -v "$GITHUB_WORKSPACE/tests/gdk-service-reference/wine_reference.py:/reference.py:ro" \
+            wormhole-wine-reference:arch python3 -B /reference.py observe --out /work
+      - name: Validate scoped public runtime evidence
+        run: |
+          set -euo pipefail
+          cd tests/gdk-service-reference
+          python3 -B -m unittest -v test_reference_capabilities
+          python3 -B reference_capabilities.py \
+            --observation "$RUNNER_TEMP/wine-reference/reference.json" \
+            --input "$RUNNER_TEMP/wine-reference/input.json" \
+            --out "$RUNNER_TEMP/wine-reference/capabilities.json"
+          python3 -B -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get("public_combined_session_verified") is True else "Combined public session failed")' "$RUNNER_TEMP/wine-reference/reference.json"
+      - name: Retain observations only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: independent-arch-wine-reference-results
+          path: |
+            ${{ runner.temp }}/wine-reference/*.json
+            ${{ runner.temp }}/wine-reference/*.log
+            ${{ runner.temp }}/wine-reference/arch-*.txt
+          if-no-files-found: warn
+          retention-days: 7

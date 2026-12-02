@@ -1,0 +1,32 @@
+name: Network contract correctness
+on:
+  pull_request:
+    branches: [v07/runtime-candidate-integration]
+    paths:
+      - 'integration/tuxbox/candidates/runtime-lifetime/prepare_network_contract.py'
+      - '.github/workflows/v07-network-contract.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: windows-2025
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    env:
+      TUXBOX_RUNTIME_SERVICES: '0'
+      TUXBOX_RUNTIME_PROBE: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          python3 -B integration/tuxbox/candidates/runtime-lifetime/prepare_network_contract.py --out "$RUNNER_TEMP/network-contract"
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/network-contract/source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc network_mapping_and_real_os_query -- --nocapture --test-threads=1
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc local_link -- --nocapture --test-threads=1
+      - run: echo "Network contract only; no title execution or service admission."
