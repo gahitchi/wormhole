@@ -44,7 +44,7 @@ typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6];
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; } ComputeDispatch;
-typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count; ComputeDispatch dispatches[64]; unsigned ordered_count; uint8_t ordered[192]; } List;
+typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; } List;
 typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
@@ -200,7 +200,7 @@ static ULONG WINAPI release(Obj *o){
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
     case PIPELINE:{Pipeline *p=(Pipeline *)o;uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");release(&p->root->obj);break;}
-    case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);release(&l->allocator->obj);break;}
+    case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);free(l->dispatches);release(&l->allocator->obj);break;}
     default:break;
     }
     free(o);if(parent)release(&parent->obj);return 0;
@@ -1079,23 +1079,34 @@ static void WINAPI compute_constants(List *l,UINT index,UINT count,const void *d
 }
 static void WINAPI compute_constant(List *l,UINT index,UINT value,UINT offset){compute_constants(l,index,1,&value,offset);}
 static int root_equal(const Root *a,const Root *b){return a&&b&&a->compute==b->compute&&a->len==b->len&&!memcmp(a->bytes,b->bytes,a->len);}
+/* Allocate only when a list actually records compute work. Reset releases
+ * every retained object but keeps the bounded raw storage for reuse. */
+static int reserve_dispatch(List *l){
+    if(l->dispatch_count<l->dispatch_capacity)return 1;
+    if(l->dispatch_capacity>=64)return 0;
+    unsigned capacity=l->dispatch_capacity?l->dispatch_capacity*2:4;
+    ComputeDispatch *next=realloc(l->dispatches,capacity*sizeof(*next));
+    if(!next)return 0;
+    l->dispatches=next;l->dispatch_capacity=capacity;return 1;
+}
 static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
     if(!state_recording(l,1))return;
     if(x!=1||y!=1||z!=1||!l->pipeline||!l->pipeline->compute||!root_equal(l->pipeline->root,l->compute_root)){l->error=E_NOTIMPL;return;}
     if(l->dispatch_count==64||l->ordered_count>=192){l->error=E_INVALIDARG;return;}
-    l->ordered[l->ordered_count++]=(uint8_t)(64+l->dispatch_count);
     if(l->compute_root->inline_abi){
         uint32_t required=((1u<<l->compute_root->layout[1])-1)&~15u;
-        if(l->args.mask!=required){l->ordered_count--;l->error=E_INVALIDARG;return;}
-    }else if(!l->uav){l->ordered_count--;l->error=E_INVALIDARG;return;}
+        if(l->args.mask!=required){l->error=E_INVALIDARG;return;}
+    }else if(!l->uav){l->error=E_INVALIDARG;return;}
+    if(!reserve_dispatch(l)){l->error=E_OUTOFMEMORY;return;}
     Resource *snapshot=NULL,*backing=NULL;unsigned table_start=0;
     if(l->compute_root->inline_abi)for(unsigned i=0;i<l->compute_root->layout[0];i++){
         uint32_t p=l->compute_root->layout[2+i];if((p>>16)==0){
             table_start=(p>>8)&255;
             HRESULT hr=capture_compute_table(l,&snapshot,&backing);
-            if(FAILED(hr)){l->ordered_count--;l->error=hr;return;}
+            if(FAILED(hr)){l->error=hr;return;}
         }
     }
+    l->ordered[l->ordered_count++]=(uint8_t)(64+l->dispatch_count);
     addref(&l->pipeline->obj);if(l->uav)addref(&l->uav->obj);
     ComputeDispatch *c=&l->dispatches[l->dispatch_count++];*c=(ComputeDispatch){.pipeline=l->pipeline,.uav=l->uav,.offset=l->uav_offset};
     if(l->compute_root->inline_abi){c->args=l->args;for(unsigned i=0;i<32;i++)if(c->args.views[i])addref(&c->args.views[i]->obj);if(snapshot){c->args.views[table_start]=snapshot;c->args.table_backing=backing;}}
@@ -1231,7 +1242,13 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
     if(kinds>1||inline_count){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count;
-        uint8_t *packet=calloc(capacity,56);if(!packet)fatal("ordered packet allocation");
+        // Call-local storage: no queue-shared scratch or new lock ordering.
+        // Every transmitted record, including unused wire words, is zeroed.
+        uint8_t local[4096];
+        size_t bytes=capacity*56;
+        uint8_t *packet=bytes<=sizeof(local)?local:malloc(bytes);
+        if(!packet)fatal("ordered packet allocation");
+        memset(packet,0,bytes);
         size_t n=0;unsigned previous=0,groups=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j],kind=op>=128?21:op>=64?38:16;
@@ -1255,7 +1272,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
             n++;
         }
-        int32_t rc=n?wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0):0;free(packet);
+        int32_t rc=n?wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0):0;if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
@@ -1358,7 +1375,8 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     if(virtual_used&&!virtual_batch_live(count,lists))fatal("guest backing invalidated before submit");
     size_t total=0;for(UINT i=0;i<count;i++)total+=lists[i]->count;
     if(!total)return;
-    uint8_t *batch=malloc(total*40);if(!batch)fatal("copy batch allocation");
+    uint8_t local[64*40];
+    uint8_t *batch=total<=64?local:malloc(total*40);if(!batch)fatal("copy batch allocation");
     size_t next=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
         Copy *c=&lists[i]->copies[j];uint8_t *b=batch+next;next+=40;
@@ -1369,7 +1387,8 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
         uint8_t result[8];rc=wh_rpc_call(&q->parent->rpc,32,batch,total*40,result,8);
         if(!rc)queue->ticket=wh_get64(result);
     }else{rc=wh_rpc_call(&q->parent->rpc,16,batch,total*40,NULL,0);queue->ticket=0;}
-    free(batch);if(rc)fatal("native GPU copy batch failed");
+    if(batch!=local)free(batch);
+    if(rc)fatal("native GPU copy batch failed");
     if(virtual_used&&!virtual_batch_live(count,lists))fatal("guest backing invalidated during submit");
 }
 static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
