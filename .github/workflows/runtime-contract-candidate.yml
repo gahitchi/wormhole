@@ -105,8 +105,7 @@ jobs:
             4 = 'UninitializeApiImpl'
             5 = 'XErrorReport'
           }
-          $actual = [regex]::Matches($exports, '(?m)^\s*(\d+)\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*        run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
-)
+          $actual = [regex]::Matches($exports, '(?m)^\s*(\d+)\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)[ \t\r]*$')
           if ($actual.Count -ne 5) { throw 'Unexpected export count' }
           foreach ($entry in $actual) {
             $ordinal = [int]$entry.Groups[1].Value
