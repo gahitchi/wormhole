@@ -9,9 +9,9 @@ import statistics
 import sys
 from run import digest, run_process, write_json
 
-MARKER = "HOTPATH BENCH PASS socket_roundtrips=256 arena_roundtrips=16 copy_regions=8192 timeline=17"
+MARKER = "HOTPATH BENCH PASS socket_roundtrips=256 arena_roundtrips=16 copy_regions=8192 gapped_regions=4096 timeline=25"
 PHASES = {"socket_small": (256, 32768), "arena_bulk": (16, 33554432),
-          "copy_batch": (16, 524288)}
+          "copy_batch": (16, 524288), "copy_gapped": (8, 262144)}
 PATTERN = re.compile(r"HOTPATH BENCH phase=(\w+) iterations=(\d+) bytes=(\d+) ticks=(\d+) frequency=(\d+)")
 
 
@@ -111,15 +111,17 @@ def compare(args):
                 medians[key] = statistics.median(values)
             report["candidate_to_baseline"][phase] = medians["candidate"] / medians["baseline"]
         report["copy_policy_to_baseline"] = {
-            key: record["summary"]["copy_batch"]["median_ns"] /
-                 report["profiles"]["baseline"]["summary"]["copy_batch"]["median_ns"]
-            for key, record in report["profiles"].items()
+            phase: {key: record["summary"][phase]["median_ns"] /
+                         report["profiles"]["baseline"]["summary"][phase]["median_ns"]
+                    for key, record in report["profiles"].items()}
+            for phase in ("copy_batch", "copy_gapped")
         }
         # A correctness pass must not hide a substantial performance
         # regression. Allow 25% hosted measurement noise for this fixture.
         report["copy_regression_limit"] = 1.25
         report["copy_regression_gate_passed"] = (
-            report["candidate_to_baseline"]["copy_batch"] <= report["copy_regression_limit"])
+            all(report["candidate_to_baseline"][phase] <= report["copy_regression_limit"]
+                for phase in ("copy_batch", "copy_gapped")))
         if not report["copy_regression_gate_passed"]:
             raise RuntimeError("coalesced copy benchmark exceeds regression limit")
         report["status"] = "passed"
@@ -133,8 +135,9 @@ def compare(args):
         print("matched hotpaths status=" + report["status"])
         for phase, ratio in report.get("candidate_to_baseline", {}).items():
             print(f"HOTPATH RATIO phase={phase} candidate_to_baseline={ratio:.6f}")
-        for policy, ratio in report.get("copy_policy_to_baseline", {}).items():
-            print(f"HOTPATH COPY POLICY mode={policy} candidate_to_baseline={ratio:.6f}")
+        for phase, policies in report.get("copy_policy_to_baseline", {}).items():
+            for policy, ratio in policies.items():
+                print(f"HOTPATH COPY POLICY phase={phase} mode={policy} candidate_to_baseline={ratio:.6f}")
 
 
 def main():
