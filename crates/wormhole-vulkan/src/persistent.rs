@@ -1077,6 +1077,7 @@ impl Store{
         }
         self.progress.completed.ok_or(Error::Backend)
     }
+    pub(crate) fn has_pending_submission(&self)->bool{self.progress.pending.is_some()}
     pub(crate) fn drain(&mut self)->Result<()>{
         if let Some(ticket)=self.progress.pending{
             unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
