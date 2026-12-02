@@ -96,6 +96,28 @@ jobs:
           grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-graphics/host.log"
           grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-graphics/host.log"
           timeout 60s wineserver -w
+      - name: Verify persistent coherent compute root-data mapping
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-compute"
+          python3 ../../tools/native-vulkan/prepare_independent_compute.py --out "$out"
+          cp "$RUNNER_TEMP/hotpaths-pe/d3d12_xs_native.dll" "$out/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-compute-guest.c -luuid -o "$out/xbox-compute-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-compute-execution" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06 COMPUTE_UBO_MAP"
+          test "$(grep -c 'V06 COMPUTE_UBO_MAP' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-compute-execution/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-compute-execution/host.log"
+          timeout 60s wineserver -w
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -104,5 +126,7 @@ jobs:
             ${{ runner.temp }}/hotpaths-execution/*.log
             ${{ runner.temp }}/hotpaths-graphics/*.log
             ${{ runner.temp }}/hotpaths-pso/receipt.json
+            ${{ runner.temp }}/hotpaths-compute/receipt.json
+            ${{ runner.temp }}/hotpaths-compute-execution/*.log
           if-no-files-found: warn
           retention-days: 7
