@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence]
+    branches: [v07/shared-fence, v07/shared-fence-events]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -42,6 +42,7 @@ jobs:
           timeout 45 wineserver -w
           timeout 45 wine "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --controls-only | tee "$RUNNER_TEMP/shared-fence-controls.log"
           grep -Fx 'V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1' "$RUNNER_TEMP/shared-fence-controls.log"
+          grep -Fx 'V07 SHARED FENCE EVENT PASS pending=1 duplicate=1 lifetime=1 no-early-signal=1' "$RUNNER_TEMP/shared-fence-controls.log"
       - name: Build native Vulkan host
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 build --locked --bin native-host

@@ -85,6 +85,50 @@ static int controls(void){
     puts("V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1");
     return 0;
 }
+/* Deterministically hold a native ticket incomplete until the test opens
+ * its gate. This exercises the actual provider worker, not a mock worker. */
+typedef struct { MockTimeline timeline; HANDLE gate; } GatedTimeline;
+static HRESULT gated_poll(void *ctx,uint64_t *value){
+    GatedTimeline *g=ctx;return mock_poll(&g->timeline,value);
+}
+static HRESULT gated_wait(void *ctx,uint64_t ticket){
+    GatedTimeline *g=ctx;
+    if(WaitForSingleObject(g->gate,10000)!=WAIT_OBJECT_0)return E_FAIL;
+    return mock_wait(&g->timeline,ticket);
+}
+static int event_controls(void){
+    WhFenceDomain domain={0};
+    GatedTimeline g={{0},NULL};
+    g.gate=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(g.gate);
+    Fence *f=calloc(1,sizeof(*f));CHECK(f);
+    init_obj(&f->obj,fence_vt,FENCE,NULL);
+    CHECK(wh_fence_create(&f->backing,&domain,0,1)==S_OK);
+    HANDLE section=NULL;WhFence alias;
+    CHECK(wh_fence_export(&f->backing,&section)==S_OK);
+    CHECK(wh_fence_open(&alias,&domain,section)==S_OK);
+    CHECK(CloseHandle(section));
+    HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL),observer=NULL;
+    CHECK(event);
+    CHECK(DuplicateHandle(GetCurrentProcess(),event,GetCurrentProcess(),&observer,0,FALSE,DUPLICATE_SAME_ACCESS));
+    CHECK(fence_register_event(f,1,event,gated_poll,gated_wait,&g)==E_NOTIMPL);
+    CHECK(wh_fence_signal(&f->backing,gated_poll,&g,9,UINT64_C(0x100000009))==S_OK);
+    CHECK(fence_register_event(f,UINT64_C(0x10000000a),event,gated_poll,gated_wait,&g)==E_NOTIMPL);
+    CHECK(fence_register_event(f,1,INVALID_HANDLE_VALUE,gated_poll,gated_wait,&g)==E_INVALIDARG);
+    CHECK(fence_register_event(f,UINT64_C(0x100000009),event,gated_poll,gated_wait,&g)==S_OK);
+    CHECK(CloseHandle(event)); /* Worker owns its duplicate. */
+    CHECK(WaitForSingleObject(observer,0)==WAIT_TIMEOUT);
+    uint64_t v=99;
+    CHECK(wh_fence_completed(&alias,gated_poll,&g,&v)==S_OK&&v==0);
+    CHECK(release(&f->obj)==1); /* Worker retains the original backing. */
+    CHECK(SetEvent(g.gate));
+    CHECK(WaitForSingleObject(observer,10000)==WAIT_OBJECT_0);
+    CHECK(wh_fence_completed(&alias,gated_poll,&g,&v)==S_OK&&v==UINT64_C(0x100000009));
+    CHECK(CloseHandle(observer));CHECK(CloseHandle(g.gate));
+    wh_fence_destroy(&alias);
+    CHECK(InterlockedCompareExchange(&wh_fence_event_workers,0,0)==0);
+    puts("V07 SHARED FENCE EVENT PASS pending=1 duplicate=1 lifetime=1 no-early-signal=1");
+    return 0;
+}
 static HRESULT open_alias(Device *d,HANDLE handle,Fence **out){
     *out=NULL;
     Fence *f=calloc(1,sizeof(*f));if(!f)return E_OUTOFMEMORY;
@@ -130,7 +174,11 @@ static int native_roundtrip(void){
     uint64_t target=UINT64_C(0x100000001);
     CHECK(queue_signal(writer,f,target)==S_OK);
     uint64_t before=completed(alias);CHECK(before==0||before==target);
+    HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(event);
+    CHECK(on_completion(alias,target,event)==S_OK);
     release(&f->obj); /* alias must retain shared state and device */
+    CHECK(WaitForSingleObject(event,10000)==WAIT_OBJECT_0);
+    CHECK(CloseHandle(event));
     CHECK(queue_wait(reader,alias,target)==S_OK);
     CHECK(completed(alias)==target);
     CHECK(map(dst,0,&full,(void **)&mapped)==S_OK);
@@ -143,7 +191,7 @@ static int native_roundtrip(void){
     return 0;
 }
 int main(int argc,char **argv){
-    if(controls())return 1;
+    if(controls()||event_controls())return 1;
     if(argc==2&&!strcmp(argv[1],"--controls-only"))return 0;
     if(argc!=1)return 2;
     return native_roundtrip();

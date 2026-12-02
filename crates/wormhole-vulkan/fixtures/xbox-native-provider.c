@@ -1420,8 +1420,69 @@ static uint64_t WINAPI completed(Fence *f){
 static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
     return wh_fence_signal(&f->backing,fence_poll_ticket,f->obj.parent,0,n);
 }
+/* Bounded asynchronous event registration for a known pending native
+ * ticket. A waiter owns a duplicated handle and a fence reference (which
+ * retains its device/RPC session). No lock is held during the GPU wait.
+ * This is not a general wait-before-signal scheduler. */
+#define WH_FENCE_EVENT_LIMIT 64
+static volatile LONG wh_fence_event_workers;
+typedef struct {
+    Fence *f; HANDLE event; HMODULE module;
+    uint64_t ticket; WhFenceWait wait; void *ctx;
+} FenceEvent;
+static DWORD WINAPI fence_event_worker(void *arg){
+    FenceEvent *w=arg;
+    HRESULT hr=wh_fence_finish_wait(&w->f->backing,w->wait,w->ctx,w->ticket);
+    HANDLE event=w->event; HMODULE module=w->module;
+    release(&w->f->obj);
+    free(w);
+    InterlockedDecrement(&wh_fence_event_workers);
+    /* There is no asynchronous HRESULT return channel. Fail explicitly
+       rather than falsely reporting completion or leaving a silent hang. */
+    if(FAILED(hr))fatal("native fence event wait failed");
+    if(!SetEvent(event))fatal("native fence event delivery failed");
+    CloseHandle(event);
+    if(module!=GetModuleHandleW(NULL))FreeLibraryAndExitThread(module,0);
+    return 0;
+}
+static HRESULT fence_register_event(Fence *f,uint64_t n,HANDLE event,
+                                     WhFencePoll poll,WhFenceWait wait,void *ctx){
+    if(!event||event==INVALID_HANDLE_VALUE)return E_INVALIDARG;
+    uint64_t ticket=0;
+    HRESULT hr=wh_fence_prepare_wait(&f->backing,poll,ctx,n,&ticket);
+    if(FAILED(hr))return hr;
+    if(!ticket)return SetEvent(event)?S_OK:wh_fence_error();
+    if(InterlockedIncrement(&wh_fence_event_workers)>WH_FENCE_EVENT_LIMIT){
+        InterlockedDecrement(&wh_fence_event_workers);return E_OUTOFMEMORY;
+    }
+    FenceEvent *w=calloc(1,sizeof(*w));
+    if(!w){InterlockedDecrement(&wh_fence_event_workers);return E_OUTOFMEMORY;}
+    if(!DuplicateHandle(GetCurrentProcess(),event,GetCurrentProcess(),&w->event,
+                        EVENT_MODIFY_STATE,FALSE,0)){
+        hr=wh_fence_error();goto fail;
+    }
+    /* Keep DLL code resident until the worker has exited, even if the
+       application releases all wrappers and unloads the provider. */
+    if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                           (LPCWSTR)&wh_fence_event_workers,&w->module)){
+        hr=wh_fence_error();goto fail;
+    }
+    w->f=f;w->ticket=ticket;w->wait=wait;w->ctx=ctx;
+    addref(&f->obj);
+    HANDLE thread=CreateThread(NULL,0,fence_event_worker,w,0,NULL);
+    if(!thread){hr=wh_fence_error();release(&f->obj);goto fail;}
+    CloseHandle(thread);
+    return S_OK;
+fail:
+    if(w->module&&w->module!=GetModuleHandleW(NULL))FreeLibrary(w->module);
+    if(w->event)CloseHandle(w->event);
+    free(w);
+    InterlockedDecrement(&wh_fence_event_workers);
+    return hr;
+}
 static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
-    return wh_fence_on_completion(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,n,event);
+    if(event)return fence_register_event(f,n,event,fence_poll_ticket,fence_wait_ticket,f->obj.parent);
+    return wh_fence_on_completion(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,n,NULL);
 }
 static HRESULT WINAPI queue_signal(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;

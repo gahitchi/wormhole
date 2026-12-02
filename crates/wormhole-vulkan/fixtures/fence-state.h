@@ -163,28 +163,45 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
     ReleaseSRWLockExclusive(&wh_fence_lock);
     return hr;
 }
-static inline HRESULT wh_fence_on_completion(WhFence *f,WhFencePoll poll,
-                    WhFenceWait wait,void *ctx,uint64_t target,HANDLE event){
+/* Snapshot a satisfied condition or a real pending GPU ticket. Unknown
+ * future signals are deliberately not admitted by this scheduling model. */
+static inline HRESULT wh_fence_prepare_wait(WhFence *f,WhFencePoll poll,
+                    void *ctx,uint64_t target,uint64_t *ticket){
+    *ticket=0;
     AcquireSRWLockExclusive(&wh_fence_lock);
     WhFenceState *s=f->state;
     HRESULT hr=wh_fence_refresh(s,poll,ctx);
-    uint64_t ticket=0;
     if(SUCCEEDED(hr)&&s->value<target){
-        if(event||!s->ticket||s->signal<target)hr=E_NOTIMPL;
-        else ticket=s->ticket;
+        if(!s->ticket||s->signal<target)hr=E_NOTIMPL;
+        else *ticket=s->ticket;
     }
     ReleaseSRWLockExclusive(&wh_fence_lock);
+    return hr;
+}
+/* Caller retains the backing and context until the native wait finishes.
+ * A later alias can publish the ticket and rewind the guest value while
+ * this wait is in progress; never overwrite that newer signal. */
+static inline HRESULT wh_fence_finish_wait(WhFence *f,WhFenceWait wait,
+                                           void *ctx,uint64_t ticket){
+    if(!ticket)return S_OK;
+    HRESULT hr=wait(ctx,ticket);
     if(FAILED(hr))return hr;
-    if(ticket){
-        /* Do not hold the shared lock over a blocking RPC. The snapshot
-         * identifies a real queued signal satisfying the target. Another
-         * alias may already have published it and legitimately rewound. */
-        hr=wait(ctx,ticket);
-        if(FAILED(hr))return hr;
-        AcquireSRWLockExclusive(&wh_fence_lock);
-        if(s->ticket==ticket){s->value=s->signal;s->ticket=0;}
-        ReleaseSRWLockExclusive(&wh_fence_lock);
-    }
+    AcquireSRWLockExclusive(&wh_fence_lock);
+    WhFenceState *s=f->state;
+    if(s->ticket==ticket){s->value=s->signal;s->ticket=0;}
+    ReleaseSRWLockExclusive(&wh_fence_lock);
+    return S_OK;
+}
+static inline HRESULT wh_fence_on_completion(WhFence *f,WhFencePoll poll,
+                    WhFenceWait wait,void *ctx,uint64_t target,HANDLE event){
+    uint64_t ticket;
+    HRESULT hr=wh_fence_prepare_wait(f,poll,ctx,target,&ticket);
+    if(FAILED(hr))return hr;
+    /* Nonblocking event registration belongs to the provider, which owns
+       the reference to the fence, native session, and worker module. */
+    if(ticket&&event)return E_NOTIMPL;
+    hr=wh_fence_finish_wait(f,wait,ctx,ticket);
+    if(FAILED(hr))return hr;
     if(event&&!SetEvent(event))return wh_fence_error();
     return S_OK;
 }
