@@ -194,7 +194,8 @@ def main():
                     receipt = compile_package(a.source, raw, out, wave=64,
                                               threads=[64, 1, 1], user_sgprs=a.user_sgprs,
                                               abi="tail", software_integer=a.software_integer,
-                                              validator=validator, deadline=time.monotonic() + 240)
+                                              validator=validator, deadline=time.monotonic() + 240,
+                                              source_cache=out.parent if validator is not None else None)
             module = (out / "shader.spv").read_bytes()
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
