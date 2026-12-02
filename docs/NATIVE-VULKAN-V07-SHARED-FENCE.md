@@ -117,3 +117,17 @@ Unresolved waits still retain their backing indefinitely; process shutdown,
 full device-loss notification, and public cross-process handles are not
 implemented. The synchronous wait has no independent timeout, as intended
 for a blocking completion API.
+
+## Asynchronous inline compute candidate
+
+The existing opt-in async compute RPC now admits inline root packets (tags
+42/43) without descriptor table uploads. The host validates every argument,
+uses the ticket-owned UBO bank for arena addresses, and records the inline
+constants directly into each command buffer. The PE provider automatically
+keeps table-backed dispatches on the synchronous path and the host rejects
+asynchronous table uploads independently. Synchronous resource destruction
+and CPU access still drain the timeline. A focused translated synthetic
+shader test uses the pinned public Leonida compiler, submits seven batches
+with fourteen distinct constants, and validates all 896 output words,
+ring wrap and actual fence completion under software Vulkan. No physical
+GPU or retail title execution is claimed; MVP opt-in remains blocked.

@@ -214,6 +214,7 @@ static int table_compute(void){
     return 0;
 }
 static int inline_compute(void){
+    int ring=getenv("WORMHOLE_NATIVE_TEST_ASYNC_INLINE_RING")!=NULL;
     static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -236,12 +237,40 @@ static int inline_compute(void){
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&y));
     uint64_t vx=AT(x,11,Address)(x),vy=AT(y,11,Address)(y);CHECK(vx&&vy&&vx!=vy);
-    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;desc.Width=1024;
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;desc.Width=ring?7*512:1024;
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
     D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={2,0,1,0};
     CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
     AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,45,BindUav)(l,1,vx);
     AT(l,14,Dispatch)(l,1,1,1);CHECK(AT(l,9,NoArg)(l)==E_INVALIDARG);
+    if(ring){
+        void *fence=NULL;
+        CHECK(!AT(d,36,CreateFence)(d,0,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,&fence));
+        for(unsigned i=0;i<7;i++){
+            CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
+            AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);
+            AT(l,45,BindUav)(l,1,vx);AT(l,45,BindUav)(l,2,vy);
+            uint32_t values[2]={17+i*3,101+i*5};
+            AT(l,39,Constants)(l,0,2,values,0);AT(l,14,Dispatch)(l,1,1,1);
+            AT(l,15,Copy)(l,readback,i*512,x,0,256);
+            AT(l,15,Copy)(l,readback,i*512+256,y,0,256);
+            CHECK(!AT(l,9,NoArg)(l));void *items[]={l};AT(q,10,Execute)(q,1,items);
+            CHECK(!AT(q,14,QueueFence)(q,fence,i+1));
+        }
+        CHECK(!AT(fence,9,Event)(fence,7,NULL));
+        CHECK(AT(fence,8,Completed)(fence)==7);
+        D3D12_RANGE full={0,7*512},empty={0,0};uint32_t *mapped=NULL;
+        CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped)&&mapped);
+        for(unsigned i=0;i<7;i++)for(unsigned j=0;j<128;j++)
+            CHECK(mapped[i*128+j]==(j<64?17+i*3:101+i*5));
+        AT(readback,9,Unmap)(readback,0,&empty);
+        AT(fence,2,Release)(fence);AT(root,2,Release)(root);AT(pso,2,Release)(pso);
+        AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);
+        AT(x,2,Release)(x);AT(y,2,Release)(y);AT(readback,2,Release)(readback);
+        CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+        puts("V07 ASYNC INLINE PASS batches=7 words=896 distinct-constants=14 fence=7");
+        return 0;
+    }
     CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
     AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,45,BindUav)(l,1,vx);AT(l,45,BindUav)(l,2,vy);
     uint32_t c[2]={17,29};AT(l,39,Constants)(l,0,2,c,0);AT(l,14,Dispatch)(l,1,1,1);

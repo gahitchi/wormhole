@@ -1143,7 +1143,7 @@ impl Store{
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
         // WSI and all synchronous callers keep their existing full drain.
-        // Only copy_many_async reaches here through the non-draining host path.
+        // Only qualified asynchronous copy and compute RPCs bypass the full drain.
         if wsi.is_some(){self.drain()?;}
         self.completed_timeline()?;
         let (current,next)=self.progress.next()?;
@@ -1725,9 +1725,9 @@ impl Store{
         self.ordered_batch_inner(items,false).map(|_|())
     }
     pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
-        // Admit only non-inline compute/copy packets in this gate. Images
-        // and inline table updates keep their synchronous path.
-        if !items.iter().any(|r|r[0]==38)||items.iter().any(|r|r[0]!=16&&r[0]!=38){return Err(Error::Invalid);}
+        // Inline root arguments are snapshotted into native push constants.
+        // Descriptor table uploads remain synchronous in this gate.
+        if !items.iter().any(|r|r[0]==38||r[0]==42)||items.iter().any(|r|!matches!(r[0],16|38|42|43)){return Err(Error::Invalid);}
         self.ordered_batch_inner(items,true)
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
@@ -1774,6 +1774,9 @@ impl Store{
             }
             start=end;
         }
+        // Never admit a table upload through the asynchronous RPC, even
+        // if a malformed guest bypasses the PE-side fallback.
+        if asynchronous&&!table_uploads.is_empty(){return Err(Error::Invalid);}
         let (expected,bank)=if asynchronous{
             self.reserve_submission_bank()?
         }else{self.drain()?;(0,0)};
@@ -1816,6 +1819,9 @@ impl Store{
             if ticket!=expected{return Err(Error::Backend);}
             let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
             println!("V07 COMPUTE_ASYNC ticket={ticket} bank={bank} unretired={unretired} dispatches={computes}");
+            if items.iter().any(|r|r[0]==42){
+                println!("V07 INLINE_ASYNC ticket={ticket} bank={bank} unretired={unretired} dispatches={computes}");
+            }
         }else{self.drain()?;}
         for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
         if !table_uploads.is_empty(){

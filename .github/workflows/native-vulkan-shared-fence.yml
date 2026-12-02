@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events, v07/async-inline-compute]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -33,7 +33,7 @@ jobs:
       - name: Install independent dependencies
         run: |
           sudo apt-get -o Acquire::Retries=3 update
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools llvm
           rustup toolchain install 1.85.1 --profile minimal
       - name: Compile production provider and independent shared-fence fixture
         working-directory: crates/wormhole-vulkan
@@ -90,6 +90,42 @@ jobs:
           test "$(grep -c 'V07 COMPUTE_ASYNC' "$RUNNER_TEMP/async-compute-run/host.log")" -eq 7
           grep -E 'V07 COMPUTE_ASYNC ticket=[0-9]+ bank=[0-9]+ unretired=4 dispatches=1' "$RUNNER_TEMP/async-compute-run/host.log"
           grep -F 'V07 SUBMISSION_RING_REUSE' "$RUNNER_TEMP/async-compute-run/host.log"
+      - name: Execute translated inline roots through asynchronous submission ring
+        run: |
+          git init "$RUNNER_TEMP/inline-leonida"
+          GIT_TERMINAL_PROMPT=0 timeout 120s git -C "$RUNNER_TEMP/inline-leonida" fetch --no-tags --depth=1 https://git.tuxy.dev/tuxy/Leonida.git 05b8a67a96c16eb026177cc0d9278a9fba4d7a39
+          git -C "$RUNNER_TEMP/inline-leonida" checkout --detach FETCH_HEAD
+          mkdir "$RUNNER_TEMP/compute-inline"
+          cp "$RUNNER_TEMP/d3d12_xs_native.dll" "$RUNNER_TEMP/compute-inline/"
+          cp "$RUNNER_TEMP/async-compute-fixture/xbox-compute-guest.exe" "$RUNNER_TEMP/compute-inline/"
+          PYTHONPATH="$PWD/tools/native-vulkan" python3 - "$RUNNER_TEMP/compute-inline" <<'PY'
+          import pathlib,sys,struct
+          from binary_input import assemble_fixture
+          from prepare_compute_library import fspx_container
+          d=pathlib.Path(sys.argv[1])
+          def words(*x):return struct.pack("<"+"I"*len(x),*x)
+          root=words(1,3,24,0,0,0,1,0,60,4,0,72,4,0,80,0,0,2,0,0,1,0)
+          (d/"root.guest").write_bytes(b"DXBC"+bytes(16)+words(1,44+len(root),1,36)+b"RTS0"+words(len(root))+root)
+          assemble_fixture(["v_lshlrev_b32 v1, 2, v0","v_mov_b32 v2, s4","global_store_dword v1, v2, s[6:7]","v_mov_b32 v2, s5","global_store_dword v1, v2, s[8:9]","s_endpgm"],64,d/"new.bin")
+          blob=bytearray(fspx_container((d/"new.bin").read_bytes(),configured=True))
+          off=struct.unpack_from("<I",blob,32)[0]
+          assert blob[off:off+4]==b"ACCC"
+          struct.pack_into("<I",blob,off+8+48+24,20)
+          (d/"cs.guest").write_bytes(blob)
+          PY
+
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT="$PWD/tools/native-vulkan/compile_runtime_compute.py" WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE="$RUNNER_TEMP/inline-leonida"
+          export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=32 WORMHOLE_NATIVE_INLINE_ROOTS=1
+          export WORMHOLE_NATIVE_ASYNC_COMPUTE=1 WORMHOLE_NATIVE_TEST_ASYNC_INLINE_RING=1
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/compute-inline/xbox-compute-guest.exe" --shaders "$RUNNER_TEMP/compute-inline" --out "$RUNNER_TEMP/async-inline-run" --guest-timeout 330 --marker "V07 ASYNC INLINE PASS batches=7 words=896 distinct-constants=14 fence=7" --host-marker "V07 INLINE_ASYNC"
+          test "$(grep -c 'V07 INLINE_ASYNC' "$RUNNER_TEMP/async-inline-run/host.log")" -eq 7
+          grep -E 'V07 INLINE_ASYNC ticket=[0-9]+ bank=[0-9]+ unretired=4 dispatches=1' "$RUNNER_TEMP/async-inline-run/host.log"
+          grep -F 'V07 SUBMISSION_RING_REUSE' "$RUNNER_TEMP/async-inline-run/host.log"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |
@@ -106,4 +142,5 @@ jobs:
             ${{ runner.temp }}/shared-fence-run/*.log
             ${{ runner.temp }}/async-compute-run/*.log
             ${{ runner.temp }}/async-compute-fixture/receipt.json
+            ${{ runner.temp }}/async-inline-run/*.log
           if-no-files-found: warn
