@@ -56,6 +56,110 @@ def export(repo, target, *, deadline=None):
         archive.extractall(target, filter="data")
 
 
+def source_inventory(repo, deadline):
+    """Get the full regular-file inventory from the pinned Git commit."""
+    def checked(*args):
+        timeout = None if deadline is None else deadline - time.monotonic()
+        require(timeout is None or timeout > 0, "compiler inventory deadline exceeded")
+        return git(repo, *args, timeout=timeout)
+    require(checked("rev-parse", PIN + "^{tree}").decode().strip() == TREE,
+            "upstream tree mismatch")
+    data = checked("ls-tree", "-r", "-z", PIN, "--", "tools", "LICENSE")
+    require(len(data) <= 4 * 1024 * 1024, "compiler inventory too large")
+    result = {}
+    for item in data.split(b"\0"):
+        if not item:
+            continue
+        header, name = item.split(b"\t", 1)
+        mode, kind, oid = header.split()
+        name = name.decode("utf-8")
+        p = pathlib.PurePosixPath(name)
+        require(not p.is_absolute() and ".." not in p.parts and p.as_posix() == name
+                and (p.parts[0] == "tools" or p.parts == ("LICENSE",))
+                and mode in (b"100644", b"100755") and kind == b"blob"
+                and len(oid) == 40 and all(c in b"0123456789abcdef" for c in oid)
+                and name not in result, "unexpected compiler tree entry")
+        result[name] = oid.decode("ascii")
+    require(len(result) <= 16384 and "LICENSE" in result
+            and result.get("tools/rdna2spirv.py") == TRANSLATOR
+            and "tools/rdna2_decode.py" in result, "compiler inventory mismatch")
+    return result
+
+
+def verify_source_export(target, inventory, deadline):
+    """Reject missing, extra, linked or altered source before executing it."""
+    import os
+    import stat
+    require(stat.S_ISDIR(target.lstat().st_mode), "invalid compiler export root")
+    dirs = {p.as_posix() for name in inventory
+            for p in pathlib.PurePosixPath(name).parents if p != pathlib.PurePosixPath(".")}
+    observed = set()
+    total = 0
+    for root, children, files in os.walk(target, followlinks=False):
+        root = pathlib.Path(root)
+        for name in children:
+            p = root / name
+            require(stat.S_ISDIR(p.lstat().st_mode)
+                    and p.relative_to(target).as_posix() in dirs, "unexpected compiler directory")
+        for name in files:
+            require(deadline is None or time.monotonic() < deadline, "compiler verification deadline exceeded")
+            p = root / name
+            relative = p.relative_to(target).as_posix()
+            info = p.lstat()
+            require(relative in inventory and stat.S_ISREG(info.st_mode)
+                    and info.st_nlink == 1, "unexpected compiler file")
+            total += info.st_size
+            require(total <= 64 * 1024 * 1024, "compiler export size limit")
+            with p.open("rb") as stream:
+                raw = stream.read(info.st_size + 1)
+            require(len(raw) == info.st_size, "compiler file size changed")
+            blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+            require(blob == inventory[relative], "compiler blob mismatch: " + relative)
+            observed.add(relative)
+    require(observed == set(inventory), "compiler export inventory mismatch")
+
+
+def reusable_export(repo, cache, *, deadline=None):
+    """Share one verified source export per pin in a private local cache.
+
+    The cache is not a security boundary against the same operating-system
+    user. No source or shader bytes are uploaded. All callers verify against
+    the pinned Git inventory; no cached manifest is trusted.
+    """
+    import fcntl
+    import os
+    import stat
+    cache = pathlib.Path(cache)
+    require(cache.is_absolute(), "compiler cache must be absolute")
+    info = cache.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+            and not info.st_mode & 0o077, "compiler cache must be private")
+    target = cache / (".compiler-source-" + PIN)
+    lock = cache / (".compiler-source-" + PIN + ".lock")
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "rb+") as stream:
+        info = os.fstat(stream.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid()
+                and info.st_nlink == 1 and not info.st_mode & 0o077, "invalid compiler cache lock")
+        while True:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                require(deadline is None or time.monotonic() < deadline, "compiler cache lock deadline exceeded")
+                time.sleep(0.01)
+        inventory = source_inventory(repo, deadline)
+        if os.path.lexists(target):
+            verify_source_export(target, inventory, deadline)
+            return target, True
+        with tempfile.TemporaryDirectory(prefix=".compiler-export-", dir=cache) as tmp:
+            stage = pathlib.Path(tmp) / "source"
+            export(repo, stage, deadline=deadline)
+            verify_source_export(stage, inventory, deadline)
+            stage.rename(target)
+        return target, False
+
+
 def run(argv, log, timeout=180):
     p = subprocess.run([str(x) for x in argv], stdout=subprocess.PIPE,
                        stderr=subprocess.STDOUT, text=True, timeout=timeout)
