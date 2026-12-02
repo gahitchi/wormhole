@@ -1,0 +1,53 @@
+--- a/runtime/xgameruntime/src/services.rs
++++ b/runtime/xgameruntime/src/services.rs
+@@ -5,7 +5,7 @@
+ //! Only behaviour a title can observe offline is modelled: one signed-in adult
+ //! user with every privilege, a fully installed package, a local storage
+ //! folder, no network connectivity and an SDR display.
+-use super::{INVALID, OK, Object, POINTER, queue};
++use super::{ABORT, INVALID, OK, Object, POINTER, queue};
+ use std::collections::HashMap;
+ use std::ffi::c_void;
+ use std::sync::{Condvar, LazyLock, Mutex};
+@@ -92,12 +92,13 @@
+         return INVALID;
+     }
+     type Work = unsafe extern "system" fn(*mut c_void) -> i32;
+-    unsafe extern "system" fn run(record: *mut c_void, _canceled: bool) {
++    unsafe extern "system" fn run(record: *mut c_void, canceled: bool) {
+         // SAFETY: allocated below and consumed exactly once.
+         let record = unsafe { Box::from_raw(record.cast::<(usize, usize)>()) };
+         let block = record.0 as *mut c_void;
+         let work: Work = unsafe { core::mem::transmute(record.1) };
+-        let status = unsafe { work(block) };
++        // A queue-termination callback must not execute canceled pending work.
++        let status = if canceled { ABORT } else { unsafe { work(block) } };
+         unsafe { complete(block, status, 0, Payload::Empty) };
+     }
+     {
+@@ -589,6 +590,25 @@
+     }
+ 
+     #[test]
++    fn terminated_queue_does_not_execute_pending_work() {
++        let this = &super::super::THREAD_OBJECT;
++        let mut handle = 0usize;
++        assert_eq!(unsafe { queue::create(this, 0, 0, &mut handle) }, OK);
++        let count = AtomicUsize::new(0);
++        let mut block = [handle, std::ptr::from_ref(&count) as usize, 0, 0, 0, 0, 0, 0];
++        let raw = block.as_mut_ptr().cast::<c_void>();
++        assert_eq!(unsafe { async_run(this, raw, work as *const () as *mut c_void) }, OK);
++        assert_eq!(unsafe { async_status(this, raw, false) }, E_PENDING);
++        assert_eq!(queue::terminate(this, handle, false, std::ptr::null_mut(), None), OK);
++        assert!(queue::dispatch(this, handle, 0, 0));
++        assert_eq!(unsafe { async_status(this, raw, true) }, ABORT);
++        assert_eq!(count.load(Ordering::SeqCst), 0);
++        assert!(!queue::dispatch(this, handle, 1, 0));
++        OPERATIONS.lock().unwrap().remove(&(raw as usize));
++        queue::close(this, handle);
++    }
++
++    #[test]
+     fn invalid_queue_removes_pending_record() {
+         let this = &super::super::THREAD_OBJECT;
+         let mut block = [usize::MAX, 0, 0, 0, 0, 0, 0, 0];
