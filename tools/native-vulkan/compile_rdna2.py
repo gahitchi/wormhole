@@ -17,6 +17,23 @@ import tempfile
 from binary_input import decode_binary, MAX_CODE
 from qualify_leonida_compiler import PIN,TREE,export,require,run,sha
 
+def package_key(code_sha256, wave, threads, user_sgprs, abi, software_integer, validator):
+    return {"schema":1,"pin":PIN,"tree":TREE,"code_sha256":code_sha256,"wave":wave,
+            "threads":list(threads),"user_sgprs":user_sgprs,"abi":abi,
+            "profile":"software-integer-compute-gfx1030" if software_integer else "strict-compute-gfx1030",
+            "python":sys.version.split()[0],"validator":validator}
+
+def package_identity(key):
+    return hashlib.sha256(json.dumps(key,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+def validate_cached_package(out, key):
+    """Same exact identity and SPIR-V validation on CLI and bridge hits."""
+    r=json.loads((out/"receipt.json").read_text())
+    require(r["key"]==key and r["identity"]==package_identity(key) and
+            r["module_sha256"]==sha(out/"shader.spv"),"existing package identity mismatch")
+    run(["spirv-val","--target-env","vulkan1.3",out/"shader.spv"],out/"cache-validate.log")
+    return r
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--source",type=pathlib.Path,required=True)
@@ -35,15 +52,11 @@ def main():
     require(all(0<n<=1024 for n in a.threads) and x*y*z<=1024,"invalid workgroup size")
     require(0<=a.user_sgprs<=31,"unsupported USER_SGPR count")
     for tool in ("git","spirv-val","spirv-dis"):require(shutil.which(tool),f"missing {tool}")
-    key={"schema":1,"pin":PIN,"tree":TREE,"code_sha256":sha(code),"wave":a.wave,
-         "threads":a.threads,"user_sgprs":a.user_sgprs,"abi":a.abi,
-         "profile":"software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030","python":sys.version.split()[0],
-         "validator":subprocess.check_output(["spirv-val","--version"],text=True)}
-    identity=hashlib.sha256(json.dumps(key,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+    key=package_key(sha(code),a.wave,a.threads,a.user_sgprs,a.abi,a.software_integer,
+                    subprocess.check_output(["spirv-val","--version"],text=True,timeout=15))
+    identity=package_identity(key)
     if out.exists():
-        r=json.loads((out/"receipt.json").read_text())
-        require(r["key"]==key and r["identity"]==identity and r["module_sha256"]==sha(out/"shader.spv"),"existing package identity mismatch")
-        run(["spirv-val","--target-env","vulkan1.3",out/"shader.spv"],out/"cache-validate.log")
+        validate_cached_package(out,key)
         print("V03 BINARY PACKAGE PASS cache_hit=true identity="+identity)
         return
     out.parent.mkdir(parents=True,exist_ok=True)
