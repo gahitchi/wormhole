@@ -105,7 +105,16 @@ def worker(config):
     stage=out/"application"
     check_stage(stage,cfg["layout"],cfg["hashes"])
     bundle=pathlib.Path(cfg["bundle"]);source=pathlib.Path(cfg["compiler"])
-    mvp.verify_bundle(bundle,v07.ACCEPTED,False)
+    revision=cfg.get("bundle_revision",v07.ACCEPTED)
+    if revision!=v07.ACCEPTED:
+        import prepare_v07_integrated as integrated
+        mvp.require(revision==integrated.REVISION,"unqualified optimized bundle revision")
+        mvp.require(cfg["hashes"].get(runtime_control.NAME)==runtime_control.INTEGRATED_SHA256,
+                    "optimized bundle requires the qualified runtime")
+        v07.require_hash(bundle/"manifest.json",cfg["bundle_manifest_sha256"])
+    manifest=mvp.verify_bundle(bundle,revision,False)
+    mvp.require(cfg["hashes"]["d3d12_xs.dll"]==manifest["files"]["d3d12_xs_native.dll"],
+                "mounted graphics provider differs from bundle")
     mvp.compiler_identity(source)
     execution=out/"execution"
     env=mvp.environment(os.environ,execution,bundle,source,False,v07.DEVICE)
@@ -126,7 +135,9 @@ def worker(config):
                      guard=guard,timeout=cfg["timeout"])
     finally:
         check_stage(stage,cfg["layout"],cfg["hashes"])
-        mvp.verify_bundle(bundle,v07.ACCEPTED,False)
+        mvp.verify_bundle(bundle,revision,False)
+        if revision!=v07.ACCEPTED:
+            v07.require_hash(bundle/"manifest.json",cfg["bundle_manifest_sha256"])
 
 def mount_command(out,records,config,display):
     bwrap=shutil.which("bwrap")
@@ -157,8 +168,19 @@ def launch(a):
     mvp.check_revision(a.revision)
     mvp.require(a.authorize_initialization,"explicit authorized local initialization required")
     mvp.require(10<=a.timeout<=300,"initialization observation must be 10..300 seconds")
-    p,entry,records,bundle,compiler,hashes=load_inputs(a)
+    optimized=getattr(a,"optimized_run",None)
+    bundle_revision=v07.ACCEPTED
+    if optimized is not None:
+        import prepare_v07_integrated as integrated
+        p,entry,records,bundle,compiler,hashes,_=integrated.resolve_inputs(a)
+        bundle_revision=integrated.REVISION
+    else:
+        p,entry,records,bundle,compiler,hashes=load_inputs(a)
     out=a.out.resolve()
+    if optimized is not None:
+        root=optimized.resolve(strict=True)
+        mvp.require(out!=root and root not in out.parents and out not in root.parents,
+                    "output overlaps optimized qualification")
     selected_control=a.runtime_control or getattr(a,"runtime_qualification",None)
     if selected_control is not None:
         control=selected_control.resolve(strict=True)
@@ -186,11 +208,13 @@ def launch(a):
     headroom=v07.headroom(out,cap)
     cfg={"bundle":str(bundle),"compiler":str(compiler),"entry":entry.name,"layout":records,
          "hashes":hashes,"capacity_profile":cap,"wine":wine,"wineserver":str(server),
-         "timeout":a.timeout}
+         "timeout":a.timeout,"bundle_revision":bundle_revision,
+         "bundle_manifest_sha256":sup.digest(bundle/"manifest.json")}
     config=out/"private-config.json"
     sup.atomic_json(config,cfg)
     report={"scope":"initialization_observation","revision":a.revision,
-            "accepted_bundle_revision":v07.ACCEPTED,"device":v07.DEVICE,
+            "accepted_bundle_revision":bundle_revision,"device":v07.DEVICE,
+            "bundle_manifest_sha256":cfg["bundle_manifest_sha256"],
             "headroom":headroom,"support_receipt_sha256":sup.digest(a.support_receipt),
             "initialization_approved_by_local_invocation":True,
             "runtime_control_sha256":hashes.get(runtime_control.NAME),
@@ -236,6 +260,8 @@ def main():
                         help="Directory containing exact independently qualified legacy runtime and control log")
     runtime.add_argument("--runtime-qualification",type=pathlib.Path,
                         help="Exact locally qualified V07K runtime and three control receipts")
+    parser.add_argument("--optimized-run",type=pathlib.Path,
+                        help="Use the exact V07L optimized graphics qualification, together with V07K runtime")
     parser.add_argument("--revision")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--authorize-initialization",action="store_true")
