@@ -1,0 +1,150 @@
+/* SPDX-License-Identifier: GPL-3.0-only */
+/* Compile the provider into this independent PE fixture so the internal
+ * unnamed handle helpers can be exercised without guessing Xbox slots. */
+#include "xbox-native-provider.c"
+#define CHECK(x) do{if(!(x)){fprintf(stderr,"shared fence failed line %d: %s\n",__LINE__,#x);return 1;}}while(0)
+
+typedef struct { uint64_t done; int fail_poll,fail_wait; } MockTimeline;
+static HRESULT mock_poll(void *ctx,uint64_t *value){
+    MockTimeline *m=ctx;if(m->fail_poll)return E_FAIL;
+    *value=m->done;return S_OK;
+}
+static HRESULT mock_wait(void *ctx,uint64_t ticket){
+    MockTimeline *m=ctx;if(m->fail_wait)return E_FAIL;
+    if(m->done<ticket)m->done=ticket;
+    return S_OK;
+}
+static const uint64_t pattern_a=UINT64_C(0x1234567887654321);
+static const uint64_t pattern_b=UINT64_C(0x8765432112345678);
+typedef struct { WhFence *f; MockTimeline *m; uint64_t pattern; } Race;
+static DWORD WINAPI race_worker(void *arg){
+    Race *r=arg;
+    for(unsigned i=0;i<2000;i++){
+        uint64_t v=0;
+        if(FAILED(wh_fence_signal(r->f,mock_poll,r->m,0,r->pattern))||
+           FAILED(wh_fence_completed(r->f,mock_poll,r->m,&v))||
+           (v!=pattern_a&&v!=pattern_b))return 1;
+    }
+    return 0;
+}
+static int controls(void){
+    WhFence a,b,foreign,local,invalid;
+    WhFenceDomain domain={0},other={0};
+    MockTimeline m={0};
+    uint64_t value=0;
+    HANDLE h=NULL,dup=NULL,bad=NULL,event=NULL;
+    CHECK(wh_fence_create(&local,&domain,4,0)==S_OK);
+    CHECK(wh_fence_export(&local,&h)==E_INVALIDARG&&!h);
+    CHECK(wh_fence_signal(&local,mock_poll,&m,0,1)==S_OK);
+    CHECK(wh_fence_completed(&local,mock_poll,&m,&value)==S_OK&&value==1);
+    wh_fence_destroy(&local);
+    CHECK(wh_fence_create(&a,&domain,5,1)==S_OK);
+    CHECK(wh_fence_export(&a,&h)==S_OK&&h);
+    CHECK(DuplicateHandle(GetCurrentProcess(),h,GetCurrentProcess(),&dup,0,FALSE,DUPLICATE_SAME_ACCESS));
+    CHECK(CloseHandle(h));
+    CHECK(wh_fence_open(&b,&domain,dup)==S_OK);
+    CHECK(wh_fence_create(&foreign,&other,0,1)==S_OK);
+    CHECK(FAILED(wh_fence_open(&invalid,&other,dup)));
+    wh_fence_destroy(&foreign);
+    event=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(event);
+    CHECK(FAILED(wh_fence_open(&invalid,&domain,event)));
+    bad=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,0,sizeof(WhFenceState),NULL);
+    CHECK(bad&&FAILED(wh_fence_open(&invalid,&domain,bad)));
+    CHECK(CloseHandle(bad));
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&value)==S_OK&&value==5);
+    CHECK(wh_fence_signal(&a,mock_poll,&m,8,UINT64_C(0x100000005))==S_OK);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&value)==S_OK&&value==5);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,0,77)==E_NOTIMPL);
+    CHECK(wh_fence_on_completion(&b,mock_poll,mock_wait,&m,UINT64_C(0x100000005),event)==E_NOTIMPL);
+    CHECK(WaitForSingleObject(event,0)==WAIT_TIMEOUT);
+    m.fail_poll=1;value=99;
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&value)==E_FAIL&&value==99);
+    m.fail_poll=0;m.fail_wait=1;
+    CHECK(wh_fence_on_completion(&b,mock_poll,mock_wait,&m,UINT64_C(0x100000005),NULL)==E_FAIL);
+    CHECK(wh_fence_completed(&a,mock_poll,&m,&value)==S_OK&&value==5);
+    m.fail_wait=0;
+    CHECK(wh_fence_on_completion(&b,mock_poll,mock_wait,&m,UINT64_C(0x100000005),NULL)==S_OK&&m.done==8);
+    CHECK(wh_fence_completed(&a,mock_poll,&m,&value)==S_OK&&value==UINT64_C(0x100000005));
+    CHECK(wh_fence_on_completion(&a,mock_poll,mock_wait,&m,value,event)==S_OK);
+    CHECK(WaitForSingleObject(event,0)==WAIT_OBJECT_0);
+    CHECK(CloseHandle(event));
+    CHECK(wh_fence_signal(&b,mock_poll,&m,0,pattern_a)==S_OK);
+    Race args[2]={{&a,&m,pattern_a},{&b,&m,pattern_b}};
+    HANDLE threads[2];
+    for(unsigned i=0;i<2;i++){threads[i]=CreateThread(NULL,0,race_worker,&args[i],0,NULL);CHECK(threads[i]);}
+    CHECK(WaitForMultipleObjects(2,threads,TRUE,10000)==WAIT_OBJECT_0);
+    for(unsigned i=0;i<2;i++){DWORD code=1;CHECK(GetExitCodeThread(threads[i],&code)&&code==0);CHECK(CloseHandle(threads[i]));}
+    CHECK(wh_fence_signal(&a,mock_poll,&m,0,3)==S_OK); /* legal D3D12 rewind */
+    wh_fence_destroy(&a);
+    wh_fence_destroy(&b);
+    /* Only the external duplicate retains the kernel section now. */
+    CHECK(wh_fence_open(&b,&domain,dup)==S_OK);
+    CHECK(CloseHandle(dup));
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&value)==S_OK&&value==3);
+    wh_fence_destroy(&b);
+    puts("V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1");
+    return 0;
+}
+static HRESULT open_alias(Device *d,HANDLE handle,Fence **out){
+    *out=NULL;
+    Fence *f=calloc(1,sizeof(*f));if(!f)return E_OUTOFMEMORY;
+    HRESULT hr=wh_fence_open(&f->backing,&d->fence_domain,handle);
+    if(FAILED(hr)){free(f);return hr;}
+    init_obj(&f->obj,fence_vt,FENCE,d);
+    *out=f;
+    return S_OK;
+}
+static int native_roundtrip(void){
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+    Device *d=NULL;
+    CHECK(D3D12XboxCreateDevice(NULL,params,&IID_ID3D12Device,(void **)&d)==S_OK);
+    Fence *f=NULL,*alias=NULL;
+    CHECK(create_fence(d,0,(D3D12_FENCE_FLAGS)2,&IID_ID3D12Fence,(void **)&f)==E_NOTIMPL&&!f);
+    CHECK(create_fence(d,7,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,(void **)&f)==S_OK);
+    CHECK(completed(f)==7);
+    HANDLE handle=NULL;
+    CHECK(wh_fence_export(&f->backing,&handle)==S_OK);
+    CHECK(open_alias(d,handle,&alias)==S_OK);
+    CHECK(CloseHandle(handle));
+    CHECK(signal_fence(alias,0)==S_OK&&completed(f)==0);
+    D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=1048576;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+    Resource *src=NULL,*dst=NULL;
+    CHECK(create_resource(d,&heap,0,&desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,(void **)&src)==S_OK);
+    heap.Type=D3D12_HEAP_TYPE_READBACK;
+    CHECK(create_resource(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,(void **)&dst)==S_OK);
+    D3D12_RANGE full={0,1048576},empty={0,0};uint8_t *mapped=NULL;
+    CHECK(map(src,0,&empty,(void **)&mapped)==S_OK);
+    for(unsigned i=0;i<1048576;i++)mapped[i]=(uint8_t)(i^(i>>8));
+    unmap(src,0,&full);
+    Queue *writer=NULL,*reader=NULL;Allocator *alloc=NULL;List *list=NULL;
+    D3D12_COMMAND_QUEUE_DESC q={0};q.Type=D3D12_COMMAND_LIST_TYPE_COPY;
+    uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_COPY,0,1,0};
+    CHECK(create_queue(d,&q,&IID_ID3D12CommandQueue,(void **)&writer)==S_OK);
+    CHECK(create_queue(d,&q,&IID_ID3D12CommandQueue,(void **)&reader)==S_OK);
+    CHECK(create_allocator(d,q.Type,&IID_ID3D12CommandAllocator,(void **)&alloc)==S_OK);
+    CHECK(create_list(d,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,(void **)&list)==S_OK);
+    copy_buffer(list,dst,0,src,0,1048576);CHECK(close_list(list)==S_OK);
+    List *lists[]={list};execute(writer,1,lists);
+    CHECK(writer->ticket!=0);
+    uint64_t target=UINT64_C(0x100000001);
+    CHECK(queue_signal(writer,f,target)==S_OK);
+    uint64_t before=completed(alias);CHECK(before==0||before==target);
+    release(&f->obj); /* alias must retain shared state and device */
+    CHECK(queue_wait(reader,alias,target)==S_OK);
+    CHECK(completed(alias)==target);
+    CHECK(map(dst,0,&full,(void **)&mapped)==S_OK);
+    for(unsigned i=0;i<1048576;i++)CHECK(mapped[i]==(uint8_t)(i^(i>>8)));
+    unmap(dst,0,&empty);
+    release(&list->obj);release(&alloc->obj);release(&src->obj);release(&dst->obj);
+    release(&writer->obj);release(&reader->obj);release(&alias->obj);
+    CHECK(release(&d->obj)==0);
+    puts("V07 SHARED FENCE VULKAN PASS bytes=1048576 aliases=1 queues=2 fence64=1");
+    return 0;
+}
+int main(int argc,char **argv){
+    if(controls())return 1;
+    if(argc==2&&!strcmp(argv[1],"--controls-only"))return 0;
+    if(argc!=1)return 2;
+    return native_roundtrip();
+}

@@ -6,6 +6,7 @@
 #include "rpc-client.h"
 #include "va-index.h"
 #include "xmem-backing.h"
+#include "fence-state.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include <stdlib.h>
@@ -23,7 +24,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; };
+struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; WhFenceDomain fence_domain; };
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
@@ -45,7 +46,7 @@ typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; } ComputeDispatch;
 typedef struct { Obj obj; Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; } List;
-typedef struct { Obj obj; volatile LONG64 value; uint64_t ticket,signal; } Fence;
+typedef struct { Obj obj; WhFence backing; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 static INIT_ONCE tables_once=INIT_ONCE_STATIC_INIT;
 static volatile LONG debug_flags;
@@ -198,6 +199,7 @@ static ULONG WINAPI release(Obj *o){
     case RES:{Resource *r=(Resource *)o;if(r->va&&!wh_va_remove(&parent->va_index,r->va,r))fatal("VA resource missing");if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);break;}
     case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
+    case FENCE:wh_fence_destroy(&((Fence *)o)->backing);break;
     case ROOT:break;
     case PIPELINE:{Pipeline *p=(Pipeline *)o;uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");release(&p->root->obj);break;}
     case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);free(l->dispatches);release(&l->allocator->obj);break;}
@@ -1391,39 +1393,39 @@ static void WINAPI execute(Queue *queue,UINT count,List *const *lists){
     if(rc)fatal("native GPU copy batch failed");
     if(virtual_used&&!virtual_batch_live(count,lists))fatal("guest backing invalidated during submit");
 }
+static HRESULT fence_poll_ticket(void *ctx,uint64_t *value){
+    Device *d=ctx;uint8_t result[8];
+    HRESULT hr=status(wh_rpc_call(&d->rpc,4,NULL,0,result,sizeof(result)));
+    if(SUCCEEDED(hr))*value=wh_get64(result);
+    return hr;
+}
+static HRESULT fence_wait_ticket(void *ctx,uint64_t ticket){
+    Device *d=ctx;uint8_t body[8];wh_put64(body,ticket);
+    return status(wh_rpc_call(&d->rpc,33,body,sizeof(body),NULL,0));
+}
 static HRESULT WINAPI create_fence(Device *d,uint64_t initial,D3D12_FENCE_FLAGS flags,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Fence,out);if(FAILED(hr))return hr;
-    if(flags!=D3D12_FENCE_FLAG_NONE)return E_NOTIMPL;
+    if(flags!=D3D12_FENCE_FLAG_NONE&&flags!=D3D12_FENCE_FLAG_SHARED)return E_NOTIMPL;
     Fence *f=calloc(1,sizeof(*f));if(!f)return E_OUTOFMEMORY;
-    init_obj(&f->obj,fence_vt,FENCE,d);f->value=(LONG64)initial;*out=f;return S_OK;
+    hr=wh_fence_create(&f->backing,&d->fence_domain,initial,flags==D3D12_FENCE_FLAG_SHARED);
+    if(FAILED(hr)){free(f);return hr;}
+    init_obj(&f->obj,fence_vt,FENCE,d);*out=f;return S_OK;
 }
 static uint64_t WINAPI completed(Fence *f){
-    if(f->ticket){
-        uint8_t b[8];if(wh_rpc_call(&f->obj.parent->rpc,4,NULL,0,b,8))fatal("native fence poll failed");
-        if(wh_get64(b)>=f->ticket){InterlockedExchange64(&f->value,(LONG64)f->signal);f->ticket=0;}
-    }
-    return (uint64_t)InterlockedCompareExchange64(&f->value,0,0);
+    uint64_t value=0;
+    if(FAILED(wh_fence_completed(&f->backing,fence_poll_ticket,f->obj.parent,&value)))
+        fatal("native fence poll failed");
+    return value;
 }
 static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
-    (void)completed(f);if(f->ticket)return E_NOTIMPL;
-    InterlockedExchange64(&f->value,(LONG64)n);return S_OK;
+    return wh_fence_signal(&f->backing,fence_poll_ticket,f->obj.parent,0,n);
 }
 static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
-    if(completed(f)<n){
-        /* Null event means block for a known pending signal. No event
-           worker yet: unsatisfied non-null events reject explicitly. */
-        if(event||!f->ticket||f->signal<n)return E_NOTIMPL;
-        uint8_t b[8];wh_put64(b,f->ticket);
-        HRESULT hr=status(wh_rpc_call(&f->obj.parent->rpc,33,b,8,NULL,0));if(FAILED(hr))return hr;
-        if(completed(f)<n)return E_FAIL;
-    }
-    return !event||SetEvent(event)?S_OK:E_FAIL;
+    return wh_fence_on_completion(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,n,event);
 }
 static HRESULT WINAPI queue_signal(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;
-    (void)completed(f);if(f->ticket)return E_NOTIMPL;
-    if(q->ticket){f->ticket=q->ticket;f->signal=n;(void)completed(f);return S_OK;}
-    return signal_fence(f,n);
+    return wh_fence_signal(&f->backing,fence_poll_ticket,q->obj.parent,q->ticket,n);
 }
 static HRESULT WINAPI queue_wait(Queue *q,Fence *f,uint64_t n){
     if(!child(f?&f->obj:NULL,q->obj.parent,FENCE))return E_INVALIDARG;

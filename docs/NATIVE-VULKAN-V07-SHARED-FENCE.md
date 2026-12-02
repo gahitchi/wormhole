@@ -1,0 +1,44 @@
+# V07 shared fence candidate
+
+This candidate addresses the reported CreateFence(SHARED) rejection on the
+last published source. It is not based on Codex's local c99a092 checkpoint,
+which was unavailable on GitHub at the time this branch was created.
+
+## Implemented scope
+
+- Private fences remain heap-backed. SHARED fences allocate an unnamed
+  Win32 section. Internal export and reopen use real DuplicateHandle and
+  MapViewOfFile; an external handle can outlive all fence wrappers.
+- The state contains no process pointers. A non-recycled device domain,
+  process ID and process creation time identify the supported same-process,
+  same-device session. This is not a security boundary inside that process.
+- Aliases share completed value and pending ticket; one process-local lock
+  serializes their access. Guest fence values can rewind independently of
+  monotonic native timeline tickets. A GPU signal is published only on
+  observed completion or successful wait on the actual native ticket.
+- Unsupported flags, other device domains, unrelated handles, and a second
+  pending signal are rejected. No desktop graphics fallback is introduced.
+
+## Qualification
+
+The independent PE fixture tests deterministic completion/failure controls,
+64-bit values, rewinds, concurrent alias access, Win32 duplicate/open/close
+lifetime and a genuine one-MiB Vulkan copy with a signal and wait through
+different queue/fence wrappers. Hosted software Vulkan is not physical GPU
+acceptance. The fixture includes the provider source to call internal handle
+helpers without inventing public Xbox ABI slots.
+
+## Remaining integration
+
+This is not a full shared-fence implementation. Public Xbox export/open
+vtable signatures and slots are unverified and remain unassigned. The
+existing one-in-flight native scheduling model does not yet support general
+future queue waits, multiple outstanding signals per fence, asynchronous
+event registration, stable CPU completion address, cross-process or
+cross-adapter fences. Such requests must not be reported as successful.
+The hosted fixture exercises only a known pending ticket or a completed
+fence. Distinct guest queues are not evidence of distinct physical queues.
+
+Reconcile these changes with the published local checkpoint, retain its
+Device11 and package mapping changes, and validate on the target GPU before
+admitting the new provider. No title input is needed for hosted CI.
