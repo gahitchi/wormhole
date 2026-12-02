@@ -285,7 +285,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -335,7 +335,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -391,7 +391,7 @@ impl Store{
         self.drain()?;
         let mut unique=std::collections::BTreeSet::new();
         let mut transitions=Vec::new();
-        let mut snapshot_bytes=self.evicted.values().map(|b|b.len() as u64).sum::<u64>();
+        let mut snapshot_bytes=self.evicted_bytes;
         for &id in ids{
             if !unique.insert(id)||self.heaps.contains_key(&id){return Err(Error::Invalid);}
             let evicted=self.evicted.get(&id);
@@ -415,9 +415,12 @@ impl Store{
             for &(id,old,_,size) in &transitions{
                 if old!=0{continue;}
                 let result=(||->Result<Buffer>{
-                    let b=self.allocate_backing(size,false)?;
+                    // This private staging buffer is never published until its
+                    // entire saved contents have been copied successfully.
+                    let b=self.allocate_backing(size,false,false)?;
                     let copied=(||->Result<()>{
                         let bytes=self.evicted.get(&id).ok_or(Error::Backend)?;
+                        if bytes.len() as u64!=b.size{return Err(Error::Backend);}
                         unsafe{
                             let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
                             std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
@@ -435,7 +438,8 @@ impl Store{
                 }
             }
             for (id,b) in staged{
-                self.evicted.remove(&id);self.live.insert(id,b);
+                let bytes=self.evicted.remove(&id).ok_or(Error::Backend)?;
+                self.evicted_bytes-=bytes.len() as u64;self.live.insert(id,b);
                 println!("V02L RESIDENT_RESTORE id={id}");
             }
         }else{
@@ -459,16 +463,17 @@ impl Store{
             for (id,bytes) in staged{
                 let b=self.live.remove(&id).ok_or(Error::Backend)?;
                 println!("V02L RESIDENT_EVICT id={id} bytes={} physical={}",bytes.len(),b.allocated);
-                self.release_physical_buffer(b);self.evicted.insert(id,bytes);
+                self.release_physical_buffer(b);self.evicted_bytes+=bytes.len() as u64;self.evicted.insert(id,bytes);
             }
         }
+        debug_assert_eq!(self.evicted_bytes,self.evicted.values().map(|b|b.len() as u64).sum::<u64>());
         for (id,_,new,_) in transitions{
             if new==1{self.residency_refs.remove(&id);}else{self.residency_refs.insert(id,new);}
         }
         Ok(())
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
-    fn allocate_backing(&mut self,size:u64,local:bool)->Result<Buffer>{
+    fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
@@ -494,7 +499,7 @@ impl Store{
             memory=unsafe{d.allocate_memory(&alloc,None)?};
             unsafe{
                 d.bind_buffer_memory(handle,memory,0)?;
-                if !local{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
+                if !local&&zero{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
                 std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
                 d.unmap_memory(memory);}
             }
@@ -512,7 +517,7 @@ impl Store{
         // Offset zero remains reserved for null; keep all exposed root
         // addresses within the 32-bit console aperture.
         ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
-        let backing=self.allocate_backing(capacity,true)?;
+        let backing=self.allocate_backing(capacity,true,false)?;
         self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
         println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
         self.arena=Some(DeviceArena{backing,ranges});Ok(())
@@ -531,7 +536,7 @@ impl Store{
             println!("V06 GPU_ARENA_SUBALLOC id={id} offset={} bytes={size}",slot.offset);
             Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id)}
         }else{
-            let b=self.allocate_backing(size,local)?;
+            let b=self.allocate_backing(size,local,true)?;
             self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;b
         };
         self.live.insert(id,buffer);
@@ -1650,7 +1655,7 @@ impl Store{
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
-        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
+        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
         if let Some(slot)=slot{
             self.drain()?;
