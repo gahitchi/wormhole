@@ -70,5 +70,53 @@ jobs:
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc lifetime_tests -- --test-threads=1
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc runtime_contract_tests -- --test-threads=1
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc queue_boundary_tests -- --test-threads=1
+      - name: Link actual DLL and execute existing independent lifecycle control
+        shell: pwsh
+        timeout-minutes: 5
+        env:
+          RUSTUP_TOOLCHAIN: '1.95.0'
+          TUXBOX_RUNTIME_SERVICES: '0'
+          TUXBOX_RUNTIME_PROBE: '0'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'runtime-contract-source'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC installation not found' }
+          $dev = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          if (!(Test-Path -LiteralPath $dev)) { throw 'MSVC setup script not found' }
+          Remove-Item Env:TUXBOX_WINE_TITLE_TEMP,Env:TUXBOX_WINE_PACKAGE_DRIVE -ErrorAction SilentlyContinue
+          $batch = Join-Path $env:RUNNER_TEMP 'runtime-contract-link.cmd'
+          @"
+          @echo off
+          call "$dev" || exit /b 1
+          cd /d "$root" || exit /b 1
+          python build.py xgameruntime || exit /b 1
+          dumpbin /exports build\xgameruntime\xgameruntime.dll > "$root\exports.txt" || exit /b 1
+          build\xgameruntime\runtime-control.exe "$root\control.txt" || exit /b 1
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0) { throw "DLL build or control failed: $LASTEXITCODE" }
+          $exports = Get-Content -LiteralPath (Join-Path $root 'exports.txt') -Raw
+          $expected = @{
+            1 = 'InitializeApiImpl'
+            2 = 'InitializeApiImplEx'
+            3 = 'QueryApiImpl'
+            4 = 'UninitializeApiImpl'
+            5 = 'XErrorReport'
+          }
+          $actual = [regex]::Matches($exports, '(?m)^\s*(\d+)\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*        run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
+)
+          if ($actual.Count -ne 5) { throw 'Unexpected export count' }
+          foreach ($entry in $actual) {
+            $ordinal = [int]$entry.Groups[1].Value
+            if ($expected[$ordinal] -cne $entry.Groups[2].Value) { throw "Unexpected export at ordinal $ordinal" }
+          }
+          $control = (Get-Content -LiteralPath (Join-Path $root 'control.txt') -Raw).Trim()
+          if ($control -cne 'xgameruntime PASS init=balanced interfaces=checked manual=ordered termination=canceled automatic=3 stale=rejected') {
+            throw 'Unexpected lifecycle control result'
+          }
+          Write-Host $control
+          Write-Host 'DLL export and independent lifecycle control PASS; no optional services or title execution'
       - name: Qualification boundary
         run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
