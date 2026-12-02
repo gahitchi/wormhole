@@ -7,7 +7,6 @@ receipt directory. The pinned public upstream source is executed locally.
 """
 import argparse
 import hashlib
-import io
 import json
 import pathlib
 import shutil
@@ -37,25 +36,61 @@ def sha(path):
 
 
 def export(repo, target, *, deadline=None):
-    def checked_git(*args):
+    """Materialize exact Git blobs, not archive or checkout filtered bytes.
+
+    Attributes such as export-subst, export-ignore and EOL conversions
+    can make git archive unsuitable for verifying a raw Git inventory.
+    Preflight sizes using batch-check, then fetch unfiltered blob bytes
+    in one bounded batch. Preserve executable modes from the pinned tree.
+    """
+    modes = {}
+    inventory = source_inventory(repo, deadline, modes=modes)
+    names = list(inventory)
+    request = "".join(inventory[name] + "\n" for name in names).encode("ascii")
+
+    def batch(option):
         timeout = None if deadline is None else deadline - time.monotonic()
         require(timeout is None or timeout > 0, "compiler export deadline exceeded")
-        return git(repo, *args, timeout=timeout)
-    identities = checked_git("rev-parse", PIN + "^{tree}", PIN + ":tools/rdna2spirv.py").decode().splitlines()
-    require(identities == [TREE, TRANSLATOR], "upstream tree or translator blob mismatch")
-    data = checked_git("archive", "--format=tar", PIN, "tools", "LICENSE")
-    require(len(data) <= 64 * 1024 * 1024, "upstream source export too large")
-    target.mkdir()
-    with tarfile.open(fileobj=io.BytesIO(data)) as archive:
-        for member in archive.getmembers():
-            p = pathlib.PurePosixPath(member.name)
-            require(not p.is_absolute() and ".." not in p.parts and
-                    (p.parts[0] == "tools" or p.parts == ("LICENSE",)) and
-                    (member.isfile() or member.isdir()), "unexpected archive entry")
-        archive.extractall(target, filter="data")
+        return subprocess.check_output(["git", "-C", str(repo), "cat-file", option],
+                                       input=request, timeout=timeout)
+
+    headers = batch("--batch-check").splitlines()
+    require(len(headers) == len(names), "compiler blob header count mismatch")
+    sizes = []
+    total = 0
+    for name, header in zip(names, headers):
+        fields = header.split()
+        require(len(fields) == 3 and fields[0] == inventory[name].encode("ascii")
+                and fields[1] == b"blob" and fields[2].isdigit(),
+                "invalid compiler blob header")
+        size = int(fields[2])
+        total += size
+        require(total <= 64 * 1024 * 1024, "upstream source export too large")
+        sizes.append(size)
+    data = batch("--batch")
+    require(len(data) <= total + len(names) * 128, "unexpected compiler blob batch extent")
+    target.mkdir(mode=0o700)
+    at = 0
+    for name, header, size in zip(names, headers, sizes):
+        require(deadline is None or time.monotonic() < deadline, "compiler export deadline exceeded")
+        prefix = header + b"\n"
+        require(data.startswith(prefix, at), "compiler blob batch header mismatch")
+        at += len(prefix)
+        raw = data[at:at+size]
+        at += size
+        require(len(raw) == size and data[at:at+1] == b"\n", "truncated compiler blob batch")
+        at += 1
+        oid = hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest()
+        require(oid == inventory[name], "compiler blob mismatch: " + name)
+        dest = target / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with dest.open("xb") as stream:
+            stream.write(raw)
+        dest.chmod(0o700 if modes[name] == b"100755" else 0o600)
+    require(at == len(data), "unexpected trailing compiler blob bytes")
 
 
-def source_inventory(repo, deadline):
+def source_inventory(repo, deadline, *, modes=None):
     """Get the full regular-file inventory from the pinned Git commit."""
     def checked(*args):
         timeout = None if deadline is None else deadline - time.monotonic()
@@ -79,6 +114,8 @@ def source_inventory(repo, deadline):
                 and len(oid) == 40 and all(c in b"0123456789abcdef" for c in oid)
                 and name not in result, "unexpected compiler tree entry")
         result[name] = oid.decode("ascii")
+        if modes is not None:
+            modes[name] = mode
     require(len(result) <= 16384 and "LICENSE" in result
             and result.get("tools/rdna2spirv.py") == TRANSLATOR
             and "tools/rdna2_decode.py" in result, "compiler inventory mismatch")

@@ -200,6 +200,12 @@ class ReusableCompilerSource(unittest.TestCase):
                            "tools/rdna2_decode.py": "# synthetic decoder",
                            "tools/support.py": "# synthetic helper"}.items():
             (self.repo / name).write_text(data)
+        (self.repo / ".gitattributes").write_text(
+            "tools/marked.cmd export-subst\ntools/ignored.txt export-ignore\n")
+        (self.repo / "tools/marked.cmd").write_bytes(b"commit=$Format:%H$\n")
+        (self.repo / "tools/ignored.txt").write_bytes(b"exact ignored blob\n")
+        (self.repo / "tools/executable.sh").write_bytes(b"#!/bin/sh\nexit 0\n")
+        (self.repo / "tools/executable.sh").chmod(0o755)
         pinned.git(self.repo, "add", ".")
         pinned.git(self.repo, "-c", "user.name=Fixture", "-c",
                    "user.email=fixture@example.invalid", "commit", "-qm", "synthetic compiler")
@@ -210,6 +216,15 @@ class ReusableCompilerSource(unittest.TestCase):
             mock = patch.object(pinned, name, value)
             mock.start()
             self.addCleanup(mock.stop)
+
+    def test_raw_export_preserves_attribute_marked_blobs_and_modes(self):
+        target, reused = pinned.reusable_export(self.repo, self.cache)
+        self.assertFalse(reused)
+        self.assertEqual((target / "tools/marked.cmd").read_bytes(), b"commit=$Format:%H$\n")
+        self.assertEqual((target / "tools/ignored.txt").read_bytes(), b"exact ignored blob\n")
+        self.assertTrue((target / "tools/executable.sh").stat().st_mode & 0o100)
+        self.assertFalse((target / "tools/marked.cmd").stat().st_mode & 0o111)
+        pinned.verify_source_export(target, pinned.source_inventory(self.repo, None), None)
 
     def test_exact_pinned_source_reused_without_reexport(self):
         with patch.object(pinned, "export", wraps=pinned.export) as export:
