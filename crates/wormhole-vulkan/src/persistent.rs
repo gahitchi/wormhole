@@ -1154,12 +1154,12 @@ impl Store{
         }
         Ok(addresses)
     }
-    fn prepare_compute(&self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
+    fn prepare_compute(&mut self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
         if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
         for (i,(&[pipeline,_,_],(address,push))) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
-            let (compute,_)=self.compute.get(identity).ok_or(Error::Backend)?;
+            let (compute,_)=self.compute.get_mut(identity).ok_or(Error::Backend)?;
             let dynamic=compute.bind_address((base+i) as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
             commands.push((compute.pipeline,compute.layout,compute.set,dynamic,push));
         }
