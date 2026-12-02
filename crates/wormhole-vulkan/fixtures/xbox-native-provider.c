@@ -279,31 +279,53 @@ static void assign_va(Device *d,Resource *r){
     if(!wh_va_append(&d->va_index,r->va,r->desc.Width,r))fatal("VA index publication failed");
 }
 static unsigned color_texel(DXGI_FORMAT format);
+static int texture_alignment(const D3D12_RESOURCE_DESC *desc){
+    return !desc->Alignment||desc->Alignment==65536;
+}
 static int texture_desc(const D3D12_RESOURCE_DESC *desc){
-    return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&!desc->Alignment&&desc->Width&&desc->Width<=16384&&desc->Height&&desc->Height<=16384&&desc->DepthOrArraySize==1&&desc->MipLevels==1&&color_texel(desc->Format)&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc->Flags==D3D12_RESOURCE_FLAG_NONE);
+    return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&texture_alignment(desc)&&desc->Width&&desc->Width<=16384&&desc->Height&&desc->Height<=16384&&desc->DepthOrArraySize==1&&desc->MipLevels==1&&color_texel(desc->Format)&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc->Flags==D3D12_RESOURCE_FLAG_NONE);
+}
+/* Slot 25 is a metadata query, not memory reservation. Keep a real
+ * native requirements result even when a later allocation would exceed
+ * the configured memory budget. Creation still enforces the budgets. */
+static void allocation_rejected(const char *reason,UINT visible,UINT index,const D3D12_RESOURCE_DESC *desc,int32_t rpc){
+    if(desc)fprintf(stderr,"V07 ALLOCATION_REJECT reason=%s visible=%u index=%u dim=%u width=%llu height=%u depth=%u mips=%u format=%u alignment=%llu samples=%u quality=%u layout=%u flags=0x%x rpc=%ld\n",
+        reason,visible,index,(unsigned)desc->Dimension,(unsigned long long)desc->Width,desc->Height,(unsigned)desc->DepthOrArraySize,(unsigned)desc->MipLevels,(unsigned)desc->Format,(unsigned long long)desc->Alignment,desc->SampleDesc.Count,desc->SampleDesc.Quality,(unsigned)desc->Layout,(unsigned)desc->Flags,(long)rpc);
+    else fprintf(stderr,"V07 ALLOCATION_REJECT reason=%s visible=%u count=%u rpc=%ld\n",reason,visible,index,(long)rpc);
 }
 /* Xbox slot 25 places the aggregate result pointer before the device. */
 static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_ALLOCATION_INFO *out,Device *d,UINT visible,UINT count,const D3D12_RESOURCE_DESC *descs){
     if(!out)return NULL;
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){UINT64_MAX,0};
-    if(visible>1||!count||count>256||!descs)return out;
+    if(!d||visible>1||!count||count>256||!descs){allocation_rejected("arguments",visible,count,NULL,0);return out;}
     uint64_t total=0,maximum=65536;
     for(UINT i=0;i<count;i++){
         uint64_t reserved,alignment=65536;
         if(shader_buffer_desc(d,&descs[i]))reserved=(descs[i].Width+65535)&~UINT64_C(65535);
-        else if(d->texture_heaps&&texture_desc(&descs[i])){
+        else if(texture_desc(&descs[i])){
             uint8_t b[12],result[16];wh_put32(b,(uint32_t)descs[i].Width);wh_put32(b+4,descs[i].Height);wh_put32(b+8,(uint32_t)descs[i].Format);
-            if(wh_rpc_call(&d->rpc,53,b,12,result,16))return out;
+            /* Requirements do not need a placed-heap feature flag. The
+               host uses the same native image description as creation. */
+            int32_t rc=wh_rpc_call(&d->rpc,53,b,12,result,16);
+            if(rc){allocation_rejected("native_requirements",visible,i,&descs[i],rc);return out;}
             reserved=wh_get64(result);alignment=wh_get64(result+8);
-        }else return out;
-        if(!alignment||(alignment&(alignment-1))||total>UINT64_MAX-(alignment-1))return out;
+            uint64_t minimum=descs[i].Width*descs[i].Height*color_texel(descs[i].Format);
+            if(reserved<minimum||alignment<65536||reserved%65536){
+                allocation_rejected("native_extent",visible,i,&descs[i],0);return out;
+            }
+        }else{allocation_rejected("unsupported_descriptor",visible,i,&descs[i],0);return out;}
+        if(!reserved||!alignment||(alignment&(alignment-1))||reserved%alignment||total>UINT64_MAX-(alignment-1)){
+            allocation_rejected("alignment_or_overflow",visible,i,&descs[i],0);return out;
+        }
         total=(total+alignment-1)&~(alignment-1);if(alignment>maximum)maximum=alignment;
-        if(reserved>UINT64_MAX-total||(!getenv("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB")&&(total>16u*1024u*1024u||reserved>16u*1024u*1024u-total)))return out;
+        if(reserved>UINT64_MAX-total){allocation_rejected("size_overflow",visible,i,&descs[i],0);return out;}
         total+=reserved;
     }
-    if(total>UINT64_MAX-(maximum-1))return out;
+    if(total>UINT64_MAX-(maximum-1)){allocation_rejected("aggregate_overflow",visible,count,NULL,0);return out;}
     total=(total+maximum-1)&~(maximum-1);
-    *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};return out;
+    *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};
+    if(getenv("WORMHOLE_NATIVE_ALLOCATION_TRACE"))fprintf(stderr,"V07 ALLOCATION_INFO count=%u size=%llu alignment=%llu\n",count,(unsigned long long)total,(unsigned long long)maximum);
+    return out;
 }
 static unsigned color_texel(DXGI_FORMAT format){
     switch(format){
@@ -322,7 +344,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
         if(clear&&(!target||clear->Format!=desc->Format))return E_INVALIDARG;
         if(flags!=D3D12_HEAP_FLAG_NONE||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||
            heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||
-           heap->CreationNodeMask>1||heap->VisibleNodeMask>1||desc->Alignment||!desc->Width||desc->Width>16384||
+           heap->CreationNodeMask>1||heap->VisibleNodeMask>1||!texture_alignment(desc)||!desc->Width||desc->Width>16384||
            !desc->Height||desc->Height>16384||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
            !color_texel(desc->Format)||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality||
            desc->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||(!target&&desc->Flags!=D3D12_RESOURCE_FLAG_NONE)||

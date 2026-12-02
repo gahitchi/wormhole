@@ -1,7 +1,7 @@
 name: Native Vulkan shared fence
 on:
   push:
-    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events, v07/async-inline-compute, v07/async-descriptor-tables]
+    branches: [v07/shared-fence, v07/shared-fence-events, v07/shared-fence-ordered, v07/future-queue-waits, v07/native-submission-ring, v07/async-compute-ring, v07/future-fence-events, v07/async-inline-compute, v07/async-descriptor-tables, v07/texture-allocation-4k]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/test_pe_rpc.py'
@@ -129,6 +129,19 @@ jobs:
             grep -F 'V07 SUBMISSION_RING_REUSE' "$run/host.log"
             if test "$kind" = table; then test "$(grep -c 'V07 TABLE_ASYNC' "$run/host.log")" -eq 7; fi
           done
+      - name: Qualify 4K texture requirements and real allocation
+        working-directory: crates/wormhole-vulkan
+        run: |
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation fixtures/xbox-texture-allocation-guest.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/xbox-texture-allocation-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT WORMHOLE_NATIVE_ALLOCATION_TRACE=1
+          mkdir "$RUNNER_TEMP/texture-4k-shaders"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-metadata" --marker "V07 TEXTURE 4K BUDGET PASS query=1 creation_rejected=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V07 IMAGE_REQUIREMENTS width=3840 height=2160 format=28"
+          export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=256 WORMHOLE_NATIVE_TEXTURE_HEAPS=1
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-allocate" --marker "V07 TEXTURE 4K CREATE PASS committed=1 placed=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V02M IMAGE_PLACE"
       - name: Shut down isolated Wine prefix
         if: always()
         run: |
@@ -149,4 +162,6 @@ jobs:
             ${{ runner.temp }}/async-table-run/*.log
             ${{ runner.temp }}/scheduler-inline/receipt.json
             ${{ runner.temp }}/scheduler-table/receipt.json
+            ${{ runner.temp }}/texture-4k-metadata/*.log
+            ${{ runner.temp }}/texture-4k-allocate/*.log
           if-no-files-found: warn

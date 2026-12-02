@@ -1272,9 +1272,11 @@ impl Store{
         }
         Ok((format,texel))
     }
-    fn image_spec(&self,width:u32,height:u32,dxgi:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+    fn image_spec(&self,width:u32,height:u32,dxgi:u32,metadata_only:bool)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        // Metadata queries create only a temporary unbound VkImage. They
+        // must not inherit the deliberately small allocation smoke profile.
         let limit=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits.max_image_dimension2_d
-            .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
+            .min(if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
         let (format,texel)=self.color_format(dxgi)?;
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
@@ -1299,11 +1301,14 @@ impl Store{
         Ok((size,alignment))
     }
     pub(crate) fn image_requirements(&self,width:u32,height:u32,dxgi:u32)->Result<(u64,u64)>{
-        let (info,_)=self.image_spec(width,height,dxgi)?;
+        let (info,texel)=self.image_spec(width,height,dxgi,true)?;
         let handle=unsafe{self.device.create_image(&info,None)?};
-        let (req,_)=self.image_requirements_native(handle);
+        let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
-        Self::image_extent(req)
+        let (bytes,alignment)=Self::image_extent(req)?;
+        if bytes<u64::from(width)*u64::from(height)*texel{return Err(Error::Backend);}
+        println!("V07 IMAGE_REQUIREMENTS width={width} height={height} format={dxgi} bytes={bytes} alignment={alignment} dedicated={dedicated}");
+        Ok((bytes,alignment))
     }
     pub(crate) fn image_heap_create(&mut self,bytes:u64)->Result<u64>{
         if bytes==0||bytes%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
@@ -1343,7 +1348,7 @@ impl Store{
         self.image_create_internal(width,height,dxgi,Some((heap,offset)))
     }
     fn image_create_internal(&mut self,width:u32,height:u32,dxgi:u32,place:Option<(u64,u64)>)->Result<u64>{
-        let (info,texel)=self.image_spec(width,height,dxgi)?;
+        let (info,texel)=self.image_spec(width,height,dxgi,false)?;
         let format=info.format;
         let logical=u64::from(width)*u64::from(height)*texel;
         if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
