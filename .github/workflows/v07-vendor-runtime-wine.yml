@@ -146,6 +146,16 @@ jobs:
           Get-Content -LiteralPath $log
           Write-Host "user_capability_exit=$($p.ExitCode)"
           Write-Host 'No sign-in, sign-out or entitlement request issued.'
+          $log = Join-Path $out 'windows-network-events.log'
+          $err = Join-Path $out 'windows-network-events.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--network-events' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Public network notification control timed out'
+          }
+          Get-Content -LiteralPath $log
+          Write-Host "network_event_exit=$($p.ExitCode)"
+          Write-Host 'No endpoint connection or service authentication requested.'
       - uses: actions/upload-artifact@v4
         with:
           name: independent-gdk-reference-input
