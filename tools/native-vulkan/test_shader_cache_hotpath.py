@@ -6,12 +6,14 @@ import hashlib
 import io
 import json
 import pathlib
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import compile_rdna2 as package
 import compile_runtime_compute as bridge
+import qualify_leonida_compiler as pinned
 
 
 class ShaderCacheHotpath(unittest.TestCase):
@@ -88,6 +90,7 @@ class ShaderCacheHotpath(unittest.TestCase):
             self.assertEqual(kwargs["validator"], self.validator)
             self.assertEqual(kwargs["wave"], 64)
             self.assertEqual(kwargs["abi"], "tail")
+            self.assertEqual(kwargs["source_cache"], target.parent)
             self.assertGreater(kwargs["deadline"], package.time.monotonic())
             out.mkdir()
             (out / "shader.spv").write_bytes(self.module)
@@ -138,7 +141,7 @@ class ShaderCacheHotpath(unittest.TestCase):
             else:
                 calls.append("translate")
                 dest = pathlib.Path(argv[argv.index("--out") + 1])
-                listing = pathlib.Path(argv[3]) / "cs_shader.s"
+                listing = pathlib.Path(argv[argv.index("--out") - 1]) / "cs_shader.s"
                 dest.mkdir()
                 (dest / "cs_shader.spv").write_bytes(self.module)
                 meta = dict(self.receipt["metadata"], stage="cs",
@@ -177,6 +180,76 @@ class ShaderCacheHotpath(unittest.TestCase):
             self.assertEqual(package.remaining(None, 60), 60)
             with self.assertRaisesRegex(RuntimeError, "deadline exceeded"):
                 package.remaining(99, 60)
+
+
+class ReusableCompilerSource(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        self.cache = self.root / "cache"
+        self.cache.mkdir(mode=0o700)
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True)
+        (self.repo / "tools").mkdir()
+        for name, data in {"LICENSE": "synthetic license",
+                           "tools/rdna2spirv.py": "# synthetic translator",
+                           "tools/rdna2_decode.py": "# synthetic decoder",
+                           "tools/support.py": "# synthetic helper"}.items():
+            (self.repo / name).write_text(data)
+        pinned.git(self.repo, "add", ".")
+        pinned.git(self.repo, "-c", "user.name=Fixture", "-c",
+                   "user.email=fixture@example.invalid", "commit", "-qm", "synthetic compiler")
+        pin = pinned.git(self.repo, "rev-parse", "HEAD").decode().strip()
+        tree = pinned.git(self.repo, "rev-parse", "HEAD^{tree}").decode().strip()
+        translator = pinned.git(self.repo, "rev-parse", "HEAD:tools/rdna2spirv.py").decode().strip()
+        for name, value in (("PIN", pin), ("TREE", tree), ("TRANSLATOR", translator)):
+            mock = patch.object(pinned, name, value)
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def test_exact_pinned_source_reused_without_reexport(self):
+        with patch.object(pinned, "export", wraps=pinned.export) as export:
+            target, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertFalse(reused)
+            # Working-tree changes are not part of the pinned commit.
+            (self.repo / "tools/support.py").write_text("uncommitted change")
+            second, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertEqual(second, target)
+            self.assertTrue(reused)
+            self.assertEqual((target / "tools/support.py").read_text(), "# synthetic helper")
+            export.assert_called_once()
+
+    def test_tampering_missing_extra_and_linked_files_fail_closed(self):
+        target, _ = pinned.reusable_export(self.repo, self.cache)
+        helper = target / "tools/support.py"
+        original = helper.read_bytes()
+        helper.write_bytes(b"modified")
+        with self.assertRaisesRegex(RuntimeError, "blob mismatch"):
+            pinned.reusable_export(self.repo, self.cache)
+        helper.unlink()
+        with self.assertRaisesRegex(RuntimeError, "inventory mismatch"):
+            pinned.reusable_export(self.repo, self.cache)
+        helper.write_bytes(original)
+        extra = target / "tools/extra.py"
+        extra.write_text("extra")
+        with self.assertRaisesRegex(RuntimeError, "unexpected compiler file"):
+            pinned.reusable_export(self.repo, self.cache)
+        extra.unlink()
+        helper.unlink()
+        helper.symlink_to(self.repo / "tools/support.py")
+        with self.assertRaisesRegex(RuntimeError, "unexpected compiler file"):
+            pinned.reusable_export(self.repo, self.cache)
+
+    def test_unexpected_tree_and_expired_deadline_rejected(self):
+        with patch.object(pinned, "TREE", "0" * 40):
+            with self.assertRaisesRegex(RuntimeError, "tree mismatch"):
+                pinned.reusable_export(self.repo, self.cache)
+        with self.assertRaisesRegex(RuntimeError, "deadline exceeded"):
+            pinned.reusable_export(self.repo, self.cache,
+                                   deadline=package.time.monotonic() - 1)
+        self.assertFalse(any(p.is_dir() for p in self.cache.iterdir()))
 
 
 if __name__ == "__main__":
