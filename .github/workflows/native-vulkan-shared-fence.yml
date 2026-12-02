@@ -1,0 +1,72 @@
+name: Native Vulkan shared fence
+on:
+  push:
+    branches: [v07/shared-fence]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/test_pe_rpc.py'
+      - '.github/workflows/native-vulkan-shared-fence.yml'
+  pull_request:
+    paths:
+      - 'crates/wormhole-vulkan/fixtures/fence-state.h'
+      - 'crates/wormhole-vulkan/fixtures/xbox-shared-fence-guest.c'
+      - '.github/workflows/native-vulkan-shared-fence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: shared-fence-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  wine-vulkan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install independent dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Compile production provider and independent shared-fence fixture
+        working-directory: crates/wormhole-vulkan
+        run: |
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation fixtures/xbox-shared-fence-guest.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/xbox-shared-fence-guest.exe"
+          x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" > "$RUNNER_TEMP/shared-fence-imports.log"
+          ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/shared-fence-imports.log"
+      - name: Verify Win32 shared handle controls under Wine
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
+          timeout 90 wineboot --init
+          timeout 45 wineserver -w
+          timeout 45 wine "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --controls-only | tee "$RUNNER_TEMP/shared-fence-controls.log"
+          grep -Fx 'V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1' "$RUNNER_TEMP/shared-fence-controls.log"
+      - name: Build native Vulkan host
+        working-directory: crates/wormhole-vulkan
+        run: cargo +1.85.1 build --locked --bin native-host
+      - name: Verify actual software Vulkan GPU completion through shared handle aliases
+        working-directory: crates/wormhole-vulkan
+        run: |
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_ASYNC_COPY=1
+          export WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          mkdir "$RUNNER_TEMP/shared-fence-shaders"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-shared-fence-guest.exe" --shaders "$RUNNER_TEMP/shared-fence-shaders" --out "$RUNNER_TEMP/shared-fence-run" --marker "V07 SHARED FENCE VULKAN PASS bytes=1048576 aliases=1 queues=2 fence64=1" --guest-marker "V07 SHARED FENCE CONTROL PASS" --host-marker "V06R COPY_ASYNC"
+      - name: Shut down isolated Wine prefix
+        if: always()
+        run: |
+          if test -d "$RUNNER_TEMP/shared-fence-prefix"; then
+            WINEPREFIX="$RUNNER_TEMP/shared-fence-prefix" timeout 20 wineserver -k || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shared-fence-hosted-receipts
+          path: |
+            ${{ runner.temp }}/shared-fence-controls.log
+            ${{ runner.temp }}/shared-fence-imports.log
+            ${{ runner.temp }}/shared-fence-run/*.log
+          if-no-files-found: warn
