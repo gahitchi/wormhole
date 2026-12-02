@@ -10,6 +10,17 @@ int main()
 {
     const HRESULT init = XGameRuntimeInitialize();
     std::printf("runtime_initialize=0x%08lx\n", static_cast<unsigned long>(init));
+    // Observe the module selected by the documented public initializer.
+    // A failed initialization may unload the DLL; absence is not proof
+    // that no load was attempted.
+    const HMODULE module = GetModuleHandleW(L"xgameruntime.dll");
+    wchar_t path[32768]{};
+    const DWORD length = module ? GetModuleFileNameW(module, path, ARRAYSIZE(path)) : 0;
+    if (length != 0 && length < ARRAYSIZE(path)) {
+        std::printf("runtime_module_path=%ls\n", path);
+    } else {
+        std::printf("runtime_module_path=unknown\n");
+    }
     if (FAILED(init)) {
         return 2;
     }
