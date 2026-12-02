@@ -5,6 +5,7 @@
 #include <XGameRuntime.h>
 #include <XNetworking.h>
 #include <XGame.h>
+#include <XUser.h>
 #include <cstdint>
 #include <XTaskQueue.h>
 #include <cstdio>
@@ -95,7 +96,8 @@ int task_queue_probe()
 int main(int argc, char** argv)
 {
     const bool queue_mode = argc == 2 && std::strcmp(argv[1], "--task-queue") == 0;
-    if (argc != 1 && !queue_mode) return 64;
+    const bool user_mode = argc == 2 && std::strcmp(argv[1], "--user-capabilities") == 0;
+    if (argc != 1 && !queue_mode && !user_mode) return 64;
     const HRESULT init = XGameRuntimeInitialize();
     std::printf("runtime_initialize=0x%08lx\n", static_cast<unsigned long>(init));
     // Observe the module selected by the documented public initializer.
@@ -117,6 +119,16 @@ int main(int argc, char** argv)
     } guard;
 
     if (queue_mode) return task_queue_probe();
+    if (user_mode) {
+        // Read-only platform capability observation. No user is acquired,
+        // signed in or out, and no credentials or user identifiers are read.
+        std::uint32_t maximum = 0;
+        const HRESULT hr = XUserGetMaxUsers(&maximum);
+        report_hr("user_max_query", hr);
+        std::printf("user_max_available=%u\n", static_cast<unsigned>(SUCCEEDED(hr) && maximum != 0));
+        std::printf("user_signout_supported=%u\n", static_cast<unsigned>(XUserIsSignOutPresent()));
+        return SUCCEEDED(hr) ? 0 : 5;
+    }
 
     // Observe the public metadata contract without printing the identifier.
     std::uint32_t title_id = 0;
