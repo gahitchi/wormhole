@@ -43,3 +43,18 @@ output, input immutability, mixed buffer/image aggregate arithmetic in
 both orders, and all-or-nothing invalid aggregate results. The test does
 not include provider source. This qualifies the published base interface,
 not the unpublished XboxDevice11 retail descriptor or calling convention.
+
+## Guarded staging helper
+
+The new tools/native-vulkan/stage_v07_texture.py stages the exact four
+production-source changes from f817161 in a new detached worktree based
+on the clean local checkpoint. It does not fetch, commit, reset, change
+the original checkout, build binaries or access any game assets. A receipt
+records the full commit identities, patch SHA-256, staged paths and
+conflicts; a failed merge remains isolated for manual review. The utility
+requires the pinned source commit to be present in the local object store
+and the output directory to be outside the repository. It does not certify
+semantic correctness or resolve local Xbox ABI conflicts automatically.
+Independent tests cover isolation, unrelated file exclusion, clean and
+conflicting three-way application, dirty/wrong checkpoints and invalid
+output placement. The original checkout must remain the source of truth.
