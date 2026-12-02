@@ -1,0 +1,35 @@
+# V07 texture-only runtime integration
+
+Base: 86a97ef69f38dcfbec14d310b74b3c16b2e543a3 (v07/runtime-candidate-integration).
+Source: 41ebfeb3f192ef65d977dbe24dba1b9535ea7e1b (v07/texture-usage-requirements).
+
+This branch carries only the texture query, allocation, explicit RTV,
+COMMON state and usage-aware wire changes. The four production source
+files were transplanted by exact matching of the original affected
+sections against the published runtime base. No shared-fence, queue
+scheduler, asynchronous compute, D3D12 backend, launch qualification
+policy or retail ABI changes are included. The test uses an existing
+private fence, because this published runtime base predates shared fences.
+
+The focused workflow builds the synchronous provider and native host,
+then runs 4K metadata, allocation, and complete pixel readback tests
+without any upstream compiler or proprietary game assets. A successful
+run does not imply RTX or retail title acceptance.
+
+## Local integration boundary
+
+Codex's clean checkpoint aa1a4d6 is not published. It contains verified
+retail interface and shared-fence work that is absent from this base.
+Do not reset, replace, or launch this branch as a retail runtime.
+Integrate its texture-only commit by reviewed three-way merge or
+cherry-pick onto the actual checkpoint, preserving the local slot 25
+ABI, retail device profile, and existing fence work. Rebuild matched PE
+and host binaries. Keep asynchronous flags disabled for the first
+title repro. Capture the full failing descriptor and exact allocation
+result if it still fails. Use actual native requirements, never a
+fabricated success or size. No retail title data is required in CI.
+
+The current candidate assumes typed single-layer, single-mip,
+single-sample optimal color images. Texture sampling/storage shader
+execution, typeless formats, additional subresources, and special Xbox
+tile layouts remain outside this gate.

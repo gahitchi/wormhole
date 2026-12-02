@@ -1,0 +1,66 @@
+name: V07 texture runtime integration
+on:
+  push:
+    branches: [v07/texture-runtime-integration]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/test_pe_rpc.py'
+      - '.github/workflows/native-vulkan-texture-runtime.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+concurrency:
+  group: texture-runtime-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  texture-runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install independent dependencies
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 libvulkan1 mesa-vulkan-drivers vulkan-validationlayers
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Compile synchronous runtime provider and native host
+        working-directory: crates/wormhole-vulkan
+        run: |
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs_native.dll"
+          x86_64-w64-mingw32-objdump -p "$RUNNER_TEMP/d3d12_xs_native.dll" > "$RUNNER_TEMP/texture-runtime-imports.log"
+          ! grep -Ei 'DLL Name: (d3d12|dxgi)\.dll' "$RUNNER_TEMP/texture-runtime-imports.log"
+          cargo +1.85.1 build --locked --bin native-host
+      - name: Initialize isolated Wine prefix
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" WINEARCH=win64 WINEDEBUG=-all
+          timeout 90 wineboot --init
+          timeout 45 wineserver -w
+      - name: Qualify 4K texture requirements and real allocation
+        working-directory: crates/wormhole-vulkan
+        run: |
+          x86_64-w64-mingw32-gcc -std=c11 -Wall -Wextra -Werror -Wno-misleading-indentation fixtures/xbox-texture-allocation-guest.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/xbox-texture-allocation-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT WORMHOLE_NATIVE_ALLOCATION_TRACE=1
+          mkdir "$RUNNER_TEMP/texture-4k-shaders"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-metadata" --marker "V07 TEXTURE 4K BUDGET PASS query=1 creation_rejected=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V07 IMAGE_REQUIREMENTS width=3840 height=2160 format=28"
+          export WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=256 WORMHOLE_NATIVE_TEXTURE_HEAPS=1
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/debug/native-host --guest "$RUNNER_TEMP/xbox-texture-allocation-guest.exe" --shaders "$RUNNER_TEMP/texture-4k-shaders" --out "$RUNNER_TEMP/texture-4k-allocate" --marker "V07 TEXTURE 4K CREATE PASS committed=1 placed=1" --guest-marker "V07 TEXTURE 4K REQUIREMENTS PASS" --host-marker "V02M IMAGE_PLACE"
+          grep -F 'V07 TEXTURE 4K RENDER PASS pixels=8294400 common=1 explicit_rtv=1 padded_rows=2160 fence=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
+          grep -F 'V07 TEXTURE USAGE PASS variants=4 committed=4 placed=4 combined_render=1' "$RUNNER_TEMP/texture-4k-allocate/guest.log"
+      - name: Shutdown Wine
+        if: always()
+        run: WINEPREFIX="$RUNNER_TEMP/texture-runtime-prefix" timeout 20 wineserver -k || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: texture-runtime-receipts
+          path: |
+            ${{ runner.temp }}/texture-runtime-imports.log
+            ${{ runner.temp }}/texture-4k-metadata/*.log
+            ${{ runner.temp }}/texture-4k-allocate/*.log

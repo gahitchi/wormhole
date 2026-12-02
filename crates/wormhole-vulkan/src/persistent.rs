@@ -100,7 +100,7 @@ mod placement_index_tests{
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,ranges:BTreeMap<u64,(u64,u64)>}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
-struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,texel:u64,allocated:u64,initialized:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
@@ -1211,6 +1211,9 @@ impl Store{
         Ok(ticket)
     }
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
+        self.image_format(dxgi,vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST)
+    }
+    fn image_format(&self,dxgi:u32,required:vk::FormatFeatureFlags)->Result<(vk::Format,u64)>{
         let (format,texel)=match dxgi{
             10=>(vk::Format::R16G16B16A16_SFLOAT,8),
             24=>(vk::Format::A2B10G10R10_UNORM_PACK32,4),
@@ -1221,19 +1224,38 @@ impl Store{
             _=>return Err(Error::Invalid),
         };
         let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
-        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST){
+        if !props.optimal_tiling_features.contains(required){
             return Err(Error::Invalid);
         }
         Ok((format,texel))
     }
-    fn image_spec(&self,width:u32,height:u32,dxgi:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+    // The old wire records imply color-attachment usage. Extended records
+    // carry the actual supported D3D resource flags, not Vulkan bit values.
+    fn image_spec(&self,width:u32,height:u32,dxgi:u32,flags:Option<u32>,metadata_only:bool)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+        let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+        let flags=flags.unwrap_or(1|8);
+        if flags&!13!=0||flags==8{return Err(Error::Invalid);}
+        if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
+        if flags&4!=0{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
+        if flags&8==0{usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+        // Metadata queries create only a temporary unbound VkImage. They
+        // must not inherit the deliberately small allocation smoke profile.
         let limit=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits.max_image_dimension2_d
-            .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
+            .min(if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
-        let (format,texel)=self.color_format(dxgi)?;
+        let (format,texel)=self.image_format(dxgi,features)?;
+        let limits=match unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,vk::ImageType::TYPE_2D,vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())}{
+            Ok(v)=>v,
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)=>return Err(Error::Invalid),
+            Err(_)=>return Err(Error::Backend),
+        };
+        if width>limits.max_extent.width||height>limits.max_extent.height||!limits.sample_counts.contains(vk::SampleCountFlags::TYPE_1){
+            return Err(Error::Invalid);
+        }
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
             .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         Ok((info,texel))
     }
@@ -1253,11 +1275,17 @@ impl Store{
         Ok((size,alignment))
     }
     pub(crate) fn image_requirements(&self,width:u32,height:u32,dxgi:u32)->Result<(u64,u64)>{
-        let (info,_)=self.image_spec(width,height,dxgi)?;
+        self.image_requirements_with_usage(width,height,dxgi,None)
+    }
+    pub(crate) fn image_requirements_with_usage(&self,width:u32,height:u32,dxgi:u32,flags:Option<u32>)->Result<(u64,u64)>{
+        let (info,texel)=self.image_spec(width,height,dxgi,flags,true)?;
         let handle=unsafe{self.device.create_image(&info,None)?};
-        let (req,_)=self.image_requirements_native(handle);
+        let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
-        Self::image_extent(req)
+        let (bytes,alignment)=Self::image_extent(req)?;
+        if bytes<u64::from(width)*u64::from(height)*texel{return Err(Error::Backend);}
+        println!("V07 IMAGE_REQUIREMENTS width={width} height={height} format={dxgi} bytes={bytes} alignment={alignment} dedicated={dedicated} usage=0x{:x}",info.usage.as_raw());
+        Ok((bytes,alignment))
     }
     pub(crate) fn image_heap_create(&mut self,bytes:u64)->Result<u64>{
         if bytes==0||bytes%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
@@ -1291,13 +1319,16 @@ impl Store{
         self.release_image_heap_if_unused(id)
     }
     pub(crate) fn image_create(&mut self,width:u32,height:u32,dxgi:u32)->Result<u64>{
-        self.image_create_internal(width,height,dxgi,None)
+        self.image_create_internal(width,height,dxgi,None,None)
     }
     pub(crate) fn image_placed_create(&mut self,heap:u64,offset:u64,width:u32,height:u32,dxgi:u32)->Result<u64>{
-        self.image_create_internal(width,height,dxgi,Some((heap,offset)))
+        self.image_create_internal(width,height,dxgi,None,Some((heap,offset)))
     }
-    fn image_create_internal(&mut self,width:u32,height:u32,dxgi:u32,place:Option<(u64,u64)>)->Result<u64>{
-        let (info,texel)=self.image_spec(width,height,dxgi)?;
+    pub(crate) fn image_create_with_usage(&mut self,width:u32,height:u32,dxgi:u32,flags:u32,place:Option<(u64,u64)>)->Result<u64>{
+        self.image_create_internal(width,height,dxgi,Some(flags),place)
+    }
+    fn image_create_internal(&mut self,width:u32,height:u32,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>)->Result<u64>{
+        let (info,texel)=self.image_spec(width,height,dxgi,flags,false)?;
         let format=info.format;
         let logical=u64::from(width)*u64::from(height)*texel;
         if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
@@ -1338,7 +1369,8 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,memory,width,height,format,texel,allocated,initialized:false,heap,placement});
+        self.images.insert(id,Image{handle,view,memory,width,height,format,usage:info.usage,texel,allocated,initialized:false,heap,placement});
+        if flags.is_some(){println!("V07 IMAGE_USAGE_CREATE id={id} width={width} height={height} usage=0x{:x}",info.usage.as_raw());}
         self.next=next;Ok(id)
     }
     pub(crate) fn compute_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
@@ -1508,6 +1540,7 @@ impl Store{
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
             match op{
                 1=>{
+                    if !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let rgba=[a,b,c,e].map(|x|u32::try_from(x).map(f32::from_bits));
                     let [Ok(r),Ok(g),Ok(b),Ok(alpha)]=rgba else{return Err(Error::Invalid);};
                     if ![r,g,b,alpha].iter().all(|v|v.is_finite()&&*v>=0.0&&*v<=1.0){return Err(Error::Invalid);}
@@ -1541,7 +1574,7 @@ impl Store{
                     initialized.insert(id);
                 },
                 3=>{
-                    if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
+                    if !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)||(!img.initialized&&!initialized.contains(&id)){return Err(Error::Invalid);}
                     let identity=self.graphics_handles.get(&a).ok_or(Error::Invalid)?;
                     let pipeline=self.pipelines.get(identity).map(|(p,_)|p).filter(|p|p.format==img.format).ok_or(Error::Invalid)?;
                     let color=[b as u32,(b>>32) as u32,c as u32,(c>>32) as u32];
