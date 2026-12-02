@@ -1,0 +1,132 @@
+name: Public PC GDK reference
+on:
+  pull_request:
+    branches: [mvp/consolidated-launch, experimental/native-vulkan]
+    paths:
+      - 'tests/gdk-service-reference/**'
+      - '.github/workflows/gdk-public-reference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-reference:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      GDK_VERSION: '2610.0.9661'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Restore pinned official public PC SDK
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Join-Path $env:RUNNER_TEMP 'public-gdk-packages'
+          New-Item -ItemType Directory -Path $packages | Out-Null
+          nuget install Microsoft.GDK.Windows -Version $env:GDK_VERSION -OutputDirectory $packages -Source https://api.nuget.org/v3/index.json -DependencyVersion Lowest -NonInteractive -DirectDownload
+          if ($LASTEXITCODE -ne 0) { throw 'Official public PC SDK restore failed' }
+          foreach ($name in @('Microsoft.GDK.Windows','Microsoft.GDK.Core')) {
+            if (!(Test-Path -LiteralPath (Join-Path $packages "$name.$env:GDK_VERSION"))) {
+              throw "Missing pinned SDK package $name"
+            }
+          }
+      - name: Compile independent public API reference
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packages = Join-Path $env:RUNNER_TEMP 'public-gdk-packages'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $headers = @(Get-ChildItem -LiteralPath $packages -Recurse -File -Filter XGameRuntime.h | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.DirectoryName 'XNetworking.h')
+          })
+          $libraries = @(Get-ChildItem -LiteralPath $packages -Recurse -File -Filter xgameruntime.lib | Where-Object {
+            $_.FullName -match '[\\/](x64|amd64)[\\/]'
+          })
+          # Prefer the Windows package if it contains both platform-specific
+          # files; otherwise accept a unique candidate across the public SDK.
+          $windows = @($headers | Where-Object { $_.FullName -match '[\\/]Microsoft\.GDK\.Windows\.' })
+          if ($windows.Count -gt 0) { $headers = $windows }
+          $windows = @($libraries | Where-Object { $_.FullName -match '[\\/]Microsoft\.GDK\.Windows\.' })
+          if ($windows.Count -gt 0) { $libraries = $windows }
+          if ($headers.Count -ne 1 -or $libraries.Count -ne 1) {
+            $headers | ForEach-Object { Write-Host $_.FullName }
+            $libraries | ForEach-Object { Write-Host $_.FullName }
+            throw 'Cannot uniquely identify public Windows GDK headers and x64 library'
+          }
+          $inc = $headers[0].DirectoryName
+          $lib = $libraries[0].FullName
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $vs) { throw 'MSVC not found' }
+          $dev = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'tests\gdk-service-reference\connectivity.cpp'
+          $exe = Join-Path $out 'connectivity.exe'
+          $batch = Join-Path $out 'build.cmd'
+          @"
+          @echo off
+          call "$dev" || exit /b 1
+          cd /d "$out" || exit /b 1
+          cl /nologo /std:c++17 /EHsc /W4 /WX /D_GAMING_DESKTOP /DWINAPI_FAMILY=WINAPI_FAMILY_DESKTOP_APP /I"$inc" "$source" "$lib" /Fe:"$exe" || exit /b 1
+          "@ | Set-Content -LiteralPath $batch -Encoding ascii
+          & cmd.exe /d /c $batch
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $exe)) { throw 'Public SDK reference build failed' }
+          $receipt = [ordered]@{
+            scope = 'independent_public_pc_gdk_reference'
+            sdk_version = $env:GDK_VERSION
+            header_sha256 = (Get-FileHash -LiteralPath $headers[0].FullName -Algorithm SHA256).Hash
+            library_sha256 = (Get-FileHash -LiteralPath $lib -Algorithm SHA256).Hash
+            build_verified = $true
+            runtime_initialized = $false
+            connectivity_query_verified = $false
+            console_abi_verified = $false
+            account_or_entitlement_verified = $false
+            title_execution_verified = $false
+          }
+          $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out 'reference.json')
+          Write-Host 'PUBLIC PC GDK REFERENCE BUILD PASS'
+      - name: Observe genuine runtime availability without installing or substituting services
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $receiptPath = Join-Path $out 'reference.json'
+          $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
+          $dll = Join-Path $env:SystemRoot 'System32\xgameruntime.dll'
+          $receipt['runtime_availability'] = 'not_present'
+          if (Test-Path -LiteralPath $dll -PathType Leaf) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $dll
+            if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Microsoft Corporation') {
+              $receipt['runtime_availability'] = 'signed_system_runtime_present'
+              $receipt['runtime_sha256'] = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
+              # This is only an independent public API probe. No package
+              # registration, game identity, credentials or runtime override.
+              $process = Start-Process -FilePath (Join-Path $out 'connectivity.exe') -WorkingDirectory $out -RedirectStandardOutput (Join-Path $out 'probe.log') -RedirectStandardError (Join-Path $out 'probe-error.log') -PassThru
+              if (!$process.WaitForExit(30000)) {
+                $process.Kill()
+                $receipt['probe_outcome'] = 'timeout'
+              } else {
+                $receipt['probe_exit_code'] = $process.ExitCode
+                $log = Get-Content -LiteralPath (Join-Path $out 'probe.log') -Raw
+                $receipt['runtime_initialized'] = ($log -match '(?m)^runtime_initialize=0x[0-7][0-9a-fA-F]{7}\s*$')
+                $receipt['connectivity_query_verified'] = ($process.ExitCode -eq 0 -and $receipt['runtime_initialized'] -and $log -match '(?m)^connectivity_query=0x[0-7][0-9a-fA-F]{7}\s*$')
+                Write-Host $log
+              }
+            } else {
+              $receipt['runtime_availability'] = 'system_file_not_signature_verified'
+            }
+          }
+          $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
+          Get-Content -LiteralPath $receiptPath
+      - name: Preserve reference evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/reference.json
+            ${{ runner.temp }}/public-gdk-reference/probe*.log
+          if-no-files-found: warn
+          retention-days: 7
