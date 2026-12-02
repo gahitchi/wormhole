@@ -64,5 +64,91 @@ class RuntimeControl(unittest.TestCase):
         self.assertEqual(env["WINEDLLOVERRIDES"],"d3d12_xs=n")
         self.assertEqual(env["TUXBOX_RUNTIME_SERVICES"],"0")
 
+
+class IntegratedControl(unittest.TestCase):
+    def setUp(self):
+        import json
+        self.json=json
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name).resolve()
+        self.dll=self.root/"source/build/xgameruntime"/control.NAME
+        self.dll.parent.mkdir(parents=True)
+        self.dll.write_bytes(b"synthetic integrated PE")
+        self.sha=hashlib.sha256(self.dll.read_bytes()).hexdigest()
+        self.receipt=self.root/"qualification.json"
+        expected="Z:"+str(self.dll).replace("/","\\")
+        self.data={
+            "scope":"independent_wine_dll_lifecycle_control",
+            "source_preparation":{"wormhole_revision":control.INTEGRATED_REV,
+                                  "upstream_revision":control.INTEGRATED_UPSTREAM},
+            "provider_sha256":self.sha,"final_source_blobs":control.INTEGRATED_BLOBS,
+            "exports":control.EXPORTS,"imported_dlls":sorted(control.DEPENDENCIES),
+            "native_load_verified":True,"lifecycle_control_verified":True,
+            "shared_port_control_verified":True,"error_diagnostics_control_verified":True,
+            "optional_services_enabled":False,"service_interoperability_verified":False,
+            "title_execution_verified":False,"gameplay_verified":False,
+        }
+        controls=[]
+        for name,key,_,marker,pathkey in control.INTEGRATED_CONTROLS:
+            log=self.root/name
+            log.write_text(f'015c:trace:loaddll:build_module Loaded L"{expected}" at 00006FA881FA0000: native\n{marker}\n')
+            digest=hashlib.sha256(log.read_bytes()).hexdigest()
+            self.data[key]=digest
+            self.data[pathkey]=expected
+            controls.append((name,key,digest,marker,pathkey))
+        self.write()
+        for p in (patch.object(control,"INTEGRATED_SHA256",self.sha),
+                  patch.object(control,"INTEGRATED_CONTROLS",tuple(controls)),
+                  patch.object(control,"exports",return_value=control.EXPORTS),
+                  patch.object(control,"imports",return_value=[{"dll":x} for x in control.DEPENDENCIES])):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def write(self):
+        self.receipt.write_text(self.json.dumps(self.data))
+
+    def test_exact_integrated_candidate(self):
+        result=control.select_integrated(self.root,[])
+        self.assertEqual(result["source"],str(self.dll))
+        self.assertEqual(result["kind"],"provider")
+
+    def test_tampered_dll(self):
+        self.dll.write_bytes(b"changed")
+        with self.assertRaisesRegex(RuntimeError,"provider identity"):
+            control.select_integrated(self.root,[])
+
+    def test_tampered_control(self):
+        (self.root/"error-diagnostics-control.log").write_text("wrong")
+        with self.assertRaisesRegex(RuntimeError,"control log identity"):
+            control.select_integrated(self.root,[])
+
+    def test_false_scope(self):
+        self.data["optional_services_enabled"]=True
+        self.write()
+        with self.assertRaisesRegex(RuntimeError,"scope mismatch"):
+            control.select_integrated(self.root,[])
+
+    def test_wrong_load_path(self):
+        self.data["native_load_path"]="Z:\\elsewhere\\xgameruntime.dll"
+        self.write()
+        with self.assertRaisesRegex(RuntimeError,"native load mismatch"):
+            control.select_integrated(self.root,[])
+
+    def test_wrong_source_identity(self):
+        self.data["final_source_blobs"]={}
+        self.write()
+        with self.assertRaisesRegex(RuntimeError,"qualification identity"):
+            control.select_integrated(self.root,[])
+
+    def test_log_alias(self):
+        log=self.root/"runtime-control.log"
+        actual=self.root/"alias-target"
+        log.rename(actual)
+        log.symlink_to(actual)
+        with self.assertRaisesRegex(RuntimeError,"symlink"):
+            control.select_integrated(self.root,[])
+
+
 if __name__=="__main__":
     unittest.main()
