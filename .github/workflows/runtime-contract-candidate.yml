@@ -36,7 +36,7 @@ jobs:
           # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
           patches="$RUNNER_TEMP/runtime-contract-patches"
           mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch; do
+          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch; do
             git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
           done
           test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
@@ -55,6 +55,12 @@ jobs:
           test "$(git hash-object --no-filters "$patches/0005-completion-drain.patch")" = 6f04c1ec370039074ddd2266402bfe9a0230e866
           git -C "$root" apply --check "$patches/0005-completion-drain.patch"
           git -C "$root" apply "$patches/0005-completion-drain.patch"
+          test "$(git hash-object --no-filters "$patches/0006-accepted-queue-ownership.patch")" = 69130b0a0aa34958d0919982ea32063dfefde977
+          git -C "$root" apply --check "$patches/0006-accepted-queue-ownership.patch"
+          git -C "$root" apply "$patches/0006-accepted-queue-ownership.patch"
+          test "$(git hash-object --no-filters "$patches/0007-callback-pending.patch")" = 8baea7151c8fe843a98ab84e56ce4a671f13b6ff
+          git -C "$root" apply --check "$patches/0007-callback-pending.patch"
+          git -C "$root" apply "$patches/0007-callback-pending.patch"
           git -C "$root" diff --check
       - name: Build and run narrow independent contract tests
         run: |
