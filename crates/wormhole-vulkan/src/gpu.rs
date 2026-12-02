@@ -1868,6 +1868,12 @@ pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
     pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,mapped:std::ptr::NonNull<u8>,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
 }
+// SAFETY: this object exclusively owns the mapped Vulkan allocation. The
+// mapping is valid until Drop, can move across host threads, and is never
+// exposed as a Rust reference. The provider registry serializes Store
+// operations; Store drains prior GPU work before writing dynamic slots.
+// Do not implement Sync: mapped writes require exclusive host access.
+unsafe impl Send for PersistentCompute {}
 impl PersistentCompute{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32],inline:Option<crate::rootsig::InlineComputeLayout>)->Result<Self>{
         let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
@@ -1910,7 +1916,7 @@ impl PersistentCompute{
         println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots=64");
         Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,mapped,inline})
     }
-    pub(crate) fn bind_address(&self,slot:u32,address:u64)->Result<u32>{
+    pub(crate) fn bind_address(&mut self,slot:u32,address:u64)->Result<u32>{
         if slot>=64{return Err("compute batch slot".into());}
         let offset=self.stride.checked_mul(slot).ok_or("compute dynamic offset overflow")?;
         let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
