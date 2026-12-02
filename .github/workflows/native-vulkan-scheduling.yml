@@ -1,0 +1,88 @@
+name: Native Vulkan scheduling
+on:
+  push:
+    branches: [perf/native-vulkan-scheduling]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-scheduling.yml'
+  pull_request:
+    branches: [perf/native-vulkan-pipeline-quality]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-scheduling.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-scheduling-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 test --locked --release --lib --bin native-host
+  software-scheduling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install software Vulkan and independent PE tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers glslang-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build exact standard release host and PE fixtures
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 build --locked --release --bin native-host
+          out="$RUNNER_TEMP/scheduling-pe"
+          mkdir "$out" "$out/shaders"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$out/shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$out/shaders/solid.frag.spv"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/rpc-guest.c -lws2_32 -o "$out/rpc-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-async-guest.c -luuid -o "$out/xbox-async-guest.exe"
+      - name: Verify metadata queries do not drain pending work and completion remains exact
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/scheduling-pe"
+          receipts="$RUNNER_TEMP/scheduling-receipts"
+          mkdir "$receipts"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/scheduling-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          WORMHOLE_NATIVE_TEST_TIMELINE_HANDOFF=1 WORMHOLE_NATIVE_TEST_METADATA_SCHEDULING=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/rpc-guest.exe" --shaders "$out/shaders" --out "$receipts/metadata" --marker "V06 METADATA SCHEDULING PASS queries=4 invalid_unchanged=2 timeline_range=5..6" --guest-marker "V06 TIMELINE HANDOFF PASS timeline=1->9 async=2 stale_wait=1 future_rejected=1 repeated_wait=1" --host-marker "V06R COPY_ASYNC ticket=7 count=1"
+          test "$(grep -c '^V06 METADATA_QUERY pending=1$' "$receipts/metadata/host.log")" -eq 4
+          WORMHOLE_NATIVE_ASYNC_COPY=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-async-guest.exe" --shaders "$out/shaders" --out "$receipts/async" --marker "V06R XBOX ASYNC PASS bytes=1048576 fence64=1" --host-marker "V06R COPY_ASYNC ticket=2 count=1"
+          for case in metadata async; do
+            grep -Eq '^selected_identity .*type=CPU' "$receipts/$case/host.log"
+            grep -q '^validation_layer ' "$receipts/$case/host.log"
+          done
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-scheduling-evidence
+          path: ${{ runner.temp }}/scheduling-receipts/
+          if-no-files-found: warn
+          retention-days: 7
