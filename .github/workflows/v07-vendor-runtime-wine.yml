@@ -166,6 +166,18 @@ jobs:
           Get-Content -LiteralPath $log
           Write-Host "user_event_exit=$($p.ExitCode)"
           Write-Host 'No user added; event delivery and account interoperability remain untested.'
+          $log = Join-Path $out 'windows-combined-controls.log'
+          $err = Join-Path $out 'windows-combined-controls.stderr.log'
+          $p = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--qualified-controls' -WorkingDirectory $app -RedirectStandardOutput $log -RedirectStandardError $err -PassThru
+          if (!$p.WaitForExit(30000)) {
+            Stop-Process -Id $p.Id -Force
+            throw 'Combined public runtime control timed out'
+          }
+          Get-Content -LiteralPath $log
+          if ($p.ExitCode -ne 0 -or @(Get-Content -LiteralPath $log | Where-Object { $_ -ceq 'combined_reference=pass' }).Count -ne 1) {
+            throw 'Combined public runtime control failed'
+          }
+
       - uses: actions/upload-artifact@v4
         with:
           name: independent-gdk-reference-input
@@ -239,6 +251,7 @@ jobs:
             --observation "$RUNNER_TEMP/wine-reference/reference.json" \
             --input "$RUNNER_TEMP/wine-reference/input.json" \
             --out "$RUNNER_TEMP/wine-reference/capabilities.json"
+          python3 -B -c 'import json,sys; r=json.load(open(sys.argv[1])); sys.exit(0 if r.get("public_combined_session_verified") is True else "Combined public session failed")' "$RUNNER_TEMP/wine-reference/reference.json"
       - name: Retain observations only
         if: always()
         uses: actions/upload-artifact@v4
