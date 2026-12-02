@@ -45,6 +45,24 @@ int main(void){
         }
         rpc.arena=saved;
         puts("V06 RPC HOTPATH PASS modes=2 sizes=7 invalid_unchanged=14");
+        /* Direct upload takes payload rather than a concatenated packet.
+           Verify nonzero offsets and rejected writes through both paths. */
+        for(unsigned mode=0;mode<2;mode++){
+            rpc.arena=mode?saved:NULL;
+            memset(upload+16,0x6d,N);
+            CHECK(!wh_rpc_upload(&rpc,a,0,upload+16,N));
+            for(unsigned i=0;i<257;i++)upload[16+i]=(uint8_t)(i^mode);
+            CHECK(!wh_rpc_upload(&rpc,a,31,upload+16,257));
+            CHECK(wh_rpc_upload(&rpc,a,N-4,upload+16,257)==-1);
+            CHECK(wh_rpc_upload(&rpc,a,0,upload+16,0)==-1);
+            CHECK(wh_rpc_upload(&rpc,a,0,NULL,1)==-1);
+            CHECK(wh_rpc_upload(&rpc,a,0,upload+16,16u*1024u*1024u+1)==-1);
+            wh_put64(b,a);wh_put64(b+8,0);wh_put32(b+16,N);
+            CHECK(!wh_rpc_call(&rpc,12,b,20,out,N));
+            for(unsigned i=0;i<N;i++)CHECK(out[i]==(i>=31&&i<288?upload[16+i-31]:0x6d));
+        }
+        rpc.arena=saved;
+        puts("V06 DIRECT UPLOAD PASS modes=2 offset=31 bytes=257 guards=exact invalid=8");
     }
     CHECK(!wh_rpc_call(&rpc,2,NULL,0,NULL,0));wh_rpc_disconnect(&rpc);
     free(out);free(upload);

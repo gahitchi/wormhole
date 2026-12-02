@@ -372,13 +372,12 @@ static void WINAPI unmap(Resource *r,UINT sub,const D3D12_RANGE *written){
     if(end>begin){
         if(r->heap.Type!=D3D12_HEAP_TYPE_UPLOAD)fatal("write to readback resource");
         size_t capacity=end-begin;if(capacity>16u*1024u*1024u)capacity=16u*1024u*1024u;
-        uint8_t *b=malloc(16+capacity);if(!b)fatal("Unmap allocation");
         for(SIZE_T pos=begin;pos<end;){
             size_t n=end-pos;if(n>capacity)n=capacity;
-            wh_put64(b,r->id);wh_put64(b+8,pos);memcpy(b+16,r->mapped+pos,n);
-            int32_t rc=wh_rpc_call(&r->obj.parent->rpc,11,b,16+n,NULL,0);if(rc){free(b);fatal("native upload failed");}pos+=n;
+            int32_t rc=wh_rpc_upload(&r->obj.parent->rpc,r->id,pos,r->mapped+pos,n);
+            if(rc)fatal("native upload failed");
+            pos+=n;
         }
-        free(b);
     }
     free(r->mapped);r->mapped=NULL;
 }
