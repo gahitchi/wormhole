@@ -75,5 +75,43 @@ class ObservationTests(unittest.TestCase):
             with self.assertRaisesRegex(sup.LaunchFailure,"low available system RAM"):
                 observation.guard(self.root)
 
+
+    def test_optimized_requires_exact_runtime(self):
+        import json
+        import prepare_v07_integrated as integrated
+        cfg=self.root/"private-config.json"
+        cfg.write_text(json.dumps({"layout":[],"hashes":{},"bundle":str(self.root),
+                                   "compiler":str(self.root),"bundle_revision":integrated.REVISION}))
+        with patch("observe_v07.check_stage"),patch("observe_v07.sup.run_peer") as run:
+            with self.assertRaisesRegex(RuntimeError,"qualified runtime"):
+                observation.worker(cfg)
+            run.assert_not_called()
+
+    def test_optimized_rejects_unknown_revision(self):
+        import json
+        cfg=self.root/"private-config.json"
+        cfg.write_text(json.dumps({"layout":[],"hashes":{},"bundle":str(self.root),
+                                   "compiler":str(self.root),"bundle_revision":"f"*40}))
+        with patch("observe_v07.check_stage"),patch("observe_v07.sup.run_peer") as run:
+            with self.assertRaisesRegex(RuntimeError,"unqualified optimized bundle"):
+                observation.worker(cfg)
+            run.assert_not_called()
+
+    def test_optimized_rejects_mismatched_mounted_graphics(self):
+        import json
+        import prepare_v07_integrated as integrated
+        import v07_runtime_control as runtime
+        cfg=self.root/"private-config.json"
+        cfg.write_text(json.dumps({"layout":[],"hashes":{runtime.NAME:runtime.INTEGRATED_SHA256,
+                                   "d3d12_xs.dll":"a"*64},"bundle":str(self.root),
+                                   "compiler":str(self.root),"bundle_revision":integrated.REVISION,
+                                   "bundle_manifest_sha256":"b"*64}))
+        with patch("observe_v07.check_stage"),patch("observe_v07.v07.require_hash"),patch(
+                "observe_v07.mvp.verify_bundle",return_value={"files":{"d3d12_xs_native.dll":"c"*64}}),patch(
+                "observe_v07.sup.run_peer") as run:
+            with self.assertRaisesRegex(RuntimeError,"mounted graphics provider differs"):
+                observation.worker(cfg)
+            run.assert_not_called()
+
 if __name__=="__main__":
     unittest.main()

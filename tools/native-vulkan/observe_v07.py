@@ -56,6 +56,10 @@ def load_inputs(a):
     if a.runtime_control is not None:
         records.append(runtime_control.select(a.runtime_control,records))
         expected[runtime_control.NAME]=runtime_control.SHA256
+    if getattr(a,"runtime_qualification",None) is not None:
+        mvp.require(a.runtime_control is None,"select exactly one runtime candidate")
+        records.append(runtime_control.select_integrated(a.runtime_qualification,records))
+        expected[runtime_control.NAME]=runtime_control.INTEGRATED_SHA256
     return p,entry,records,bundle,compiler,expected
 
 def guard(out):
@@ -101,7 +105,16 @@ def worker(config):
     stage=out/"application"
     check_stage(stage,cfg["layout"],cfg["hashes"])
     bundle=pathlib.Path(cfg["bundle"]);source=pathlib.Path(cfg["compiler"])
-    mvp.verify_bundle(bundle,v07.ACCEPTED,False)
+    revision=cfg.get("bundle_revision",v07.ACCEPTED)
+    if revision!=v07.ACCEPTED:
+        import prepare_v07_integrated as integrated
+        mvp.require(revision==integrated.REVISION,"unqualified optimized bundle revision")
+        mvp.require(cfg["hashes"].get(runtime_control.NAME)==runtime_control.INTEGRATED_SHA256,
+                    "optimized bundle requires the qualified runtime")
+        v07.require_hash(bundle/"manifest.json",cfg["bundle_manifest_sha256"])
+    manifest=mvp.verify_bundle(bundle,revision,False)
+    mvp.require(cfg["hashes"]["d3d12_xs.dll"]==manifest["files"]["d3d12_xs_native.dll"],
+                "mounted graphics provider differs from bundle")
     mvp.compiler_identity(source)
     execution=out/"execution"
     env=mvp.environment(os.environ,execution,bundle,source,False,v07.DEVICE)
@@ -113,7 +126,7 @@ def worker(config):
                XDG_CACHE_HOME=str(out/"cache"),XDG_CONFIG_HOME=str(out/"config"))
     enabled=runtime_control.NAME in cfg["hashes"]
     if enabled:
-        mvp.require(cfg["hashes"][runtime_control.NAME]==runtime_control.SHA256,"runtime identity mismatch")
+        mvp.require(cfg["hashes"][runtime_control.NAME] in (runtime_control.SHA256,runtime_control.INTEGRATED_SHA256),"runtime identity mismatch")
     runtime_control.configure(env,enabled)
     diagnostic_environment(out,env,enabled)
     try:
@@ -122,7 +135,9 @@ def worker(config):
                      guard=guard,timeout=cfg["timeout"])
     finally:
         check_stage(stage,cfg["layout"],cfg["hashes"])
-        mvp.verify_bundle(bundle,v07.ACCEPTED,False)
+        mvp.verify_bundle(bundle,revision,False)
+        if revision!=v07.ACCEPTED:
+            v07.require_hash(bundle/"manifest.json",cfg["bundle_manifest_sha256"])
 
 def mount_command(out,records,config,display):
     bwrap=shutil.which("bwrap")
@@ -153,10 +168,22 @@ def launch(a):
     mvp.check_revision(a.revision)
     mvp.require(a.authorize_initialization,"explicit authorized local initialization required")
     mvp.require(10<=a.timeout<=300,"initialization observation must be 10..300 seconds")
-    p,entry,records,bundle,compiler,hashes=load_inputs(a)
+    optimized=getattr(a,"optimized_run",None)
+    bundle_revision=v07.ACCEPTED
+    if optimized is not None:
+        import prepare_v07_integrated as integrated
+        p,entry,records,bundle,compiler,hashes,_=integrated.resolve_inputs(a)
+        bundle_revision=integrated.REVISION
+    else:
+        p,entry,records,bundle,compiler,hashes=load_inputs(a)
     out=a.out.resolve()
-    if a.runtime_control is not None:
-        control=a.runtime_control.resolve(strict=True)
+    if optimized is not None:
+        root=optimized.resolve(strict=True)
+        mvp.require(out!=root and root not in out.parents and out not in root.parents,
+                    "output overlaps optimized qualification")
+    selected_control=a.runtime_control or getattr(a,"runtime_qualification",None)
+    if selected_control is not None:
+        control=selected_control.resolve(strict=True)
         mvp.require(out!=control and control not in out.parents and out not in control.parents,
                     "output overlaps runtime control")
     for path in (entry.parent,bundle,compiler,mvp.ROOT,a.accepted_run.resolve(),
@@ -181,15 +208,19 @@ def launch(a):
     headroom=v07.headroom(out,cap)
     cfg={"bundle":str(bundle),"compiler":str(compiler),"entry":entry.name,"layout":records,
          "hashes":hashes,"capacity_profile":cap,"wine":wine,"wineserver":str(server),
-         "timeout":a.timeout}
+         "timeout":a.timeout,"bundle_revision":bundle_revision,
+         "bundle_manifest_sha256":sup.digest(bundle/"manifest.json")}
     config=out/"private-config.json"
     sup.atomic_json(config,cfg)
     report={"scope":"initialization_observation","revision":a.revision,
-            "accepted_bundle_revision":v07.ACCEPTED,"device":v07.DEVICE,
+            "accepted_bundle_revision":bundle_revision,"device":v07.DEVICE,
+            "bundle_manifest_sha256":cfg["bundle_manifest_sha256"],
             "headroom":headroom,"support_receipt_sha256":sup.digest(a.support_receipt),
             "initialization_approved_by_local_invocation":True,
             "runtime_control_sha256":hashes.get(runtime_control.NAME),
-            "runtime_scope":"lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected",
+            "runtime_scope":("lifecycle_shared_ports_diagnostics_only"
+                             if hashes.get(runtime_control.NAME)==runtime_control.INTEGRATED_SHA256
+                             else "lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected"),
             "runtime_service_emulation":False,"runtime_probe":False,
             "private_scratch_requested":runtime_control.NAME in hashes,
             "title_execution_verified":False,"gameplay_verified":False,"actual_xmem_transfer_verified":False}
@@ -224,8 +255,13 @@ def main():
     parser.add_argument("--worker",type=pathlib.Path,help=argparse.SUPPRESS)
     for k in ("accepted-run","preparation","support-receipt","support-root","out"):
         parser.add_argument("--"+k,type=pathlib.Path)
-    parser.add_argument("--runtime-control",type=pathlib.Path,
-                        help="Directory containing exact independently qualified local runtime and control log")
+    runtime=parser.add_mutually_exclusive_group()
+    runtime.add_argument("--runtime-control",type=pathlib.Path,
+                        help="Directory containing exact independently qualified legacy runtime and control log")
+    runtime.add_argument("--runtime-qualification",type=pathlib.Path,
+                        help="Exact locally qualified V07K runtime and three control receipts")
+    parser.add_argument("--optimized-run",type=pathlib.Path,
+                        help="Use the exact V07L optimized graphics qualification, together with V07K runtime")
     parser.add_argument("--revision")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--authorize-initialization",action="store_true")
