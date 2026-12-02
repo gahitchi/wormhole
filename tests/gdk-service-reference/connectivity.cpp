@@ -4,6 +4,8 @@
 #include <windows.h>
 #include <XGameRuntime.h>
 #include <XNetworking.h>
+#include <XGame.h>
+#include <cstdint>
 #include <XTaskQueue.h>
 #include <cstdio>
 #include <cstring>
@@ -115,6 +117,12 @@ int main(int argc, char** argv)
     } guard;
 
     if (queue_mode) return task_queue_probe();
+
+    // Observe the public metadata contract without printing the identifier.
+    std::uint32_t title_id = 0;
+    const HRESULT metadata = XGameGetXboxTitleId(&title_id);
+    report_hr("title_id_query", metadata);
+    std::printf("title_id_available=%u\n", static_cast<unsigned>(SUCCEEDED(metadata)));
 
     XNetworkingConnectivityHint hint{};
     const HRESULT result = XNetworkingGetConnectivityHint(&hint);
