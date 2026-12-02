@@ -22,6 +22,30 @@ int main(void){
     wh_put64(b+8,4);memset(out,0xa5,N);
     CHECK(wh_rpc_call(&rpc,12,b,20,out,N)==-1);
     for(unsigned i=0;i<N;i++)CHECK(out[i]==0xa5);
+    if(getenv("WORMHOLE_NATIVE_TEST_RPC_HOTPATHS")){
+        uint8_t *saved=rpc.arena;
+        const unsigned sizes[]={4,256,257,4096,N,64,N};
+        for(unsigned mode=0;mode<2;mode++){
+            // Exercise the same wire contract with and without the arena.
+            // Restore the owned mapping before disconnecting.
+            rpc.arena=mode?saved:NULL;
+            for(unsigned pass=0;pass<sizeof(sizes)/sizeof(sizes[0]);pass++){
+                unsigned size=sizes[pass];
+                wh_put64(upload,a);wh_put64(upload+8,0);
+                for(unsigned i=0;i<size;i++)upload[i+16]=(uint8_t)(i*31u+pass*17u+mode);
+                CHECK(!wh_rpc_call(&rpc,11,upload,size+16,NULL,0));
+                wh_put64(b,a);wh_put64(b+8,0);wh_put32(b+16,size);
+                memset(out,0xa5,size);
+                CHECK(!wh_rpc_call(&rpc,12,b,20,out,size));
+                CHECK(!memcmp(out,upload+16,size));
+                wh_put64(b+8,N);memset(out,0x39,size);
+                CHECK(wh_rpc_call(&rpc,12,b,20,out,size)==-1);
+                for(unsigned i=0;i<size;i++)CHECK(out[i]==0x39);
+            }
+        }
+        rpc.arena=saved;
+        puts("V06 RPC HOTPATH PASS modes=2 sizes=7 invalid_unchanged=14");
+    }
     CHECK(!wh_rpc_call(&rpc,2,NULL,0,NULL,0));wh_rpc_disconnect(&rpc);
     free(out);free(upload);
     puts("V06M SHARED ARENA PASS bytes=1048576 invalid_unchanged=1");return 0;
