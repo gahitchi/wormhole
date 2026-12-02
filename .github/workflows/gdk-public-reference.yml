@@ -5,9 +5,17 @@ on:
     paths:
       - 'tests/gdk-service-reference/**'
       - '.github/workflows/gdk-public-reference.yml'
+  push:
+    branches: [mvp/v07-initialization]
+    paths:
+      - 'tests/gdk-service-reference/**'
+      - '.github/workflows/gdk-public-reference.yml'
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: public-gdk-${{ github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 jobs:
   public-reference:
     runs-on: windows-2025
@@ -398,6 +406,109 @@ jobs:
             $env:PATH = $oldPath
             $report | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $reportPath
             Get-Content -LiteralPath $reportPath
+          }
+      - name: Compare documented local task queue behavior against vendor runtime
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
+          $base = Get-Content -LiteralPath (Join-Path $out 'app-local-reference.json') -Raw | ConvertFrom-Json -AsHashtable
+          $report = [ordered]@{
+            scope = 'independent_public_pc_gdk_task_queue_reference'
+            sdk_version = $env:GDK_VERSION
+            runtime_initialized = $false
+            app_local_module_observed = $false
+            shared_port_contract_verified = $false
+            connectivity_or_service_verified = $false
+            console_abi_verified = $false
+            account_or_entitlement_verified = $false
+            title_execution_verified = $false
+          }
+          $receipt = Join-Path $out 'task-queue-reference.json'
+          if (!$base['runtime_initialized'] -or !$base['app_local_module_observed']) {
+            $report['probe_outcome'] = 'skipped_unverified_app_local_baseline'
+            $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receipt
+            Get-Content -LiteralPath $receipt
+            exit 0
+          }
+          $app = Join-Path $out 'app-local'
+          $inventory = Get-Content -LiteralPath (Join-Path $out 'app-local-inventory.json') -Raw | ConvertFrom-Json -AsHashtable
+          foreach ($entry in $inventory['files']) {
+            if ((Get-FileHash -LiteralPath (Join-Path $app $entry['name']) -Algorithm SHA256).Hash -ine $entry['sha256']) {
+              throw 'Reference task queue runtime identity mismatch'
+            }
+          }
+          if ((Get-FileHash -LiteralPath (Join-Path $app 'connectivity.exe') -Algorithm SHA256).Hash -ine
+              (Get-FileHash -LiteralPath (Join-Path $out 'connectivity.exe') -Algorithm SHA256).Hash) {
+            throw 'Reference task queue executable identity mismatch'
+          }
+          $oldPath = $env:PATH
+          try {
+            $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+            $process = Start-Process -FilePath (Join-Path $app 'connectivity.exe') -ArgumentList '--task-queue' -WorkingDirectory $app -RedirectStandardOutput (Join-Path $out 'task-queue-probe.log') -RedirectStandardError (Join-Path $out 'task-queue-probe-error.log') -PassThru
+            if (!$process.WaitForExit(30000)) {
+              $process.Kill()
+              $process.WaitForExit()
+              $report['probe_outcome'] = 'timeout'
+            } else {
+              $process.WaitForExit()
+              $report['probe_exit_code'] = $process.ExitCode
+              $log = Get-Content -LiteralPath (Join-Path $out 'task-queue-probe.log') -Raw
+              $module = [regex]::Matches([string]$log, '(?m)^runtime_module_path=([^\r\n]+)\r?
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              $init = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})[ \t\r]*
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              $marker = [regex]::Matches([string]$log, '(?m)^task_queue_reference=pass\r?
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-gdk-reference-evidence
+          path: |
+            ${{ runner.temp }}/public-gdk-reference/*.json
+            ${{ runner.temp }}/public-gdk-reference/*.log
+          if-no-files-found: warn
+          retention-days: 7
+)
+              $report['app_local_module_observed'] = ($module.Count -eq 1 -and $module[0].Groups[1].Value -ieq (Join-Path $app 'xgameruntime.dll'))
+              if ($init.Count -eq 1) {
+                $report['runtime_initialize_hresult'] = $init[0].Groups[1].Value.ToLowerInvariant()
+                $report['runtime_initialized'] = ($report['runtime_initialize_hresult'] -match '^0x[0-7]')
+              }
+              $countsCorrect = $true
+              foreach ($key in @('queue_work_callbacks','queue_completion_callbacks','queue_pending_callbacks','queue_pending_canceled','queue_child_terminated','queue_parent_terminated')) {
+                $matches = [regex]::Matches([string]$log, "(?m)^$key=(\d+)\r?$")
+                if ($matches.Count -eq 1) {
+                  $report[$key] = [int]$matches[0].Groups[1].Value
+                  if ($report[$key] -ne 1) { $countsCorrect = $false }
+                } else { $countsCorrect = $false }
+              }
+              $report['shared_port_contract_verified'] = ($process.ExitCode -eq 0 -and $report['runtime_initialized'] -and $report['app_local_module_observed'] -and $marker.Count -eq 1 -and $countsCorrect)
+              $report['probe_outcome'] = if ($report['shared_port_contract_verified']) { 'verified' } else { 'not_qualified' }
+              Write-Host $log
+            }
+          } finally {
+            $env:PATH = $oldPath
+            $report | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $receipt
+            Get-Content -LiteralPath $receipt
           }
       - name: Preserve reference evidence only
         if: always()
