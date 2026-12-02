@@ -31,30 +31,54 @@ fn parse(data:&[u8])->Result<Package,String>{
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
     Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps})
 }
-pub(crate) struct Library(Vec<Package>);
+pub(crate) struct Library{
+    packages:Vec<Package>,
+    index:HashMap<u64,Vec<usize>>,
+    hasher:RandomState,
+}
 impl Library{
+    fn new()->Self{Self{packages:Vec::new(),index:HashMap::new(),hasher:RandomState::new()}}
+    fn key(&self,root:&[u8],vs:&[u8],ps:&[u8])->u64{self.hasher.hash_one((root,vs,ps))}
+    fn find(&self,key:u64,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
+        self.index.get(&key)?.iter().find_map(|&i|{
+            let p=&self.packages[i];
+            (p.root==root&&p.vs_code==vs&&p.ps_code==ps).then_some((i,p))
+        })
+    }
+    fn insert(&mut self,package:Package)->Result<(),String>{
+        let key=self.key(&package.root,&package.vs_code,&package.ps_code);
+        self.insert_keyed(key,package)
+    }
+    fn insert_keyed(&mut self,key:u64,package:Package)->Result<(),String>{
+        if self.find(key,&package.root,&package.vs_code,&package.ps_code).is_some(){
+            return Err("duplicate guest pipeline identity".into());
+        }
+        if self.packages.len()>=128{return Err("invalid shader library entry/count".into());}
+        let index=self.packages.len();
+        self.packages.push(package);
+        self.index.entry(key).or_default().push(index);
+        Ok(())
+    }
     pub(crate) fn load(dir:&Path)->Result<Self,String>{
         let dir=dir.join("pso-library");
-        let entries=match fs::read_dir(dir){Ok(x)=>x,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Self(vec![])),Err(e)=>return Err(e.to_string())};
-        let mut packages:Vec<Package>=Vec::new();let mut total=0usize;
+        let entries=match fs::read_dir(dir){Ok(x)=>x,Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(Self::new()),Err(e)=>return Err(e.to_string())};
+        let mut result=Self::new();let mut total=0usize;
         for entry in entries{
             let entry=entry.map_err(|e|e.to_string())?;
             if entry.path().extension().and_then(|v|v.to_str())!=Some("whpso"){continue;}
-            if !entry.file_type().map_err(|e|e.to_string())?.is_file()||packages.len()>=128{return Err("invalid shader library entry/count".into());}
+            if !entry.file_type().map_err(|e|e.to_string())?.is_file()||result.packages.len()>=128{return Err("invalid shader library entry/count".into());}
             let mut data=Vec::new();
             fs::File::open(entry.path()).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
             total=total.checked_add(data.len()).ok_or("library overflow")?;
             if data.len()>MAX_PACKAGE||total>MAX_LIBRARY{return Err("shader library budget".into());}
-            let package=parse(&data)?;
-            if packages.iter().any(|p|p.root==package.root&&p.vs_code==package.vs_code&&p.ps_code==package.ps_code){return Err("duplicate guest pipeline identity".into());}
-            packages.push(package);
+            result.insert(parse(&data)?)?;
         }
-        Ok(Self(packages))
+        Ok(result)
     }
     // The immutable library index is a session-local exact identity.
     // Hash-only matches cannot select a native graphics pipeline.
     pub(crate) fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
-        self.0.iter().enumerate().find(|(_,p)|p.root==root&&p.vs_code==vs&&p.ps_code==ps)
+        self.find(self.key(root,vs,ps),root,vs,ps)
     }
 }
 #[cfg(test)]
@@ -62,12 +86,25 @@ mod tests{
     use super::*;
     #[test]fn graphics_identity_exact_all_three_parts(){
         let make=|root:u8,vs:u8,ps:u8|Package{root:vec![root],vs_code:vec![vs],ps_code:vec![ps],vs:vec![],ps:vec![]};
-        let lib=Library(vec![make(1,2,3),make(1,2,4),make(1,5,3),make(6,2,3)]);
+        let mut lib=Library::new();
+        for p in [make(1,2,3),make(1,2,4),make(1,5,3),make(6,2,3)]{lib.insert(p).unwrap();}
         for (i,(r,v,p)) in [(1,2,3),(1,2,4),(1,5,3),(6,2,3)].into_iter().enumerate(){
             assert_eq!(lib.lookup(&[r],&[v],&[p]).map(|(index,_)|index),Some(i));
         }
         assert!(lib.lookup(&[1],&[5],&[4]).is_none());
         assert!(lib.lookup(&[1,0],&[2],&[3]).is_none());
+    }
+    #[test]fn graphics_index_exact_collision_and_limit(){
+        let make=|i:u8|Package{root:vec![1],vs_code:vec![2],ps_code:vec![i],vs:vec![],ps:vec![]};
+        let mut lib=Library::new();
+        // Force a collision independent of randomized hash behavior.
+        for i in 0..128u8{lib.insert_keyed(42,make(i)).unwrap();}
+        for i in 0..128u8{assert_eq!(lib.find(42,&[1],&[2],&[i]).unwrap().0,i as usize);}
+        assert!(lib.find(42,&[9],&[2],&[1]).is_none());
+        assert!(lib.find(42,&[1],&[2],&[255]).is_none());
+        assert!(lib.insert_keyed(42,make(4)).is_err());
+        assert!(lib.insert_keyed(42,make(255)).is_err());
+        assert_eq!(lib.packages.len(),128);
     }
     #[test]fn exact_request_boundaries(){
         let mut packet=Vec::new();
