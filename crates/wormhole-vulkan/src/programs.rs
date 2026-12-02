@@ -139,12 +139,17 @@ impl ComputeLibrary{
         self.insert_keyed(key,package).map(|_|())
     }
     fn insert_keyed(&mut self,key:u64,package:ComputePackage)->Result<usize,String>{
-        let bucket=self.entries.entry(key).or_default();
-        if bucket.iter().any(|p|p.root==package.root&&p.code==package.code){return Err("duplicate compute pipeline identity".into());}
+        if self.find(key,&package.root,&package.code).is_some(){return Err("duplicate compute pipeline identity".into());}
         let size=package.root.len().checked_add(package.code.len()).and_then(|n|n.checked_add(package.words.len().checked_mul(4)?)).ok_or("compute package overflow")?;
-        let bytes=self.bytes.checked_add(size).filter(|&n|n<=MAX_LIBRARY).ok_or("compute library byte budget")?;
-        if self.count>=1024{return Err("compute library count budget".into());}
+        let bytes=self.admit_bytes(size)?;
+        // Never create a hash bucket for a rejected package. Repeated distinct
+        // misses at the library limit must not grow metadata indefinitely.
+        let bucket=self.entries.entry(key).or_default();
         let index=bucket.len();bucket.push(package);self.bytes=bytes;self.count+=1;Ok(index)
+    }
+    fn admit_bytes(&self,size:usize)->Result<usize,String>{
+        if self.count>=1024{return Err("compute library count budget".into());}
+        self.bytes.checked_add(size).filter(|&n|n<=MAX_LIBRARY).ok_or_else(||"compute library byte budget".into())
     }
     pub(crate) fn load(dir:&Path)->Result<Self,String>{
         let mut files=Vec::new();
@@ -195,7 +200,10 @@ impl ComputeLibrary{
             Some(index)=>index,
             None=>{
                 if std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").is_none(){return Ok(None);}
-                if self.count>=1024{return Err("compute library count budget".into());}
+                // The compiled module needs at least a five-word SPIR-V
+                // header in addition to the exact root and guest code.
+                let minimum=root.len().checked_add(code.len()).and_then(|n|n.checked_add(20)).ok_or("compute package overflow")?;
+                self.admit_bytes(minimum)?;
                 let package=compile_runtime_compute(root,code,software)?;
                 // Compiler returns owned copies of the validated identity.
                 // Keep full-byte equality even if that implementation changes.
@@ -290,6 +298,19 @@ mod compute_library_tests{
     use super::*;
     fn packet(root:&[u8],code:&[u8])->Vec<u8>{
         let mut p=Vec::new();p.extend((root.len() as u32).to_le_bytes());p.extend((code.len() as u32).to_le_bytes());p.extend(root);p.extend(code);p
+    }
+    #[test]fn rejected_insertions_do_not_grow_index(){
+        let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:MAX_LIBRARY-25};
+        let make=|code:u32|ComputePackage{root:vec![1],code:code.to_le_bytes().to_vec(),words:vec![0;5],inline:None};
+        assert_eq!(l.insert_keyed(42,make(0)).unwrap(),0);
+        assert_eq!(l.bytes,MAX_LIBRARY);
+        for key in 100..10000{assert!(l.insert_keyed(key,make(key as u32)).is_err());}
+        assert_eq!(l.entries.len(),1);assert_eq!(l.count,1);assert_eq!(l.bytes,MAX_LIBRARY);
+        assert!(l.admit_bytes(1).is_err());
+        assert_eq!(l.find(42,&[1],&0u32.to_le_bytes()),Some(0));
+        l.bytes=0;l.count=1024;
+        for key in 100..10000{assert!(l.insert_keyed(key,make(key as u32)).is_err());}
+        assert_eq!(l.entries.len(),1);
     }
     #[test]fn indexed_exact_identity(){
         let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};

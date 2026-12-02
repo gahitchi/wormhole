@@ -309,6 +309,16 @@ enum OrderedGroup{
 // Idle objects have no guest handle. Retain only a small bounded FIFO of
 // recently retired identities; taking a hit transfers exclusive ownership.
 struct IdlePipelines<K,V>{limit:usize,entries:VecDeque<(K,V)>}
+// Keep timing opt-in: no clock sampling or per-request profiling output
+// during ordinary execution. Separate shader resolution and driver create.
+fn pipeline_timing(enabled:bool)->Option<std::time::Instant>{
+    enabled.then(std::time::Instant::now)
+}
+fn report_pipeline_timing(start:Option<std::time::Instant>,kind:&str,stage:&str){
+    if let Some(start)=start{
+        println!("V06 PIPELINE_TIMING kind={kind} stage={stage} elapsed_ns={}",start.elapsed().as_nanos());
+    }
+}
 impl<K:Eq,V> IdlePipelines<K,V>{
     fn new(limit:usize)->Self{Self{limit,entries:VecDeque::new()}}
     fn len(&self)->usize{self.entries.len()}
@@ -400,7 +410,7 @@ mod timeline_progress_tests{
 }
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
@@ -455,7 +465,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1329,25 +1339,32 @@ impl Store{
         if self.compute_handles.len()>=128{return Err(Error::Limit);}
         if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
         let software=unsafe{self.instance.get_physical_device_properties(self.physical)}.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+        let resolve_start=pipeline_timing(self.pipeline_timings);
         let (identity,package)=self.compute_library.as_mut().ok_or(Error::Backend)?.resolve(data,software).map_err(|e|{eprintln!("V06 compute resolution: {e}");Error::Invalid})?.ok_or(Error::Invalid)?;
+        report_pipeline_timing(resolve_start,"compute","resolve");
         if package.inline.is_some()&&(self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")){return Err(Error::Invalid);}
         if package.inline.is_none()&&std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()==Ok("1"){return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         // The identity is a keyed bucket plus an exact-match ordinal, never a hash alone.
         // Each guest handle is unique and independently retired. Only the live Vulkan
         // pipeline and its dynamic root-data allocation are shared.
+        let create_start=pipeline_timing(self.pipeline_timings);
         if let Some((_,refs))=self.compute.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06 COMPUTE_REUSE id={id} refs={refs}");
+            report_pipeline_timing(create_start,"compute","active_hit");
         }else if let Some(pipeline)=self.idle_compute.take(&identity){
             self.compute.insert(identity,(pipeline,1));
             println!("V06 COMPUTE_IDLE_HIT id={id}");
+            report_pipeline_timing(create_start,"compute","idle_hit");
         }else{
             if self.compute.len()>=8{return Err(Error::Limit);}
             // Idle compute allocations count against the existing eight-object
             // cap. Evict before constructing another Vulkan allocation.
             while self.compute.len()+self.idle_compute.len()>=8{self.idle_compute.evict_oldest();}
+            let driver_start=pipeline_timing(self.pipeline_timings);
             let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words,package.inline.clone()).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
+            report_pipeline_timing(driver_start,"compute","driver_create");
             self.compute.insert(identity,(pipeline,1));
             println!("V06Q COMPUTE_CREATE id={id}");
         }
@@ -1425,6 +1442,7 @@ impl Store{
     pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8],dxgi:u32)->Result<u64>{
         let (format,_)=self.color_format(dxgi)?;
         if !self.graphics{return Err(Error::Invalid);}
+        let resolve_start=pipeline_timing(self.pipeline_timings);
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         if self.graphics_handles.len()>=128{return Err(Error::Limit);}
         if self.library.is_none(){
@@ -1433,19 +1451,25 @@ impl Store{
         let (index,package)=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
         // Fixed graphics state is validated by the PE boundary; format is
         // the one variable native pipeline state in this bounded profile.
+        report_pipeline_timing(resolve_start,"graphics","resolve");
         let identity=(index,dxgi);
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let create_start=pipeline_timing(self.pipeline_timings);
         if let Some((_,refs))=self.pipelines.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06I PIPELINE_REUSE id={id} refs={refs}");
+            report_pipeline_timing(create_start,"graphics","active_hit");
         }else if let Some(pipeline)=self.idle_graphics.take(&identity){
             self.pipelines.insert(identity,(pipeline,1));
             println!("V06I PIPELINE_IDLE_HIT id={id}");
+            report_pipeline_timing(create_start,"graphics","idle_hit");
         }else{
             // The original active graphics handle cap remains unchanged;
             // idle objects never consume an active guest handle.
+            let driver_start=pipeline_timing(self.pipeline_timings);
             let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
                 .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
+            report_pipeline_timing(driver_start,"graphics","driver_create");
             self.pipelines.insert(identity,(pipeline,1));
             println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
         }
