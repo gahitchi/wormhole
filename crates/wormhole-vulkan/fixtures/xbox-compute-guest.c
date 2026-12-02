@@ -164,7 +164,8 @@ static int mvp_xmem_publish(void *d,void *computed,void *readback){
 }
 static int table_compute(void){
     int mvp=getenv("WORMHOLE_NATIVE_MVP")!=NULL;int xmem=getenv("WORMHOLE_NATIVE_MVP_XMEM")!=NULL;MvpGraphics graphics={0};
-    CHECK(!xmem||mvp);
+    int ring=getenv("WORMHOLE_NATIVE_TEST_ASYNC_TABLE_RING")!=NULL;
+    CHECK((!xmem||mvp)&&(!ring||!mvp));
     static uint8_t rb[4096],cs[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -183,7 +184,7 @@ static int table_compute(void){
         CHECK(!AT(d,29,CreatePlaced)(d,memory,65536,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
         CHECK(AT(memory,2,Release)(memory)==0);
     }else CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&x));
-    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;
+    heap.Type=D3D12_HEAP_TYPE_READBACK;desc.Flags=0;if(ring)desc.Width=7*256;
     CHECK(!AT(d,27,CreateRes)(d,&heap,0,&desc,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback));
     D3D12_DESCRIPTOR_HEAP_DESC hd={0};hd.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;hd.NumDescriptors=2;
     CHECK(!AT(d,14,CreateHeap)(d,&hd,&IID_ID3D12DescriptorHeap,&cpu));hd.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
@@ -196,6 +197,43 @@ static int table_compute(void){
     CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&q)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&a)&&!AT(d,73,CreateList)(d,ld,a,NULL,&IID_ID3D12GraphicsCommandList,&l));
     AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);void *heaps[]={gpu};AT(l,32,BindHeaps)(l,1,heaps);
     uint32_t v=17;AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);CHECK(AT(l,9,NoArg)(l)==E_INVALIDARG);
+    if(ring){
+        void *allocs[7]={a},*lists[7]={l},*fence=NULL;
+        CHECK(!AT(d,36,CreateFence)(d,0,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,&fence));
+        CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
+        /* Pre-record all lists so allocation RPCs do not drain the ring.
+           Alternate two target offsets and mutate the source descriptor
+           after each recording. Every list owns a separate snapshot. */
+        for(unsigned i=0;i<7;i++){
+            if(i)CHECK(!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&allocs[i])&&
+                !AT(d,73,CreateList)(d,ld,allocs[i],NULL,&IID_ID3D12GraphicsCommandList,&lists[i]));
+            void *item=lists[i];
+            view.Buffer.FirstElement=(i&1)*64;
+            AT(d,19,CreateUav)(d,x,NULL,&view,src);AT(d,24,CopySimple)(d,1,dst,src,hd.Type);
+            AT(item,25,Bind)(item,pso);AT(item,33,Bind)(item,root);
+            AT(item,32,BindHeaps)(item,1,heaps);AT(item,35,BindTable)(item,0,table);
+            v=17+i*11;AT(item,39,Constants)(item,1,1,&v,0);AT(item,14,Dispatch)(item,1,1,1);
+            AT(item,15,Copy)(item,readback,i*256,x,(i&1)*256,256);
+            CHECK(!AT(item,9,NoArg)(item));
+        }
+        AT(cpu,2,Release)(cpu);AT(gpu,2,Release)(gpu);
+        for(unsigned i=0;i<7;i++){
+            AT(q,10,Execute)(q,1,&lists[i]);
+            CHECK(!AT(q,14,QueueFence)(q,fence,i+1));
+        }
+        CHECK(!AT(fence,9,Event)(fence,7,NULL));
+        CHECK(AT(fence,8,Completed)(fence)==7);
+        D3D12_RANGE full={0,7*256},empty={0,0};uint32_t *mapped=NULL;
+        CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped)&&mapped);
+        for(unsigned i=0;i<7;i++)for(unsigned j=0;j<64;j++)CHECK(mapped[i*64+j]==17+i*11);
+        AT(readback,9,Unmap)(readback,0,&empty);
+        for(unsigned i=0;i<7;i++){AT(lists[i],2,Release)(lists[i]);AT(allocs[i],2,Release)(allocs[i]);}
+        AT(fence,2,Release)(fence);AT(root,2,Release)(root);AT(pso,2,Release)(pso);
+        AT(q,2,Release)(q);AT(x,2,Release)(x);AT(readback,2,Release)(readback);
+        CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+        puts("V07 ASYNC TABLE PASS batches=7 words=448 snapshots=7 fence=7");
+        return 0;
+    }
     CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
     AT(l,25,Bind)(l,pso);AT(l,33,Bind)(l,root);AT(l,32,BindHeaps)(l,1,heaps);AT(l,35,BindTable)(l,0,table);
     AT(l,39,Constants)(l,1,1,&v,0);AT(l,14,Dispatch)(l,1,1,1);

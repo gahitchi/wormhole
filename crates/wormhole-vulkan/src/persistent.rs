@@ -1700,7 +1700,11 @@ impl Store{
                 let va=self.arena_offset(backing,offset,size)?;
                 let data=crate::descriptor::raw_buffer_vsharp(va,size).map_err(|_|Error::Invalid)?;
                 let table_offset=u32::try_from(slot.offset).map_err(|_|Error::Invalid)?;
-                uploads.insert(slot.offset,data);
+                // The same immutable snapshot may appear more than once.
+                // Conflicting contents for one slot are never legal.
+                if let Some(old)=uploads.insert(slot.offset,data){
+                    if old!=data{return Err(Error::Invalid);}
+                }
                 push[i*4..i*4+4].copy_from_slice(&table_offset.to_le_bytes());
             }else if kind==1{
                 for j in i..i+count as usize{
@@ -1725,8 +1729,8 @@ impl Store{
         self.ordered_batch_inner(items,false).map(|_|())
     }
     pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
-        // Inline root arguments are snapshotted into native push constants.
-        // Descriptor table uploads remain synchronous in this gate.
+        // Inline root arguments become native push constants. Immutable
+        // descriptor uploads are recorded in the same ordered GPU batch.
         if !items.iter().any(|r|r[0]==38||r[0]==42)||items.iter().any(|r|!matches!(r[0],16|38|42|43)){return Err(Error::Invalid);}
         self.ordered_batch_inner(items,true)
     }
@@ -1774,9 +1778,6 @@ impl Store{
             }
             start=end;
         }
-        // Never admit a table upload through the asynchronous RPC, even
-        // if a malformed guest bypasses the PE-side fallback.
-        if asynchronous&&!table_uploads.is_empty(){return Err(Error::Invalid);}
         let (expected,bank)=if asynchronous{
             self.reserve_submission_bank()?
         }else{self.drain()?;(0,0)};
@@ -1826,6 +1827,7 @@ impl Store{
         for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
         if !table_uploads.is_empty(){
             println!("V06 TABLE_BATCH_UPLOAD snapshots={} bytes={} extra_submissions=0",table_uploads.len(),table_uploads.len()*32);
+            if asynchronous{println!("V07 TABLE_ASYNC ticket={ticket} snapshots={}",table_uploads.len());}
         }
         println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
         Ok(ticket)

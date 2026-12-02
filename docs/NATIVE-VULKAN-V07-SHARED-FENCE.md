@@ -131,3 +131,23 @@ shader test uses the pinned public Leonida compiler, submits seven batches
 with fourteen distinct constants, and validates all 896 output words,
 ring wrap and actual fence completion under software Vulkan. No physical
 GPU or retail title execution is claimed; MVP opt-in remains blocked.
+
+## Asynchronous descriptor-table candidate and independent qualification
+
+Immutable table snapshots can now use the same ordered GPU batch as their
+consumers. The host records descriptor writes with the existing transfer-to-
+shader dependency and the single native timeline orders reuse across batches.
+Conflicting bytes for a single snapshot slot within a batch are rejected.
+All table allocation/destruction and CPU accesses still use full drains;
+this is not a general asynchronous allocator. A seven-list pre-recorded
+fixture alternates two destination offsets, mutates source descriptors and
+checks 448 readback words and actual fence completion through ring wrap.
+
+The prior translated inline CI (46925635354) failed fetching the pinned
+Leonida revision because the remote requires authentication. The revised
+hosted gate deliberately uses independently compiled GLSL for inline/table
+semantics and a strictly exact-input, software-only compiler-interface
+fixture. Its receipt explicitly says translated_shader=false. It does not
+replace or validate the real translator. The translated fixture from the
+previous workflow must still be run with an authorized local pinned checkout
+or equivalent provenance-verified compiler. MVP profiles remain synchronous.
