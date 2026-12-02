@@ -244,3 +244,54 @@ jobs:
             ${{ runner.temp }}/hotpaths-rpc/*.log
           if-no-files-found: warn
           retention-days: 7
+  release-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native profile comparison tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers glslang-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build and verify both profiles from identical source
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-profile"
+          mkdir "$out" "$out/shaders"
+          git rev-parse HEAD > "$out/revision.txt"
+          rustc +1.85.1 -vV > "$out/toolchain.txt"
+          lscpu > "$out/cpu.txt"
+          for profile in release native-tuned; do
+            /usr/bin/time -f 'elapsed_seconds=%e peak_rss_kib=%M' -o "$out/$profile-build.txt" cargo +1.85.1 build --locked --profile "$profile" --bins --lib
+            cargo +1.85.1 test --locked --profile "$profile" --lib --bin native-host
+            for file in native-host wormhole-vulkan libwormhole_vulkan.so; do
+              stat -c '%s %n' "target/$profile/$file"
+              sha256sum "target/$profile/$file"
+            done > "$out/$profile-binaries.txt"
+          done
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$out/shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$out/shaders/solid.frag.spv"
+          target/release/wormhole-vulkan --write-fixture "$out/release.wh"
+          target/native-tuned/wormhole-vulkan --write-fixture "$out/tuned.wh"
+          cmp "$out/release.wh" "$out/tuned.wh"
+      - name: Compare release profiles on matched alternating native workloads
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-profile"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          python3 ../../tools/native-vulkan/compare_release_profiles.py --baseline target/release/wormhole-vulkan --candidate target/native-tuned/wormhole-vulkan --shaders "$out/shaders" --wire "$out/release.wh" --out "$out/comparison"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-release-profile-evidence
+          path: ${{ runner.temp }}/hotpaths-profile/
+          if-no-files-found: warn
+          retention-days: 7
