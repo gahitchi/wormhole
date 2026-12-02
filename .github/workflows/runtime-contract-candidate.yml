@@ -36,7 +36,7 @@ jobs:
           # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
           patches="$RUNNER_TEMP/runtime-contract-patches"
           mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch; do
+          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch; do
             git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
           done
           test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
@@ -48,6 +48,10 @@ jobs:
           test "$(git hash-object --no-filters "$patches/0003-canceled-work.patch")" = 5fd273d62e94276dd9e3eb5525995d3e1476a51b
           git -C "$root" apply --check "$patches/0003-canceled-work.patch"
           git -C "$root" apply "$patches/0003-canceled-work.patch"
+          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/src/queue.rs")" = 91fce485f8db4987d1c9b132c9bed06e917372db
+          test "$(git hash-object --no-filters "$patches/0004-queue-boundaries.patch")" = f564ec0a969c952df37ce23dab6d0eaace7d75ac
+          git -C "$root" apply --check "$patches/0004-queue-boundaries.patch"
+          git -C "$root" apply "$patches/0004-queue-boundaries.patch"
           git -C "$root" diff --check
       - name: Build and run narrow independent contract tests
         run: |
@@ -56,5 +60,6 @@ jobs:
           cd "$RUNNER_TEMP/runtime-contract-source"
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc lifetime_tests -- --test-threads=1
           cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc runtime_contract_tests -- --test-threads=1
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc queue_boundary_tests -- --test-threads=1
       - name: Qualification boundary
         run: echo "Independent runtime source tests only; no provider distribution, application launch, account or licensing tests."
