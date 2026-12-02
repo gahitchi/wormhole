@@ -295,3 +295,60 @@ jobs:
           path: ${{ runner.temp }}/hotpaths-profile/
           if-no-files-found: warn
           retention-days: 7
+  baseline-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install matched comparison tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build original V07 and optimized stack with the same release profile
+        run: |
+          set -euo pipefail
+          base=9c3a459734e51d7f12099c8c7492988ff02fe0e1
+          out="$RUNNER_TEMP/hotpaths-baseline"
+          mkdir "$out" "$out/shaders"
+          git merge-base --is-ancestor "$base" HEAD
+          git worktree add --detach "$RUNNER_TEMP/v07-baseline" "$base"
+          test "$(git -C "$RUNNER_TEMP/v07-baseline" rev-parse HEAD)" = "$base"
+          git rev-parse HEAD > "$out/candidate-revision.txt"
+          printf '%s\n' "$base" > "$out/baseline-revision.txt"
+          rustc +1.85.1 -vV > "$out/toolchain.txt"
+          lscpu > "$out/cpu.txt"
+          candidate="$GITHUB_WORKSPACE/crates/wormhole-vulkan"
+          baseline="$RUNNER_TEMP/v07-baseline/crates/wormhole-vulkan"
+          cmp "$candidate/fixtures/rpc-client.h" "$baseline/fixtures/rpc-client.h"
+          for label in baseline candidate; do
+            if test "$label" = baseline; then src="$baseline"; else src="$candidate"; fi
+            cargo +1.85.1 build --locked --release --manifest-path "$src/Cargo.toml" --bin native-host --target-dir "$RUNNER_TEMP/build-$label"
+            x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror "$candidate/fixtures/hotpaths-bench-guest.c" "$src/fixtures/rpc-client.c" -lws2_32 -o "$out/$label-guest.exe"
+          done
+      - name: Compare exact synthetic workloads on the same software Vulkan device
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-baseline"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-bench-prefix" WINEARCH=win64 WINEDEBUG=-all
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          python3 tools/native-vulkan/compare_hotpaths.py --baseline-host "$RUNNER_TEMP/build-baseline/release/native-host" --candidate-host "$RUNNER_TEMP/build-candidate/release/native-host" --baseline-guest "$out/baseline-guest.exe" --candidate-guest "$out/candidate-guest.exe" --baseline-revision "$(cat "$out/baseline-revision.txt")" --candidate-revision "$(cat "$out/candidate-revision.txt")" --shaders "$out/shaders" --out "$out/comparison"
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-hotpaths-baseline-comparison
+          path: |
+            ${{ runner.temp }}/hotpaths-baseline/*.txt
+            ${{ runner.temp }}/hotpaths-baseline/comparison/
+          if-no-files-found: warn
+          retention-days: 7
