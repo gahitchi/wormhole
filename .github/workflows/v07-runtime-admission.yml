@@ -6,6 +6,8 @@ on:
       - 'tools/native-vulkan/v07_runtime_control.py'
       - 'tools/native-vulkan/observe_v07.py'
       - 'tools/native-vulkan/test_v07_runtime_control.py'
+      - 'tools/native-vulkan/prepare_v07_integrated.py'
+      - 'tools/native-vulkan/test_prepare_v07_integrated.py'
       - '.github/workflows/v07-runtime-admission.yml'
   workflow_dispatch:
 permissions:
@@ -20,6 +22,7 @@ jobs:
           persist-credentials: false
       - run: |
           cd tools/native-vulkan
-          python3 -B -m unittest -v test_v07_runtime_control test_observe_v07
+          python3 -B -m unittest -v test_v07_runtime_control test_observe_v07 test_prepare_v07_integrated
           python3 -B observe_v07.py --help
+          python3 -B prepare_v07_integrated.py --help
       - run: echo "Receipt admission only; no application execution, private inputs or service exposure."
