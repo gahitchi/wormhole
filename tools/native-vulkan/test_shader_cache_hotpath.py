@@ -74,5 +74,110 @@ class ShaderCacheHotpath(unittest.TestCase):
             validate.assert_called_once()
 
 
+    def test_cold_bridge_uses_raw_bytes_without_nested_wrapper(self):
+        target = self.root / "cold"
+        @contextlib.contextmanager
+        def cache(raw, software, temporary, source, sgprs):
+            self.assertEqual(raw, self.raw)
+            self.assertFalse((temporary / "code.bin").exists())
+            yield target, False, self.validator
+
+        def build(source, raw, out, **kwargs):
+            self.assertEqual(raw, self.raw)
+            self.assertEqual(out, target)
+            self.assertEqual(kwargs["validator"], self.validator)
+            self.assertEqual(kwargs["wave"], 64)
+            self.assertEqual(kwargs["abi"], "tail")
+            self.assertGreater(kwargs["deadline"], package.time.monotonic())
+            out.mkdir()
+            (out / "shader.spv").write_bytes(self.module)
+            return self.receipt
+
+        stdin = io.TextIOWrapper(io.BytesIO(self.raw))
+        output = io.BytesIO()
+        stdout = io.TextIOWrapper(output)
+        with patch.object(bridge, "cache_package", cache), \
+             patch.object(bridge.sys, "argv", ["bridge", "--source", str(self.root)]), \
+             patch.object(bridge.sys, "stdin", stdin), \
+             patch.object(bridge.sys, "stdout", stdout), \
+             patch.object(bridge.os, "umask"), \
+             patch.object(package, "compile_package", side_effect=build) as compile, \
+             patch.object(bridge.subprocess, "run", side_effect=AssertionError("unexpected child")):
+            bridge.main()
+            stdout.flush()
+            self.assertEqual(output.getvalue(), self.module)
+            compile.assert_called_once()
+
+    def test_cold_package_atomic_publication_and_validation_failure(self):
+        source = self.root / "source"
+        source.mkdir()
+        target = self.root / "compiled"
+        deadline = package.time.monotonic() + 240
+        calls = []
+
+        def export(repo, target, *, deadline):
+            self.assertEqual(repo, source)
+            self.assertIsNotNone(deadline)
+            (target / "tools").mkdir(parents=True)
+            calls.append("export")
+
+        def decode(upstream, code, wave, listing, *, timeout):
+            self.assertEqual(code.read_bytes(), self.raw)
+            self.assertEqual(wave, 64)
+            self.assertTrue(0 < timeout <= 60)
+            listing.write_text("synthetic decoded listing")
+            calls.append("decode")
+
+        def run(argv, log, *, timeout):
+            self.assertTrue(0 < timeout <= 180)
+            log.write_text("synthetic tool output")
+            if argv[0] == "spirv-val":
+                calls.append("validate")
+                if reject:
+                    raise RuntimeError("validator rejected")
+            else:
+                calls.append("translate")
+                dest = pathlib.Path(argv[argv.index("--out") + 1])
+                listing = pathlib.Path(argv[3]) / "cs_shader.s"
+                dest.mkdir()
+                (dest / "cs_shader.spv").write_bytes(self.module)
+                meta = dict(self.receipt["metadata"], stage="cs",
+                            src_sha256=package.sha(listing), push_constant_bytes=128,
+                            float_controls=["shaderSignedZeroInfNanPreserveFloat32",
+                                            "shaderDenormPreserveFloat16"])
+                (dest / "index.json").write_text(json.dumps({"cs_shader": meta}))
+
+        for reject in (True, False):
+            calls.clear()
+            with patch.object(package, "export", export), \
+                 patch.object(package, "decode_binary", decode), \
+                 patch.object(package, "run", run), \
+                 patch.object(package.shutil, "which", return_value="/usr/bin/tool"), \
+                 patch.object(package.subprocess, "check_output",
+                              side_effect=AssertionError("unexpected version probe")):
+                options = dict(wave=64, threads=[64, 1, 1], user_sgprs=2,
+                               abi="tail", validator=self.validator, deadline=deadline)
+                if reject:
+                    with self.assertRaisesRegex(RuntimeError, "validator rejected"):
+                        package.compile_package(source, self.raw, target, **options)
+                    self.assertFalse(target.exists())
+                else:
+                    receipt = package.compile_package(source, self.raw, target, **options)
+                    self.assertEqual(receipt["key"], self.key)
+                    self.assertEqual(receipt["module_sha256"], self.receipt["module_sha256"])
+                    self.assertEqual((target / "shader.spv").read_bytes(), self.module)
+                    self.assertEqual(json.loads((target / "receipt.json").read_text()), receipt)
+                self.assertEqual(calls, ["export", "decode", "translate", "validate"])
+                self.assertEqual(list(self.root.glob(".wormhole-compile-*")), [])
+
+    def test_deadline_is_bounded_and_expired_deadline_rejected(self):
+        with patch.object(package.time, "monotonic", return_value=100):
+            self.assertEqual(package.remaining(130, 60), 30)
+            self.assertEqual(package.remaining(200, 60), 60)
+            self.assertEqual(package.remaining(None, 60), 60)
+            with self.assertRaisesRegex(RuntimeError, "deadline exceeded"):
+                package.remaining(99, 60)
+
+
 if __name__ == "__main__":
     unittest.main()
