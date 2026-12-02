@@ -1,0 +1,354 @@
+name: Native Vulkan hotpaths
+on:
+  push:
+    branches: [perf/native-vulkan-hotpaths]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-hotpaths.yml'
+  pull_request:
+    branches: [mvp/v07-initialization]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-hotpaths.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-hotpaths-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Compile all targets and test exact identities and dependency boundaries
+        working-directory: crates/wormhole-vulkan
+        run: |
+          cargo +1.85.1 check --locked --all-targets
+          cargo +1.85.1 test --locked --release --lib
+          cargo +1.85.1 test --locked --release --bin native-host
+      - name: Verify cold and warm shader package paths and integrity
+        run: |
+          python3 tools/native-vulkan/test_shader_cache_hotpath.py
+          python3 tools/native-vulkan/test_prewarm_compute_cache.py
+  software-copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install software Vulkan and independent PE fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build exact candidate-profile engine and PE copy/readback fixture
+        working-directory: crates/wormhole-vulkan
+        run: |
+          cargo +1.85.1 build --locked --profile native-tuned --bin native-host
+          out="$RUNNER_TEMP/hotpaths-pe"
+          mkdir "$out"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$out/xbox-native-guest.exe"
+      - name: Verify native copy batching and dependent readback with synchronization validation
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$RUNNER_TEMP/hotpaths-pe/xbox-native-guest.exe" --shaders "$RUNNER_TEMP/hotpaths-pe" --out "$RUNNER_TEMP/hotpaths-execution" --marker "V06D XBOX ABI PASS factory=1 copy_bytes=64 fence64=1 rejected_copy=1" --guest-marker "V06J XBOX HEAP PASS placed=2 bytes=64 overlap_rejected=1 retained=1" --host-marker "V06C COPY_BATCH count=2 submissions=1"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-execution/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-execution/host.log"
+          timeout 60s wineserver -w
+      - name: Verify indexed graphics identities, pipeline reuse and retirement
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pso"
+          python3 ../../tools/native-vulkan/prepare_independent_pso.py --out "$out"
+          cp "$RUNNER_TEMP/hotpaths-pe/d3d12_xs_native.dll" "$out/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-pso-guest.c -luuid -o "$out/xbox-pso-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-pso-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-graphics" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_REUSE"
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 3
+          test "$(grep -c 'V06I PIPELINE_REUSE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 1
+          test "$(grep -c 'V06I PIPELINE_CREATE .*live=2$' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 2
+          grep -Fxq 'V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1' "$RUNNER_TEMP/hotpaths-graphics/guest.log"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-graphics/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-graphics/host.log"
+          timeout 60s wineserver -w
+      - name: Verify persistent coherent compute root-data mapping
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-compute"
+          python3 ../../tools/native-vulkan/prepare_independent_compute.py --out "$out"
+          cp "$RUNNER_TEMP/hotpaths-pe/d3d12_xs_native.dll" "$out/"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-compute-guest.c -luuid -o "$out/xbox-compute-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-compute-execution" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06 COMPUTE_UBO_MAP"
+          test "$(grep -c 'V06 COMPUTE_UBO_MAP' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          test "$(grep -c 'V06 COMPUTE_REUSE.*refs=2' "$RUNNER_TEMP/hotpaths-compute-execution/host.log")" -eq 1
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-compute-execution/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-compute-execution/host.log"
+          timeout 60s wineserver -w
+      - name: Verify bounded idle pipeline reuse and guest-handle retirement
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE=1
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          out="$RUNNER_TEMP/hotpaths-pso"
+          WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-pso-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-idle-graphics" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_IDLE_HIT"
+          test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/hotpaths-idle-graphics/host.log")" -eq 2
+          test "$(grep -c 'V06I PIPELINE_IDLE_HIT' "$RUNNER_TEMP/hotpaths-idle-graphics/host.log")" -eq 1
+          out="$RUNNER_TEMP/hotpaths-compute"
+          WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_TEST_COMPUTE_IDLE_CACHE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-idle-compute" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --guest-marker "V06 COMPUTE IDLE RECREATE PASS" --host-marker "V06 COMPUTE_IDLE_HIT"
+          test "$(grep -c 'V06Q COMPUTE_CREATE' "$RUNNER_TEMP/hotpaths-idle-compute/host.log")" -eq 1
+          test "$(grep -c 'V06 COMPUTE_IDLE_HIT' "$RUNNER_TEMP/hotpaths-idle-compute/host.log")" -eq 1
+          test "$(grep -c 'V06 COMPUTE_UBO_MAP' "$RUNNER_TEMP/hotpaths-idle-compute/host.log")" -eq 1
+          for kind in graphics compute; do
+            grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-idle-$kind/host.log"
+            grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-idle-$kind/host.log"
+          done
+          timeout 60s wineserver -w
+      - name: Verify native buffer residency restoration and image heap lifetime
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-memory-guest.c -luuid -o "$out/xbox-memory-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-memory-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-memory" --marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --guest-marker "V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4" --host-marker "V02M IMAGE_HEAP_CLOSE"
+          test "$(grep -c 'V02M IMAGE_PLACE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 2
+          test "$(grep -c 'V02M IMAGE_HEAP_FREE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 1
+          test "$(grep -c 'V02L RESIDENT_RESTORE ' "$RUNNER_TEMP/hotpaths-memory/host.log")" -eq 3
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-memory/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-memory/host.log"
+          timeout 60s wineserver -w
+      - name: Verify contiguous and scattered descriptor copies and resource lifetime
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_COMPUTE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --host-marker "V06E HOST PASS"
+          grep -Fxq 'V06 DESCRIPTOR RTV COPY PASS pixels=6' "$RUNNER_TEMP/hotpaths-descriptors/guest.log"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-descriptors/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-descriptors/host.log"
+          timeout 60s wineserver -w
+      - name: Verify asynchronous timeline completion and producer handoff
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pe"
+          shaders="$RUNNER_TEMP/hotpaths-handoff-shaders"
+          mkdir "$shaders"
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$shaders/solid.frag.spv"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/rpc-guest.c -lws2_32 -o "$out/rpc-guest.exe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-async-guest.c -luuid -o "$out/xbox-async-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          WORMHOLE_NATIVE_TEST_TIMELINE_HANDOFF=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/rpc-guest.exe" --shaders "$shaders" --out "$RUNNER_TEMP/hotpaths-timeline" --marker "V06 TIMELINE HANDOFF PASS timeline=1->9 async=2 stale_wait=1 future_rejected=1 repeated_wait=1" --host-marker "V06R COPY_ASYNC ticket=7 count=1"
+          WORMHOLE_NATIVE_ASYNC_COPY=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-async-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-async" --marker "V06R XBOX ASYNC PASS bytes=1048576 fence64=1" --host-marker "V06R COPY_ASYNC ticket=2 count=1"
+          for case in timeline async; do
+            grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-$case/host.log"
+            grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-$case/host.log"
+          done
+          timeout 60s wineserver -w
+      - name: Verify socket and shared-arena RPC transfer hotpaths
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-pe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/arena-guest.c -lws2_32 -o "$out/arena-guest.exe"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          WORMHOLE_NATIVE_TEST_RPC_HOTPATHS=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/arena-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-rpc" --marker "V06 RPC HOTPATH PASS modes=2 sizes=7 invalid_unchanged=14" --guest-marker "V06M SHARED ARENA PASS bytes=1048576 invalid_unchanged=1" --host-marker "V06M ARENA UPLOAD bytes=1048576"
+          grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-rpc/host.log"
+          grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-rpc/host.log"
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-hotpaths-software-evidence
+          path: |
+            ${{ runner.temp }}/hotpaths-execution/*.log
+            ${{ runner.temp }}/hotpaths-graphics/*.log
+            ${{ runner.temp }}/hotpaths-pso/receipt.json
+            ${{ runner.temp }}/hotpaths-compute/receipt.json
+            ${{ runner.temp }}/hotpaths-compute-execution/*.log
+            ${{ runner.temp }}/hotpaths-idle-graphics/*.log
+            ${{ runner.temp }}/hotpaths-idle-compute/*.log
+            ${{ runner.temp }}/hotpaths-memory/*.log
+            ${{ runner.temp }}/hotpaths-descriptors/*.log
+            ${{ runner.temp }}/hotpaths-timeline/*.log
+            ${{ runner.temp }}/hotpaths-async/*.log
+            ${{ runner.temp }}/hotpaths-rpc/*.log
+          if-no-files-found: warn
+          retention-days: 7
+  release-profile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install native profile comparison tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers glslang-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build and verify both profiles from identical source
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-profile"
+          mkdir "$out" "$out/shaders"
+          git rev-parse HEAD > "$out/revision.txt"
+          rustc +1.85.1 -vV > "$out/toolchain.txt"
+          lscpu > "$out/cpu.txt"
+          for profile in release native-tuned; do
+            /usr/bin/time -f 'elapsed_seconds=%e peak_rss_kib=%M' -o "$out/$profile-build.txt" cargo +1.85.1 build --locked --profile "$profile" --bins --lib
+            cargo +1.85.1 test --locked --profile "$profile" --lib --bin native-host
+            for file in native-host wormhole-vulkan libwormhole_vulkan.so; do
+              stat -c '%s %n' "target/$profile/$file"
+              sha256sum "target/$profile/$file"
+            done > "$out/$profile-binaries.txt"
+          done
+          glslangValidator -V --target-env vulkan1.3 fixtures/fullscreen.vert -o "$out/shaders/fullscreen.vert.spv"
+          glslangValidator -V --target-env vulkan1.3 fixtures/solid.frag -o "$out/shaders/solid.frag.spv"
+          target/release/wormhole-vulkan --write-fixture "$out/release.wh"
+          target/native-tuned/wormhole-vulkan --write-fixture "$out/tuned.wh"
+          cmp "$out/release.wh" "$out/tuned.wh"
+      - name: Compare release profiles on matched alternating native workloads
+        working-directory: crates/wormhole-vulkan
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-profile"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          python3 ../../tools/native-vulkan/compare_release_profiles.py --baseline target/release/wormhole-vulkan --candidate target/native-tuned/wormhole-vulkan --shaders "$out/shaders" --wire "$out/release.wh" --out "$out/comparison"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-release-profile-evidence
+          path: ${{ runner.temp }}/hotpaths-profile/
+          if-no-files-found: warn
+          retention-days: 7
+  baseline-comparison:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install matched comparison tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build original V07 and optimized stack with the same release profile
+        run: |
+          set -euo pipefail
+          base=9c3a459734e51d7f12099c8c7492988ff02fe0e1
+          out="$RUNNER_TEMP/hotpaths-baseline"
+          mkdir "$out" "$out/shaders"
+          git merge-base --is-ancestor "$base" HEAD
+          git worktree add --detach "$RUNNER_TEMP/v07-baseline" "$base"
+          test "$(git -C "$RUNNER_TEMP/v07-baseline" rev-parse HEAD)" = "$base"
+          git rev-parse HEAD > "$out/candidate-revision.txt"
+          printf '%s\n' "$base" > "$out/baseline-revision.txt"
+          rustc +1.85.1 -vV > "$out/toolchain.txt"
+          lscpu > "$out/cpu.txt"
+          candidate="$GITHUB_WORKSPACE/crates/wormhole-vulkan"
+          baseline="$RUNNER_TEMP/v07-baseline/crates/wormhole-vulkan"
+          cmp "$candidate/fixtures/rpc-client.h" "$baseline/fixtures/rpc-client.h"
+          for label in baseline candidate; do
+            if test "$label" = baseline; then src="$baseline"; else src="$candidate"; fi
+            cargo +1.85.1 build --locked --release --manifest-path "$src/Cargo.toml" --bin native-host --target-dir "$RUNNER_TEMP/build-$label"
+            x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror "$candidate/fixtures/hotpaths-bench-guest.c" "$src/fixtures/rpc-client.c" -lws2_32 -o "$out/$label-guest.exe"
+          done
+      - name: Compare exact synthetic workloads on the same software Vulkan device
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/hotpaths-baseline"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/hotpaths-bench-prefix" WINEARCH=win64 WINEDEBUG=-all
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          python3 tools/native-vulkan/compare_hotpaths.py --baseline-host "$RUNNER_TEMP/build-baseline/release/native-host" --candidate-host "$RUNNER_TEMP/build-candidate/release/native-host" --baseline-guest "$out/baseline-guest.exe" --candidate-guest "$out/candidate-guest.exe" --baseline-revision "$(cat "$out/baseline-revision.txt")" --candidate-revision "$(cat "$out/candidate-revision.txt")" --shaders "$out/shaders" --out "$out/comparison" --isolate-copy
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-hotpaths-baseline-comparison
+          path: |
+            ${{ runner.temp }}/hotpaths-baseline/*.txt
+            ${{ runner.temp }}/hotpaths-baseline/comparison/
+          if-no-files-found: warn
+          retention-days: 7

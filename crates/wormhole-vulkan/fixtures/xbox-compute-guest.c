@@ -279,7 +279,12 @@ int main(void){
     // Independently created COM objects must retain a shared native pipeline.
     void *duplicate=NULL;CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&duplicate));
     CHECK(duplicate&&duplicate!=pso);CHECK(AT(pso,2,Release)(pso)==0);pso=duplicate;
-    if(jit){CHECK(AT(pso,2,Release)(pso)==0);pso=NULL;CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso));}
+    int idle=getenv("WORMHOLE_NATIVE_TEST_COMPUTE_IDLE_CACHE")!=NULL;
+    if(jit||idle){
+        CHECK(AT(pso,2,Release)(pso)==0);pso=NULL;
+        CHECK(!AT(d,62,CreatePso)(d,&p,0,NULL,&IID_ID3D12PipelineState,&pso)&&pso);
+        if(idle)puts("V06 COMPUTE IDLE RECREATE PASS");
+    }
     if(multi){
         size_t n=read_file("cs2.guest",cs2,sizeof(cs2));CHECK(n);
         p.CS=(D3D12_SHADER_BYTECODE){cs2,n};

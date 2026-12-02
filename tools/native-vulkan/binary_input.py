@@ -19,7 +19,7 @@ def assemble_fixture(lines, wave, output):
     output.write_bytes(data)
     output.with_suffix(".llvm.txt").write_text(p.stdout+p.stderr)
 
-def decode_binary(upstream, code, wave, listing):
+def decode_binary(upstream, code, wave, listing, *, timeout=60):
     if wave not in (32,64) or not 0<code.stat().st_size<=MAX_CODE or code.stat().st_size%4:
         raise ValueError("invalid bounded RDNA2 code")
     # Import the exact pinned external decoder from its exported tools.
@@ -32,8 +32,8 @@ if invalid or not text.strip():
     raise SystemExit("RDNA2 decoder rejected instruction words")
 pathlib.Path(sys.argv[4]).write_text(text)
 """
-    subprocess.run([sys.executable,"-I","-c",snippet,str(upstream/"tools"),str(code),str(wave),str(listing)],
-                   check=True,timeout=60)
+    subprocess.run([sys.executable,"-I","-B","-c",snippet,str(upstream/"tools"),str(code),str(wave),str(listing)],
+                   check=True,timeout=timeout)
     # Verify that the decoder's reported instruction encodings cover the
     # exact input byte sequence, including all literal/extension words.
     enc=re.findall(r"encoding:\s*\[([^]]+)\]",listing.read_text())

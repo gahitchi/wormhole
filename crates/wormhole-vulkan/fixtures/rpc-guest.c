@@ -2,6 +2,7 @@
 #include "rpc-client.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 int main(void){
     WhRpc rpc;
     if(!wh_rpc_connect(&rpc))return 1;
@@ -50,6 +51,42 @@ int main(void){
     for(unsigned i=0;i<16;i+=4)if(memcmp(render+i,twelve,4))return 18;
     for(unsigned i=16;i<272;i+=4)if(memcmp(render+i,green,4))return 19;
     if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)!=4)return 20;
+    if(getenv("WORMHOLE_NATIVE_TEST_TIMELINE_HANDOFF")){
+        /* The persistent backend must re-observe the independent batch's
+           completion (4), then issue strictly increasing tickets. */
+        wh_put64(b,64);if(wh_rpc_call(&rpc,10,b,8,out,8))return 22;
+        uint64_t d=wh_get64(out);if(!d||d==a||d==c)return 23;
+        wh_put64(b,c);wh_put64(b+8,0);wh_put64(b+16,64);wh_put32(b+24,0x53535353);
+        if(wh_rpc_call(&rpc,13,b,28,NULL,0))return 24;
+        if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)!=5)return 25;
+        uint8_t copy[40];
+        wh_put64(copy,c);wh_put64(copy+8,0);wh_put64(copy+16,d);wh_put64(copy+24,0);wh_put64(copy+32,64);
+        if(wh_rpc_call(&rpc,32,copy,sizeof(copy),out,8)||wh_get64(out)!=6)return 26;
+        wh_put64(b,7);if(wh_rpc_call(&rpc,33,b,8,NULL,0)!=-1)return 27;
+        wh_put64(b,0);if(wh_rpc_call(&rpc,33,b,8,NULL,0)!=-1)return 28;
+        wh_put64(b,5);if(wh_rpc_call(&rpc,33,b,8,NULL,0))return 29;
+        wh_put64(b,6);if(wh_rpc_call(&rpc,33,b,8,NULL,0)||wh_rpc_call(&rpc,33,b,8,NULL,0))return 30;
+        wh_put64(b,d);wh_put64(b+8,0);wh_put32(b+16,64);
+        if(wh_rpc_call(&rpc,12,b,20,out,64))return 31;
+        for(unsigned i=0;i<64;i++)if(out[i]!=0x53)return 32;
+        /* Hand off to the batch backend while a new copy is outstanding.
+           The host must drain it first and re-observe after the handoff. */
+        if(wh_rpc_call(&rpc,32,copy,sizeof(copy),out,8)||wh_get64(out)!=7)return 33;
+        memset(render,0xa5,sizeof(render));
+        if(wh_rpc_call(&rpc,3,packet,sizeof(packet),render,272))return 34;
+        for(unsigned i=0;i<16;i+=4)if(memcmp(render+i,twelve,4))return 35;
+        for(unsigned i=16;i<272;i+=4)if(memcmp(render+i,green,4))return 36;
+        if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)!=8)return 37;
+        wh_put64(b,8);if(wh_rpc_call(&rpc,33,b,8,NULL,0))return 38;
+        wh_put64(b,d);wh_put64(b+8,0);wh_put64(b+16,64);wh_put32(b+24,0x61616161);
+        if(wh_rpc_call(&rpc,13,b,28,NULL,0))return 39;
+        if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)!=9)return 40;
+        wh_put64(b,d);wh_put64(b+8,0);wh_put32(b+16,64);
+        if(wh_rpc_call(&rpc,12,b,20,out,64))return 41;
+        for(unsigned i=0;i<64;i++)if(out[i]!=0x61)return 42;
+        wh_put64(b,d);if(wh_rpc_call(&rpc,15,b,8,NULL,0))return 43;
+        puts("V06 TIMELINE HANDOFF PASS timeline=1->9 async=2 stale_wait=1 future_rejected=1 repeated_wait=1");
+    }
     if(wh_rpc_call(&rpc,2,NULL,0,NULL,0))return 21;
     wh_rpc_disconnect(&rpc);
     puts("V06E PE RPC PASS bytes=64 batch_bytes=272 timeline=4 stale_rejected=1");

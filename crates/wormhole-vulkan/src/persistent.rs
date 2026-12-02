@@ -2,7 +2,7 @@
 //! V06C: bounded persistent coherent buffers on one Vulkan device.
 //! The buffer API is independent of the batch-local V04 fixture handles.
 use ash::{vk,Device,Instance};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap,VecDeque};
 pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
 const MIB:u64=1024*1024;
@@ -53,7 +53,32 @@ fn tile_transition(id:u64,at:u64,pool:u64,index:u64,old:Option<SparsePage>,occup
 struct SparseBuffer{handle:vk::Buffer,size:u64,ty:u32,heap:usize,pages:BTreeMap<u64,SparsePage>}
 struct TilePool{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,mapped:BTreeMap<u64,(u64,u64)>}
 struct TileView{handle:vk::Buffer,pool:u64,offset:u64,size:u64,reserved:u64}
-struct Heap{open:bool,views:usize}
+struct Heap{open:bool,views:usize,ranges:BTreeMap<u64,(u64,u64)>}
+// Nonoverlapping half-open ranges: only the predecessor of end can overlap.
+fn placement_conflicts(ranges:&BTreeMap<u64,(u64,u64)>,offset:u64,end:u64)->bool{
+    ranges.range(..end).next_back().is_some_and(|(_, &(limit,_))|limit>offset)
+}
+#[cfg(test)]
+mod placement_index_tests{
+    use super::*;
+    #[test]fn indexed_placement_matches_scan(){
+        let mut ranges=BTreeMap::new();
+        for i in 0..4096u64{ranges.insert(i*4*PLACEMENT_ALIGN,(i*4*PLACEMENT_ALIGN+PLACEMENT_ALIGN,i));}
+        let mut seed=123u32;
+        for _ in 0..8192{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let start=(seed as u64%16384)*PLACEMENT_ALIGN;
+            let end=start+(1+(seed>>16) as u64%8)*PLACEMENT_ALIGN;
+            assert_eq!(placement_conflicts(&ranges,start,end),
+                ranges.iter().any(|(&base,&(limit,_))|base<end&&start<limit));
+        }
+        let base=4*PLACEMENT_ALIGN;
+        ranges.remove(&base);
+        assert!(!placement_conflicts(&ranges,base,base+PLACEMENT_ALIGN));
+        assert!(placement_conflicts(&ranges,0,PLACEMENT_ALIGN));
+        assert!(!placement_conflicts(&ranges,PLACEMENT_ALIGN,4*PLACEMENT_ALIGN));
+    }
+}
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,views:usize}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
@@ -63,23 +88,315 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
+// Union of half-open ranges; adjacent ranges are merged too. Queries need
+// only the last range whose start precedes the requested end.
+#[derive(Default)]
+struct CopyRanges(BTreeMap<u64,u64>);
+impl CopyRanges{
+    fn intersects(&self,start:u64,end:u64)->bool{
+        self.0.range(..end).next_back().is_some_and(|(_, &last)|last>start)
+    }
+    fn insert(&mut self,mut start:u64,mut end:u64){
+        if let Some((&a,&b))=self.0.range(..=start).next_back(){
+            if b>=start{start=a;end=end.max(b);self.0.remove(&a);}
+        }
+        while let Some((&a,&b))=self.0.range(start..=end).next(){
+            end=end.max(b);self.0.remove(&a);
+        }
+        self.0.insert(start,end);
+    }
+}
+#[derive(Default)]
+struct CopyHazards{
+    reads:BTreeMap<u64,CopyRanges>,
+    writes:BTreeMap<u64,CopyRanges>,
+}
+impl CopyHazards{
+    fn conflicts(&self,src:vk::Buffer,dst:vk::Buffer,r:vk::BufferCopy)->bool{
+        use ash::vk::Handle;
+        let (a,b)=(src.as_raw(),dst.as_raw());
+        let (se,de)=(r.src_offset+r.size,r.dst_offset+r.size);
+        self.writes.get(&a).is_some_and(|ranges|ranges.intersects(r.src_offset,se))||
+        self.writes.get(&b).is_some_and(|ranges|ranges.intersects(r.dst_offset,de))||
+        self.reads.get(&b).is_some_and(|ranges|ranges.intersects(r.dst_offset,de))
+    }
+    fn record(&mut self,src:vk::Buffer,dst:vk::Buffer,r:vk::BufferCopy){
+        use ash::vk::Handle;
+        self.reads.entry(src.as_raw()).or_default().insert(r.src_offset,r.src_offset+r.size);
+        self.writes.entry(dst.as_raw()).or_default().insert(r.dst_offset,r.dst_offset+r.size);
+    }
+    fn clear(&mut self){self.reads.clear();self.writes.clear();}
+}
+// Preserve the exact existing transfer dependency boundaries while grouping
+// consecutive independent copies with the same physical buffer pair.
+// A shared buffer's source and destination unions therefore cannot overlap.
+fn visit_copy_batches(native:&[NativeCopy],indexed:bool,mut visit:impl FnMut(bool,&[NativeCopy])){
+    let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
+    let (mut first,mut start,mut barrier)=(0,0,false);
+    // Keep the low-overhead allocation-free scan for small batches. Large
+    // independent batches avoid the quadratic all-prior-record scan.
+    let mut ranges=(indexed&&native.len()>64).then(CopyHazards::default);
+    for (i,&(src,dst,region)) in native.iter().enumerate(){
+        let hazard=if let Some(index)=&ranges{index.conflicts(src,dst,region)}else{
+            native[first..i].iter().any(|&(ps,pd,pr)|
+                (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
+                (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
+                (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)))
+        };
+        if i!=start&&(hazard||native[start].0!=src||native[start].1!=dst){
+            visit(barrier,&native[start..i]);start=i;barrier=false;
+        }
+        if hazard{
+            first=i;barrier=true;
+            if let Some(index)=&mut ranges{index.clear();}
+        }
+        if let Some(index)=&mut ranges{index.record(src,dst,region);}
+    }
+    if start<native.len(){visit(barrier,&native[start..]);}
+}
+// Only fuse within one already-proven independent physical-buffer group.
+// Both source and destination must be exactly adjacent in the same order.
+// Emit discontiguous ranges separately: large Vulkan region arrays can
+// impose substantial driver/validation overhead.
+fn visit_coalesced_regions(group:&[NativeCopy],mut emit:impl FnMut(vk::BufferCopy)){
+    let Some((_,_,mut current))=group.first().copied() else{return;};
+    for &(_,_,next) in &group[1..]{
+        if current.src_offset.checked_add(current.size)==Some(next.src_offset)&&
+            current.dst_offset.checked_add(current.size)==Some(next.dst_offset){
+            if let Some(size)=current.size.checked_add(next.size){current.size=size;continue;}
+        }
+        emit(current);current=next;
+    }
+    emit(current);
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum CopyPolicy{ScanSingle,IndexedSingle,IndexedMulti,Coalesced}
+impl CopyPolicy{
+    fn configured()->Result<Self>{
+        match std::env::var("WORMHOLE_NATIVE_COPY_POLICY").as_deref(){
+            Ok("scan-single")=>Ok(Self::ScanSingle),
+            Ok("indexed-single")=>Ok(Self::IndexedSingle),
+            Ok("indexed-multi")=>Ok(Self::IndexedMulti),
+            Ok("coalesced")|Err(std::env::VarError::NotPresent)=>Ok(Self::Coalesced),
+            _=>Err(Error::Invalid),
+        }
+    }
+    fn label(self)->&'static str{match self{
+        Self::ScanSingle=>"scan-single",Self::IndexedSingle=>"indexed-single",
+        Self::IndexedMulti=>"indexed-multi",Self::Coalesced=>"coalesced",
+    }}
+}
+#[cfg(test)]
+mod copy_batch_tests{
+    use super::*;
+    use ash::vk::Handle;
+    fn copy(src:u64,dst:u64,so:u64,doff:u64,size:u64)->NativeCopy{
+        (vk::Buffer::from_raw(src),vk::Buffer::from_raw(dst),
+         vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size))
+    }
+    fn batches(copies:&[NativeCopy])->Vec<(bool,usize)>{
+        let mut result=Vec::new();
+        visit_copy_batches(copies,true,|barrier,group|result.push((barrier,group.len())));
+        result
+    }
+    #[test]fn groups_independent_copies_and_preserves_hazards(){
+        let records=[copy(1,2,0,0,4),copy(1,2,4,4,4),copy(3,4,0,0,4),
+                     copy(2,5,0,0,4),copy(2,5,4,4,4),copy(6,5,0,4,4)];
+        assert_eq!(batches(&records),[(false,2),(false,1),(true,2),(true,1)]);
+        assert_eq!(batches(&[]),[]);
+        assert_eq!(batches(&records[..1]),[(false,1)]);
+        let war=[copy(1,2,0,0,4),copy(3,1,0,0,4)];
+        assert_eq!(batches(&war),[(false,1),(true,1)]);
+        let same_buffer=[copy(1,1,0,32,4),copy(1,1,4,36,4),copy(1,1,32,40,4)];
+        assert_eq!(batches(&same_buffer),[(false,2),(true,1)]);
+    }
+    #[test]fn range_index_matches_original_scan(){
+        // Deterministic varied buffer pairs and ranges, including same-buffer
+        // copies with disjoint ranges. Check every barrier position against
+        // the original quadratic scan, not only the number of barriers.
+        let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
+        let mut seed=0x9e3779b9u32;
+        let mut random=||{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>16) as u64};
+        for scenario in 0..8{
+            let mut records=Vec::new();
+            for i in 0..4096u64{
+                let src=1+random()%8;let dst=1+random()%8;
+                let so=if scenario%2==0{random()%512*4}else{i*16};
+                let mut doff=if scenario%2==0{random()%512*4}else{i*16+8};
+                let size=4*(1+random()%2);
+                if src==dst&&overlap(so,size,doff,size){doff=so+size;}
+                records.push(copy(src,dst,so,doff,size));
+            }
+            let mut first=0;let mut expected=Vec::new();
+            for (i,&(src,dst,r)) in records.iter().enumerate(){
+                if records[first..i].iter().any(|&(a,b,p)|
+                    (b==src&&overlap(p.dst_offset,p.size,r.src_offset,r.size))||
+                    (b==dst&&overlap(p.dst_offset,p.size,r.dst_offset,r.size))||
+                    (a==dst&&overlap(p.src_offset,p.size,r.dst_offset,r.size))){
+                    expected.push(i);first=i;
+                }
+            }
+            let mut actual=Vec::new();let mut offset=0;
+            visit_copy_batches(&records,true,|barrier,group|{
+                if barrier{actual.push(offset);}
+                assert!(group.iter().all(|r|r.0==group[0].0&&r.1==group[0].1));
+                offset+=group.len();
+            });
+            assert_eq!(offset,records.len());assert_eq!(actual,expected);
+        }
+    }
+    #[test]fn merged_ranges_preserve_half_open_boundaries(){
+        let mut ranges=CopyRanges::default();
+        for (start,end) in [(12,16),(0,4),(4,8),(6,13),(24,28),(20,24)]{ranges.insert(start,end);}
+        assert_eq!(ranges.0.iter().map(|(&a,&b)|(a,b)).collect::<Vec<_>>(),[(0,16),(20,28)]);
+        assert!(ranges.intersects(15,16));assert!(!ranges.intersects(16,20));
+        assert!(ranges.intersects(19,21));assert!(!ranges.intersects(28,32));
+    }
+    #[test]fn coalescing_preserves_exact_bytes_and_hazard_boundaries(){
+        let records=[copy(1,2,0,16,4),copy(1,2,4,20,4),
+            copy(1,2,8,32,4),copy(1,2,12,36,4),
+            copy(2,1,16,0,4),copy(2,1,20,4,4),
+            copy(1,1,0,64,4),copy(1,1,4,68,4)];
+        let mut actual=Vec::new();
+        visit_copy_batches(&records,true,|barrier,group|{
+            let mut first=true;
+            visit_coalesced_regions(group,|r|{
+                actual.push((barrier&&first,group[0].0,group[0].1,r.src_offset,r.dst_offset,r.size));first=false;
+            });
+        });
+        let mut expected=Vec::new();
+        for (barrier,src,dst,so,doff,size) in actual{
+            for i in 0..size/4{expected.push((barrier&&i==0,src,dst,so+i*4,doff+i*4,4));}
+        }
+        let mut original=Vec::new();
+        visit_copy_batches(&records,false,|barrier,group|{
+            for (i,&(src,dst,r)) in group.iter().enumerate(){original.push((barrier&&i==0,src,dst,r.src_offset,r.dst_offset,r.size));}
+        });
+        assert_eq!(expected,original);
+        let contiguous:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
+        let mut merged=Vec::new();
+        visit_coalesced_regions(&contiguous,|r|merged.push((r.src_offset,r.dst_offset,r.size)));
+        assert_eq!(merged,[(0,0,16384)]);
+        let gapped=[copy(1,2,0,0,4),copy(1,2,4,8,4),copy(1,2,12,12,4)];
+        let mut count=0;visit_coalesced_regions(&gapped,|_|count+=1);assert_eq!(count,3);
+    }
+    #[test]fn large_independent_batch_collapses_to_one_call(){
+        let records:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
+        assert_eq!(batches(&records),[(false,4096)]);
+    }
+}
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
 type RootData=(u64,[u8;128]);
 enum OrderedGroup{
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
 }
+// Idle objects have no guest handle. Retain only a small bounded FIFO of
+// recently retired identities; taking a hit transfers exclusive ownership.
+struct IdlePipelines<K,V>{limit:usize,entries:VecDeque<(K,V)>}
+impl<K:Eq,V> IdlePipelines<K,V>{
+    fn new(limit:usize)->Self{Self{limit,entries:VecDeque::new()}}
+    fn len(&self)->usize{self.entries.len()}
+    fn take(&mut self,key:&K)->Option<V>{
+        let index=self.entries.iter().position(|(k,_)|k==key)?;
+        self.entries.remove(index).map(|(_,value)|value)
+    }
+    fn retire(&mut self,key:K,value:V){
+        if self.limit==0{return;}
+        debug_assert!(!self.entries.iter().any(|(k,_)|k==&key));
+        if self.entries.len()==self.limit{self.entries.pop_front();}
+        self.entries.push_back((key,value));
+    }
+    fn evict_oldest(&mut self){self.entries.pop_front();}
+    fn clear(&mut self){self.entries.clear();}
+}
+#[cfg(test)]
+mod idle_pipeline_tests{
+    use super::*;
+    #[test]fn bounded_fifo_and_exclusive_reactivation(){
+        let mut idle=IdlePipelines::new(2);
+        idle.retire(1,10);idle.retire(2,20);
+        assert_eq!(idle.take(&1),Some(10));
+        assert_eq!(idle.take(&1),None);
+        idle.retire(1,11);idle.retire(3,30);
+        assert_eq!(idle.take(&2),None);
+        assert_eq!(idle.len(),2);
+        idle.evict_oldest();
+        assert_eq!(idle.take(&1),None);
+        assert_eq!(idle.take(&3),Some(30));
+        assert_eq!(idle.len(),0);
+    }
+    #[test]fn disabled_and_drop_boundaries(){
+        use std::{cell::Cell,rc::Rc};
+        struct Probe(Rc<Cell<usize>>);
+        impl Drop for Probe{fn drop(&mut self){self.0.set(self.0.get()+1);}}
+        let drops=Rc::new(Cell::new(0));
+        let mut disabled=IdlePipelines::new(0);
+        disabled.retire(1,Probe(drops.clone()));
+        assert_eq!(drops.get(),1);
+        let mut idle=IdlePipelines::new(1);
+        idle.retire(1,Probe(drops.clone()));idle.retire(2,Probe(drops.clone()));
+        assert_eq!(drops.get(),2);
+        let live=idle.take(&2).unwrap();idle.clear();assert_eq!(drops.get(),2);
+        drop(live);assert_eq!(drops.get(),3);
+    }
+}
+// The Store owns the queue's timeline during persistent operations. A
+// successful wait proves completion; an issued ticket alone never does.
+// Context's independent batch backend invalidates the cached observation
+// before handing the same semaphore to another producer.
+#[derive(Debug)]
+struct TimelineProgress{completed:Option<u64>,pending:Option<u64>}
+impl TimelineProgress{
+    fn new()->Self{Self{completed:None,pending:None}}
+    fn observe(&mut self,value:u64)->Result<()>{
+        if self.pending.is_some()||self.completed.is_some_and(|old|value<old){return Err(Error::Backend);}
+        self.completed=Some(value);Ok(())
+    }
+    fn next(&self)->Result<(u64,u64)>{
+        if self.pending.is_some(){return Err(Error::Backend);}
+        let current=self.completed.ok_or(Error::Backend)?;
+        Ok((current,current.checked_add(1).ok_or(Error::Backend)?))
+    }
+    fn issued(&mut self,ticket:u64){debug_assert_eq!(self.next().ok().map(|(_,n)|n),Some(ticket));self.pending=Some(ticket);}
+    fn finish(&mut self){if let Some(ticket)=self.pending.take(){self.completed=Some(ticket);}}
+    fn needs_wait(&self,ticket:u64)->Result<bool>{
+        let current=self.completed.ok_or(Error::Backend)?;
+        if ticket==0||ticket>self.pending.unwrap_or(current){return Err(Error::Invalid);}
+        Ok(ticket>current)
+    }
+}
+#[cfg(test)]
+mod timeline_progress_tests{
+    use super::*;
+    #[test]fn issued_tickets_are_not_completed(){
+        let mut p=TimelineProgress::new();
+        assert!(p.next().is_err());p.observe(1).unwrap();
+        assert_eq!(p.next().unwrap(),(1,2));p.issued(2);
+        assert!(p.next().is_err());assert!(p.observe(2).is_err());
+        assert!(!p.needs_wait(1).unwrap());assert!(p.needs_wait(2).unwrap());
+        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(3).is_err());
+        p.finish();assert!(!p.needs_wait(2).unwrap());assert_eq!(p.next().unwrap(),(2,3));
+        assert!(p.observe(1).is_err());
+        p.completed=None;assert!(p.next().is_err());p.observe(7).unwrap();
+        assert_eq!(p.next().unwrap(),(7,8));assert!(!p.needs_wait(2).unwrap());
+        p.observe(u64::MAX).unwrap();assert!(p.next().is_err());
+    }
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
         let runtime=runtime_budget()?;
+        let copy_policy=CopyPolicy::configured()?;
+        println!("V06 COPY_POLICY {}",copy_policy.label());
+        let reuse=std::env::var("WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE").as_deref()==Ok("1");
         let arena_capacity=match std::env::var("WORMHOLE_NATIVE_GPU_ARENA_MIB"){
             Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|(16..=4095).contains(n)).ok_or(Error::Invalid)?*MIB;
                 if !bda||runtime.is_none_or(|budget|n>=budget){return Err(Error::Invalid);}Some(n)},
@@ -122,7 +439,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),props,queue,timeline,pool,cb,pending:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -178,7 +495,7 @@ impl Store{
         self.drain()?;
         let mut unique=std::collections::BTreeSet::new();
         let mut transitions=Vec::new();
-        let mut snapshot_bytes=self.evicted.values().map(|b|b.len() as u64).sum::<u64>();
+        let mut snapshot_bytes=self.evicted_bytes;
         for &id in ids{
             if !unique.insert(id)||self.heaps.contains_key(&id){return Err(Error::Invalid);}
             let evicted=self.evicted.get(&id);
@@ -202,9 +519,12 @@ impl Store{
             for &(id,old,_,size) in &transitions{
                 if old!=0{continue;}
                 let result=(||->Result<Buffer>{
-                    let b=self.allocate_backing(size,false)?;
+                    // This private staging buffer is never published until its
+                    // entire saved contents have been copied successfully.
+                    let b=self.allocate_backing(size,false,false)?;
                     let copied=(||->Result<()>{
                         let bytes=self.evicted.get(&id).ok_or(Error::Backend)?;
+                        if bytes.len() as u64!=b.size{return Err(Error::Backend);}
                         unsafe{
                             let ptr=self.device.map_memory(b.memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
                             std::ptr::copy_nonoverlapping(bytes.as_ptr(),ptr.cast::<u8>(),bytes.len());
@@ -222,7 +542,8 @@ impl Store{
                 }
             }
             for (id,b) in staged{
-                self.evicted.remove(&id);self.live.insert(id,b);
+                let bytes=self.evicted.remove(&id).ok_or(Error::Backend)?;
+                self.evicted_bytes-=bytes.len() as u64;self.live.insert(id,b);
                 println!("V02L RESIDENT_RESTORE id={id}");
             }
         }else{
@@ -246,16 +567,17 @@ impl Store{
             for (id,bytes) in staged{
                 let b=self.live.remove(&id).ok_or(Error::Backend)?;
                 println!("V02L RESIDENT_EVICT id={id} bytes={} physical={}",bytes.len(),b.allocated);
-                self.release_physical_buffer(b);self.evicted.insert(id,bytes);
+                self.release_physical_buffer(b);self.evicted_bytes+=bytes.len() as u64;self.evicted.insert(id,bytes);
             }
         }
+        debug_assert_eq!(self.evicted_bytes,self.evicted.values().map(|b|b.len() as u64).sum::<u64>());
         for (id,_,new,_) in transitions{
             if new==1{self.residency_refs.remove(&id);}else{self.residency_refs.insert(id,new);}
         }
         Ok(())
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
-    fn allocate_backing(&mut self,size:u64,local:bool)->Result<Buffer>{
+    fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
@@ -281,7 +603,7 @@ impl Store{
             memory=unsafe{d.allocate_memory(&alloc,None)?};
             unsafe{
                 d.bind_buffer_memory(handle,memory,0)?;
-                if !local{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
+                if !local&&zero{let ptr=d.map_memory(memory,0,vk::WHOLE_SIZE,vk::MemoryMapFlags::empty())?;
                 std::ptr::write_bytes(ptr.cast::<u8>(),0,size as usize);
                 d.unmap_memory(memory);}
             }
@@ -299,7 +621,7 @@ impl Store{
         // Offset zero remains reserved for null; keep all exposed root
         // addresses within the 32-bit console aperture.
         ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
-        let backing=self.allocate_backing(capacity,true)?;
+        let backing=self.allocate_backing(capacity,true,false)?;
         self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
         println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
         self.arena=Some(DeviceArena{backing,ranges});Ok(())
@@ -318,7 +640,7 @@ impl Store{
             println!("V06 GPU_ARENA_SUBALLOC id={id} offset={} bytes={size}",slot.offset);
             Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id)}
         }else{
-            let b=self.allocate_backing(size,local)?;
+            let b=self.allocate_backing(size,local,true)?;
             self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;b
         };
         self.live.insert(id,buffer);
@@ -327,7 +649,7 @@ impl Store{
     pub(crate) fn heap_create(&mut self,size:u64)->Result<u64>{
         if size==0||size%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
         let id=self.allocate(size,true)?;
-        self.heaps.insert(id,Heap{open:true,views:0});
+        self.heaps.insert(id,Heap{open:true,views:0,ranges:BTreeMap::new()});
         println!("V06J HEAP_CREATE id={id} bytes={size} allocations=1");
         Ok(id)
     }
@@ -348,11 +670,12 @@ impl Store{
         let reserved=size.checked_add(PLACEMENT_ALIGN-1).ok_or(Error::Invalid)?/PLACEMENT_ALIGN*PLACEMENT_ALIGN;
         let end=offset.checked_add(reserved).ok_or(Error::Invalid)?;
         if end>self.live.get(&heap).ok_or(Error::Backend)?.size{return Err(Error::Invalid);}
-        if self.placed.values().any(|p|p.heap==heap&&offset<p.offset+p.reserved&&p.offset<end){return Err(Error::Invalid);}
+        if placement_conflicts(&h.ranges,offset,end){return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let count=h.views.checked_add(1).ok_or(Error::Limit)?;
         self.placed.insert(id,Placed{heap,offset,size,reserved});self.next=next;
-        self.heaps.get_mut(&heap).ok_or(Error::Backend)?.views=count;
+        let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
+        h.ranges.insert(offset,(end,id));h.views=count;
         println!("V06J PLACED_CREATE heap={heap} id={id} offset={offset} bytes={size}");
         Ok(id)
     }
@@ -375,7 +698,7 @@ impl Store{
         if self.table_snapshots.values().any(|&(backing,_,_,_)|backing==id){return Err(Error::Invalid);}
         if let Some(&(_,_,_,slot))=self.table_snapshots.get(&id){
             self.drain()?;
-            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
             arena.ranges.retire(slot.id,done).map_err(|_|Error::Backend)?;
             arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
@@ -383,10 +706,14 @@ impl Store{
             self.logical-=slot.size;
             return Ok(());
         }
-        let p=self.placed.remove(&id).ok_or(Error::Invalid)?;
-        let h=self.heaps.get_mut(&p.heap).ok_or(Error::Backend)?;
-        h.views=h.views.checked_sub(1).ok_or(Error::Backend)?;
-        self.release_heap_if_unused(p.heap)
+        let p=self.placed.get(&id).ok_or(Error::Invalid)?;
+        let heap=p.heap;let offset=p.offset;
+        let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
+        if h.ranges.get(&offset).copied()!=Some((offset+p.reserved,id)){return Err(Error::Backend);}
+        let count=h.views.checked_sub(1).ok_or(Error::Backend)?;
+        h.ranges.remove(&offset);h.views=count;
+        self.placed.remove(&id);
+        self.release_heap_if_unused(heap)
     }
     fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
         let p=self.placed.get(&id).ok_or(Error::Invalid)?;
@@ -448,14 +775,14 @@ impl Store{
     }
     fn enqueue_sparse_binds(&mut self,handle:vk::Buffer,binds:&[vk::SparseMemoryBind])->Result<u64>{
         self.drain()?;
-        let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
-        let next=current.checked_add(1).ok_or(Error::Backend)?;
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
         let sem=[self.timeline];let waits=[current];let signals=[next];
         let buffers=[vk::SparseBufferMemoryBindInfo::default().buffer(handle).binds(binds)];
         let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits).signal_semaphore_values(&signals);
         let info=vk::BindSparseInfo::default().wait_semaphores(&sem).signal_semaphores(&sem).buffer_binds(&buffers).push_next(&mut timeline);
         unsafe{self.device.queue_bind_sparse(self.queue,&[info],vk::Fence::null())?;}
-        self.pending=Some(next);Ok(next)
+        self.progress.issued(next);Ok(next)
     }
     pub(crate) fn sparse_set(&mut self,id:u64,offset:u64,resident:bool)->Result<()>{
         let b=self.sparse.get(&id).ok_or(Error::Invalid)?;
@@ -717,32 +1044,42 @@ impl Store{
         }
         Ok(data)
     }
+    fn completed_timeline(&mut self)->Result<u64>{
+        if self.progress.completed.is_none(){
+            let observed=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            self.progress.observe(observed)?;
+        }
+        self.progress.completed.ok_or(Error::Backend)
+    }
     pub(crate) fn drain(&mut self)->Result<()>{
-        if let Some(ticket)=self.pending{
+        if let Some(ticket)=self.progress.pending{
             unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-            self.pending=None;
+            self.progress.finish();
         }
         Ok(())
     }
+    // A separate batch backend uses this semaphore only after draining.
+    // Re-observe the actual counter on the next persistent operation.
+    pub(crate) fn invalidate_timeline(&mut self)->Result<()>{
+        self.drain()?;self.progress.completed=None;Ok(())
+    }
     pub(crate) fn wait_ticket(&mut self,ticket:u64)->Result<()>{
-        let current=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
-        if ticket==0||ticket>current.max(self.pending.unwrap_or(0)){return Err(Error::Invalid);}
-        if ticket>current{
-            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-        }
-        if self.pending.is_some_and(|p|p<=ticket){self.pending=None;}
+        self.completed_timeline()?;
+        if self.progress.needs_wait(ticket)?{self.drain()?;}
         println!("V06R WAIT ticket={ticket}");
         Ok(())
     }
     fn submit(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<()>{
         let ticket=self.enqueue(record)?;
         self.drain()?;
-        if unsafe{self.device.get_semaphore_counter_value(self.timeline)?}!=ticket{return Err(Error::Backend);}
+        if self.progress.completed!=Some(ticket){return Err(Error::Backend);}
         Ok(())
     }
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
         self.drain()?;
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
         let d=&self.device;let cb=self.cb;
         unsafe{
             d.reset_command_pool(self.pool,vk::CommandPoolResetFlags::empty())?;
@@ -761,15 +1098,7 @@ impl Store{
                 .dst_access_mask(vk::AccessFlags2::HOST_READ|vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             d.end_command_buffer(cb)?;
-            let current=d.get_semaphore_counter_value(self.timeline)?;
-            let next=current.checked_add(1).ok_or(Error::Backend)?;
             let commands=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let mut waits=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let mut signals=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            if let Some((acquired,finished))=wsi{
-                waits.push(vk::SemaphoreSubmitInfo::default().semaphore(acquired).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
-                signals.push(vk::SemaphoreSubmitInfo::default().semaphore(finished).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
-            }
             if let Some((acquired,finished))=wsi{
                 // Keep the WSI handoff in one queue-ordered chain. The legacy
                 // submit signal scope covers the whole batch, including layout transitions.
@@ -783,9 +1112,11 @@ impl Store{
                     .command_buffers(&buffers).signal_semaphores(&signal_handles).push_next(&mut timeline);
                 d.queue_submit(self.queue,&[submit],vk::Fence::null())?;
             }else{
+                let waits=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let signals=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
                 d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
             }
-            self.pending=Some(next);
+            self.progress.issued(next);
             Ok(next)
         }
     }
@@ -815,33 +1146,37 @@ impl Store{
         }
         Ok(native)
     }
-    fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy]){
-        // Only overlapping ranges with at least one write need a dependency.
-        // Track the outstanding copies since the last barrier; bounded at 4096.
-        let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
-        let mut first=0;
-        unsafe{
-            for (i,&(src,dst,region)) in native.iter().enumerate(){
-                let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
-                    (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
-                    (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
-                    (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)));
-                if hazard{
-                    let barriers=[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
-                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
-                    first=i;
-                }
-                d.cmd_copy_buffer(cb,src,dst,&[region]);
+    fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy],policy:CopyPolicy){
+        // One reusable scratch allocation only when a multi-region call is
+        // actually possible. Single copies keep the original stack path.
+        let mut regions=Vec::new();
+        visit_copy_batches(native,policy!=CopyPolicy::ScanSingle,|barrier,group|unsafe{
+            if barrier{
+                let barriers=[vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             }
-        }
+            let (src,dst,region)=group[0];
+            if group.len()==1{
+                d.cmd_copy_buffer(cb,src,dst,&[region]);
+            }else if policy==CopyPolicy::IndexedMulti{
+                regions.clear();
+                regions.extend(group.iter().map(|&(_,_,region)|region));
+                d.cmd_copy_buffer(cb,src,dst,&regions);
+            }else if policy==CopyPolicy::Coalesced{
+                visit_coalesced_regions(group,|r|d.cmd_copy_buffer(cb,src,dst,&[r]));
+            }else{
+                for &(_,_,r) in group{d.cmd_copy_buffer(cb,src,dst,&[r]);}
+            }
+        });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         let native=self.plan_copies(items)?;
-        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native))?;
+        let policy=self.copy_policy;
+        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
         if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
@@ -988,8 +1323,14 @@ impl Store{
         if let Some((_,refs))=self.compute.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06 COMPUTE_REUSE id={id} refs={refs}");
+        }else if let Some(pipeline)=self.idle_compute.take(&identity){
+            self.compute.insert(identity,(pipeline,1));
+            println!("V06 COMPUTE_IDLE_HIT id={id}");
         }else{
             if self.compute.len()>=8{return Err(Error::Limit);}
+            // Idle compute allocations count against the existing eight-object
+            // cap. Evict before constructing another Vulkan allocation.
+            while self.compute.len()+self.idle_compute.len()>=8{self.idle_compute.evict_oldest();}
             let pipeline=crate::gpu::PersistentCompute::new(&self.instance,self.physical,&self.device,self.cache,&package.words,package.inline.clone()).map_err(|e|{eprintln!("V06Q pipeline: {e}");Error::Backend})?;
             self.compute.insert(identity,(pipeline,1));
             println!("V06Q COMPUTE_CREATE id={id}");
@@ -1002,7 +1343,10 @@ impl Store{
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
         let last=*refs==0;
         self.compute_handles.remove(&id);
-        if last{self.compute.remove(&identity);}
+        if last{
+            let (pipeline,_)=self.compute.remove(&identity).ok_or(Error::Backend)?;
+            self.idle_compute.retire(identity,pipeline);
+        }
         Ok(())
     }
     pub(crate) fn compute_dispatch(&mut self,pipeline:u64,buffer:u64,offset:u64)->Result<()>{self.compute_batch(&[[pipeline,buffer,offset]])}
@@ -1022,12 +1366,12 @@ impl Store{
         }
         Ok(addresses)
     }
-    fn prepare_compute(&self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
+    fn prepare_compute(&mut self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
         if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
         for (i,(&[pipeline,_,_],(address,push))) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
-            let (compute,_)=self.compute.get(identity).ok_or(Error::Backend)?;
+            let (compute,_)=self.compute.get_mut(identity).ok_or(Error::Backend)?;
             let dynamic=compute.bind_address((base+i) as u32,address).map_err(|e|{eprintln!("V06Q bind: {e}");Error::Backend})?;
             commands.push((compute.pipeline,compute.layout,compute.set,dynamic,push));
         }
@@ -1078,7 +1422,12 @@ impl Store{
         if let Some((_,refs))=self.pipelines.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06I PIPELINE_REUSE id={id} refs={refs}");
+        }else if let Some(pipeline)=self.idle_graphics.take(&identity){
+            self.pipelines.insert(identity,(pipeline,1));
+            println!("V06I PIPELINE_IDLE_HIT id={id}");
         }else{
+            // The original active graphics handle cap remains unchanged;
+            // idle objects never consume an active guest handle.
             let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
                 .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
             self.pipelines.insert(identity,(pipeline,1));
@@ -1093,7 +1442,10 @@ impl Store{
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
         let last=*refs==0;
         self.graphics_handles.remove(&id);
-        if last{self.pipelines.remove(&identity);}
+        if last{
+            let (pipeline,_)=self.pipelines.remove(&identity).ok_or(Error::Backend)?;
+            self.idle_graphics.retire(identity,pipeline);
+        }
         Ok(())
     }
     fn image_range()->vk::ImageSubresourceRange{
@@ -1327,6 +1679,7 @@ impl Store{
             Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
         }).collect::<Result<Vec<_>>>()?;
         let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
+        let policy=self.copy_policy;
         self.submit(|d,cb|{
             if let Some(buffer)=table_buffer{
                 unsafe{
@@ -1349,7 +1702,7 @@ impl Store{
                     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
                 }
                 match group{
-                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p),
+                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
                     OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
                     OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
                 }
@@ -1420,11 +1773,11 @@ impl Store{
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
-        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
+        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
         if let Some(slot)=slot{
             self.drain()?;
-            let done=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
             arena.ranges.retire(slot,done).map_err(|_|Error::Backend)?;
             arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
@@ -1442,7 +1795,7 @@ impl Drop for Store{
             let _=self.device.device_wait_idle();
             self.presenter.take();
             self.device.destroy_command_pool(self.pool,None);
-            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();
+            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){self.device.destroy_buffer(b.handle,None);self.device.free_memory(b.memory,None);}

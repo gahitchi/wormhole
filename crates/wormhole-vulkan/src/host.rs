@@ -480,7 +480,7 @@ impl Context {
         if self.failed{return Err("context poisoned".into());}
         if !self.supports(plan){return Err("context feature profile insufficient".into());}
         let result=(||->Result<runtime::Receipt>{
-            if let Some(buffers)=self.buffers.as_mut(){buffers.drain().map_err(|e|format!("pending transfer: {e:?}"))?;}
+            if let Some(buffers)=self.buffers.as_mut(){buffers.invalidate_timeline().map_err(|e|format!("pending transfer: {e:?}"))?;}
             let expected=Reference.execute(plan)?;
             let mut backend=gpu::Native{instance:&self.guard.instance,device:&self.device_guard.device,
                 physical:self.physical,family:self.family,queue:self.queue,semaphore:self.semaphore,

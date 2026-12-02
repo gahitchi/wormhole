@@ -15,3 +15,10 @@ crate-type = ["rlib", "cdylib"]
 ash = "=0.38.0"
 libloading = "=0.8.9"
 tuxbox-xg-layout = { path = "vendor/tuxbox-xg-layout" }
+
+# Candidate profile: retain the release ABI, panic behavior and portable
+# CPU target. Select explicitly until measured against standard release.
+[profile.native-tuned]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

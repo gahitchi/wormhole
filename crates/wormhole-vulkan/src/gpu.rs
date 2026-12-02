@@ -1866,8 +1866,14 @@ impl Drop for PersistentGraphics{
 // a checked virtual buffer range, never a Vulkan physical address.
 pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
-    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,ubo_bytes:u64,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
+    pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,mapped:std::ptr::NonNull<u8>,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
 }
+// SAFETY: this object exclusively owns the mapped Vulkan allocation. The
+// mapping is valid until Drop, can move across host threads, and is never
+// exposed as a Rust reference. The provider registry serializes Store
+// operations; Store drains prior GPU work before writing dynamic slots.
+// Do not implement Sync: mapped writes require exclusive host access.
+unsafe impl Send for PersistentCompute {}
 impl PersistentCompute{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32],inline:Option<crate::rootsig::InlineComputeLayout>)->Result<Self>{
         let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
@@ -1897,17 +1903,27 @@ impl PersistentCompute{
         let module=r.shader(words)?;
         let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(r.cache,&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None)})?;
+        // Map only after every fallible Vulkan construction step succeeds.
+        // staging_usage requires HOST_VISIBLE | HOST_COHERENT. Store drains
+        // prior GPU use before writing any dynamic UBO slot.
+        let ptr=unsafe{d.map_memory(ubo.memory,0,ubo_bytes,vk::MemoryMapFlags::empty())?};
+        let mapped=match std::ptr::NonNull::new(ptr.cast::<u8>()){
+            Some(p)=>p,None=>{unsafe{d.unmap_memory(ubo.memory);}return Err("null compute UBO mapping".into());}
+        };
         let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
         let sets=std::mem::take(&mut r.set_layouts);
         r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
-        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,ubo_bytes,inline})
+        println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots=64");
+        Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,mapped,inline})
     }
-    pub(crate) fn bind_address(&self,slot:u32,address:u64)->Result<u32>{
+    pub(crate) fn bind_address(&mut self,slot:u32,address:u64)->Result<u32>{
         if slot>=64{return Err("compute batch slot".into());}
         let offset=self.stride.checked_mul(slot).ok_or("compute dynamic offset overflow")?;
         let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
-        unsafe{let ptr=self.device.map_memory(self.memory,0,self.ubo_bytes,vk::MemoryMapFlags::empty())?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>().add(offset as usize),16);self.device.unmap_memory(self.memory);}
+        // Offset is checked against the 64-slot allocation made at creation.
+        // Coherent memory requires no explicit flush; queue submission and
+        // the existing host-write dependency publish it to the device.
+        unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),self.mapped.as_ptr().add(offset as usize),16);}
         Ok(offset)
     }
 }
@@ -1915,5 +1931,6 @@ impl Drop for PersistentCompute{fn drop(&mut self){unsafe{
     self.device.destroy_pipeline(self.pipeline,None);self.device.destroy_pipeline_layout(self.layout,None);
     self.device.destroy_descriptor_pool(self.pool,None);
     for &layout in &self.sets{self.device.destroy_descriptor_set_layout(layout,None);}
+    self.device.unmap_memory(self.memory);
     self.device.destroy_buffer(self.ubo,None);self.device.free_memory(self.memory,None);
 }}}

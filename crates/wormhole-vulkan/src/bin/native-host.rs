@@ -5,6 +5,7 @@ use std::{io::{self,Read,Write},net::{TcpListener,TcpStream},fs::{File,OpenOptio
     os::unix::fs::{OpenOptionsExt,FileExt},path::Path,time::{Duration,Instant}};
 use wormhole_vulkan::provider as p;
 const MAX:usize=16*1024*1024;
+const SCRATCH_RETAIN:usize=1024*1024;
 const INVALID:i32=-1;
 const BACKEND:i32=-3;
 type Reply=std::result::Result<Vec<u8>,i32>;
@@ -14,7 +15,7 @@ impl Drop for Session{fn drop(&mut self){if let Some(id)=self.id.take(){let _=p:
 fn u64_at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
 fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 fn result(code:i32,data:Vec<u8>)->Reply{if code==0{Ok(data)}else{Err(code)}}
-fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
+fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec<u8>)->Reply{
     if op==1{
         if s.id.is_some()||b.len()!=4{return Err(INVALID);}
         let mut id=0;
@@ -89,15 +90,19 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         30|31 if b.len()==20=>{
             let buffer=u64_at(b,0);let offset=u64_at(b,8);let n=u32_at(b,16) as usize;
             if n==0||n>MAX{return Err(INVALID);}
-            let mut data=vec![0;n];
+            // Keep a private staging copy: rejected readbacks must not
+            // modify shared guest memory, and uploads must not borrow a
+            // concurrently writable mapping as an immutable Rust slice.
+            scratch.resize(n,0);
+            let data=&mut scratch[..];
             if op==30{
-                arena.read_exact_at(&mut data,0).map_err(|_|BACKEND)?;
+                arena.read_exact_at(data,0).map_err(|_|BACKEND)?;
                 let code=unsafe{p::wh_native_buffer_write_v2(id,buffer,offset,data.as_ptr(),n)};
                 if code!=0{return Err(code);}
             }else{
                 let code=unsafe{p::wh_native_buffer_read_v2(id,buffer,offset,data.as_mut_ptr(),n)};
                 if code!=0{return Err(code);}
-                arena.write_all_at(&data,0).map_err(|_|BACKEND)?;
+                arena.write_all_at(data,0).map_err(|_|BACKEND)?;
             }
             println!("V06M ARENA {} bytes={n}",if op==30{"UPLOAD"}else{"READBACK"});
             Ok(vec![])
@@ -105,11 +110,56 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         _=>Err(INVALID)
     }
 }
-fn reply(stream:&mut TcpStream,r:Reply)->io::Result<()>{
+fn reply(stream:&mut impl Write,r:Reply)->io::Result<()>{
     let (status,data)=match r{Ok(data)=>(0,data),Err(code)=>(code,vec![])};
-    stream.write_all(&status.to_le_bytes())?;
-    stream.write_all(&(data.len() as u32).to_le_bytes())?;
-    stream.write_all(&data)
+    // Most control replies are empty, a handle, or a small metadata record.
+    // Send their entire frame in one write_all; keep bulk data copy-free.
+    let mut frame=[0u8;264];
+    frame[..4].copy_from_slice(&status.to_le_bytes());
+    frame[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+    if data.len()<=256{
+        frame[8..8+data.len()].copy_from_slice(&data);
+        stream.write_all(&frame[..8+data.len()])
+    }else{
+        stream.write_all(&frame[..8])?;
+        stream.write_all(&data)
+    }
+}
+fn trim_scratch(buffer:&mut Vec<u8>){
+    if buffer.capacity()>SCRATCH_RETAIN{*buffer=Vec::new();}
+}
+#[cfg(test)]
+mod transport_tests{
+    use super::*;
+    #[derive(Default)]
+    struct ShortWriter{bytes:Vec<u8>,calls:usize}
+    impl Write for ShortWriter{
+        fn write(&mut self,bytes:&[u8])->io::Result<usize>{
+            self.calls+=1;
+            let n=bytes.len().min(7);
+            self.bytes.extend_from_slice(&bytes[..n]);Ok(n)
+        }
+        fn flush(&mut self)->io::Result<()>{Ok(())}
+    }
+    #[test]fn exact_frames_with_short_writes(){
+        for n in [0,8,128,256,257,4096]{
+            let payload:Vec<u8>=(0..n).map(|i|(i%251) as u8).collect();
+            let mut writer=ShortWriter::default();
+            reply(&mut writer,Ok(payload.clone())).unwrap();
+            assert_eq!(&writer.bytes[..4],&0i32.to_le_bytes());
+            assert_eq!(&writer.bytes[4..8],&(n as u32).to_le_bytes());
+            assert_eq!(&writer.bytes[8..],payload);
+        }
+        let mut writer=ShortWriter::default();
+        reply(&mut writer,Err(INVALID)).unwrap();
+        assert_eq!(writer.bytes,[255,255,255,255,0,0,0,0]);
+    }
+    #[test]fn scratch_retention_bound(){
+        let mut buffer=vec![7;4096];let cap=buffer.capacity();
+        trim_scratch(&mut buffer);assert_eq!(buffer.capacity(),cap);
+        buffer.resize(SCRATCH_RETAIN+1,9);
+        trim_scratch(&mut buffer);assert_eq!(buffer.capacity(),0);
+    }
 }
 fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<()>{
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -124,6 +174,7 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
     let diagnostics=std::env::var("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS").as_deref()==Ok("1");
     let mut first_rejection=false;
     let runtime=std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some();
+    let mut body=Vec::new();let mut scratch=Vec::new();
     loop{
         let mut head=[0;8];
         // In runtime mode a quiet guest may be compiling shaders or loading assets.
@@ -134,8 +185,9 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
         stream.read_exact(&mut head[1..])?;
         let op=u32_at(&head,0);let n=u32_at(&head,4) as usize;
         if n>MAX+16||(!runtime&&requests>=4096){reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
-        let mut body=vec![0;n];stream.read_exact(&mut body)?;
-        let r=dispatch(&mut session,dir,arena,op,&body);
+        body.resize(n,0);stream.read_exact(&mut body)?;
+        let r=dispatch(&mut session,dir,arena,op,&body,&mut scratch);
+        trim_scratch(&mut body);trim_scratch(&mut scratch);
         let fatal=matches!(&r,Err(BACKEND|-4));
         // Record only control metadata, not request payloads or credentials.
         // A nonfatal rejection can be an intentional probe, not the blocker.
