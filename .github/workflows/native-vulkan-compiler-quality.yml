@@ -1,0 +1,86 @@
+name: Native Vulkan compiler quality
+on:
+  push:
+    branches: [perf/native-vulkan-compiler-quality]
+    paths:
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-compiler-quality.yml'
+  pull_request:
+    branches: [perf/native-vulkan-command-storage]
+    paths:
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-compiler-quality.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-compiler-quality-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate cache identity, concurrent publication and deadlines
+        run: |
+          set -euo pipefail
+          python3 tools/native-vulkan/test_shader_cache_hotpath.py
+          python3 tools/native-vulkan/test_prewarm_compute_cache.py
+  pinned-compiler:
+    if: vars.WORMHOLE_LEONIDA_SOURCE_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install independent assembly and validation tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm spirv-tools
+      - name: Acquire the explicitly configured exact compiler source
+        env:
+          SOURCE_URL: ${{ vars.WORMHOLE_LEONIDA_SOURCE_URL }}
+        run: |
+          set -euo pipefail
+          python3 -c 'import os,urllib.parse;u=urllib.parse.urlsplit(os.environ["SOURCE_URL"]);assert u.scheme=="https" and u.hostname and not u.username and not u.password and not u.query and not u.fragment'
+          git init "$RUNNER_TEMP/compiler-source"
+          GIT_TERMINAL_PROMPT=0 timeout 120s git -C "$RUNNER_TEMP/compiler-source" fetch --no-tags --depth=1 "$SOURCE_URL" 05b8a67a96c16eb026177cc0d9278a9fba4d7a39
+      - name: Verify cold, parallel and warm exact compiler packages
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/compiler-quality"
+          mkdir -m 700 "$out" "$out/cache" "$out/inputs"
+          python3 - "$out/inputs" <<'PY'
+          import json, pathlib, sys
+          sys.path.insert(0, "tools/native-vulkan")
+          from binary_input import assemble_fixture
+          root = pathlib.Path(sys.argv[1])
+          for i in (40, 57):
+              assemble_fixture(["v_lshlrev_b32 v1, 2, v0",
+                                f"v_readlane_b32 s2, v0, {i}",
+                                "v_mov_b32 v2, s2",
+                                "global_store_dword v1, v2, s[0:1]",
+                                "s_endpgm"], 64, root / f"case-{i}.bin")
+          (root / "manifest.json").write_text(json.dumps({"schema": 1, "jobs": [{"code": "case-40.bin"}, {"code": "case-57.bin"}]}))
+          PY
+          export WORMHOLE_NATIVE_SHADER_CACHE="$out/cache"
+          export WORMHOLE_NATIVE_COMPILER_TIMINGS=1
+          python3 tools/native-vulkan/prewarm_compute_cache.py --source "$RUNNER_TEMP/compiler-source" --cache "$out/cache" --manifest "$out/inputs/manifest.json" --workers 2 --software-integer | tee "$out/prewarm.json"
+          for value in 40 57; do
+            python3 -I -B tools/native-vulkan/compile_runtime_compute.py --source "$RUNNER_TEMP/compiler-source" --software-integer < "$out/inputs/case-$value.bin" > "$out/module-$value.spv" 2> "$out/warm-$value.log"
+            grep -Fxq 'V06 COMPUTE_DISK_CACHE hit=1' "$out/warm-$value.log"
+            spirv-val --target-env vulkan1.3 "$out/module-$value.spv"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-compiler-quality-timings
+          path: |
+            ${{ runner.temp }}/compiler-quality/prewarm.json
+            ${{ runner.temp }}/compiler-quality/warm-*.log
+          if-no-files-found: warn
+          retention-days: 7
