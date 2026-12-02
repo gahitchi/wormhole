@@ -145,6 +145,18 @@ fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::resu
         Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
     }
 }
+// Only root-layout reflection and independent image requirements are
+// admitted here. All resource access and destruction retain buffer_call.
+fn metadata_call<T>(id:u64,f:impl FnOnce(&crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
+    use crate::persistent::Error;
+    let mut registry=sessions().lock().map_err(|_|PANIC)?;
+    let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+    if session.failed{return Err(BACKEND);}
+    match session.context.metadata_op(f){
+        Ok(value)=>Ok(value),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
+        Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -334,7 +346,7 @@ pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:u
     if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}
     status(||{
         let input=unsafe{slice::from_raw_parts(input,len)};
-        let layout=buffer_call(id,|s|s.inline_layout(input))?;
+        let layout=metadata_call(id,|s|s.inline_layout(input))?;
         for (i,v) in layout.iter().enumerate(){unsafe{std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(),out.add(i*4),4);}}
         Ok(())
     })
@@ -390,7 +402,7 @@ pub unsafe extern "C" fn wh_native_buffer_residency_v2(id:u64,make:u32,input:*co
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_requirements_v2(id:u64,width:u32,height:u32,format:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
-    status(||{let (size,alignment)=buffer_call(id,|s|s.image_requirements(width,height,format))?;
+    status(||{let (size,alignment)=metadata_call(id,|s|s.image_requirements(width,height,format))?;
         unsafe{out.write_unaligned(size);out.add(1).write_unaligned(alignment);}Ok(())})
 }
 #[no_mangle]
