@@ -42,6 +42,28 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def verify_native_load(lines, dll):
+    """Match Wine's debugstr_w escaped path, or a literal Windows path.
+
+    Require exactly one native load of the DLL basename. Do not accept
+    basename-only matches, another directory, or builtin loads.
+    """
+    pattern = re.compile(r'\btrace:loaddll:\S+ Loaded L"([^"]+)" at [0-9a-fA-F]+: (native|builtin)$', re.I)
+    expected = ("Z:" + str(dll).replace("/", "\\")).casefold()
+    expected_escaped = expected.replace("\\", "\\\\")
+    records = []
+    for line in lines:
+        match = pattern.search(line)
+        if match and match.group(1).replace("\\\\", "\\").rsplit("\\", 1)[-1].casefold() == dll.name.casefold():
+            records.append(match.groups())
+    if len(records) != 1:
+        raise ValueError(f"expected exactly one DLL load, found {len(records)}")
+    observed, kind = records[0]
+    if kind.casefold() != "native" or observed.casefold() not in (expected, expected_escaped):
+        raise ValueError(f"native DLL load mismatch: {observed!r} ({kind})")
+    return observed
+
+
 def qualify(out, sdk, local_source):
     if not sys.platform.startswith("linux"):
         raise ValueError("this procedure requires Linux")
@@ -104,14 +126,7 @@ def qualify(out, sdk, local_source):
     lines = control_log.read_text(errors="replace").splitlines()
     if lines.count(MARKER) != 1:
         raise ValueError("missing or ambiguous independent control marker")
-    loaded = [line for line in lines if "trace:loaddll:" in line and
-              re.search(r'\\xgameruntime\.dll" at [0-9a-fA-F]+: native$', line, re.I)]
-    if len(loaded) != 1:
-        raise ValueError("missing or ambiguous native provider load")
-    # Wine's Z: mapping resolves the actual Linux candidate path.
-    expected_path = "Z:" + str(dll).replace("/", "\\")
-    if ('"' + expected_path + '"').casefold() not in loaded[0].casefold():
-        raise ValueError("native load did not resolve the qualified candidate path")
+    loaded_path = verify_native_load(lines, dll)
     if digest(dll) != dll_sha or digest(guest) != guest_sha:
         raise ValueError("candidate binary changed during validation")
     prepare.verify_files(source, prepare.FINAL)
@@ -126,6 +141,7 @@ def qualify(out, sdk, local_source):
         "wine_version": (out / "wine-version.log").read_text().strip(),
         "rust_version": (out / "rust-version.log").read_text().strip(),
         "native_load_verified": True,
+        "native_load_path": loaded_path,
         "lifecycle_control_verified": True,
         "optional_services_enabled": False,
         "service_interoperability_verified": False,
