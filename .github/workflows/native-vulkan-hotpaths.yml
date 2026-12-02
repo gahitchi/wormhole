@@ -34,7 +34,9 @@ jobs:
           cargo +1.85.1 test --locked --release --lib
           cargo +1.85.1 test --locked --release --bin native-host
       - name: Verify cold and warm shader package paths and integrity
-        run: python3 tools/native-vulkan/test_shader_cache_hotpath.py
+        run: |
+          python3 tools/native-vulkan/test_shader_cache_hotpath.py
+          python3 tools/native-vulkan/test_prewarm_compute_cache.py
   software-copy:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
