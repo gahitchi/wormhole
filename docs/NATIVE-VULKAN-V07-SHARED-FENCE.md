@@ -12,12 +12,14 @@ which was unavailable on GitHub at the time this branch was created.
 - The state contains no process pointers. A non-recycled device domain,
   process ID and process creation time identify the supported same-process,
   same-device session. This is not a security boundary inside that process.
-- Aliases share completed value and pending ticket; one process-local lock
+- Aliases share completed value and a bounded 64-entry pending signal FIFO; one process-local lock
   serializes their access. Guest fence values can rewind independently of
   monotonic native timeline tickets. A GPU signal is published only on
   observed completion or successful wait on the actual native ticket.
-- Unsupported flags, other device domains, unrelated handles, and a second
-  pending signal are rejected. No desktop graphics fallback is introduced.
+- Unsupported flags, other device domains, unrelated handles, retrograde
+  native-ticket insertion and CPU signals competing with pending GPU signals
+  reject explicitly. Capacity exhaustion returns E_OUTOFMEMORY without
+  dropping queued signals. No desktop graphics fallback is introduced.
 - Known pending native tickets support bounded asynchronous Win32 event
   registration through the reviewed fence slot 9. A worker retains the
   fence/device and module, duplicates the event handle, and signals only
@@ -30,7 +32,11 @@ The independent PE fixture tests deterministic completion/failure controls,
 lifetime and a genuine one-MiB Vulkan copy with a signal and wait through
 different queue/fence wrappers. A gated mock timeline also exercises the
 actual asynchronous provider worker, including no premature notification,
-caller handle closure and fence release before notification.
+caller handle closure and fence release before notification. Ordered FIFO
+controls force multiple incomplete tickets, repeated tickets, guest rewinds,
+failed waits, wraparound, capacity exhaustion and stale waiter retirement.
+The native copy fixture additionally signals twice on a single native
+ticket. These tests do not establish multiple physical GPU submissions.
 Hosted software Vulkan is not physical GPU
 acceptance. The fixture includes the provider source to call internal handle
 helpers without inventing public Xbox ABI slots.
@@ -40,7 +46,7 @@ helpers without inventing public Xbox ABI slots.
 This is not a full shared-fence implementation. Public Xbox export/open
 vtable signatures and slots are unverified and remain unassigned. The
 existing one-in-flight native scheduling model does not yet support general
-future queue waits, multiple outstanding signals per fence, event
+future queue waits, multiple in-flight native batches, event
 registration before a satisfying signal exists, stable CPU completion
 address, cross-process or
 cross-adapter fences. Such requests must not be reported as successful.

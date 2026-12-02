@@ -85,6 +85,56 @@ static int controls(void){
     puts("V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1");
     return 0;
 }
+/* Test the actual shared FIFO through two independent mapped views.
+ * A synthetic timeline is necessary to force multiple incomplete tickets
+ * because the current native host permits only one in-flight batch. */
+static int ordered_controls(void){
+    WhFence a,b;
+    WhFenceDomain domain={0};
+    MockTimeline m={0};
+    uint64_t v=0,ticket=0;
+    HANDLE h=NULL;
+    CHECK(wh_fence_create(&a,&domain,1,1)==S_OK);
+    CHECK(wh_fence_export(&a,&h)==S_OK);
+    CHECK(wh_fence_open(&b,&domain,h)==S_OK);
+    CHECK(CloseHandle(h));
+    CHECK(wh_fence_signal(&a,mock_poll,&m,10,100)==S_OK);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,10,200)==S_OK);
+    CHECK(wh_fence_signal(&a,mock_poll,&m,11,3)==S_OK);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,12,UINT64_C(0x100000005))==S_OK);
+    CHECK(wh_fence_signal(&a,mock_poll,&m,9,500)==E_NOTIMPL);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==1);
+    CHECK(wh_fence_prepare_wait(&b,mock_poll,&m,150,&ticket)==S_OK&&ticket==10);
+    CHECK(wh_fence_prepare_wait(&b,mock_poll,&m,UINT64_C(0x100000005),&ticket)==S_OK&&ticket==12);
+    CHECK(wh_fence_prepare_wait(&b,mock_poll,&m,UINT64_MAX,&ticket)==E_NOTIMPL);
+    m.fail_wait=1;
+    CHECK(wh_fence_finish_wait(&a,mock_wait,&m,10)==E_FAIL);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==1);
+    m.fail_wait=0;
+    CHECK(wh_fence_finish_wait(&a,mock_wait,&m,10)==S_OK);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==200);
+    m.done=11;
+    CHECK(wh_fence_completed(&a,mock_poll,&m,&v)==S_OK&&v==3);
+    m.done=12;
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==UINT64_C(0x100000005));
+    /* A stale waiter must not rewind the value to a retired signal. */
+    CHECK(wh_fence_finish_wait(&a,mock_wait,&m,10)==S_OK);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==UINT64_C(0x100000005));
+    /* Fill the ring after nonzero head movement; verify wrap and recovery. */
+    for(uint32_t i=0;i<WH_FENCE_PENDING_LIMIT;i++)
+        CHECK(wh_fence_signal(&a,mock_poll,&m,13+i,1000+i)==S_OK);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,13+WH_FENCE_PENDING_LIMIT,9999)==E_OUTOFMEMORY);
+    m.done=13;
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==1000);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,13+WH_FENCE_PENDING_LIMIT,9999)==S_OK);
+    CHECK(wh_fence_finish_wait(&a,mock_wait,&m,13+WH_FENCE_PENDING_LIMIT)==S_OK);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==9999);
+    CHECK(wh_fence_signal(&a,mock_poll,&m,0,2)==S_OK);
+    CHECK(wh_fence_completed(&b,mock_poll,&m,&v)==S_OK&&v==2);
+    wh_fence_destroy(&a);wh_fence_destroy(&b);
+    puts("V07 SHARED FENCE ORDERED PASS fifo=1 rewind=1 repeated-ticket=1 capacity=64 stale-wait=1");
+    return 0;
+}
 /* Deterministically hold a native ticket incomplete until the test opens
  * its gate. This exercises the actual provider worker, not a mock worker. */
 typedef struct { MockTimeline timeline; HANDLE gate; } GatedTimeline;
@@ -172,8 +222,9 @@ static int native_roundtrip(void){
     List *lists[]={list};execute(writer,1,lists);
     CHECK(writer->ticket!=0);
     uint64_t target=UINT64_C(0x100000001);
-    CHECK(queue_signal(writer,f,target)==S_OK);
-    uint64_t before=completed(alias);CHECK(before==0||before==target);
+    CHECK(queue_signal(writer,f,target-1)==S_OK);
+    CHECK(queue_signal(writer,alias,target)==S_OK);
+    uint64_t before=completed(alias);CHECK(before==0||before==target-1||before==target);
     HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(event);
     CHECK(on_completion(alias,target,event)==S_OK);
     release(&f->obj); /* alias must retain shared state and device */
@@ -191,7 +242,7 @@ static int native_roundtrip(void){
     return 0;
 }
 int main(int argc,char **argv){
-    if(controls()||event_controls())return 1;
+    if(controls()||ordered_controls()||event_controls())return 1;
     if(argc==2&&!strcmp(argv[1],"--controls-only"))return 0;
     if(argc!=1)return 2;
     return native_roundtrip();

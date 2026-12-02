@@ -20,10 +20,16 @@ typedef struct {
     uint64_t id, started;
     DWORD pid;
 } WhFenceDomain;
+/* Pointer-free bounded FIFO, shared by every mapping of the section.
+ * The order is native ticket order, not guest fence value order. */
+#define WH_FENCE_PENDING_LIMIT 64u
+typedef struct { uint64_t ticket,value; } WhFenceSignal;
 typedef struct {
     uint64_t magic, domain, started;
     DWORD pid, version;
-    uint64_t value, ticket, signal;
+    uint64_t value;
+    uint32_t head,count;
+    WhFenceSignal pending[WH_FENCE_PENDING_LIMIT];
 } WhFenceState;
 typedef struct {
     HANDLE section;
@@ -83,7 +89,7 @@ static inline HRESULT wh_fence_create(WhFence *f,WhFenceDomain *d,
     }
     *f->state=(WhFenceState){
         .magic=WH_FENCE_MAGIC,.domain=domain.id,.started=domain.started,
-        .pid=domain.pid,.version=1,.value=initial
+        .pid=domain.pid,.version=2,.value=initial
     };
     return S_OK;
 }
@@ -116,21 +122,33 @@ static inline HRESULT wh_fence_open(WhFence *f,const WhFenceDomain *d,HANDLE han
     const WhFenceState *s=f->state;
     /* This is an ownership/domain check, not an authentication boundary
        against a malicious caller already controlling this process. */
-    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==1&&
+    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==2&&
+        s->head<WH_FENCE_PENDING_LIMIT&&s->count<=WH_FENCE_PENDING_LIMIT&&
         s->domain==d->id&&s->pid==d->pid&&s->started==d->started;
     ReleaseSRWLockShared(&wh_fence_lock);
     if(!valid){wh_fence_destroy(f);return E_INVALIDARG;}
     return S_OK;
 }
-/* Lock held. Publish a pending value only after observing actual GPU work. */
+/* Lock held. A native completed ticket retires the ordered prefix.
+ * Rewinds and repeated tickets are legal; the last retired signal wins. */
+static inline WhFenceSignal *wh_fence_pending(WhFenceState *s,uint32_t offset){
+    return &s->pending[(s->head+offset)%WH_FENCE_PENDING_LIMIT];
+}
+static inline void wh_fence_retire(WhFenceState *s,uint64_t done){
+    while(s->count){
+        WhFenceSignal *p=wh_fence_pending(s,0);
+        if(p->ticket>done)break;
+        s->value=p->value;
+        *p=(WhFenceSignal){0};
+        s->head=(s->head+1)%WH_FENCE_PENDING_LIMIT;
+        --s->count;
+    }
+}
 static inline HRESULT wh_fence_refresh(WhFenceState *s,WhFencePoll poll,void *ctx){
-    if(!s->ticket)return S_OK;
+    if(!s->count)return S_OK;
     uint64_t done=0;
     HRESULT hr=poll(ctx,&done);
-    if(SUCCEEDED(hr)&&done>=s->ticket){
-        s->value=s->signal;
-        s->ticket=0;
-    }
+    if(SUCCEEDED(hr))wh_fence_retire(s,done);
     return hr;
 }
 static inline HRESULT wh_fence_completed(WhFence *f,WhFencePoll poll,void *ctx,uint64_t *value){
@@ -145,18 +163,27 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
                                      uint64_t ticket,uint64_t value){
     AcquireSRWLockExclusive(&wh_fence_lock);
     WhFenceState *s=f->state;
-    HRESULT hr=wh_fence_refresh(s,poll,ctx);
-    if(SUCCEEDED(hr)){
-        /* The existing one-pending-ticket contract must not silently
-           discard earlier signals. General scheduling is a later gate. */
-        if(s->ticket)hr=E_NOTIMPL;
-        else if(!ticket)s->value=value;
-        else{
-            uint64_t done=0;
-            hr=poll(ctx,&done);
-            if(SUCCEEDED(hr)){
-                if(done>=ticket)s->value=value;
-                else{s->ticket=ticket;s->signal=value;}
+    HRESULT hr=S_OK;
+    if(!ticket){
+        hr=wh_fence_refresh(s,poll,ctx);
+        /* CPU versus pending GPU ordering is a separate scheduling gate. */
+        if(SUCCEEDED(hr)){
+            if(s->count)hr=E_NOTIMPL;
+            else s->value=value;
+        }
+    }else{
+        uint64_t done=0;
+        hr=poll(ctx,&done);
+        if(SUCCEEDED(hr)){
+            wh_fence_retire(s,done);
+            /* This host exposes one ordered native timeline. Reject
+             * retrograde ticket insertion instead of inventing an order. */
+            if(s->count&&ticket<wh_fence_pending(s,s->count-1)->ticket)hr=E_NOTIMPL;
+            else if(ticket<=done)s->value=value;
+            else if(s->count==WH_FENCE_PENDING_LIMIT)hr=E_OUTOFMEMORY;
+            else{
+                *wh_fence_pending(s,s->count)=(WhFenceSignal){ticket,value};
+                ++s->count;
             }
         }
     }
@@ -172,8 +199,13 @@ static inline HRESULT wh_fence_prepare_wait(WhFence *f,WhFencePoll poll,
     WhFenceState *s=f->state;
     HRESULT hr=wh_fence_refresh(s,poll,ctx);
     if(SUCCEEDED(hr)&&s->value<target){
-        if(!s->ticket||s->signal<target)hr=E_NOTIMPL;
-        else *ticket=s->ticket;
+        /* Choose the first queued signal satisfying the target, even
+         * when a later queued value rewinds below it. */
+        for(uint32_t i=0;i<s->count;i++){
+            WhFenceSignal *p=wh_fence_pending(s,i);
+            if(p->value>=target){*ticket=p->ticket;break;}
+        }
+        if(!*ticket)hr=E_NOTIMPL;
     }
     ReleaseSRWLockExclusive(&wh_fence_lock);
     return hr;
@@ -188,7 +220,7 @@ static inline HRESULT wh_fence_finish_wait(WhFence *f,WhFenceWait wait,
     if(FAILED(hr))return hr;
     AcquireSRWLockExclusive(&wh_fence_lock);
     WhFenceState *s=f->state;
-    if(s->ticket==ticket){s->value=s->signal;s->ticket=0;}
+    wh_fence_retire(s,ticket);
     ReleaseSRWLockExclusive(&wh_fence_lock);
     return S_OK;
 }
