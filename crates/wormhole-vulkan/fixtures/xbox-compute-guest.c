@@ -328,6 +328,40 @@ int main(void){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,retired_va);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
     }
+    if(getenv("WORMHOLE_NATIVE_TEST_VA_INDEX")){
+        CHECK(!multi&&!jit);
+        D3D12_HEAP_DESC hd={0};hd.SizeInBytes=48u*65536u;
+        hd.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;
+        hd.Properties.CreationNodeMask=hd.Properties.VisibleNodeMask=1;
+        hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        D3D12_RESOURCE_DESC shape=desc;shape.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        void *memory=NULL,*resources[48]={0};uint64_t addresses[48];
+        CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&memory));
+        for(unsigned i=0;i<48;i++){
+            CHECK(!AT(d,29,CreatePlaced)(d,memory,i*65536u,&shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&resources[i]));
+            addresses[i]=AT(resources[i],11,Address)(resources[i]);
+            CHECK(addresses[i]&&(!i||addresses[i]>addresses[i-1]));
+        }
+        for(unsigned i=1;i<48;i+=2)CHECK(AT(resources[i],2,Release)(resources[i])==0);
+        for(unsigned i=0;i<48;i++){
+            CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+            AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,addresses[i]+256);
+            CHECK(AT(cl,9,NoArg)(cl)==(i%2?E_INVALIDARG:S_OK));
+        }
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,addresses[0]+512);
+        CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,addresses[0]);
+        CHECK(AT(resources[0],2,Release)(resources[0])==1);
+        CHECK(!AT(cl,9,NoArg)(cl));
+        CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+        AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,addresses[0]);
+        CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+        for(unsigned i=2;i<48;i+=2)CHECK(AT(resources[i],2,Release)(resources[i])==0);
+        CHECK(AT(memory,2,Release)(memory)==0);
+        puts("V06 VA INDEX PASS live=24 stale=25 padding=1 retained=1");
+    }
     if(multi){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,25,Bind)(cl,pso);AT(cl,45,BindUav)(cl,0,va);

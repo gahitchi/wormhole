@@ -1,0 +1,90 @@
+name: Native Vulkan resource indexing
+on:
+  push:
+    branches: [perf/native-vulkan-resource-index]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-resource-index.yml'
+  pull_request:
+    branches: [perf/native-vulkan-system]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - '.github/workflows/native-vulkan-resource-index.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-resource-index-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  index-oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compare exact live ranges against linear oracle with sanitizers
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer fixtures/va-index-test.c -o "$RUNNER_TEMP/va-index-test"
+          ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/va-index-test" | tee "$RUNNER_TEMP/va-index.log"
+          grep -Fxq 'VA INDEX PASS entries=4096 differential=65536 stale=checked overflow=checked' "$RUNNER_TEMP/va-index.log"
+  software-bindings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install software Vulkan and independent PE tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build exact standard release host and PE provider
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 build --locked --release --bin native-host
+          out="$RUNNER_TEMP/va-compute"
+          python3 ../../tools/native-vulkan/prepare_independent_compute.py --out "$out"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-compute-guest.c -luuid -o "$out/xbox-compute-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$out/xbox-native-guest.exe"
+      - name: Verify live and retired GPU VA bindings, descriptor ownership and real compute readback
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/va-compute"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_COMPUTE=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/va-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          WORMHOLE_NATIVE_TEST_VA_INDEX=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/va-bindings" --marker "V06 VA INDEX PASS live=24 stale=25 padding=1 retained=1" --guest-marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06 COMPUTE_UBO_MAP"
+          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/va-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --host-marker "V06E HOST PASS"
+          grep -Fxq 'V06 DESCRIPTOR RTV COPY PASS pixels=6' "$RUNNER_TEMP/va-descriptors/guest.log"
+          for case in va-bindings va-descriptors; do
+            grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/$case/host.log"
+            grep -q '^validation_layer ' "$RUNNER_TEMP/$case/host.log"
+          done
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-resource-index-evidence
+          path: |
+            ${{ runner.temp }}/va-bindings/*.log
+            ${{ runner.temp }}/va-descriptors/*.log
+          if-no-files-found: warn
+          retention-days: 7
