@@ -1,0 +1,20 @@
+name: V07 metadata audit
+on:
+  pull_request:
+    branches: [v07/runtime-error-diagnostics]
+    paths:
+      - 'tools/native-vulkan/audit_game_metadata.py'
+      - '.github/workflows/v07-metadata-audit.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B tools/native-vulkan/audit_game_metadata.py --self-test
+      - run: echo "Read-only public schema inventory tests; no private application, identity validation, or runtime service admission."
