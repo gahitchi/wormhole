@@ -1,0 +1,94 @@
+name: Native Vulkan system hotpaths
+on:
+  push:
+    branches: [perf/native-vulkan-system]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-system.yml'
+  pull_request:
+    branches: [perf/native-vulkan-hotpaths]
+    paths:
+      - 'crates/wormhole-vulkan/**'
+      - 'tools/native-vulkan/**'
+      - '.github/workflows/native-vulkan-system.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-system-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal
+      - run: cargo +1.85.1 check --locked --all-targets
+      - run: cargo +1.85.1 test --locked --release --lib --bin native-host
+  coherent-transfers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: crates/wormhole-vulkan
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install independent software Vulkan and PE tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers vulkan-validationlayers
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Build standard release host and native PE provider
+        run: |
+          set -euo pipefail
+          cargo +1.85.1 build --locked --release --bin native-host
+          out="$RUNNER_TEMP/system-pe"
+          mkdir "$out"
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared fixtures/xbox-native-provider.c fixtures/rpc-client.c fixtures/xmem-backing.c -lws2_32 -luuid -o "$out/d3d12_xs_native.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-native-guest.c -luuid -o "$out/xbox-native-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/rpc-client.c fixtures/arena-guest.c -lws2_32 -o "$out/arena-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-memory-guest.c -luuid -o "$out/xbox-memory-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror fixtures/xbox-async-guest.c -luuid -o "$out/xbox-async-guest.exe"
+      - name: Verify direct upload, coherent mapping, chunking and retirement
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/system-pe"
+          receipts="$RUNNER_TEMP/system-receipts"
+          mkdir "$receipts"
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
+          export WINEPREFIX="$RUNNER_TEMP/system-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          WORMHOLE_NATIVE_TEST_RPC_HOTPATHS=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/arena-guest.exe" --shaders "$out" --out "$receipts/direct" --marker "V06 DIRECT UPLOAD PASS modes=2 offset=31 bytes=257 guards=exact invalid=8" --guest-marker "V06 RPC HOTPATH PASS modes=2 sizes=7 invalid_unchanged=14"
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$receipts/chunking" --marker "V06 RUNTIME PE CAPACITY PASS bytes=20971520 upload_chunks=2 readback_chunks=2" --host-marker "V06C COPY_BATCH count=1 submissions=1"
+          grep -F 'V06M ARENA UPLOAD bytes=16777216' "$receipts/chunking/host.log"
+          grep -F 'V06M ARENA UPLOAD bytes=4194304' "$receipts/chunking/host.log"
+          WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-memory-guest.exe" --shaders "$out" --out "$receipts/residency" --marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --guest-marker "V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4" --host-marker "V02M IMAGE_HEAP_CLOSE"
+          WORMHOLE_NATIVE_ASYNC_COPY=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-async-guest.exe" --shaders "$out" --out "$receipts/async" --marker "V06R XBOX ASYNC PASS bytes=1048576 fence64=1" --host-marker "V06R COPY_ASYNC ticket=2 count=1"
+          for case in direct chunking residency async; do
+            grep -Eq '^selected_identity .*type=CPU' "$receipts/$case/host.log"
+            grep -q '^validation_layer ' "$receipts/$case/host.log"
+          done
+          timeout 60s wineserver -w
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-system-transfer-evidence
+          path: ${{ runner.temp }}/system-receipts/
+          if-no-files-found: warn
+          retention-days: 7
