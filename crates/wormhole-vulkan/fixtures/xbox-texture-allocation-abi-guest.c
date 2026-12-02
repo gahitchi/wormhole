@@ -3,6 +3,7 @@
  * desktop D3D12 calls. Test the published base Xbox vtable ABI only. */
 #define COBJMACROS
 #include <windows.h>
+#include <initguid.h>
 #include <d3d12.h>
 #include <stdint.h>
 #include <stdio.h>
