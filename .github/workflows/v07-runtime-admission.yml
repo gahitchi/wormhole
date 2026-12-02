@@ -1,0 +1,25 @@
+name: V07 runtime admission
+on:
+  pull_request:
+    branches: [v07/public-platform-reference]
+    paths:
+      - 'tools/native-vulkan/v07_runtime_control.py'
+      - 'tools/native-vulkan/observe_v07.py'
+      - 'tools/native-vulkan/test_v07_runtime_control.py'
+      - '.github/workflows/v07-runtime-admission.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  admission:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd tools/native-vulkan
+          python3 -B -m unittest -v test_v07_runtime_control test_observe_v07
+          python3 -B observe_v07.py --help
+      - run: echo "Receipt admission only; no application execution, private inputs or service exposure."
