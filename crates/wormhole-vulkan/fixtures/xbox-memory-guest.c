@@ -5,6 +5,7 @@
 #include <d3d12.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 typedef void (WINAPI *Slot)(void);
 #define AT(o,n,T) ((T)((*(Slot **)(o))[n]))
@@ -78,6 +79,22 @@ int main(void){
     CHECK(AT(dev,29,CreatePlaced)(dev,heap,0,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
     CHECK(AT(dev,29,CreatePlaced)(dev,heap,4,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
     CHECK(AT(dev,29,CreatePlaced)(dev,heap,2*stride,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
+    if(getenv("WORMHOLE_NATIVE_TEST_IMAGE_PLACEMENT")){
+        // Independent heaps can use identical offsets. Repeated release
+        // and replacement must not leave stale extents or lose live ones.
+        void *other=NULL,*view=NULL;
+        CHECK(!AT(dev,28,CreateMemoryHeap)(dev,&hd,&IID_ID3D12Heap,&other));
+        CHECK(!AT(dev,29,CreatePlaced)(dev,other,0,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&view));
+        CHECK(AT(view,2,Release)(view)==0);
+        CHECK(AT(other,2,Release)(other)==0);
+        for(unsigned pass=0;pass<16;pass++){
+            CHECK(AT(first,2,Release)(first)==0);
+            first=NULL;
+            CHECK(AT(dev,29,CreatePlaced)(dev,heap,stride,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&bad)==E_INVALIDARG&&!bad);
+            CHECK(!AT(dev,29,CreatePlaced)(dev,heap,0,&tex,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&first));
+        }
+        puts("V02M IMAGE INDEX PASS replacements=16 isolated_heaps=2 live_overlap_rejected=16");
+    }
     CHECK(AT(heap,2,Release)(heap)==0);
     CHECK(!AT(alloc,8,NoArg)(alloc)&&!AT(list,10,ResetList)(list,alloc,NULL));
     D3D12_TEXTURE_COPY_LOCATION u={0},t1={0},t2={0},tr={0};
