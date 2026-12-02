@@ -44,3 +44,28 @@ The SDK and supported runtime are not available in the portable Linux CI.
 This source and build description remain SDK-build-unverified until
 executed in an authorized developer environment. No private interface
 compatibility or title initialization is established.
+
+## Hosted reference evidence — 2026-12-02
+
+Run 46836484169 at 53d061912859bffac1562ed3bbceb5775801e8e6
+qualified the independent x64 executable against official public PC SDK
+2610.0.9661. Without an installed or app-local runtime, initialization
+returned 0x89240101. With the verified Microsoft-signed app-local
+runtime, initialization returned S_OK and the selected module path
+matched the staged DLL. The connectivity query returned 0x8924010d
+and the process exited 3. The workflow succeeded as an observation;
+connectivity was not qualified. The static dependency inventory staged
+only xgameruntime.dll; dynamic dependencies remain unverified.
+
+The next comparison uses the same independent executable and vendor DLL
+bytes in a separate directory with the documented default development
+MicrosoftGame.config. It does not contain real or invented service
+credentials, a title ID, or entitlement configuration. It records
+read-only service status and any matching public SDK error declarations.
+No services are installed, started or modified. The config is not a
+production package or authorization artifact. The new comparison is
+unverified until its own CI result is inspected; a repeated failure
+must be preserved, not reinterpreted as success. The earlier successful
+SDK build and app-local initialization supersede the historical
+unverified status above, within the independent Windows PC scope only.
+No Linux, console ABI, user, entitlement, or game compatibility claim.
