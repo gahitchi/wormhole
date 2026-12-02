@@ -1,0 +1,1088 @@
+--- a/runtime/xgameruntime/src/queue.rs
++++ b/runtime/xgameruntime/src/queue.rs
+@@ -1,543 +1,542 @@
+-//! Manual ports are serviced by Dispatch. Other ports drive the same queue on
+-//! worker threads (or the submitting thread for an immediately runnable item).
+-use super::{ABORT, INVALID, OK, Object, POINTER};
+-use std::collections::{HashMap, VecDeque};
+-use std::ffi::c_void;
+-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
+-use std::time::{Duration, Instant};
+-
+-type Callback = unsafe extern "system" fn(*mut c_void, bool);
+-type Terminated = unsafe extern "system" fn(*mut c_void);
+-type Handle = usize;
+-const MANUAL: u32 = 0;
+-const SERIAL: u32 = 2;
+-const IMMEDIATE: u32 = 3;
+-const INFINITE: u32 = u32::MAX;
+-const OUT_OF_MEMORY: i32 = 0x8007000eu32 as i32;
+-
+-#[derive(Clone, Copy)]
+-struct Job {
+-    callback: Callback,
+-    // An opaque guest context; only its callback interprets the address.
+-    context: usize,
+-    due: Instant,
+-}
+-
+-#[derive(Default)]
+-struct Port {
+-    pending: VecDeque<Job>,
+-    running: usize,
+-}
+-
+-enum Ending {
+-    Open,
+-    Draining(Option<(Terminated, usize)>),
+-    FinalCallback,
+-    Finished,
+-}
+-
+-struct State {
+-    ports: [Port; 2],
+-    ending: Ending,
+-}
+-
+-struct Queue {
+-    modes: [u32; 2],
+-    state: Mutex<State>,
+-    changed: Condvar,
+-}
+-
+-struct Handles {
+-    last: usize,
+-    queues: HashMap<Handle, Arc<Queue>>,
+-}
+-
+-static HANDLES: LazyLock<Mutex<Handles>> = LazyLock::new(|| {
+-    Mutex::new(Handles {
+-        last: 0,
+-        queues: HashMap::new(),
+-    })
+-});
+-static PROCESS_QUEUE: LazyLock<Arc<Queue>> = LazyLock::new(|| Queue::new([1, 1]));
+-
+-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+-    m.lock().unwrap_or_else(|e| e.into_inner())
+-}
+-
+-fn lookup(handle: Handle) -> Option<Arc<Queue>> {
+-    lock(&HANDLES).queues.get(&handle).cloned()
+-}
+-
+-unsafe fn publish(out: *mut Handle, queue: Arc<Queue>) -> i32 {
+-    if out.is_null() {
+-        return POINTER;
+-    }
+-    unsafe { out.write(0) };
+-    let mut registry = lock(&HANDLES);
+-    let Some(id) = registry.last.checked_add(1) else {
+-        return OUT_OF_MEMORY;
+-    };
+-    registry.last = id;
+-    registry.queues.insert(id, queue);
+-    unsafe {
+-        out.write(id);
+-    }
+-    OK
+-}
+-
+-enum Run {
+-    Job(Job, bool),
+-    Final(Terminated, usize),
+-}
+-
+-impl Queue {
+-    fn new(modes: [u32; 2]) -> Arc<Self> {
+-        Arc::new(Self {
+-            modes,
+-            state: Mutex::new(State {
+-                ports: Default::default(),
+-                ending: Ending::Open,
+-            }),
+-            changed: Condvar::new(),
+-        })
+-    }
+-
+-    // All pending work must drain before the completion port and its final
+-    // callback. The callback can use or close its own queue handle.
+-    fn next(&self, s: &mut State, port: usize) -> Option<Run> {
+-        let canceled = matches!(s.ending, Ending::Draining(_));
+-        let work = &s.ports[0];
+-        if canceled && port == 1 && (work.running != 0 || !work.pending.is_empty()) {
+-            return None;
+-        }
+-        let p = &mut s.ports[port];
+-        if self.modes[port] == SERIAL && p.running != 0 {
+-            return None;
+-        }
+-        let now = Instant::now();
+-        if let Some(i) = p.pending.iter().position(|job| canceled || job.due <= now) {
+-            let job = p.pending.remove(i)?;
+-            p.running += 1;
+-            return Some(Run::Job(job, canceled));
+-        }
+-        if port == 1
+-            && p.running == 0
+-            && let Ending::Draining(Some((cb, ctx))) = s.ending
+-        {
+-            s.ending = Ending::FinalCallback;
+-            return Some(Run::Final(cb, ctx));
+-        }
+-        None
+-    }
+-
+-    fn settle(&self, s: &mut State) {
+-        if matches!(s.ending, Ending::Draining(None))
+-            && s.ports
+-                .iter()
+-                .all(|p| p.running == 0 && p.pending.is_empty())
+-        {
+-            s.ending = Ending::Finished;
+-        }
+-        self.changed.notify_all();
+-    }
+-
+-    fn execute(&self, port: usize, run: Run) {
+-        // No queue lock is held while executing guest code. The dispatcher
+-        // owns an Arc, so callbacks may also release the last public handle.
+-        match run {
+-            Run::Job(job, canceled) => {
+-                unsafe {
+-                    (job.callback)(job.context as *mut c_void, canceled);
+-                }
+-                let mut s = lock(&self.state);
+-                s.ports[port].running -= 1;
+-                self.settle(&mut s);
+-            }
+-            Run::Final(cb, ctx) => {
+-                unsafe {
+-                    cb(ctx as *mut c_void);
+-                }
+-                let mut s = lock(&self.state);
+-                s.ending = Ending::Finished;
+-                self.changed.notify_all();
+-            }
+-        }
+-    }
+-
+-    fn drive(&self, port: usize, timeout: Option<Instant>, automatic: bool) -> bool {
+-        let mut s = lock(&self.state);
+-        loop {
+-            self.settle(&mut s);
+-            if let Some(run) = self.next(&mut s, port) {
+-                drop(s);
+-                self.execute(port, run);
+-                return true;
+-            }
+-            if matches!(s.ending, Ending::Finished) {
+-                return false;
+-            }
+-            let p = &s.ports[port];
+-            // An automatic dispatcher only lives while its port has work
+-            // or a termination callback to service. Manual dispatch can wait
+-            // for a subsequent Submit or Terminate call.
+-            let waiting_final = port == 1 && matches!(s.ending, Ending::Draining(Some(_)));
+-            if automatic && p.pending.is_empty() && !waiting_final {
+-                return false;
+-            }
+-            let next = if matches!(s.ending, Ending::Open)
+-                && !(self.modes[port] == SERIAL && p.running != 0)
+-            {
+-                p.pending.iter().map(|j| j.due).min()
+-            } else {
+-                None
+-            };
+-            let deadline = match (next, timeout) {
+-                (Some(a), Some(b)) => Some(a.min(b)),
+-                (a, b) => a.or(b),
+-            };
+-            if let Some(deadline) = deadline {
+-                let now = Instant::now();
+-                if timeout.is_some_and(|end| now >= end) {
+-                    return false;
+-                }
+-                s = self
+-                    .changed
+-                    .wait_timeout(s, deadline.saturating_duration_since(now))
+-                    .unwrap_or_else(|e| e.into_inner())
+-                    .0;
+-            } else {
+-                s = self.changed.wait(s).unwrap_or_else(|e| e.into_inner());
+-            }
+-        }
+-    }
+-
+-    fn worker(self: &Arc<Self>, port: usize) -> Result<(), std::io::Error> {
+-        let queue = Arc::clone(self);
+-        std::thread::Builder::new()
+-            .spawn(move || {
+-                queue.drive(port, None, true);
+-            })
+-            .map(|_| ())
+-    }
+-}
+-
+-pub(super) unsafe extern "system" fn create(
+-    _: &Object,
+-    work: u32,
+-    completion: u32,
+-    out: *mut Handle,
+-) -> i32 {
+-    if out.is_null() {
+-        return POINTER;
+-    }
+-    unsafe {
+-        out.write(0);
+-    }
+-    if work > IMMEDIATE || completion > IMMEDIATE {
+-        return INVALID;
+-    }
+-    unsafe { publish(out, Queue::new([work, completion])) }
+-}
+-pub(super) unsafe extern "system" fn duplicate(
+-    _: &Object,
+-    handle: Handle,
+-    out: *mut Handle,
+-) -> i32 {
+-    if out.is_null() {
+-        return POINTER;
+-    }
+-    unsafe {
+-        out.write(0);
+-    }
+-    let Some(q) = lookup(handle) else {
+-        return INVALID;
+-    };
+-    unsafe { publish(out, q) }
+-}
+-pub(super) unsafe extern "system" fn process_queue(_: &Object, out: *mut Handle) -> bool {
+-    unsafe { publish(out, Arc::clone(&PROCESS_QUEUE)) == OK }
+-}
+-pub(super) extern "system" fn close(_: &Object, handle: Handle) {
+-    lock(&HANDLES).queues.remove(&handle);
+-}
+-pub(super) extern "system" fn dispatch(
+-    _: &Object,
+-    handle: Handle,
+-    port: u32,
+-    timeout: u32,
+-) -> bool {
+-    let Some(q) = lookup(handle) else {
+-        return false;
+-    };
+-    if port > 1 {
+-        return false;
+-    }
+-    let deadline =
+-        (timeout != INFINITE).then(|| Instant::now() + Duration::from_millis(timeout.into()));
+-    q.drive(port as usize, deadline, false)
+-}
+-pub(super) extern "system" fn submit(
+-    this: &Object,
+-    handle: Handle,
+-    port: u32,
+-    context: *mut c_void,
+-    callback: Option<Callback>,
+-) -> i32 {
+-    submit_delayed(this, handle, port, 0, context, callback)
+-}
+-pub(super) extern "system" fn submit_delayed(
+-    _: &Object,
+-    handle: Handle,
+-    port: u32,
+-    delay: u32,
+-    context: *mut c_void,
+-    callback: Option<Callback>,
+-) -> i32 {
+-    let (Some(q), Some(callback)) = (lookup(handle), callback) else {
+-        return INVALID;
+-    };
+-    if port > 1 {
+-        return INVALID;
+-    }
+-    let port = port as usize;
+-    let mut s = lock(&q.state);
+-    if !matches!(s.ending, Ending::Open) {
+-        return ABORT;
+-    }
+-    let job = Job {
+-        context: context as usize,
+-        callback,
+-        due: Instant::now() + Duration::from_millis(delay.into()),
+-    };
+-    // Worker creation is fallible. Hold the lock through publication so that a
+-    // failed submit cannot be observed by another dispatcher.
+-    if q.modes[port] == IMMEDIATE && delay == 0 {
+-        s.ports[port].running += 1;
+-        drop(s);
+-        q.execute(port, Run::Job(job, false));
+-    } else {
+-        if q.modes[port] != MANUAL && q.worker(port).is_err() {
+-            return OUT_OF_MEMORY;
+-        }
+-        s.ports[port].pending.push_back(job);
+-        q.changed.notify_all();
+-    }
+-    OK
+-}
+-pub(super) extern "system" fn terminate(
+-    _: &Object,
+-    handle: Handle,
+-    wait: bool,
+-    context: *mut c_void,
+-    callback: Option<Terminated>,
+-) -> i32 {
+-    let Some(q) = lookup(handle) else {
+-        return INVALID;
+-    };
+-    let mut s = lock(&q.state);
+-    if !matches!(s.ending, Ending::Open) {
+-        return ABORT;
+-    }
+-    // A registered callback runs on the completion port. Manual completion
+-    // requires a dispatch from the guest, just as it does for a submitted job.
+-    if callback.is_some() && q.modes[1] != MANUAL && q.worker(1).is_err() {
+-        return OUT_OF_MEMORY;
+-    }
+-    s.ending = Ending::Draining(callback.map(|cb| (cb, context as usize)));
+-    q.settle(&mut s);
+-    if wait {
+-        drop(
+-            q.changed
+-                .wait_while(s, |s| !matches!(s.ending, Ending::Finished))
+-                .unwrap_or_else(|e| e.into_inner()),
+-        );
+-    }
+-    OK
+-}
+-
+-/// Run `callback(context, false)` on the completion port of a queue handle,
+-/// or of the process queue for a null handle (XAsyncBlock semantics).
+-pub(super) unsafe fn submit_completion(handle: Handle, context: *mut c_void, callback: Callback) -> i32 {
+-    unsafe { submit_port(handle, 1, context, callback, Duration::ZERO) }
+-}
+-
+-/// Internal completion of an already accepted work item. During termination,
+-/// the work port must drain before completion callbacks can be dispatched.
+-/// This is not a public submission API and never admits new work.
+-pub(super) unsafe fn submit_accepted_work_completion(handle: Handle, context: *mut c_void, callback: Callback) -> i32 {
+-    let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
+-    let Some(q) = queue else { return INVALID };
+-    let mut s = lock(&q.state);
+-    match s.ending {
+-        Ending::Open => {
+-            let job = Job { callback, context: context as usize, due: Instant::now() };
+-            if q.modes[1] == IMMEDIATE {
+-                s.ports[1].running += 1;
+-                drop(s);
+-                q.execute(1, Run::Job(job, false));
+-            } else {
+-                if q.modes[1] != MANUAL && q.worker(1).is_err() { return OUT_OF_MEMORY; }
+-                s.ports[1].pending.push_back(job);
+-                q.changed.notify_all();
+-            }
+-            OK
+-        }
+-        Ending::Draining(_) if s.ports[0].running != 0 => {
+-            // The completion must wait behind all running and pending work,
+-            // even if the configured completion mode is immediate.
+-            if q.modes[1] != MANUAL && q.worker(1).is_err() { return OUT_OF_MEMORY; }
+-            s.ports[1].pending.push_back(Job {
+-                callback, context: context as usize, due: Instant::now(),
+-            });
+-            q.changed.notify_all();
+-            OK
+-        }
+-        _ => ABORT,
+-    }
+-}
+-
+-/// As `submit_completion`, due after `delay`.
+-pub(super) unsafe fn submit_completion_after(handle: Handle, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
+-    unsafe { submit_port(handle, 1, context, callback, delay) }
+-}
+-
+-/// Queue `callback(context, false)` on port 0 (work) or 1 (completion).
+-pub(super) unsafe fn submit_port(handle: Handle, port: usize, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
+-    if port > 1 { return INVALID; }
+-    let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
+-    let Some(q) = queue else { return INVALID };
+-    let mut s = lock(&q.state);
+-    if !matches!(s.ending, Ending::Open) {
+-        return ABORT;
+-    }
+-    let job = Job { context: context as usize, callback, due: Instant::now() + delay };
+-    // Same delivery rules as submit_delayed.
+-    if q.modes[port] == IMMEDIATE && delay.is_zero() {
+-        s.ports[port].running += 1;
+-        drop(s);
+-        q.execute(port, Run::Job(job, false));
+-    } else {
+-        if q.modes[port] != MANUAL && q.worker(port).is_err() {
+-            return OUT_OF_MEMORY;
+-        }
+-        s.ports[port].pending.push_back(job);
+-        q.changed.notify_all();
+-    }
+-    OK
+-}
+-
+-// Port handles identify a queue's port without owning the queue. Do not retain
+-// dead queues indefinitely or recycle a stale token for an unrelated port.
+-struct PortHandles {
+-    last: usize,
+-    entries: HashMap<usize, (Weak<Queue>, u32)>,
+-}
+-static PORTS: LazyLock<Mutex<PortHandles>> = LazyLock::new(|| Mutex::new(PortHandles {
+-    last: 0x5000_0000, entries: HashMap::new(),
+-}));
+-
+-/// XTaskQueueGetPort (threading slot 14).
+-pub(super) unsafe extern "system" fn get_port(_: &Object, handle: Handle, port: u32, out: *mut usize) -> i32 {
+-    if out.is_null() {
+-        return POINTER;
+-    }
+-    unsafe { out.write(0) };
+-    let queue = if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) };
+-    let (Some(q), true) = (queue, port <= 1) else { return INVALID };
+-    let mut ports = lock(&PORTS);
+-    ports.entries.retain(|_, (weak, _)| weak.strong_count() != 0);
+-    let weak = Arc::downgrade(&q);
+-    let id = if let Some((&id, _)) = ports.entries.iter()
+-        .find(|(_, (existing, p))| *p == port && Weak::ptr_eq(existing, &weak)) {
+-        id
+-    } else {
+-        let Some(id) = ports.last.checked_add(1) else { return OUT_OF_MEMORY };
+-        ports.last = id;
+-        ports.entries.insert(id, (weak, port));
+-        id
+-    };
+-    unsafe { out.write(id) };
+-    OK
+-}
+-
+-/// XTaskQueueCreateComposite (threading slot 13).
+-pub(super) unsafe extern "system" fn create_composite(_: &Object, work: usize, completion: usize, out: *mut Handle) -> i32 {
+-    if out.is_null() {
+-        return POINTER;
+-    }
+-    unsafe { out.write(0) };
+-    let ports = lock(&PORTS);
+-    let (Some((work_queue, work_port)), Some((completion_queue, completion_port))) =
+-        (ports.entries.get(&work), ports.entries.get(&completion)) else {
+-        return INVALID;
+-    };
+-    let (Some(work_queue), Some(completion_queue)) =
+-        (work_queue.upgrade(), completion_queue.upgrade()) else { return INVALID };
+-    // Retain the existing same-queue work/completion alias subset only.
+-    // Other compositions require independent port routing and lifecycle.
+-    if *work_port != 0 || *completion_port != 1 || !Arc::ptr_eq(&work_queue, &completion_queue) {
+-        return super::NOT_IMPLEMENTED;
+-    }
+-    drop(ports);
+-    unsafe { publish(out, work_queue) }
+-}
+-
+-#[cfg(test)]
+-mod queue_boundary_tests {
+-    use super::*;
+-    use super::super::{NOT_IMPLEMENTED, THREAD_OBJECT};
+-
+-    #[test]
+-    fn port_identity_and_stale_handle_lifetime() {
+-        let this = &THREAD_OBJECT;
+-        let (mut h, mut duplicate_handle) = (0, 0);
+-        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut h) }, OK);
+-        assert_eq!(unsafe { duplicate(this, h, &mut duplicate_handle) }, OK);
+-        let (mut work, mut completion, mut again) = (0, 0, 0);
+-        assert_eq!(unsafe { get_port(this, h, 0, &mut work) }, OK);
+-        assert_eq!(unsafe { get_port(this, h, 1, &mut completion) }, OK);
+-        assert_ne!(work, completion);
+-        assert_eq!(unsafe { get_port(this, duplicate_handle, 0, &mut again) }, OK);
+-        assert_eq!(work, again);
+-        close(this, h);
+-        assert_eq!(unsafe { get_port(this, duplicate_handle, 0, &mut again) }, OK);
+-        assert_eq!(work, again);
+-        close(this, duplicate_handle);
+-        let mut output = usize::MAX;
+-        assert_eq!(unsafe { create_composite(this, work, completion, &mut output) }, INVALID);
+-        assert_eq!(output, 0);
+-        let mut new_handle = 0;
+-        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut new_handle) }, OK);
+-        assert_eq!(unsafe { get_port(this, new_handle, 0, &mut again) }, OK);
+-        assert_ne!(work, again);
+-        close(this, new_handle);
+-    }
+-
+-    #[test]
+-    fn unsupported_compositions_and_invalid_ports_fail_without_outputs() {
+-        let this = &THREAD_OBJECT;
+-        let (mut a, mut b) = (0, 0);
+-        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut a) }, OK);
+-        assert_eq!(unsafe { create(this, MANUAL, MANUAL, &mut b) }, OK);
+-        let (mut aw, mut ac, mut bc) = (0, 0, 0);
+-        assert_eq!(unsafe { get_port(this, a, 0, &mut aw) }, OK);
+-        assert_eq!(unsafe { get_port(this, a, 1, &mut ac) }, OK);
+-        assert_eq!(unsafe { get_port(this, b, 1, &mut bc) }, OK);
+-        let mut out = usize::MAX;
+-        assert_eq!(unsafe { get_port(this, a, 2, &mut out) }, INVALID);
+-        assert_eq!(out, 0);
+-        out = usize::MAX;
+-        assert_eq!(unsafe { create_composite(this, aw, bc, &mut out) }, NOT_IMPLEMENTED);
+-        assert_eq!(out, 0);
+-        assert_eq!(unsafe { create_composite(this, aw, aw, &mut out) }, NOT_IMPLEMENTED);
+-        assert_eq!(out, 0);
+-        assert_eq!(unsafe { create_composite(this, ac, aw, &mut out) }, NOT_IMPLEMENTED);
+-        assert_eq!(out, 0);
+-        assert_eq!(unsafe { create_composite(this, aw, ac, &mut out) }, OK);
+-        close(this, out);
+-        unsafe extern "system" fn never(_: *mut c_void, _: bool) { panic!("unexpected callback") }
+-        assert_eq!(unsafe { submit_port(a, 2, std::ptr::null_mut(), never, Duration::ZERO) }, INVALID);
+-        close(this, a);
+-        close(this, b);
+-    }
+-}
++//! Task queues have independent lifecycles and share physical dispatch ports.
++//! The coordination lock serializes publication, eligibility and retirement;
++//! no guest callback runs with a scheduler, queue, port or registry lock held.
++use super::{ABORT, INVALID, OK, Object, POINTER};
++use std::collections::{HashMap, VecDeque};
++use std::ffi::c_void;
++use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Weak};
++use std::time::{Duration, Instant};
++
++type Callback = unsafe extern "system" fn(*mut c_void, bool);
++type Terminated = unsafe extern "system" fn(*mut c_void);
++type Handle = usize;
++const MANUAL: u32 = 0;
++const SERIAL: u32 = 2;
++const IMMEDIATE: u32 = 3;
++const INFINITE: u32 = u32::MAX;
++const OUT_OF_MEMORY: i32 = 0x8007000eu32 as i32;
++
++static COORDINATE: Mutex<()> = Mutex::new(());
++static CHANGED: Condvar = Condvar::new();
++
++fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
++    m.lock().unwrap_or_else(|e| e.into_inner())
++}
++
++#[derive(Clone, Copy)]
++enum Kind {
++    Job(Callback, usize, Instant),
++    Final(Terminated, usize),
++}
++
++struct Entry {
++    // A submitted callback owns a reference until it is retired.
++    owner: Arc<Queue>,
++    logical: usize,
++    kind: Kind,
++}
++
++#[derive(Default)]
++struct PortState {
++    pending: VecDeque<Entry>,
++    running: usize,
++}
++
++struct Port {
++    mode: u32,
++    state: Mutex<PortState>,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Ending {
++    Open,
++    Draining(bool), // a final callback has been registered
++    FinalCallback,
++    Finished,
++}
++
++struct QueueState {
++    pending: [usize; 2],
++    running: [usize; 2],
++    ending: Ending,
++}
++
++impl QueueState {
++    fn drained(&self, port: usize) -> bool {
++        self.pending[port] == 0 && self.running[port] == 0
++    }
++
++    fn settle(&mut self) {
++        if self.ending == Ending::Draining(false) && self.drained(0) && self.drained(1) {
++            self.ending = Ending::Finished;
++        }
++    }
++}
++
++struct Queue {
++    ports: [Arc<Port>; 2],
++    state: Mutex<QueueState>,
++}
++
++impl Queue {
++    fn new(modes: [u32; 2]) -> Arc<Self> {
++        Self::from_ports(modes.map(Port::new))
++    }
++
++    fn from_ports(ports: [Arc<Port>; 2]) -> Arc<Self> {
++        Arc::new(Self {
++            ports,
++            state: Mutex::new(QueueState {
++                pending: [0; 2], running: [0; 2], ending: Ending::Open,
++            }),
++        })
++    }
++}
++
++impl Entry {
++    // Called with COORDINATE held. A canceled completion waits only for
++    // work belonging to its own logical queue, not unrelated shared work.
++    fn ready_at(&self, now: Instant) -> Option<Instant> {
++        let state = lock(&self.owner.state);
++        match self.kind {
++            Kind::Job(_, _, due) => match state.ending {
++                Ending::Open => Some(due),
++                Ending::Draining(_) if self.logical == 0 || state.drained(0) => Some(now),
++                _ => None,
++            },
++            Kind::Final(..) if state.ending == Ending::Draining(true)
++                && state.drained(0) && state.drained(1) => Some(now),
++            Kind::Final(..) => None,
++        }
++    }
++}
++
++impl Port {
++    fn new(mode: u32) -> Arc<Self> {
++        Arc::new(Self { mode, state: Mutex::new(PortState::default()) })
++    }
++
++    fn worker(self: &Arc<Self>) -> Result<(), std::io::Error> {
++        let port = Arc::clone(self);
++        std::thread::Builder::new().spawn(move || {
++            port.drive(None, None);
++        }).map(|_| ())
++    }
++
++    // Only the coordination lock is held across eligibility and publication.
++    fn drive(&self, owner: Option<&Queue>, deadline: Option<Instant>) -> bool {
++        let mut guard = lock(&COORDINATE);
++        loop {
++            if owner.is_some_and(|q| lock(&q.state).ending == Ending::Finished) {
++                return false;
++            }
++            let now = Instant::now();
++            let mut state = lock(&self.state);
++            let mut wake_at = None;
++            let mut selected = None;
++            if self.mode != SERIAL || state.running == 0 {
++                for (i, entry) in state.pending.iter().enumerate() {
++                    if let Some(ready) = entry.ready_at(now) {
++                        if ready <= now {
++                            selected = Some(i);
++                            break;
++                        }
++                        wake_at = Some(wake_at.map_or(ready, |t: Instant| t.min(ready)));
++                    }
++                }
++            }
++            if let Some(i) = selected {
++                let entry = state.pending.remove(i).expect("selected entry");
++                state.running += 1;
++                let canceled = {
++                    let mut logical = lock(&entry.owner.state);
++                    match entry.kind {
++                        Kind::Job(..) => {
++                            logical.pending[entry.logical] -= 1;
++                            logical.running[entry.logical] += 1;
++                            matches!(logical.ending, Ending::Draining(_))
++                        }
++                        Kind::Final(..) => {
++                            logical.ending = Ending::FinalCallback;
++                            false
++                        }
++                    }
++                };
++                drop(state);
++                drop(guard);
++                self.execute(entry, canceled);
++                return true;
++            }
++            let empty = state.pending.is_empty();
++            drop(state);
++            if owner.is_none() && empty { return false; }
++            if deadline.is_some_and(|end| now >= end) { return false; }
++            let next = match (wake_at, deadline) {
++                (Some(a), Some(b)) => Some(a.min(b)),
++                (a, b) => a.or(b),
++            };
++            guard = if let Some(next) = next {
++                CHANGED.wait_timeout(guard, next.saturating_duration_since(Instant::now()))
++                    .unwrap_or_else(|e| e.into_inner()).0
++            } else {
++                CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner())
++            };
++        }
++    }
++
++    fn execute(&self, entry: Entry, canceled: bool) {
++        match entry.kind {
++            Kind::Job(callback, context, _) => unsafe { callback(context as *mut c_void, canceled) },
++            Kind::Final(callback, context) => unsafe { callback(context as *mut c_void) },
++        }
++        let _guard = lock(&COORDINATE);
++        lock(&self.state).running -= 1;
++        let mut owner = lock(&entry.owner.state);
++        match entry.kind {
++            Kind::Job(..) => owner.running[entry.logical] -= 1,
++            Kind::Final(..) => owner.ending = Ending::Finished,
++        }
++        owner.settle();
++        CHANGED.notify_all();
++    }
++}
++
++struct Handles {
++    last: usize,
++    queues: HashMap<Handle, Arc<Queue>>,
++}
++
++static HANDLES: LazyLock<Mutex<Handles>> = LazyLock::new(|| Mutex::new(Handles {
++    last: 0, queues: HashMap::new(),
++}));
++static PROCESS_QUEUE: LazyLock<Arc<Queue>> = LazyLock::new(|| Queue::new([1, 1]));
++
++fn lookup(handle: Handle) -> Option<Arc<Queue>> {
++    lock(&HANDLES).queues.get(&handle).cloned()
++}
++
++fn internal_lookup(handle: Handle) -> Option<Arc<Queue>> {
++    if handle == 0 { Some(Arc::clone(&PROCESS_QUEUE)) } else { lookup(handle) }
++}
++
++unsafe fn publish(out: *mut Handle, queue: Arc<Queue>) -> i32 {
++    if out.is_null() { return POINTER; }
++    unsafe { out.write(0) };
++    let mut registry = lock(&HANDLES);
++    let Some(id) = registry.last.checked_add(1) else { return OUT_OF_MEMORY };
++    registry.last = id;
++    registry.queues.insert(id, queue);
++    unsafe { out.write(id) };
++    OK
++}
++
++pub(super) unsafe extern "system" fn create(
++    _: &Object, work: u32, completion: u32, out: *mut Handle,
++) -> i32 {
++    if out.is_null() { return POINTER; }
++    unsafe { out.write(0) };
++    if work > IMMEDIATE || completion > IMMEDIATE { return INVALID; }
++    unsafe { publish(out, Queue::new([work, completion])) }
++}
++
++pub(super) unsafe extern "system" fn duplicate(_: &Object, handle: Handle, out: *mut Handle) -> i32 {
++    if out.is_null() { return POINTER; }
++    unsafe { out.write(0) };
++    let Some(queue) = lookup(handle) else { return INVALID };
++    unsafe { publish(out, queue) }
++}
++
++pub(super) unsafe extern "system" fn process_queue(_: &Object, out: *mut Handle) -> bool {
++    unsafe { publish(out, Arc::clone(&PROCESS_QUEUE)) == OK }
++}
++
++pub(super) extern "system" fn close(_: &Object, handle: Handle) {
++    lock(&HANDLES).queues.remove(&handle);
++}
++
++pub(super) extern "system" fn dispatch(_: &Object, handle: Handle, port: u32, timeout: u32) -> bool {
++    let Some(queue) = lookup(handle) else { return false };
++    if port > 1 { return false; }
++    let deadline = (timeout != INFINITE).then(|| Instant::now() + Duration::from_millis(timeout.into()));
++    queue.ports[port as usize].drive(Some(&queue), deadline)
++}
++
++fn enqueue(queue: Arc<Queue>, logical: usize, context: *mut c_void,
++           callback: Callback, delay: Duration, accepted_work: bool) -> i32 {
++    if logical > 1 { return INVALID; }
++    let port = Arc::clone(&queue.ports[logical]);
++    let guard = lock(&COORDINATE);
++    let mut owner = lock(&queue.state);
++    let open = owner.ending == Ending::Open;
++    if !(open || (accepted_work && logical == 1
++        && matches!(owner.ending, Ending::Draining(_)) && owner.running[0] != 0)) {
++        return ABORT;
++    }
++    let entry = Entry {
++        owner: Arc::clone(&queue), logical,
++        kind: Kind::Job(callback, context as usize, Instant::now() + delay),
++    };
++    if open && port.mode == IMMEDIATE && delay.is_zero() {
++        owner.running[logical] += 1;
++        lock(&port.state).running += 1;
++        drop(owner);
++        drop(guard);
++        port.execute(entry, false);
++    } else {
++        // Start a dispatcher before publishing. Failed creation cannot leave
++        // a callback visible to another thread.
++        if port.mode != MANUAL && port.worker().is_err() { return OUT_OF_MEMORY; }
++        owner.pending[logical] += 1;
++        lock(&port.state).pending.push_back(entry);
++        CHANGED.notify_all();
++    }
++    OK
++}
++
++pub(super) extern "system" fn submit(this: &Object, handle: Handle, port: u32,
++                                    context: *mut c_void, callback: Option<Callback>) -> i32 {
++    submit_delayed(this, handle, port, 0, context, callback)
++}
++
++pub(super) extern "system" fn submit_delayed(_: &Object, handle: Handle, port: u32, delay: u32,
++                                            context: *mut c_void, callback: Option<Callback>) -> i32 {
++    let (Some(queue), Some(callback)) = (lookup(handle), callback) else { return INVALID };
++    enqueue(queue, port as usize, context, callback, Duration::from_millis(delay.into()), false)
++}
++
++pub(super) extern "system" fn terminate(_: &Object, handle: Handle, wait: bool,
++                                       context: *mut c_void, callback: Option<Terminated>) -> i32 {
++    let Some(queue) = lookup(handle) else { return INVALID };
++    let mut guard = lock(&COORDINATE);
++    let mut owner = lock(&queue.state);
++    if owner.ending != Ending::Open { return ABORT; }
++    if let Some(callback) = callback {
++        let port = &queue.ports[1];
++        if port.mode != MANUAL && port.worker().is_err() { return OUT_OF_MEMORY; }
++        lock(&port.state).pending.push_back(Entry {
++            owner: Arc::clone(&queue), logical: 1, kind: Kind::Final(callback, context as usize),
++        });
++    }
++    owner.ending = Ending::Draining(callback.is_some());
++    owner.settle();
++    drop(owner);
++    CHANGED.notify_all();
++    if wait {
++        while lock(&queue.state).ending != Ending::Finished {
++            guard = CHANGED.wait(guard).unwrap_or_else(|e| e.into_inner());
++        }
++    }
++    OK
++}
++
++pub(super) unsafe fn submit_completion(handle: Handle, context: *mut c_void, callback: Callback) -> i32 {
++    unsafe { submit_port(handle, 1, context, callback, Duration::ZERO) }
++}
++
++pub(super) unsafe fn submit_accepted_work_completion(handle: Handle, context: *mut c_void, callback: Callback) -> i32 {
++    let Some(queue) = internal_lookup(handle) else { return INVALID };
++    enqueue(queue, 1, context, callback, Duration::ZERO, true)
++}
++
++pub(super) unsafe fn submit_completion_after(handle: Handle, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
++    unsafe { submit_port(handle, 1, context, callback, delay) }
++}
++
++pub(super) unsafe fn submit_port(handle: Handle, port: usize, context: *mut c_void, callback: Callback, delay: Duration) -> i32 {
++    let Some(queue) = internal_lookup(handle) else { return INVALID };
++    enqueue(queue, port, context, callback, delay, false)
++}
++
++// Port tokens identify physical dispatch ports and remain stable across
++// composites. They neither own ports nor recycle expired identities.
++struct PortHandles {
++    last: usize,
++    entries: HashMap<usize, Weak<Port>>,
++}
++static PORTS: LazyLock<Mutex<PortHandles>> = LazyLock::new(|| Mutex::new(PortHandles {
++    last: 0x5000_0000, entries: HashMap::new(),
++}));
++
++pub(super) unsafe extern "system" fn get_port(_: &Object, handle: Handle, port: u32, out: *mut usize) -> i32 {
++    if out.is_null() { return POINTER; }
++    unsafe { out.write(0) };
++    let Some(queue) = internal_lookup(handle) else { return INVALID };
++    if port > 1 { return INVALID; }
++    let weak = Arc::downgrade(&queue.ports[port as usize]);
++    let mut ports = lock(&PORTS);
++    ports.entries.retain(|_, entry| entry.strong_count() != 0);
++    let id = if let Some((&id, _)) = ports.entries.iter()
++        .find(|(_, existing)| Weak::ptr_eq(existing, &weak)) {
++        id
++    } else {
++        let Some(id) = ports.last.checked_add(1) else { return OUT_OF_MEMORY };
++        ports.last = id;
++        ports.entries.insert(id, weak);
++        id
++    };
++    unsafe { out.write(id) };
++    OK
++}
++
++pub(super) unsafe extern "system" fn create_composite(_: &Object, work: usize, completion: usize, out: *mut Handle) -> i32 {
++    if out.is_null() { return POINTER; }
++    unsafe { out.write(0) };
++    let ports = lock(&PORTS);
++    let (Some(work), Some(completion)) = (ports.entries.get(&work).and_then(Weak::upgrade),
++        ports.entries.get(&completion).and_then(Weak::upgrade)) else { return INVALID };
++    drop(ports);
++    unsafe { publish(out, Queue::from_ports([work, completion])) }
++}
++
++#[cfg(test)]
++mod queue_boundary_tests {
++    use super::*;
++    use super::super::THREAD_OBJECT;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++
++    fn new(work: u32, completion: u32) -> Handle {
++        let mut h = 0;
++        assert_eq!(unsafe { create(&THREAD_OBJECT, work, completion, &mut h) }, OK);
++        h
++    }
++
++    fn port(h: Handle, p: u32) -> usize {
++        let mut out = 0;
++        assert_eq!(unsafe { get_port(&THREAD_OBJECT, h, p, &mut out) }, OK);
++        out
++    }
++
++    fn composite(work: usize, completion: usize) -> Handle {
++        let mut out = 0;
++        assert_eq!(unsafe { create_composite(&THREAD_OBJECT, work, completion, &mut out) }, OK);
++        out
++    }
++
++    #[test]
++    fn port_identity_and_stale_handle_lifetime() {
++        let a = new(MANUAL, MANUAL);
++        let mut dup = 0;
++        assert_eq!(unsafe { duplicate(&THREAD_OBJECT, a, &mut dup) }, OK);
++        let w = port(a, 0);
++        let c = port(a, 1);
++        assert_ne!(w, c);
++        assert_eq!(port(dup, 0), w);
++        close(&THREAD_OBJECT, a);
++        assert_eq!(port(dup, 0), w);
++        close(&THREAD_OBJECT, dup);
++        let mut out = usize::MAX;
++        assert_eq!(unsafe { create_composite(&THREAD_OBJECT, w, c, &mut out) }, INVALID);
++        assert_eq!(out, 0);
++        let b = new(MANUAL, MANUAL);
++        assert_ne!(port(b, 0), w);
++        close(&THREAD_OBJECT, b);
++    }
++
++    unsafe extern "system" fn record(context: *mut c_void, canceled: bool) {
++        let events = unsafe { &*context.cast::<Mutex<Vec<u32>>>() };
++        lock(events).push(if canceled { 2 } else { 1 });
++    }
++
++    unsafe extern "system" fn final_record(context: *mut c_void) {
++        let events = unsafe { &*context.cast::<Mutex<Vec<u32>>>() };
++        lock(events).push(3);
++    }
++
++    #[test]
++    fn shared_ports_route_and_terminate_independently() {
++        let a = new(MANUAL, MANUAL);
++        let b = new(MANUAL, MANUAL);
++        let c = composite(port(a, 0), port(b, 1));
++        assert_eq!(port(c, 0), port(a, 0));
++        assert_eq!(port(c, 1), port(b, 1));
++        let events = Mutex::new(Vec::<u32>::new());
++        let ctx = std::ptr::from_ref(&events).cast_mut().cast();
++        assert_eq!(submit(&THREAD_OBJECT, a, 0, ctx, Some(record)), OK);
++        assert_eq!(submit_delayed(&THREAD_OBJECT, c, 0, 60_000, ctx, Some(record)), OK);
++        assert_eq!(submit(&THREAD_OBJECT, c, 1, ctx, Some(record)), OK);
++        assert_eq!(terminate(&THREAD_OBJECT, c, false, ctx, Some(final_record)), OK);
++        assert!(!dispatch(&THREAD_OBJECT, b, 1, 0));
++        assert!(dispatch(&THREAD_OBJECT, a, 0, 0));
++        assert!(dispatch(&THREAD_OBJECT, a, 0, 0));
++        assert!(dispatch(&THREAD_OBJECT, b, 1, 0));
++        assert!(dispatch(&THREAD_OBJECT, b, 1, 0));
++        assert!(!dispatch(&THREAD_OBJECT, c, 1, 0));
++        assert_eq!(*lock(&events), vec![1, 2, 2, 3]);
++        assert_eq!(submit(&THREAD_OBJECT, c, 0, ctx, Some(record)), ABORT);
++        assert_eq!(submit(&THREAD_OBJECT, a, 0, ctx, Some(record)), OK);
++        assert_eq!(submit(&THREAD_OBJECT, b, 1, ctx, Some(record)), OK);
++        assert!(dispatch(&THREAD_OBJECT, a, 0, 0));
++        assert!(dispatch(&THREAD_OBJECT, b, 1, 0));
++        assert_eq!(*lock(&events), vec![1, 2, 2, 3, 1, 1]);
++        for h in [a, b, c] { close(&THREAD_OBJECT, h); }
++    }
++
++    #[test]
++    fn both_logical_ports_share_one_physical_port_after_parent_close() {
++        let a = new(MANUAL, MANUAL);
++        let w = port(a, 0);
++        let c = composite(w, w);
++        close(&THREAD_OBJECT, a);
++        assert_eq!(port(c, 0), w);
++        assert_eq!(port(c, 1), w);
++        let nested = composite(w, w);
++        close(&THREAD_OBJECT, c);
++        let events = Mutex::new(Vec::<u32>::new());
++        let ctx = std::ptr::from_ref(&events).cast_mut().cast();
++        // Completion is queued first; cancellation must still drain work first.
++        assert_eq!(submit(&THREAD_OBJECT, nested, 1, ctx, Some(record)), OK);
++        assert_eq!(submit(&THREAD_OBJECT, nested, 0, ctx, Some(record)), OK);
++        assert_eq!(terminate(&THREAD_OBJECT, nested, false, ctx, Some(final_record)), OK);
++        assert!(dispatch(&THREAD_OBJECT, nested, 1, 0));
++        assert!(dispatch(&THREAD_OBJECT, nested, 0, 0));
++        assert!(dispatch(&THREAD_OBJECT, nested, 1, 0));
++        assert_eq!(*lock(&events), vec![2, 2, 3]);
++        assert!(!dispatch(&THREAD_OBJECT, nested, 0, 0));
++        close(&THREAD_OBJECT, nested);
++    }
++
++    struct Counts {
++        active: AtomicUsize,
++        overlap: AtomicUsize,
++        total: AtomicUsize,
++    }
++
++    unsafe extern "system" fn count(context: *mut c_void, _: bool) {
++        let counts = unsafe { &*context.cast::<Counts>() };
++        if counts.active.fetch_add(1, Ordering::SeqCst) != 0 {
++            counts.overlap.fetch_add(1, Ordering::SeqCst);
++        }
++        std::thread::sleep(Duration::from_millis(1));
++        counts.total.fetch_add(1, Ordering::SeqCst);
++        counts.active.fetch_sub(1, Ordering::SeqCst);
++    }
++
++    #[test]
++    fn shared_serial_port_serializes_across_queue_owners() {
++        let a = new(SERIAL, MANUAL);
++        let c = composite(port(a, 0), port(a, 0));
++        let counts = Counts { active: AtomicUsize::new(0), overlap: AtomicUsize::new(0), total: AtomicUsize::new(0) };
++        let ctx = std::ptr::from_ref(&counts).cast_mut().cast();
++        for _ in 0..8 {
++            assert_eq!(submit(&THREAD_OBJECT, a, 0, ctx, Some(count)), OK);
++            assert_eq!(submit(&THREAD_OBJECT, c, 0, ctx, Some(count)), OK);
++            assert_eq!(submit(&THREAD_OBJECT, c, 1, ctx, Some(count)), OK);
++        }
++        assert_eq!(terminate(&THREAD_OBJECT, c, true, std::ptr::null_mut(), None), OK);
++        assert_eq!(terminate(&THREAD_OBJECT, a, true, std::ptr::null_mut(), None), OK);
++        assert_eq!(counts.total.load(Ordering::SeqCst), 24);
++        assert_eq!(counts.overlap.load(Ordering::SeqCst), 0);
++        close(&THREAD_OBJECT, a);
++        close(&THREAD_OBJECT, c);
++    }
++
++    #[test]
++    fn invalid_ports_clear_outputs_and_reject_submission() {
++        let a = new(MANUAL, MANUAL);
++        let mut out = usize::MAX;
++        assert_eq!(unsafe { get_port(&THREAD_OBJECT, a, 2, &mut out) }, INVALID);
++        assert_eq!(out, 0);
++        assert_eq!(unsafe { submit_port(a, 2, std::ptr::null_mut(), record, Duration::ZERO) }, INVALID);
++        close(&THREAD_OBJECT, a);
++    }
++}
