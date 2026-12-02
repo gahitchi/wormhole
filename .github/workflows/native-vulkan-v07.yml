@@ -5,8 +5,6 @@ on:
     paths:
       - 'tools/native-vulkan/**'
       - 'crates/wormhole-vulkan/**'
-      - 'tests/gdk-service-reference/**'
-      - '.github/workflows/gdk-public-reference.yml'
       - '.github/workflows/native-vulkan-v07.yml'
   workflow_dispatch:
 permissions:
@@ -15,11 +13,6 @@ concurrency:
   group: native-vulkan-v07-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  public-gdk-reference:
-    uses: ./.github/workflows/gdk-public-reference.yml
-    permissions:
-      contents: read
-
   portable:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
