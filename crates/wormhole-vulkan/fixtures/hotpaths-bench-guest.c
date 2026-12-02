@@ -60,11 +60,34 @@ int main(void){
         CHECK(!wh_rpc_call(&rpc,12,b,20,out,REGIONS*REGION_BYTES)&&!memcmp(out,upload+16,REGIONS*REGION_BYTES));
     }
     CHECK(report("copy_batch",16,16*REGIONS*REGION_BYTES,start,freq));
-    CHECK(!wh_rpc_call(&rpc,4,NULL,0,id,8)&&wh_get64(id)==17);
+    /* A second workload uses equally spaced gaps. Coalescing must not
+       expand copies into these gaps. Check every transferred byte and
+       every untouched padding byte after each submission. */
+    const unsigned extent=REGIONS*REGION_BYTES*2;
+    for(unsigned i=0;i<REGIONS;i++){
+        uint8_t *p=packet+i*40;
+        wh_put64(p,a);wh_put64(p+8,i*REGION_BYTES*2);
+        wh_put64(p+16,c);wh_put64(p+24,i*REGION_BYTES*2);wh_put64(p+32,REGION_BYTES);
+    }
+    wh_put64(upload,c);memset(upload+16,0xa5,extent);
+    CHECK(!wh_rpc_call(&rpc,11,upload,16+extent,NULL,0));
+    wh_put64(upload,a);wh_put64(b,c);wh_put32(b+16,extent);
+    CHECK(QueryPerformanceCounter(&start));
+    for(unsigned j=0;j<8;j++){
+        for(unsigned i=0;i<extent;i++)upload[16+i]=(uint8_t)(i^(i>>8)^j);
+        CHECK(!wh_rpc_call(&rpc,11,upload,16+extent,NULL,0));
+        CHECK(!wh_rpc_call(&rpc,16,packet,REGIONS*40,NULL,0));
+        CHECK(!wh_rpc_call(&rpc,12,b,20,out,extent));
+        for(unsigned i=0;i<extent;i++){
+            CHECK(out[i]==((i/REGION_BYTES)%2?0xa5:upload[16+i]));
+        }
+    }
+    CHECK(report("copy_gapped",8,8*REGIONS*REGION_BYTES,start,freq));
+    CHECK(!wh_rpc_call(&rpc,4,NULL,0,id,8)&&wh_get64(id)==25);
     wh_put64(b,a);CHECK(!wh_rpc_call(&rpc,15,b,8,NULL,0));
     wh_put64(b,c);CHECK(!wh_rpc_call(&rpc,15,b,8,NULL,0));
     CHECK(!wh_rpc_call(&rpc,2,NULL,0,NULL,0));
     wh_rpc_disconnect(&rpc);free(packet);free(out);free(upload);
-    puts("HOTPATH BENCH PASS socket_roundtrips=256 arena_roundtrips=16 copy_regions=8192 timeline=17");
+    puts("HOTPATH BENCH PASS socket_roundtrips=256 arena_roundtrips=16 copy_regions=8192 gapped_regions=4096 timeline=25");
     return 0;
 }
