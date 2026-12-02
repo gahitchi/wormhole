@@ -36,7 +36,7 @@ jobs:
           # Read canonical Git blob bytes, not Windows working-tree CRLF copies.
           patches="$RUNNER_TEMP/runtime-contract-patches"
           mkdir -p "$patches"
-          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch 0008-network-hint.patch; do
+          for name in 0001-checked-lifetime.patch 0002-async-storage-contracts.patch 0003-canceled-work.patch 0004-queue-boundaries.patch 0005-completion-drain.patch 0006-accepted-queue-ownership.patch 0007-callback-pending.patch 0008-network-hint.patch 0009-package-boundary.patch; do
             git -C "$GITHUB_WORKSPACE" cat-file blob "HEAD:integration/tuxbox/candidates/runtime-lifetime/$name" > "$patches/$name"
           done
           test "$(git hash-object --no-filters "$patches/0001-checked-lifetime.patch")" = 641b805413aa57da638544d48897fea65e16afa3
@@ -64,6 +64,10 @@ jobs:
           test "$(git hash-object --no-filters "$patches/0008-network-hint.patch")" = 2c362d2d4f1c7a3c74e261f29519af95a967ea9c
           git -C "$root" apply --check "$patches/0008-network-hint.patch"
           git -C "$root" apply "$patches/0008-network-hint.patch"
+          test "$(git hash-object --no-filters "$root/runtime/xgameruntime/src/probe.rs")" = 144dc043f8018e55ec2662b7e2e8153c0b933cc2
+          test "$(git hash-object --no-filters "$patches/0009-package-boundary.patch")" = ea5b20130a50848342343f2ee8df7dd56dad0181
+          git -C "$root" apply --check "$patches/0009-package-boundary.patch"
+          git -C "$root" apply "$patches/0009-package-boundary.patch"
           git -C "$root" diff --check
       - name: Build and run narrow independent contract tests
         run: |
