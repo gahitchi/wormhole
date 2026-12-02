@@ -21,16 +21,22 @@ from qualify_wine import EXPORTS, MARKER, checked_run, digest, exports, imports,
 
 TARGET = "x86_64-pc-windows-gnu"
 TOOLCHAIN = "1.95.0"
+SHARED_QUEUE = "cb4797c6ad4731f85f61230260571a40c25989a9"
+SHARED_CONTROL = "e364688133a9ac9a6c8b0d574491ebe4991eb94c"
+SHARED_MARKER = "SHARED TASK PORT DLL PASS routing=exact cancellation=isolated nested=retained stale=rejected"
 
 
-def run(source, out):
+def run(source, out, shared_ports=False):
     source = source.resolve(strict=True)
     out = out.absolute()
     if not sys.platform.startswith("linux"):
         raise ValueError("hosted GNU control requires Linux")
     if not out.parent.is_dir():
         raise ValueError("output parent must exist")
-    prepare.verify_files(source, prepare.FINAL)
+    expected_sources = dict(prepare.FINAL)
+    if shared_ports:
+        expected_sources["runtime/xgameruntime/src/queue.rs"] = SHARED_QUEUE
+    prepare.verify_files(source, expected_sources)
     if prepare.git(source, "rev-parse", "HEAD").decode().strip() != prepare.REVISION:
         raise ValueError("unexpected upstream identity")
     changed = prepare.git(source, "diff", "--name-only", "-z").decode().split("\0")
@@ -86,6 +92,16 @@ def run(source, out):
                  "-static", "-Wl,--no-insert-timestamp", str(src / "guest.cpp"),
                  str(implib), "-o", str(guest)],
                 env, out, out / "guest-link.log", 120)
+    if shared_ports:
+        control = prepare.REPO / "integration/tuxbox/candidates/shared-task-ports/shared-ports-control.cpp"
+        if prepare.blob(control.read_bytes()) != SHARED_CONTROL:
+            raise ValueError("unexpected shared-port control source")
+        shared_guest = out / "shared-ports-control.exe"
+        checked_run(["x86_64-w64-mingw32-g++", "-std=c++17", "-O2",
+                     "-Wall", "-Wextra", "-Werror", "-static", "-Wl,--no-insert-timestamp",
+                     str(control), str(implib), "-o", str(shared_guest)],
+                    env, out, out / "shared-guest-link.log", 120)
+        shared_sha = digest(shared_guest)
     dll_sha, guest_sha = digest(dll), digest(guest)
     data = dll.read_bytes()
     if exports(data) != EXPORTS:
@@ -98,6 +114,11 @@ def run(source, out):
         checked_run(["wine", str(guest)], dict(env, WINEDEBUG="-all,+loaddll"),
                     out, log, 90)
         checked_run(["wineserver", "-w"], env, out, out / "control-wait.log", 60)
+        if shared_ports:
+            shared_log = out / "shared-ports-control.log"
+            checked_run(["wine", str(shared_guest)], dict(env, WINEDEBUG="-all,+loaddll"),
+                        out, shared_log, 90)
+            checked_run(["wineserver", "-w"], env, out, out / "shared-control-wait.log", 60)
     finally:
         if (out / "prefix").is_dir():
             subprocess.run(["wineserver", "-k"], env=env, cwd=out, timeout=30,
@@ -110,11 +131,11 @@ def run(source, out):
     loaded_path = verify_native_load(lines, dll)
     if digest(dll) != dll_sha or digest(guest) != guest_sha:
         raise ValueError("candidate binary changed")
-    prepare.verify_files(source, prepare.FINAL)
+    prepare.verify_files(source, expected_sources)
     receipt = {
         "scope": "hosted_independent_gnu_wine_dll_control",
         "upstream_revision": prepare.REVISION,
-        "source_blobs": prepare.FINAL,
+        "source_blobs": expected_sources,
         "target": TARGET,
         "rust_toolchain": TOOLCHAIN,
         "provider_sha256": dll_sha,
@@ -130,6 +151,19 @@ def run(source, out):
         "service_interoperability_verified": False,
         "title_execution_verified": False,
     }
+    if shared_ports:
+        if shared_log.stat().st_size > 8 * 1024 * 1024:
+            raise ValueError("shared control log exceeds limit")
+        shared_lines = shared_log.read_text(errors="replace").splitlines()
+        if shared_lines.count(SHARED_MARKER) != 1:
+            raise ValueError("shared-port control marker missing or ambiguous")
+        verify_native_load(shared_lines, dll)
+        if digest(shared_guest) != shared_sha:
+            raise ValueError("shared-port guest changed")
+        receipt.update(shared_port_control_verified=True,
+                       shared_port_guest_sha256=shared_sha,
+                       shared_port_log_sha256=digest(shared_log))
+        print(SHARED_MARKER, flush=True)
     with (out / "qualification.json").open("x", encoding="utf-8") as file:
         json.dump(receipt, file, indent=2, sort_keys=True)
         file.write("\n")
@@ -141,9 +175,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--shared-ports", action="store_true", help="qualify the separately pinned shared-port candidate")
     args = parser.parse_args()
     try:
-        run(args.source, args.out)
+        run(args.source, args.out, args.shared_ports)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"Hosted qualification failed: {error}\n")
 
