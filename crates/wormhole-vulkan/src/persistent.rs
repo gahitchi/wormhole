@@ -901,12 +901,6 @@ impl Store{
             let current=d.get_semaphore_counter_value(self.timeline)?;
             let next=current.checked_add(1).ok_or(Error::Backend)?;
             let commands=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let mut waits=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let mut signals=vec![vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            if let Some((acquired,finished))=wsi{
-                waits.push(vk::SemaphoreSubmitInfo::default().semaphore(acquired).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
-                signals.push(vk::SemaphoreSubmitInfo::default().semaphore(finished).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
-            }
             if let Some((acquired,finished))=wsi{
                 // Keep the WSI handoff in one queue-ordered chain. The legacy
                 // submit signal scope covers the whole batch, including layout transitions.
@@ -920,6 +914,8 @@ impl Store{
                     .command_buffers(&buffers).signal_semaphores(&signal_handles).push_next(&mut timeline);
                 d.queue_submit(self.queue,&[submit],vk::Fence::null())?;
             }else{
+                let waits=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(current).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+                let signals=[vk::SemaphoreSubmitInfo::default().semaphore(self.timeline).value(next).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
                 d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
             }
             self.pending=Some(next);
