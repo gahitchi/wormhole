@@ -88,13 +88,15 @@ def observe(out):
         if run("wineboot",["wineboot","--init"],120) or run("wineboot-wait",["wineserver","-w"],60):
             raise RuntimeError("Wine prefix setup failed")
         for mode,args in (("connectivity",[]),("task-queue",["--task-queue"]),
-                          ("user-capabilities",["--user-capabilities"])):
+                          ("user-capabilities",["--user-capabilities"]),
+                          ("network-events",["--network-events"])):
             result = {"exit_code":run(mode,["wine",str(exe),*args],60,"-all,err+all,+loaddll,+seh")}
             log = out/(mode+".log")
             if log.stat().st_size > 8*1024**2:
                 raise ValueError("reference log exceeds limit")
             lines = log.read_text(errors="replace").splitlines()
-            for field in ("runtime_initialize","title_id_query","connectivity_query","user_max_query"):
+            for field in ("runtime_initialize","title_id_query","connectivity_query","user_max_query",
+                          "network_queue_create","network_register"):
                 values = [m.group(1).lower() for line in lines if
                           (m:=re.fullmatch(field+r"=(0x[0-9a-fA-F]{8})",line))]
                 if len(values)==1: result[field]=values[0]
@@ -131,10 +133,13 @@ def observe(out):
                         if record not in diagnostics and len(diagnostics)<24:
                             diagnostics.append(record)
             result["loader_diagnostics"]=diagnostics
-            for field in ("user_max_available","user_signout_supported"):
+            for field in ("user_max_available","user_signout_supported",
+                          "network_initial_notification","network_unregister_completed",
+                          "network_post_unregister_quiet","network_invalid_callback"):
                 values=[line.split("=",1)[1] for line in lines
                         if re.fullmatch(field+r"=[01]",line)]
                 if len(values)==1: result[field]=int(values[0])
+            result["network_event_marker"]=lines.count("network_event_reference=pass")==1
             report[mode]=result
             if run(mode+"-wait",["wineserver","-w"],60):
                 raise RuntimeError("Wine process cleanup failed")
@@ -151,6 +156,16 @@ def observe(out):
             and u.get("user_max_query")=="0x00000000"
             and u.get("user_max_available")==1
             and u.get("user_signout_supported") in (0,1))
+        n=report["network-events"]
+        report["public_network_events_verified"]=(
+            n["exact_native_load"] and n["module_path_matches"]
+            and n.get("runtime_initialize")=="0x00000000"
+            and n.get("network_register")=="0x00000000"
+            and n["exit_code"]==0 and n["network_event_marker"]
+            and n.get("network_initial_notification")==1
+            and n.get("network_unregister_completed")==1
+            and n.get("network_post_unregister_quiet")==1
+            and n.get("network_invalid_callback")==0)
         report["observation_complete"]=True
     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
         report["observation_complete"]=False
