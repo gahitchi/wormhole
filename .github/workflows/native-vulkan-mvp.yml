@@ -72,7 +72,7 @@ jobs:
           cc -std=c11 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/sync-negative.c -lvulkan -o "$RUNNER_TEMP/mvp-sync-negative"
           "$RUNNER_TEMP/mvp-sync-negative" 2>&1 | tee "$RUNNER_TEMP/mvp-sync-negative.log"
           grep -F 'V06S SYNC NEGATIVE PASS overlapping_writes_detected=1 never_submitted=1' "$RUNNER_TEMP/mvp-sync-negative.log"
-          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-run" --software
+          xvfb-run -a python3 tools/native-vulkan/mvp_runtime.py launch --bundle "$RUNNER_TEMP/mvp-bundle" --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-run" --software --validation-spec 1.4.309
           grep -F 'validation_layer spec=1.4.309 ' "$RUNNER_TEMP/mvp-run/execution/host.log"
       - name: Reject mutated bundle before launching any process
         run: |
