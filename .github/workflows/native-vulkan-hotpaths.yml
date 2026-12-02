@@ -341,7 +341,7 @@ jobs:
           trap 'wineserver -k 2>/dev/null || true' EXIT
           timeout 120s wineboot --init
           timeout 60s wineserver -w
-          python3 tools/native-vulkan/compare_hotpaths.py --baseline-host "$RUNNER_TEMP/build-baseline/release/native-host" --candidate-host "$RUNNER_TEMP/build-candidate/release/native-host" --baseline-guest "$out/baseline-guest.exe" --candidate-guest "$out/candidate-guest.exe" --baseline-revision "$(cat "$out/baseline-revision.txt")" --candidate-revision "$(cat "$out/candidate-revision.txt")" --shaders "$out/shaders" --out "$out/comparison"
+          python3 tools/native-vulkan/compare_hotpaths.py --baseline-host "$RUNNER_TEMP/build-baseline/release/native-host" --candidate-host "$RUNNER_TEMP/build-candidate/release/native-host" --baseline-guest "$out/baseline-guest.exe" --candidate-guest "$out/candidate-guest.exe" --baseline-revision "$(cat "$out/baseline-revision.txt")" --candidate-revision "$(cat "$out/candidate-revision.txt")" --shaders "$out/shaders" --out "$out/comparison" --isolate-copy
           timeout 60s wineserver -w
       - uses: actions/upload-artifact@v4
         if: always()
