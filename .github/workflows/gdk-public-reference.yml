@@ -94,29 +94,80 @@ jobs:
           $out = Join-Path $env:RUNNER_TEMP 'public-gdk-reference'
           $receiptPath = Join-Path $out 'reference.json'
           $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json -AsHashtable
+          # Inventory the exact public SDK packages for vendor-provided
+          # runtime files; do not copy, install, or execute SDK DLLs.
+          $packages = Join-Path $env:RUNNER_TEMP 'public-gdk-packages'
+          $receipt['sdk_runtime_files'] = @(Get-ChildItem -LiteralPath $packages -Recurse -File -Filter xgameruntime.dll | ForEach-Object {
+            $signature = Get-AuthenticodeSignature -LiteralPath $_.FullName
+            [ordered]@{
+              relative_path = [IO.Path]::GetRelativePath($packages, $_.FullName)
+              sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash
+              signature_status = $signature.Status.ToString()
+              microsoft_signer = ($null -ne $signature.SignerCertificate -and $signature.SignerCertificate.Subject -match 'Microsoft Corporation')
+            }
+          })
           $dll = Join-Path $env:SystemRoot 'System32\xgameruntime.dll'
           $receipt['runtime_availability'] = 'not_present'
+          $safeToProbe = $true
           if (Test-Path -LiteralPath $dll -PathType Leaf) {
             $sig = Get-AuthenticodeSignature -LiteralPath $dll
             if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Subject -match 'Microsoft Corporation') {
               $receipt['runtime_availability'] = 'signed_system_runtime_present'
               $receipt['runtime_sha256'] = (Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash
-              # This is only an independent public API probe. No package
-              # registration, game identity, credentials or runtime override.
+            } else {
+              $receipt['runtime_availability'] = 'system_file_not_signature_verified'
+              $safeToProbe = $false
+            }
+          }
+          # The documented initializer is also the reference for the absent
+          # runtime case. It returns an HRESULT instead of requiring a DLL
+          # to be placed beside the executable. Do not mask the real result.
+          if ($safeToProbe) {
+            $oldPath = $env:PATH
+            try {
+              $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+              if (@(Get-ChildItem -LiteralPath $out -Filter '*.dll' -File).Count -ne 0) {
+                throw 'Unexpected app-local DLL in independent reference directory'
+              }
               $process = Start-Process -FilePath (Join-Path $out 'connectivity.exe') -WorkingDirectory $out -RedirectStandardOutput (Join-Path $out 'probe.log') -RedirectStandardError (Join-Path $out 'probe-error.log') -PassThru
               if (!$process.WaitForExit(30000)) {
                 $process.Kill()
                 $receipt['probe_outcome'] = 'timeout'
               } else {
+                $process.WaitForExit()
                 $receipt['probe_exit_code'] = $process.ExitCode
                 $log = Get-Content -LiteralPath (Join-Path $out 'probe.log') -Raw
-                $receipt['runtime_initialized'] = ($log -match '(?m)^runtime_initialize=0x[0-7][0-9a-fA-F]{7}\s*$')
-                $receipt['connectivity_query_verified'] = ($process.ExitCode -eq 0 -and $receipt['runtime_initialized'] -and $log -match '(?m)^connectivity_query=0x[0-7][0-9a-fA-F]{7}\s*$')
+                $results = [regex]::Matches([string]$log, '(?m)^runtime_initialize=(0x[0-9a-fA-F]{8})\s*$')
+                if ($results.Count -eq 1) {
+                  $hr = $results[0].Groups[1].Value.ToLowerInvariant()
+                  $receipt['runtime_initialize_hresult'] = $hr
+                  $receipt['runtime_initialized'] = ($hr -match '^0x[0-7]')
+                  $receipt['probe_outcome'] = switch ($hr) {
+                    '0x89240101' { 'runtime_dll_not_found' }
+                    '0x89240102' { 'runtime_version_mismatch' }
+                    default { if ($receipt['runtime_initialized']) { 'initialized' } else { 'initialization_failed' } }
+                  }
+                  $query = [regex]::Matches([string]$log, '(?m)^connectivity_query=(0x[0-9a-fA-F]{8})\s*$')
+                  if ($query.Count -eq 1) {
+                    $receipt['connectivity_query_hresult'] = $query[0].Groups[1].Value.ToLowerInvariant()
+                  }
+                  $receipt['connectivity_query_verified'] = ($process.ExitCode -eq 0 -and $receipt['runtime_initialized'] -and $query.Count -eq 1 -and $query[0].Groups[1].Value -match '^0x[0-7]')
+                  if (!$receipt['runtime_initialized'] -and $process.ExitCode -ne 2) {
+                    $receipt['probe_outcome'] = 'inconsistent_result'
+                  }
+                  if ($receipt['runtime_initialized'] -and !$receipt['connectivity_query_verified'] -and $process.ExitCode -ne 3) {
+                    $receipt['probe_outcome'] = 'inconsistent_result'
+                  }
+                } else {
+                  $receipt['probe_outcome'] = 'no_unique_initializer_result'
+                }
                 Write-Host $log
               }
-            } else {
-              $receipt['runtime_availability'] = 'system_file_not_signature_verified'
+            } finally {
+              $env:PATH = $oldPath
             }
+          } else {
+            $receipt['probe_outcome'] = 'skipped_unverified_system_file'
           }
           $receipt | ConvertTo-Json | Set-Content -LiteralPath $receiptPath
           Get-Content -LiteralPath $receiptPath
