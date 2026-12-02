@@ -4,10 +4,96 @@
 #include <windows.h>
 #include <XGameRuntime.h>
 #include <XNetworking.h>
+#include <XTaskQueue.h>
 #include <cstdio>
+#include <cstring>
 
-int main()
+namespace {
+struct CallbackState {
+    unsigned called = 0;
+    unsigned canceled = 0;
+};
+
+void CALLBACK count_callback(void* context, bool canceled) noexcept
 {
+    auto& state = *static_cast<CallbackState*>(context);
+    ++state.called;
+    if (canceled) ++state.canceled;
+}
+
+void CALLBACK terminated_callback(void* context) noexcept
+{
+    *static_cast<bool*>(context) = true;
+}
+
+bool report_hr(const char* operation, HRESULT hr)
+{
+    std::printf("%s=0x%08lx\n", operation, static_cast<unsigned long>(hr));
+    return SUCCEEDED(hr);
+}
+
+// All ports are Manual. Callback contexts outlive the queue and are pumped
+// by this thread only. Termination has a bounded observation deadline.
+bool drain_and_close(XTaskQueueHandle queue, bool& terminated)
+{
+    if (!queue) return true;
+    if (!report_hr("queue_terminate", XTaskQueueTerminate(queue, false, &terminated, terminated_callback))) {
+        XTaskQueueCloseHandle(queue);
+        return false;
+    }
+    const ULONGLONG start = GetTickCount64();
+    while (!terminated && GetTickCount64() - start < 2000) {
+        const bool work = XTaskQueueDispatch(queue, XTaskQueuePort::Work, 0);
+        const bool completion = XTaskQueueDispatch(queue, XTaskQueuePort::Completion, 0);
+        if (!work && !completion) Sleep(1);
+    }
+    XTaskQueueCloseHandle(queue);
+    return terminated;
+}
+
+int task_queue_probe()
+{
+    XTaskQueueHandle parent = nullptr;
+    XTaskQueueHandle composite = nullptr;
+    XTaskQueuePortHandle work = nullptr;
+    XTaskQueuePortHandle completion = nullptr;
+    // Static storage also covers unexpected termination failures.
+    static CallbackState work_state{}, completion_state{}, pending_state{};
+    static bool child_terminated = false, parent_terminated = false;
+    bool correct = false;
+    do {
+        if (!report_hr("queue_create", XTaskQueueCreate(XTaskQueueDispatchMode::Manual,
+                           XTaskQueueDispatchMode::Manual, &parent))) break;
+        if (!report_hr("queue_get_work_port", XTaskQueueGetPort(parent, XTaskQueuePort::Work, &work))) break;
+        if (!report_hr("queue_get_completion_port", XTaskQueueGetPort(parent, XTaskQueuePort::Completion, &completion))) break;
+        if (!report_hr("queue_create_composite", XTaskQueueCreateComposite(work, completion, &composite))) break;
+        if (!report_hr("queue_submit_work", XTaskQueueSubmitCallback(composite, XTaskQueuePort::Work, &work_state, count_callback))) break;
+        if (!report_hr("queue_submit_completion", XTaskQueueSubmitCallback(composite, XTaskQueuePort::Completion, &completion_state, count_callback))) break;
+        const bool deferred = work_state.called == 0 && completion_state.called == 0;
+        const bool work_dispatch = XTaskQueueDispatch(parent, XTaskQueuePort::Work, 0);
+        const bool separated = work_state.called == 1 && completion_state.called == 0;
+        const bool completion_dispatch = XTaskQueueDispatch(parent, XTaskQueuePort::Completion, 0);
+        correct = deferred && work_dispatch && separated && completion_dispatch &&
+                  completion_state.called == 1 && work_state.canceled == 0 &&
+                  completion_state.canceled == 0;
+        if (!report_hr("queue_submit_pending", XTaskQueueSubmitCallback(composite, XTaskQueuePort::Work, &pending_state, count_callback))) correct = false;
+    } while (false);
+    const bool child_drained = drain_and_close(composite, child_terminated);
+    const bool parent_drained = drain_and_close(parent, parent_terminated);
+    std::printf("queue_work_callbacks=%u\nqueue_completion_callbacks=%u\nqueue_pending_callbacks=%u\nqueue_pending_canceled=%u\n",
+                work_state.called, completion_state.called, pending_state.called, pending_state.canceled);
+    std::printf("queue_child_terminated=%u\nqueue_parent_terminated=%u\n",
+                static_cast<unsigned>(child_terminated), static_cast<unsigned>(parent_terminated));
+    correct = correct && child_drained && parent_drained && pending_state.called == 1 && pending_state.canceled == 1;
+    std::printf("task_queue_reference=%s\n", correct ? "pass" : "not_qualified");
+    return correct ? 0 : 4;
+}
+}
+
+int main(int argc, char** argv)
+{
+    const bool queue_mode = argc == 2 && std::strcmp(argv[1], "--task-queue") == 0;
+    if (argc != 1 && !queue_mode) return 64;
     const HRESULT init = XGameRuntimeInitialize();
     std::printf("runtime_initialize=0x%08lx\n", static_cast<unsigned long>(init));
     // Observe the module selected by the documented public initializer.
@@ -27,6 +113,8 @@ int main()
     struct RuntimeGuard {
         ~RuntimeGuard() { XGameRuntimeUninitialize(); }
     } guard;
+
+    if (queue_mode) return task_queue_probe();
 
     XNetworkingConnectivityHint hint{};
     const HRESULT result = XNetworkingGetConnectivityHint(&hint);
