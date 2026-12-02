@@ -63,21 +63,69 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
+// Union of half-open ranges; adjacent ranges are merged too. Queries need
+// only the last range whose start precedes the requested end.
+#[derive(Default)]
+struct CopyRanges(BTreeMap<u64,u64>);
+impl CopyRanges{
+    fn intersects(&self,start:u64,end:u64)->bool{
+        self.0.range(..end).next_back().is_some_and(|(_, &last)|last>start)
+    }
+    fn insert(&mut self,mut start:u64,mut end:u64){
+        if let Some((&a,&b))=self.0.range(..=start).next_back(){
+            if b>=start{start=a;end=end.max(b);self.0.remove(&a);}
+        }
+        while let Some((&a,&b))=self.0.range(start..=end).next(){
+            end=end.max(b);self.0.remove(&a);
+        }
+        self.0.insert(start,end);
+    }
+}
+#[derive(Default)]
+struct CopyHazards{
+    reads:BTreeMap<u64,CopyRanges>,
+    writes:BTreeMap<u64,CopyRanges>,
+}
+impl CopyHazards{
+    fn conflicts(&self,src:vk::Buffer,dst:vk::Buffer,r:vk::BufferCopy)->bool{
+        use ash::vk::Handle;
+        let (a,b)=(src.as_raw(),dst.as_raw());
+        let (se,de)=(r.src_offset+r.size,r.dst_offset+r.size);
+        self.writes.get(&a).is_some_and(|ranges|ranges.intersects(r.src_offset,se))||
+        self.writes.get(&b).is_some_and(|ranges|ranges.intersects(r.dst_offset,de))||
+        self.reads.get(&b).is_some_and(|ranges|ranges.intersects(r.dst_offset,de))
+    }
+    fn record(&mut self,src:vk::Buffer,dst:vk::Buffer,r:vk::BufferCopy){
+        use ash::vk::Handle;
+        self.reads.entry(src.as_raw()).or_default().insert(r.src_offset,r.src_offset+r.size);
+        self.writes.entry(dst.as_raw()).or_default().insert(r.dst_offset,r.dst_offset+r.size);
+    }
+    fn clear(&mut self){self.reads.clear();self.writes.clear();}
+}
 // Preserve the exact existing transfer dependency boundaries while grouping
 // consecutive independent copies with the same physical buffer pair.
 // A shared buffer's source and destination unions therefore cannot overlap.
 fn visit_copy_batches(native:&[NativeCopy],mut visit:impl FnMut(bool,&[NativeCopy])){
     let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
     let (mut first,mut start,mut barrier)=(0,0,false);
+    // Keep the low-overhead allocation-free scan for small batches. Large
+    // independent batches avoid the quadratic all-prior-record scan.
+    let mut ranges=(native.len()>64).then(CopyHazards::default);
     for (i,&(src,dst,region)) in native.iter().enumerate(){
-        let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
-            (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
-            (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
-            (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)));
+        let hazard=if let Some(index)=&ranges{index.conflicts(src,dst,region)}else{
+            native[first..i].iter().any(|&(ps,pd,pr)|
+                (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
+                (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
+                (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)))
+        };
         if i!=start&&(hazard||native[start].0!=src||native[start].1!=dst){
             visit(barrier,&native[start..i]);start=i;barrier=false;
         }
-        if hazard{first=i;barrier=true;}
+        if hazard{
+            first=i;barrier=true;
+            if let Some(index)=&mut ranges{index.clear();}
+        }
+        if let Some(index)=&mut ranges{index.record(src,dst,region);}
     }
     if start<native.len(){visit(barrier,&native[start..]);}
 }
@@ -104,6 +152,48 @@ mod copy_batch_tests{
         assert_eq!(batches(&war),[(false,1),(true,1)]);
         let same_buffer=[copy(1,1,0,32,4),copy(1,1,4,36,4),copy(1,1,32,40,4)];
         assert_eq!(batches(&same_buffer),[(false,2),(true,1)]);
+    }
+    #[test]fn range_index_matches_original_scan(){
+        // Deterministic varied buffer pairs and ranges, including same-buffer
+        // copies with disjoint ranges. Check every barrier position against
+        // the original quadratic scan, not only the number of barriers.
+        let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
+        let mut seed=0x9e3779b9u32;
+        let mut random=||{seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);(seed>>16) as u64};
+        for scenario in 0..8{
+            let mut records=Vec::new();
+            for i in 0..4096u64{
+                let src=1+random()%8;let dst=1+random()%8;
+                let so=if scenario%2==0{random()%512*4}else{i*16};
+                let mut doff=if scenario%2==0{random()%512*4}else{i*16+8};
+                let size=4*(1+random()%2);
+                if src==dst&&overlap(so,size,doff,size){doff=so+size;}
+                records.push(copy(src,dst,so,doff,size));
+            }
+            let mut first=0;let mut expected=Vec::new();
+            for (i,&(src,dst,r)) in records.iter().enumerate(){
+                if records[first..i].iter().any(|&(a,b,p)|
+                    (b==src&&overlap(p.dst_offset,p.size,r.src_offset,r.size))||
+                    (b==dst&&overlap(p.dst_offset,p.size,r.dst_offset,r.size))||
+                    (a==dst&&overlap(p.src_offset,p.size,r.dst_offset,r.size))){
+                    expected.push(i);first=i;
+                }
+            }
+            let mut actual=Vec::new();let mut offset=0;
+            visit_copy_batches(&records,|barrier,group|{
+                if barrier{actual.push(offset);}
+                assert!(group.iter().all(|r|r.0==group[0].0&&r.1==group[0].1));
+                offset+=group.len();
+            });
+            assert_eq!(offset,records.len());assert_eq!(actual,expected);
+        }
+    }
+    #[test]fn merged_ranges_preserve_half_open_boundaries(){
+        let mut ranges=CopyRanges::default();
+        for (start,end) in [(12,16),(0,4),(4,8),(6,13),(24,28),(20,24)]{ranges.insert(start,end);}
+        assert_eq!(ranges.0.iter().map(|(&a,&b)|(a,b)).collect::<Vec<_>>(),[(0,16),(20,28)]);
+        assert!(ranges.intersects(15,16));assert!(!ranges.intersects(16,20));
+        assert!(ranges.intersects(19,21));assert!(!ranges.intersects(28,32));
     }
     #[test]fn large_independent_batch_collapses_to_one_call(){
         let records:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
