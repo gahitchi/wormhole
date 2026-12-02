@@ -40,6 +40,15 @@ INTERMEDIATE = {
     "runtime/xgameruntime/src/services.rs": "04a64d832f933d26030728cf952c96f609b41382",
 }
 
+# Matching final blobs observed on both Windows and Linux in run 46828132124.
+FINAL = {
+    "runtime/xgameruntime/Cargo.toml": "a9d9521aefa292b978ccc42291dc4df431422c63",
+    "runtime/xgameruntime/src/lib.rs": "9202c205a9acb465f8a80d262c216a5454ee5612",
+    "runtime/xgameruntime/src/probe.rs": "5a02631b426f8d4de8f887098d866a4c5f43229b",
+    "runtime/xgameruntime/src/queue.rs": "43f9f8584f89e7de9f3e1d9c30b56396da852c82",
+    "runtime/xgameruntime/src/services.rs": "77432fde4ea0091eba1dba39dabcdf37f1ae469e",
+}
+
 
 def git(root, *args, data=None):
     return subprocess.run(
@@ -96,6 +105,7 @@ def prepare(out, local_source=None):
             applied.append({"name": name, "git_blob": expected})
             if len(applied) == 2:
                 verify_files(root, INTERMEDIATE)
+        verify_files(root, FINAL)
         git(root, "diff", "--check")
         changed = git(root, "diff", "--name-only", "-z").decode("utf-8").split("\0")
         if set(filter(None, changed)) != set(BASE):
