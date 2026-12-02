@@ -100,3 +100,20 @@ reject this experimental flag. No cross-device execution is introduced.
 The focused independent SPIR-V qualification submits seven batches with
 seven distinct addresses, checks 448 output words, fence completion and
 ring wrap under hosted Vulkan. It is not translated-title qualification.
+
+## Future fence event registrations
+
+The provider now accepts event and synchronous CPU completion waits before
+the target signal is submitted. The process-local registration list uses a
+never-reused fence identity shared by aliases (section layout version 3).
+A matching signal atomically assigns either an already-completed condition
+or the actual native ticket, including transient values that later rewind.
+Unknown targets sleep on a condition variable without RPC or a held fence
+lock. The existing worker owns its duplicated event and fence/session.
+Focused controls qualify alias identity, unrelated fence isolation,
+registration cancellation and rewinds; the gated worker and actual Vulkan
+roundtrip both register before the GPU signal is submitted.
+Unresolved waits still retain their backing indefinitely; process shutdown,
+full device-loss notification, and public cross-process handles are not
+implemented. The synchronous wait has no independent timeout, as intended
+for a blocking completion API.

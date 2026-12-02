@@ -1433,19 +1433,20 @@ static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
     ReleaseSRWLockExclusive(&scheduler_lock);
     return hr;
 }
-/* Bounded asynchronous event registration for a known pending native
- * ticket. A waiter owns a duplicated handle and a fence reference (which
- * retains its device/RPC session). No lock is held during the GPU wait.
- * This is not a general wait-before-signal scheduler. */
+/* Bounded asynchronous event registration, including targets not yet
+ * signaled. A waiter owns a duplicated handle and retains its device.
+ * No fence lock is held while waiting for a future signal or GPU ticket. */
 #define WH_FENCE_EVENT_LIMIT 64
 static volatile LONG wh_fence_event_workers;
 typedef struct {
     Fence *f; HANDLE event; HMODULE module;
-    uint64_t ticket; WhFenceWait wait; void *ctx;
+    WhFenceWaiter registration; WhFenceWait wait; void *ctx;
 } FenceEvent;
 static DWORD WINAPI fence_event_worker(void *arg){
     FenceEvent *w=arg;
-    HRESULT hr=wh_fence_finish_wait(&w->f->backing,w->wait,w->ctx,w->ticket);
+    uint64_t ticket=0;
+    HRESULT hr=wh_fence_await_assignment(&w->registration,&ticket);
+    if(SUCCEEDED(hr))hr=wh_fence_finish_wait(&w->f->backing,w->wait,w->ctx,ticket);
     HANDLE event=w->event; HMODULE module=w->module;
     release(&w->f->obj);
     free(w);
@@ -1461,10 +1462,12 @@ static DWORD WINAPI fence_event_worker(void *arg){
 static HRESULT fence_register_event(Fence *f,uint64_t n,HANDLE event,
                                      WhFencePoll poll,WhFenceWait wait,void *ctx){
     if(!event||event==INVALID_HANDLE_VALUE)return E_INVALIDARG;
+    /* A satisfied value can use the immediate path. Otherwise register
+       under the lock after acquiring ownership, including unknown targets. */
     uint64_t ticket=0;
     HRESULT hr=wh_fence_prepare_wait(&f->backing,poll,ctx,n,&ticket);
-    if(FAILED(hr))return hr;
-    if(!ticket)return SetEvent(event)?S_OK:wh_fence_error();
+    if(FAILED(hr)&&hr!=E_NOTIMPL)return hr;
+    if(SUCCEEDED(hr)&&!ticket)return SetEvent(event)?S_OK:wh_fence_error();
     if(InterlockedIncrement(&wh_fence_event_workers)>WH_FENCE_EVENT_LIMIT){
         InterlockedDecrement(&wh_fence_event_workers);return E_OUTOFMEMORY;
     }
@@ -1480,10 +1483,19 @@ static HRESULT fence_register_event(Fence *f,uint64_t n,HANDLE event,
                            (LPCWSTR)&wh_fence_event_workers,&w->module)){
         hr=wh_fence_error();goto fail;
     }
-    w->f=f;w->ticket=ticket;w->wait=wait;w->ctx=ctx;
+    w->f=f;w->wait=wait;w->ctx=ctx;
     addref(&f->obj);
+    /* Preserve a matching ticket seen by the initial probe, even if a
+       different thread rewound the value during handle duplication. */
+    if(SUCCEEDED(hr)&&ticket){
+        InitializeConditionVariable(&w->registration.changed);
+        w->registration.ready=1;w->registration.ticket=ticket;
+    }else{
+        hr=wh_fence_register_waiter(&f->backing,poll,ctx,n,&w->registration);
+        if(FAILED(hr)){release(&f->obj);goto fail;}
+    }
     HANDLE thread=CreateThread(NULL,0,fence_event_worker,w,0,NULL);
-    if(!thread){hr=wh_fence_error();release(&f->obj);goto fail;}
+    if(!thread){hr=wh_fence_error();wh_fence_cancel_waiter(&w->registration);release(&f->obj);goto fail;}
     CloseHandle(thread);
     return S_OK;
 fail:
@@ -1495,12 +1507,18 @@ fail:
 }
 static HRESULT WINAPI on_completion(Fence *f,uint64_t n,HANDLE event){
     if(event)return fence_register_event(f,n,event,fence_poll_ticket,fence_wait_ticket,f->obj.parent);
-    return wh_fence_on_completion(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,n,NULL);
+    WhFenceWaiter registration;
+    HRESULT hr=wh_fence_register_waiter(&f->backing,fence_poll_ticket,f->obj.parent,n,&registration);
+    if(FAILED(hr))return hr;
+    uint64_t ticket=0;
+    hr=wh_fence_await_assignment(&registration,&ticket);
+    if(SUCCEEDED(hr))hr=wh_fence_finish_wait(&f->backing,fence_wait_ticket,f->obj.parent,ticket);
+    return hr;
 }
 /* Cooperative queue FIFO for wait-before-signal. Work blocked on an
  * unknown value never enters the native host. A queued copy/compute/graphics
  * list is snapshotted, including every owned reference. The host still has
- * one in-flight native batch; deferred submissions retire synchronously
+ * one ordered native timeline; deferred submissions retire synchronously
  * before their snapshots are released. */
 #define WH_DEFERRED_LIMIT 128u
 enum { DEFER_WAIT,DEFER_SIGNAL,DEFER_EXECUTE };

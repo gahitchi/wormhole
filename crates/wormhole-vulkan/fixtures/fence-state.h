@@ -14,7 +14,7 @@
  * Every alias is accessed through this provider's process-local lock,
  * NOT through a lock embedded in independently mapped views. Values
  * are D3D12 fence values (which may rewind), not Vulkan ticket values.
- * The existing host supports one in-flight batch and a monotonic ticket.
+ * Native tickets form a single ordered timeline independent of guest values.
  */
 typedef struct {
     uint64_t id, started;
@@ -27,7 +27,7 @@ typedef struct { uint64_t ticket,value; } WhFenceSignal;
 typedef struct {
     uint64_t magic, domain, started;
     DWORD pid, version;
-    uint64_t value;
+    uint64_t value,identity;
     uint32_t head,count;
     WhFenceSignal pending[WH_FENCE_PENDING_LIMIT];
 } WhFenceState;
@@ -40,7 +40,26 @@ typedef HRESULT (*WhFencePoll)(void *,uint64_t *);
 typedef HRESULT (*WhFenceWait)(void *,uint64_t);
 #define WH_FENCE_MAGIC UINT64_C(0x574846454e434531)
 static SRWLOCK wh_fence_lock=SRWLOCK_INIT;
-static uint64_t wh_next_fence_domain;
+static uint64_t wh_next_fence_domain,wh_next_fence_identity;
+/* Process-local registrations, never pointers in a mapped section.
+ * Registration and assignment share the fence lock. A later rewind
+ * cannot erase a previously matched signal, even before a worker runs. */
+typedef struct WhFenceWaiter {
+    struct WhFenceWaiter *next;
+    CONDITION_VARIABLE changed;
+    uint64_t identity,target,ticket;
+    int ready;
+} WhFenceWaiter;
+static WhFenceWaiter *wh_fence_waiters;
+static inline void wh_fence_match_waiters(const WhFenceState *s,uint64_t value,uint64_t ticket){
+    WhFenceWaiter **link=&wh_fence_waiters;
+    while(*link){
+        WhFenceWaiter *w=*link;
+        if(w->identity!=s->identity||value<w->target){link=&w->next;continue;}
+        *link=w->next;w->next=NULL;w->ticket=ticket;w->ready=1;
+        WakeConditionVariable(&w->changed);
+    }
+}
 
 static inline HRESULT wh_fence_error(void){
     DWORD err=GetLastError();
@@ -68,16 +87,20 @@ static inline void wh_fence_destroy(WhFence *f){
 static inline HRESULT wh_fence_create(WhFence *f,WhFenceDomain *d,
                                      uint64_t initial,int shared){
     memset(f,0,sizeof(*f));
-    if(!shared){
-        f->state=&f->local;
-        f->state->value=initial;
-        return S_OK;
-    }
     AcquireSRWLockExclusive(&wh_fence_lock);
-    HRESULT hr=wh_fence_domain(d);
+    HRESULT hr=shared?wh_fence_domain(d):S_OK;
+    uint64_t identity=0;
+    if(SUCCEEDED(hr)){
+        if(wh_next_fence_identity==UINT64_MAX)hr=E_OUTOFMEMORY;
+        else identity=++wh_next_fence_identity;
+    }
     WhFenceDomain domain=*d;
     ReleaseSRWLockExclusive(&wh_fence_lock);
     if(FAILED(hr))return hr;
+    if(!shared){
+        f->state=&f->local;f->state->value=initial;f->state->identity=identity;
+        return S_OK;
+    }
     f->section=CreateFileMappingW(INVALID_HANDLE_VALUE,NULL,PAGE_READWRITE,
                                  0,(DWORD)sizeof(WhFenceState),NULL);
     if(!f->section)return wh_fence_error();
@@ -89,7 +112,7 @@ static inline HRESULT wh_fence_create(WhFence *f,WhFenceDomain *d,
     }
     *f->state=(WhFenceState){
         .magic=WH_FENCE_MAGIC,.domain=domain.id,.started=domain.started,
-        .pid=domain.pid,.version=2,.value=initial
+        .pid=domain.pid,.version=3,.value=initial,.identity=identity
     };
     return S_OK;
 }
@@ -122,7 +145,7 @@ static inline HRESULT wh_fence_open(WhFence *f,const WhFenceDomain *d,HANDLE han
     const WhFenceState *s=f->state;
     /* This is an ownership/domain check, not an authentication boundary
        against a malicious caller already controlling this process. */
-    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==2&&
+    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==3&&s->identity&&
         s->head<WH_FENCE_PENDING_LIMIT&&s->count<=WH_FENCE_PENDING_LIMIT&&
         s->domain==d->id&&s->pid==d->pid&&s->started==d->started;
     ReleaseSRWLockShared(&wh_fence_lock);
@@ -139,6 +162,7 @@ static inline void wh_fence_retire(WhFenceState *s,uint64_t done){
         WhFenceSignal *p=wh_fence_pending(s,0);
         if(p->ticket>done)break;
         s->value=p->value;
+        wh_fence_match_waiters(s,p->value,0);
         *p=(WhFenceSignal){0};
         s->head=(s->head+1)%WH_FENCE_PENDING_LIMIT;
         --s->count;
@@ -169,7 +193,7 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
         /* CPU versus pending GPU ordering is a separate scheduling gate. */
         if(SUCCEEDED(hr)){
             if(s->count)hr=E_NOTIMPL;
-            else s->value=value;
+            else{s->value=value;wh_fence_match_waiters(s,value,0);}
         }
     }else{
         uint64_t done=0;
@@ -179,19 +203,64 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
             /* This host exposes one ordered native timeline. Reject
              * retrograde ticket insertion instead of inventing an order. */
             if(s->count&&ticket<wh_fence_pending(s,s->count-1)->ticket)hr=E_NOTIMPL;
-            else if(ticket<=done)s->value=value;
+            else if(ticket<=done){s->value=value;wh_fence_match_waiters(s,value,0);}
             else if(s->count==WH_FENCE_PENDING_LIMIT)hr=E_OUTOFMEMORY;
             else{
                 *wh_fence_pending(s,s->count)=(WhFenceSignal){ticket,value};
                 ++s->count;
+                wh_fence_match_waiters(s,value,ticket);
             }
         }
     }
     ReleaseSRWLockExclusive(&wh_fence_lock);
     return hr;
 }
-/* Snapshot a satisfied condition or a real pending GPU ticket. Unknown
- * future signals are deliberately not admitted by this scheduling model. */
+/* Register a completion condition atomically with observing the current
+ * value and pending FIFO. Unknown targets sleep without holding the
+ * lock or entering RPC. The caller retains the fence until cancellation
+ * or completion. A matched pending ticket is never treated as completed. */
+static inline HRESULT wh_fence_register_waiter(WhFence *f,WhFencePoll poll,void *ctx,
+                                               uint64_t target,WhFenceWaiter *w){
+    memset(w,0,sizeof(*w));InitializeConditionVariable(&w->changed);
+    AcquireSRWLockExclusive(&wh_fence_lock);
+    WhFenceState *s=f->state;
+    HRESULT hr=wh_fence_refresh(s,poll,ctx);
+    if(SUCCEEDED(hr)){
+        w->identity=s->identity;w->target=target;
+        if(s->value>=target)w->ready=1;
+        else{
+            for(uint32_t i=0;i<s->count;i++){
+                WhFenceSignal *p=wh_fence_pending(s,i);
+                if(p->value>=target){w->ticket=p->ticket;w->ready=1;break;}
+            }
+        }
+        if(!w->ready){w->next=wh_fence_waiters;wh_fence_waiters=w;}
+    }
+    ReleaseSRWLockExclusive(&wh_fence_lock);
+    return hr;
+}
+static inline void wh_fence_cancel_waiter(WhFenceWaiter *w){
+    AcquireSRWLockExclusive(&wh_fence_lock);
+    WhFenceWaiter **link=&wh_fence_waiters;
+    while(*link&&*link!=w)link=&(*link)->next;
+    if(*link){*link=w->next;w->next=NULL;}
+    ReleaseSRWLockExclusive(&wh_fence_lock);
+}
+static inline HRESULT wh_fence_await_assignment(WhFenceWaiter *w,uint64_t *ticket){
+    AcquireSRWLockExclusive(&wh_fence_lock);
+    while(!w->ready){
+        if(!SleepConditionVariableSRW(&w->changed,&wh_fence_lock,INFINITE,0)){
+            HRESULT hr=wh_fence_error();
+            ReleaseSRWLockExclusive(&wh_fence_lock);
+            wh_fence_cancel_waiter(w);return hr;
+        }
+    }
+    *ticket=w->ticket;
+    ReleaseSRWLockExclusive(&wh_fence_lock);
+    return S_OK;
+}
+/* Non-registering probe used by the cooperative queue scheduler. Unknown
+ * future signals are reported to its deferred FIFO. */
 static inline HRESULT wh_fence_prepare_wait(WhFence *f,WhFencePoll poll,
                     void *ctx,uint64_t target,uint64_t *ticket){
     *ticket=0;

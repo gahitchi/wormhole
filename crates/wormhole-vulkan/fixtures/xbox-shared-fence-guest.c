@@ -160,11 +160,12 @@ static int event_controls(void){
     HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL),observer=NULL;
     CHECK(event);
     CHECK(DuplicateHandle(GetCurrentProcess(),event,GetCurrentProcess(),&observer,0,FALSE,DUPLICATE_SAME_ACCESS));
-    CHECK(fence_register_event(f,1,event,gated_poll,gated_wait,&g)==E_NOTIMPL);
-    CHECK(wh_fence_signal(&f->backing,gated_poll,&g,9,UINT64_C(0x100000009))==S_OK);
-    CHECK(fence_register_event(f,UINT64_C(0x10000000a),event,gated_poll,gated_wait,&g)==E_NOTIMPL);
     CHECK(fence_register_event(f,1,INVALID_HANDLE_VALUE,gated_poll,gated_wait,&g)==E_INVALIDARG);
+    /* Register before a GPU signal exists, then signal via a separate
+       section mapping. The real worker waits for the gated ticket. */
     CHECK(fence_register_event(f,UINT64_C(0x100000009),event,gated_poll,gated_wait,&g)==S_OK);
+    CHECK(WaitForSingleObject(observer,0)==WAIT_TIMEOUT);
+    CHECK(wh_fence_signal(&alias,gated_poll,&g,9,UINT64_C(0x100000009))==S_OK);
     CHECK(CloseHandle(event)); /* Worker owns its duplicate. */
     CHECK(WaitForSingleObject(observer,0)==WAIT_TIMEOUT);
     uint64_t v=99;
@@ -177,6 +178,31 @@ static int event_controls(void){
     wh_fence_destroy(&alias);
     CHECK(InterlockedCompareExchange(&wh_fence_event_workers,0,0)==0);
     puts("V07 SHARED FENCE EVENT PASS pending=1 duplicate=1 lifetime=1 no-early-signal=1");
+    return 0;
+}
+/* Deterministically capture a transient CPU signal and then rewind
+ * before consuming the assigned condition. Different fences cannot
+ * wake this waiter, and cancellation must unlink the registration. */
+static int future_event_controls(void){
+    WhFenceDomain domain={0};WhFence a,b,foreign;MockTimeline m={0};
+    HANDLE h=NULL;
+    CHECK(wh_fence_create(&a,&domain,0,1)==S_OK);
+    CHECK(wh_fence_export(&a,&h)==S_OK);
+    CHECK(wh_fence_open(&b,&domain,h)==S_OK);CHECK(CloseHandle(h));
+    CHECK(wh_fence_create(&foreign,&domain,0,1)==S_OK);
+    WhFenceWaiter pending,cancelled;
+    CHECK(wh_fence_register_waiter(&a,mock_poll,&m,99,&pending)==S_OK&&!pending.ready);
+    CHECK(wh_fence_register_waiter(&b,mock_poll,&m,99,&cancelled)==S_OK&&!cancelled.ready);
+    wh_fence_cancel_waiter(&cancelled);
+    CHECK(wh_fence_signal(&foreign,mock_poll,&m,0,99)==S_OK&&!pending.ready);
+    CHECK(wh_fence_signal(&b,mock_poll,&m,0,99)==S_OK);
+    CHECK(wh_fence_signal(&a,mock_poll,&m,0,1)==S_OK);
+    CHECK(pending.ready&&!cancelled.ready);
+    uint64_t ticket=UINT64_MAX;
+    CHECK(wh_fence_await_assignment(&pending,&ticket)==S_OK&&ticket==0);
+    CHECK(wh_fence_waiters==NULL);
+    wh_fence_destroy(&a);wh_fence_destroy(&b);wh_fence_destroy(&foreign);
+    puts("V07 FUTURE EVENT PASS alias=1 rewind=1 isolation=1 cancellation=1");
     return 0;
 }
 static HRESULT open_alias(Device *d,HANDLE handle,Fence **out){
@@ -239,11 +265,12 @@ static int native_roundtrip(void){
     writer->ticket=last;
     puts("V07 SUBMISSION RING PASS batches=7 wrap=1 intermediate-wait=1");
     uint64_t target=UINT64_C(0x100000001);
+    HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(event);
+    CHECK(on_completion(alias,target,event)==S_OK);
+    CHECK(WaitForSingleObject(event,0)==WAIT_TIMEOUT);
     CHECK(queue_signal(writer,f,target-1)==S_OK);
     CHECK(queue_signal(writer,alias,target)==S_OK);
     uint64_t before=completed(alias);CHECK(before==0||before==target-1||before==target);
-    HANDLE event=CreateEventW(NULL,TRUE,FALSE,NULL);CHECK(event);
-    CHECK(on_completion(alias,target,event)==S_OK);
     release(&f->obj); /* alias must retain shared state and device */
     CHECK(WaitForSingleObject(event,10000)==WAIT_OBJECT_0);
     CHECK(CloseHandle(event));
@@ -288,7 +315,7 @@ static int native_roundtrip(void){
     return 0;
 }
 int main(int argc,char **argv){
-    if(controls()||ordered_controls()||event_controls())return 1;
+    if(controls()||ordered_controls()||event_controls()||future_event_controls())return 1;
     if(argc==2&&!strcmp(argv[1],"--controls-only"))return 0;
     if(argc!=1)return 2;
     return native_roundtrip();
