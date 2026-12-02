@@ -1,0 +1,75 @@
+name: Runtime error diagnostics
+on:
+  pull_request:
+    branches: [fix/native-vulkan-exact-compiler-export]
+    paths:
+      - 'integration/tuxbox/candidates/runtime-lifetime/prepare_diagnostics.py'
+      - '.github/workflows/runtime-error-diagnostics.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: runtime-error-diagnostics-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  diagnostics:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    env:
+      TUXBOX_RUNTIME_SERVICES: '0'
+      TUXBOX_RUNTIME_PROBE: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Stage exact shared-port and diagnostics source
+        run: |
+          set -euo pipefail
+          python3 -B integration/tuxbox/candidates/runtime-lifetime/prepare_diagnostics.py stage --out "$RUNNER_TEMP/error-diagnostics"
+      - name: Native Windows independent error contract
+        if: runner.os == 'Windows'
+        run: |
+          set -euo pipefail
+          unset TUXBOX_WINE_TITLE_TEMP TUXBOX_WINE_PACKAGE_DRIVE
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-msvc
+          cd "$RUNNER_TEMP/error-diagnostics/source"
+          cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-msvc wormhole_error_diagnostics_tests -- --nocapture --test-threads=1
+      - name: Independent Wine numeric diagnostic and failure contract
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          unset TUXBOX_WINE_TITLE_TEMP TUXBOX_WINE_PACKAGE_DRIVE
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64
+          rustup toolchain install 1.95.0 --profile minimal --target x86_64-pc-windows-gnu
+          export WINEPREFIX="$RUNNER_TEMP/error-diagnostics-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine
+          export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
+          export RUSTFLAGS='-C target-feature=+crt-static'
+          trap 'wineserver -k 2>/dev/null || true' EXIT
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          cd "$RUNNER_TEMP/error-diagnostics/source"
+          WINEDEBUG=-all,+seh timeout 300s cargo +1.95.0 test --locked -p tuxbox-xgameruntime --lib --target x86_64-pc-windows-gnu wormhole_error_diagnostics_tests -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/error-diagnostics/control.log"
+          timeout 60s wineserver -w
+          python3 -B "$GITHUB_WORKSPACE/integration/tuxbox/candidates/runtime-lifetime/prepare_diagnostics.py" verify-log "$RUNNER_TEMP/error-diagnostics/control.log"
+      - name: Retain scoped synthetic evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-error-diagnostics-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/error-diagnostics/diagnostics-source.json
+            ${{ runner.temp }}/error-diagnostics/control.log
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Scope
+        run: echo "Independent source-level contract only; no DLL admission, optional services, game input or execution."
