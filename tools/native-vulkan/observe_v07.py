@@ -56,6 +56,10 @@ def load_inputs(a):
     if a.runtime_control is not None:
         records.append(runtime_control.select(a.runtime_control,records))
         expected[runtime_control.NAME]=runtime_control.SHA256
+    if getattr(a,"runtime_qualification",None) is not None:
+        mvp.require(a.runtime_control is None,"select exactly one runtime candidate")
+        records.append(runtime_control.select_integrated(a.runtime_qualification,records))
+        expected[runtime_control.NAME]=runtime_control.INTEGRATED_SHA256
     return p,entry,records,bundle,compiler,expected
 
 def guard(out):
@@ -113,7 +117,7 @@ def worker(config):
                XDG_CACHE_HOME=str(out/"cache"),XDG_CONFIG_HOME=str(out/"config"))
     enabled=runtime_control.NAME in cfg["hashes"]
     if enabled:
-        mvp.require(cfg["hashes"][runtime_control.NAME]==runtime_control.SHA256,"runtime identity mismatch")
+        mvp.require(cfg["hashes"][runtime_control.NAME] in (runtime_control.SHA256,runtime_control.INTEGRATED_SHA256),"runtime identity mismatch")
     runtime_control.configure(env,enabled)
     diagnostic_environment(out,env,enabled)
     try:
@@ -155,8 +159,9 @@ def launch(a):
     mvp.require(10<=a.timeout<=300,"initialization observation must be 10..300 seconds")
     p,entry,records,bundle,compiler,hashes=load_inputs(a)
     out=a.out.resolve()
-    if a.runtime_control is not None:
-        control=a.runtime_control.resolve(strict=True)
+    selected_control=a.runtime_control or getattr(a,"runtime_qualification",None)
+    if selected_control is not None:
+        control=selected_control.resolve(strict=True)
         mvp.require(out!=control and control not in out.parents and out not in control.parents,
                     "output overlaps runtime control")
     for path in (entry.parent,bundle,compiler,mvp.ROOT,a.accepted_run.resolve(),
@@ -189,7 +194,9 @@ def launch(a):
             "headroom":headroom,"support_receipt_sha256":sup.digest(a.support_receipt),
             "initialization_approved_by_local_invocation":True,
             "runtime_control_sha256":hashes.get(runtime_control.NAME),
-            "runtime_scope":"lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected",
+            "runtime_scope":("lifecycle_shared_ports_diagnostics_only"
+                             if hashes.get(runtime_control.NAME)==runtime_control.INTEGRATED_SHA256
+                             else "lifecycle_queue_only" if runtime_control.NAME in hashes else "not_selected"),
             "runtime_service_emulation":False,"runtime_probe":False,
             "private_scratch_requested":runtime_control.NAME in hashes,
             "title_execution_verified":False,"gameplay_verified":False,"actual_xmem_transfer_verified":False}
@@ -224,8 +231,11 @@ def main():
     parser.add_argument("--worker",type=pathlib.Path,help=argparse.SUPPRESS)
     for k in ("accepted-run","preparation","support-receipt","support-root","out"):
         parser.add_argument("--"+k,type=pathlib.Path)
-    parser.add_argument("--runtime-control",type=pathlib.Path,
-                        help="Directory containing exact independently qualified local runtime and control log")
+    runtime=parser.add_mutually_exclusive_group()
+    runtime.add_argument("--runtime-control",type=pathlib.Path,
+                        help="Directory containing exact independently qualified legacy runtime and control log")
+    runtime.add_argument("--runtime-qualification",type=pathlib.Path,
+                        help="Exact locally qualified V07K runtime and three control receipts")
     parser.add_argument("--revision")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--authorize-initialization",action="store_true")
