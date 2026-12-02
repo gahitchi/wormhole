@@ -63,6 +63,53 @@ enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::I
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
+// Preserve the exact existing transfer dependency boundaries while grouping
+// consecutive independent copies with the same physical buffer pair.
+// A shared buffer's source and destination unions therefore cannot overlap.
+fn visit_copy_batches(native:&[NativeCopy],mut visit:impl FnMut(bool,&[NativeCopy])){
+    let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
+    let (mut first,mut start,mut barrier)=(0,0,false);
+    for (i,&(src,dst,region)) in native.iter().enumerate(){
+        let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
+            (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
+            (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
+            (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)));
+        if i!=start&&(hazard||native[start].0!=src||native[start].1!=dst){
+            visit(barrier,&native[start..i]);start=i;barrier=false;
+        }
+        if hazard{first=i;barrier=true;}
+    }
+    if start<native.len(){visit(barrier,&native[start..]);}
+}
+#[cfg(test)]
+mod copy_batch_tests{
+    use super::*;
+    use ash::vk::Handle;
+    fn copy(src:u64,dst:u64,so:u64,doff:u64,size:u64)->NativeCopy{
+        (vk::Buffer::from_raw(src),vk::Buffer::from_raw(dst),
+         vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size))
+    }
+    fn batches(copies:&[NativeCopy])->Vec<(bool,usize)>{
+        let mut result=Vec::new();
+        visit_copy_batches(copies,|barrier,group|result.push((barrier,group.len())));
+        result
+    }
+    #[test]fn groups_independent_copies_and_preserves_hazards(){
+        let records=[copy(1,2,0,0,4),copy(1,2,4,4,4),copy(3,4,0,0,4),
+                     copy(2,5,0,0,4),copy(2,5,4,4,4),copy(6,5,0,4,4)];
+        assert_eq!(batches(&records),[(false,2),(false,1),(true,2),(true,1)]);
+        assert_eq!(batches(&[]),[]);
+        assert_eq!(batches(&records[..1]),[(false,1)]);
+        let war=[copy(1,2,0,0,4),copy(3,1,0,0,4)];
+        assert_eq!(batches(&war),[(false,1),(true,1)]);
+        let same_buffer=[copy(1,1,0,32,4),copy(1,1,4,36,4),copy(1,1,32,40,4)];
+        assert_eq!(batches(&same_buffer),[(false,2),(true,1)]);
+    }
+    #[test]fn large_independent_batch_collapses_to_one_call(){
+        let records:Vec<_>=(0..4096).map(|i|copy(1,2,i*4,i*4,4)).collect();
+        assert_eq!(batches(&records),[(false,4096)]);
+    }
+}
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
 type RootData=(u64,[u8;128]);
 enum OrderedGroup{
@@ -816,28 +863,27 @@ impl Store{
         Ok(native)
     }
     fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy]){
-        // Only overlapping ranges with at least one write need a dependency.
-        // Track the outstanding copies since the last barrier; bounded at 4096.
-        let overlap=|a:u64,an:u64,b:u64,bn:u64|a<b+bn&&b<a+an;
-        let mut first=0;
-        unsafe{
-            for (i,&(src,dst,region)) in native.iter().enumerate(){
-                let hazard=native[first..i].iter().any(|&(ps,pd,pr)|
-                    (pd==src&&overlap(pr.dst_offset,pr.size,region.src_offset,region.size))||
-                    (pd==dst&&overlap(pr.dst_offset,pr.size,region.dst_offset,region.size))||
-                    (ps==dst&&overlap(pr.src_offset,pr.size,region.dst_offset,region.size)));
-                if hazard{
-                    let barriers=[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                        .src_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
-                        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
-                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
-                    first=i;
-                }
-                d.cmd_copy_buffer(cb,src,dst,&[region]);
+        // One reusable scratch allocation only when a multi-region call is
+        // actually possible. Single copies keep the original stack path.
+        let mut regions=Vec::new();
+        visit_copy_batches(native,|barrier,group|unsafe{
+            if barrier{
+                let barriers=[vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             }
-        }
+            let (src,dst,region)=group[0];
+            if group.len()==1{
+                d.cmd_copy_buffer(cb,src,dst,&[region]);
+            }else{
+                regions.clear();
+                regions.extend(group.iter().map(|&(_,_,region)|region));
+                d.cmd_copy_buffer(cb,src,dst,&regions);
+            }
+        });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         let native=self.plan_copies(items)?;
