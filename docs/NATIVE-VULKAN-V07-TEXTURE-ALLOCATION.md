@@ -34,3 +34,17 @@ records and actual physical requirements must be reconciled with aa1a4d6
 before a new title launch. Keep experimental async flags disabled for the
 first retail repro. Hosted lavapipe qualification does not prove title
 compatibility or RTX execution.
+
+## Full-resolution render-target follow-up
+
+For the same bounded color profile, admit explicitly requested COMMON
+initial state and explicit transitions between COMMON and the existing
+copy/render states. Guest COMMON is not evidence that native image content
+has been initialized: host layout and initialization checks are unchanged.
+An explicit typed Texture2D RTV for mip 0/plane 0 maps to the existing
+native view; format reinterpretation and other subresources remain rejected.
+The placed 4K fixture now starts in COMMON, transitions to RENDER_TARGET,
+clears to magenta using real dynamic rendering, transitions to COPY_SOURCE,
+copies to a padded readback buffer, restores COMMON, checks fence completion
+and compares all 8,294,400 pixels. No implicit state promotion, texture SRV,
+UAV, additional mips, depth/stencil or retail ABI is claimed.

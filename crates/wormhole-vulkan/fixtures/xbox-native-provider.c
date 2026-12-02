@@ -282,6 +282,12 @@ static unsigned color_texel(DXGI_FORMAT format);
 static int texture_alignment(const D3D12_RESOURCE_DESC *desc){
     return !desc->Alignment||desc->Alignment==65536;
 }
+/* Native images track initialization separately from guest state, so
+ * explicit COMMON transitions do not claim that discarded contents exist. */
+static int texture_state(D3D12_RESOURCE_STATES state,int target){
+    return state==D3D12_RESOURCE_STATE_COMMON||state==D3D12_RESOURCE_STATE_COPY_DEST||
+        state==D3D12_RESOURCE_STATE_COPY_SOURCE||(target&&state==D3D12_RESOURCE_STATE_RENDER_TARGET);
+}
 static int texture_desc(const D3D12_RESOURCE_DESC *desc){
     return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&texture_alignment(desc)&&desc->Width&&desc->Width<=16384&&desc->Height&&desc->Height<=16384&&desc->DepthOrArraySize==1&&desc->MipLevels==1&&color_texel(desc->Format)&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc->Flags==D3D12_RESOURCE_FLAG_NONE);
 }
@@ -348,7 +354,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
            !desc->Height||desc->Height>16384||desc->DepthOrArraySize!=1||desc->MipLevels!=1||
            !color_texel(desc->Format)||desc->SampleDesc.Count!=1||desc->SampleDesc.Quality||
            desc->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||(!target&&desc->Flags!=D3D12_RESOURCE_FLAG_NONE)||
-           !((target&&state==D3D12_RESOURCE_STATE_RENDER_TARGET)||state==D3D12_RESOURCE_STATE_COPY_DEST||state==D3D12_RESOURCE_STATE_COPY_SOURCE))return E_NOTIMPL;
+           !texture_state(state,target))return E_NOTIMPL;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[12],result[8];wh_put32(b,(uint32_t)desc->Width);wh_put32(b+4,desc->Height);wh_put32(b+8,(uint32_t)desc->Format);
         hr=status(wh_rpc_call(&d->rpc,20,b,12,result,8));if(FAILED(hr)){free(r);return hr;}
@@ -495,7 +501,7 @@ static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,cons
         if(!texture_desc(desc))return E_NOTIMPL;
         int target=desc->Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
         if(target!=(h->desc.Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES)|| (clear&&(!target||clear->Format!=desc->Format)))return E_INVALIDARG;
-        if(!((target&&state==D3D12_RESOURCE_STATE_RENDER_TARGET)||state==D3D12_RESOURCE_STATE_COPY_DEST||state==D3D12_RESOURCE_STATE_COPY_SOURCE))return E_NOTIMPL;
+        if(!texture_state(state,target))return E_NOTIMPL;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[28],result[8];wh_put64(b,h->id);wh_put64(b+8,offset);wh_put32(b+16,(uint32_t)desc->Width);wh_put32(b+20,desc->Height);wh_put32(b+24,(uint32_t)desc->Format);
         hr=status(wh_rpc_call(&d->rpc,56,b,28,result,8));if(FAILED(hr)){free(r);return hr;}
@@ -889,9 +895,18 @@ static void store_descriptor(Descriptor *dst,Descriptor src){
     }
     *dst=src;
 }
+/* Explicit view is equivalent to the existing native whole-image view
+ * only for the already-supported typed, single-layer/mip, single-plane
+ * texture. Do not silently accept reinterpretation or subresource views. */
+static int texture_rtv_compatible(const Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc){
+    return r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&r->desc.Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET&&
+        r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&r->desc.SampleDesc.Count==1&&
+        (!desc||(desc->Format==r->desc.Format&&desc->ViewDimension==D3D12_RTV_DIMENSION_TEXTURE2D&&
+                 desc->Texture2D.MipSlice==0&&desc->Texture2D.PlaneSlice==0));
+}
 static void WINAPI create_rtv(Device *d,Resource *r,const D3D12_RENDER_TARGET_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *slot=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_RTV,handle.ptr,1);
-    if(!slot||!child(r?&r->obj:NULL,d,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET||desc)fatal("unsupported RTV descriptor");
+    if(!slot||!child(r?&r->obj:NULL,d,RES)||!texture_rtv_compatible(r,desc))fatal("unsupported RTV descriptor");
     store_descriptor(slot,(Descriptor){.resource=r,.kind=VIEW_RTV});
 }
 static void WINAPI create_cbv(Device *d,const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
@@ -1196,8 +1211,8 @@ static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *b
         if(!child(r?&r->obj:NULL,l->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
            (b->Transition.Subresource!=0&&b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES)||
            before==after||
-           (before!=D3D12_RESOURCE_STATE_COPY_DEST&&before!=D3D12_RESOURCE_STATE_COPY_SOURCE&&before!=D3D12_RESOURCE_STATE_RENDER_TARGET)||
-           (after!=D3D12_RESOURCE_STATE_COPY_DEST&&after!=D3D12_RESOURCE_STATE_COPY_SOURCE&&after!=D3D12_RESOURCE_STATE_RENDER_TARGET)||
+           !texture_state(before,r->desc.Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)||
+           !texture_state(after,r->desc.Flags==D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)||
            ((before==D3D12_RESOURCE_STATE_RENDER_TARGET||after==D3D12_RESOURCE_STATE_RENDER_TARGET)&&
             (l->allocator->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET))){l->error=E_NOTIMPL;return;}
         uint64_t words[6]={0};if(!image_record(l,r,NULL,words,before,after))return;
