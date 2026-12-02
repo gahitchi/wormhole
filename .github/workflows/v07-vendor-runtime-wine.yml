@@ -147,10 +147,10 @@ jobs:
             ${{ runner.temp }}/public-gdk-reference/reference-input.json
           if-no-files-found: error
           retention-days: 1
-  wine-reference:
+  arch-wine-reference:
     needs: build-reference
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -159,31 +159,58 @@ jobs:
         with:
           name: independent-gdk-reference-input
           path: ${{ runner.temp }}/reference-input
-      - name: Restore public package and independent Wine tools
+      - name: Restore exact authenticated public SDK inputs
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends wine wine64
+          set -euo pipefail
           curl --fail --location --retry 2 --max-time 180 --max-filesize 536870912 \
             https://api.nuget.org/v3-flatcontainer/microsoft.gdk.windows/2610.0.9661/microsoft.gdk.windows.2610.0.9661.nupkg \
             --output "$RUNNER_TEMP/public-sdk.nupkg"
-      - name: Stage authenticated bytes from official package
-        run: |
           python3 -B tests/gdk-service-reference/wine_reference.py stage \
             --package "$RUNNER_TEMP/public-sdk.nupkg" \
             --evidence "$RUNNER_TEMP/reference-input" \
             --out "$RUNNER_TEMP/wine-reference"
-      - name: Observe documented API in isolated network namespace
+      - name: Prepare disposable Arch Wine environment
         run: |
-          sudo unshare --net -- runuser -u "$USER" -- \
-            python3 -B "$GITHUB_WORKSPACE/tests/gdk-service-reference/wine_reference.py" observe \
-            --out "$RUNNER_TEMP/wine-reference"
+          set -euo pipefail
+          docker pull docker.io/library/archlinux:base
+          IMAGE=$(docker image inspect --format '{{index .RepoDigests 0}}' docker.io/library/archlinux:base)
+          test -n "$IMAGE"
+          printf '%s\n' "$IMAGE" > "$RUNNER_TEMP/wine-reference/arch-image.txt"
+          # Arch's signed package repository, no arbitrary installation scripts.
+          # Package installation is separate from network-isolated execution.
+          cat > "$RUNNER_TEMP/arch-wine.Dockerfile" <<'DOCKER'
+          ARG BASE_IMAGE
+          FROM $BASE_IMAGE
+          ARG RUNNER_UID
+          ARG RUNNER_GID
+          RUN pacman -Syu --noconfirm --needed wine python shadow \
+              && groupadd -g "$RUNNER_GID" reference \
+              && useradd -m -u "$RUNNER_UID" -g "$RUNNER_GID" reference \
+              && pacman -Scc --noconfirm
+          USER reference
+          WORKDIR /work
+          DOCKER
+          docker build --pull=false --build-arg BASE_IMAGE="$IMAGE" \
+            --build-arg RUNNER_UID="$(id -u)" --build-arg RUNNER_GID="$(id -g)" \
+            -f "$RUNNER_TEMP/arch-wine.Dockerfile" -t wormhole-wine-reference:arch "$RUNNER_TEMP/reference-input"
+          docker run --rm --network none wormhole-wine-reference:arch \
+            sh -ec 'wine --version; pacman -Q wine python glibc' | tee "$RUNNER_TEMP/wine-reference/arch-packages.txt"
+      - name: Observe public APIs with Arch Wine and no network
+        run: |
+          set -euo pipefail
+          docker run --rm --network none --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -v "$RUNNER_TEMP/wine-reference:/work" \
+            -v "$GITHUB_WORKSPACE/tests/gdk-service-reference/wine_reference.py:/reference.py:ro" \
+            wormhole-wine-reference:arch python3 -B /reference.py observe --out /work
       - name: Retain observations only
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: independent-wine-reference-results
+          name: independent-arch-wine-reference-results
           path: |
             ${{ runner.temp }}/wine-reference/*.json
             ${{ runner.temp }}/wine-reference/*.log
+            ${{ runner.temp }}/wine-reference/arch-*.txt
           if-no-files-found: warn
           retention-days: 7
