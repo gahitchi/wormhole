@@ -90,8 +90,9 @@ def prepare(a):
     paths={name:getattr(a,name).absolute() for name in ("compute","bindings","raster")}
     limits={"compute":128*1024*1024,"bindings":1024*1024,"raster":128*1024*1024}
     inputs={name:private_input(path,limits[name]) for name,path in paths.items()}
-    out=a.out.absolute()
-    for path in (bundle,providers,compiler,mvp.ROOT,*paths.values()):
+    out=a.out.resolve()
+    for raw in (bundle,providers,compiler,mvp.ROOT,*paths.values()):
+        path=raw.resolve()
         mvp.require(out!=path and path not in out.parents and out not in path.parents,
                     "plan output overlaps verified input")
     mvp.require(not out.exists(),"plan output already exists")
@@ -103,6 +104,8 @@ def prepare(a):
     env=planned_environment(cap,a.device,paths["compute"],paths["bindings"],paths["raster"],compiler,out/"shader-cache")
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
     plan={"format":"wormhole-v07-typed-launch-plan-v1","revision":a.revision,"ci_run":a.ci_run,
+          "ci_completion_independently_verified":False,"raster_identity_verified":False,
+          "combined_xmem_execution_verified":False,
           "device":a.device,"candidate_checksums_sha256":build["checksums_sha256"],
           "overlay_manifest_sha256":sup.digest(providers/"manifest.json"),
           "private_inputs":inputs,"bundle":str(bundle),"overlay":str(providers),
