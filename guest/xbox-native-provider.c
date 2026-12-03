@@ -10,6 +10,7 @@
 #include "frame-clock.h"
 #include <initguid.h>
 #include <d3d12.h>
+#include "retail-layout-abi.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -3322,10 +3323,10 @@ static HRESULT retail_address_resource(Device *d,uint64_t address,const D3D12_RE
     return retail_address_buffer(d,address,desc,state,clear,iid,out);
 }
 static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
-                                          D3D12_BARRIER_LAYOUT initial,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
+                                          uint32_t initial,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);
     if(SUCCEEDED(hr)){
-        if(initial==D3D12_BARRIER_LAYOUT_UNDEFINED||initial==D3D12_BARRIER_LAYOUT_COMMON)
+        if(initial==WH_BARRIER_LAYOUT_UNDEFINED||initial==WH_BARRIER_LAYOUT_COMMON)
             hr=retail_address_resource(d,address,desc,D3D12_RESOURCE_STATE_COMMON,clear,iid,out);
         else if(retail_attachment_desc(desc)){
             D3D12_RESOURCE_STATES state;
@@ -3339,8 +3340,8 @@ static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12
             }
             hr=retail_address_attachment(d,address,desc,state,clear,iid,out);
         }
-        else if(retail_xg_desc(desc)&&(initial==D3D12_BARRIER_LAYOUT_COPY_SOURCE||initial==D3D12_BARRIER_LAYOUT_COPY_DEST))
-            hr=retail_address_texture(d,address,desc,initial==D3D12_BARRIER_LAYOUT_COPY_SOURCE?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_COPY_DEST,clear,iid,out);
+        else if(retail_xg_desc(desc)&&(initial==WH_BARRIER_LAYOUT_COPY_SOURCE||initial==WH_BARRIER_LAYOUT_COPY_DEST))
+            hr=retail_address_texture(d,address,desc,initial==WH_BARRIER_LAYOUT_COPY_SOURCE?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_COPY_DEST,clear,iid,out);
         else hr=E_NOTIMPL;
     }
     retail_resource_trace(133,desc,initial,hr);return hr;
@@ -3368,7 +3369,7 @@ static HRESULT WINAPI retail_committed(Device *d,const D3D12_HEAP_PROPERTIES *he
 /* Device11 slot 127 adds an enhanced-barrier layout and format list to
  * committed creation. Translate only layouts represented by the native path. */
 static HRESULT WINAPI retail_committed_layout(Device *d,const D3D12_HEAP_PROPERTIES *heap,D3D12_HEAP_FLAGS flags,
-    const D3D12_RESOURCE_DESC *desc,D3D12_BARRIER_LAYOUT initial,const D3D12_CLEAR_VALUE *clear,
+    const D3D12_RESOURCE_DESC *desc,uint32_t initial,const D3D12_CLEAR_VALUE *clear,
     void *session,UINT count,const DXGI_FORMAT *formats,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);
     if(FAILED(hr))return hr;
@@ -3377,15 +3378,15 @@ static HRESULT WINAPI retail_committed_layout(Device *d,const D3D12_HEAP_PROPERT
     else {
         D3D12_RESOURCE_STATES state;
         switch(initial){
-        case D3D12_BARRIER_LAYOUT_UNDEFINED:case D3D12_BARRIER_LAYOUT_COMMON:state=D3D12_RESOURCE_STATE_COMMON;break;
-        case D3D12_BARRIER_LAYOUT_RENDER_TARGET:state=D3D12_RESOURCE_STATE_RENDER_TARGET;break;
-        case (D3D12_BARRIER_LAYOUT)4:state=D3D12_RESOURCE_STATE_DEPTH_WRITE;break;
-        case (D3D12_BARRIER_LAYOUT)5:state=D3D12_RESOURCE_STATE_DEPTH_READ;break;
-        case (D3D12_BARRIER_LAYOUT)6:state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;break;
-        case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;
-        case D3D12_BARRIER_LAYOUT_COPY_SOURCE:state=D3D12_RESOURCE_STATE_COPY_SOURCE;break;
-        case D3D12_BARRIER_LAYOUT_COPY_DEST:state=D3D12_RESOURCE_STATE_COPY_DEST;break;
-        case D3D12_BARRIER_LAYOUT_GENERIC_READ:state=D3D12_RESOURCE_STATE_GENERIC_READ;break;
+        case WH_BARRIER_LAYOUT_UNDEFINED:case WH_BARRIER_LAYOUT_COMMON:state=D3D12_RESOURCE_STATE_COMMON;break;
+        case WH_BARRIER_LAYOUT_RENDER_TARGET:state=D3D12_RESOURCE_STATE_RENDER_TARGET;break;
+        case (uint32_t)4:state=D3D12_RESOURCE_STATE_DEPTH_WRITE;break;
+        case (uint32_t)5:state=D3D12_RESOURCE_STATE_DEPTH_READ;break;
+        case (uint32_t)6:state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;break;
+        case WH_BARRIER_LAYOUT_UNORDERED_ACCESS:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;
+        case WH_BARRIER_LAYOUT_COPY_SOURCE:state=D3D12_RESOURCE_STATE_COPY_SOURCE;break;
+        case WH_BARRIER_LAYOUT_COPY_DEST:state=D3D12_RESOURCE_STATE_COPY_DEST;break;
+        case WH_BARRIER_LAYOUT_GENERIC_READ:state=D3D12_RESOURCE_STATE_GENERIC_READ;break;
         default:hr=E_NOTIMPL;state=D3D12_RESOURCE_STATE_COMMON;break;
         }
         if(SUCCEEDED(hr))hr=create_resource(d,heap,flags,desc,state,clear,iid,out);
@@ -3661,7 +3662,7 @@ static const char *retail_buffer_srv_record(const D3D12_RESOURCE_DESC *shape,uin
     }else{
         stride=v->StructureByteStride;
         if(view->Format!=DXGI_FORMAT_UNKNOWN||v->Flags||!stride||stride%4||
-           stride>D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)return "structured-format";
+           stride>WH_STRUCTURED_STRIDE_MAX)return "structured-format";
         if(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)return "srv-flags";
         alignment=4;
         control=0xfacu|(22u<<12)|(1u<<24);

@@ -657,7 +657,7 @@ fn timestamp_frequency_hz(period:f32,bits:u32)->Option<u64>{
 
 #[cfg(test)]
 mod timestamp_frequency_tests{
-    use super::timestamp_frequency_hz;
+    use super::*;
     #[test]
     fn timestamp_frequency_conversion(){
         for (period,bits,hz) in [(1.0,64,1_000_000_000),(2.0,36,500_000_000),
@@ -3304,6 +3304,51 @@ void main(){
             let expected=input.into_iter().flat_map(|i|(3*i+7).to_le_bytes()).collect::<Vec<_>>();
             assert_eq!(s.read(staging,256,128)?,expected);
             s.image_destroy(src)?;s.image_destroy(dst)?;s.destroy(staging)
+        }).unwrap();
+        context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod timestamp_execution_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan 1.3 and the validation layer"]
+    fn native_timestamp_record_resolve_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let hz=s.queue_timestamp_frequency()?.ok_or(Error::Invalid)?;
+            let id=s.query_heap_create(1,2,0)?;
+            let pool=s.query_pools.get(&id).ok_or(Error::Backend)?.0;
+            let buf=s.create(4096)?;
+            let handle=s.range(buf,0,4096)?.handle;
+            for pattern in [0x12345678,0x76543210]{
+                s.write(buf,0,&[0xa7;32])?;
+                s.submit(|d,cb|unsafe{
+                    d.cmd_reset_query_pool(cb,pool,0,2);
+                    d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::TOP_OF_PIPE,pool,0);
+                    d.cmd_fill_buffer(cb,handle,32,4064,pattern);
+                    d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::ALL_COMMANDS,pool,1);
+                    d.cmd_copy_query_pool_results(cb,pool,0,2,handle,0,16,
+                        vk::QueryResultFlags::TYPE_64|vk::QueryResultFlags::WITH_AVAILABILITY|vk::QueryResultFlags::WAIT);
+                })?;
+                let mut host=[[0u64;2];2];
+                unsafe{s.device.get_query_pool_results(pool,0,&mut host,
+                    vk::QueryResultFlags::TYPE_64|vk::QueryResultFlags::WITH_AVAILABILITY)?;}
+                let raw=s.read(buf,0,32)?;
+                for i in 0..2{
+                    let value=u64::from_le_bytes(raw[i*16..i*16+8].try_into().unwrap());
+                    let available=u64::from_le_bytes(raw[i*16+8..i*16+16].try_into().unwrap());
+                    assert!(available!=0&&host[i][1]!=0);
+                    assert_eq!(value,host[i][0]);
+                }
+                assert_eq!(s.read(buf,32,4)?,pattern.to_le_bytes());
+            }
+            s.destroy(buf)?;s.query_heap_destroy(id)?;
+            assert!(s.query_heap_destroy(id).is_err());
+            assert_eq!(s.query_count,0);
+            println!("V07 NATIVE_TIMESTAMP_RECORD_RESOLVE PASS hz={hz} queries=2 repetitions=2");
+            Ok(())
         }).unwrap();
         context.close().unwrap();
     }
