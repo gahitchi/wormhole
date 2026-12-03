@@ -321,6 +321,36 @@ mod copy_batch_tests{
     }
 }
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
+// Only consecutive dispatches with identical pipeline and layout can
+// reuse push state here. A new recording group always starts unbound.
+fn same_compute_push(previous:Option<&NativeDispatch>,next:&NativeDispatch)->bool{
+    previous.is_some_and(|p|p.0==next.0&&p.1==next.1&&p.4==next.4)
+}
+#[cfg(test)]
+mod compute_record_state_tests{
+    use super::*;
+    use ash::vk::Handle;
+    #[test]fn push_reuse_requires_exact_pipeline_layout_and_bytes(){
+        let a=(vk::Pipeline::from_raw(1),vk::PipelineLayout::from_raw(2),vk::DescriptorSet::from_raw(3),0,[0;128]);
+        let mut b=a;b.3=256;
+        assert!(!same_compute_push(None,&a));
+        assert!(same_compute_push(Some(&a),&b));
+        b.4[127]=1;
+        assert!(!same_compute_push(Some(&a),&b));
+        b=a;b.1=vk::PipelineLayout::from_raw(4);
+        assert!(!same_compute_push(Some(&a),&b));
+        b=a;b.0=vk::Pipeline::from_raw(5);
+        assert!(!same_compute_push(Some(&a),&b));
+        let mut previous=None;
+        let batch=[a,a,a,b,b,a];
+        let mut writes=0;
+        for next in &batch{
+            if !same_compute_push(previous,next){writes+=1;}
+            previous=Some(next);
+        }
+        assert_eq!(writes,3);
+    }
+}
 type RootData=(u64,[u8;128]);
 enum OrderedGroup{
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
@@ -1278,15 +1308,19 @@ impl Store{
     pub(crate) fn copy_many_async(&mut self,items:&[[u64;5]])->Result<u64>{
         self.copy_many_inner(items,true)
     }
+    fn plan_copy(&self,[src,so,dst,doff,size]:[u64;5])->Result<NativeCopy>{
+        if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
+        let (a,so)=self.transfer_range(src,so,size)?;let (b,doff)=self.transfer_range(dst,doff,size)?;
+        let se=so.checked_add(size).ok_or(Error::Invalid)?;
+        let de=doff.checked_add(size).ok_or(Error::Invalid)?;
+        if a==b&&so<de&&doff<se{return Err(Error::Invalid);}
+        Ok((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)))
+    }
     fn plan_copies(&self,items:&[[u64;5]])->Result<Vec<NativeCopy>>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
-        let mut native=Vec::with_capacity(items.len());
-        for &[src,so,dst,doff,size] in items{
-            if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
-            let (a,so)=self.transfer_range(src,so,size)?;let (b,doff)=self.transfer_range(dst,doff,size)?;
-            if a==b&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
-            native.push((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)));
-        }
+        let mut native=Vec::new();
+        native.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
+        for &item in items{native.push(self.plan_copy(item)?);}
         Ok(native)
     }
     fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy],policy:CopyPolicy){
@@ -1317,11 +1351,18 @@ impl Store{
         });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
-        let native=self.plan_copies(items)?;
         let policy=self.copy_policy;
-        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
-        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
-        println!("V06C COPY_BATCH count={} submissions=1",native.len());
+        // A common one-region upload/copy needs neither a heap allocation
+        // nor a dependency scan. Use the same preflight as larger batches.
+        let ticket=if let [item]=items{
+            let (src,dst,region)=self.plan_copy(*item)?;
+            self.enqueue(|d,cb|unsafe{d.cmd_copy_buffer(cb,src,dst,&[region])})?
+        }else{
+            let native=self.plan_copies(items)?;
+            self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
+        };
+        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",items.len());}else{self.drain()?;}
+        println!("V06C COPY_BATCH count={} submissions=1",items.len());
         Ok(ticket)
     }
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
@@ -1521,7 +1562,8 @@ impl Store{
     fn record_compute(d:&Device,cb:vk::CommandBuffer,commands:&[NativeDispatch]){
         unsafe{
             let mut previous=vk::Pipeline::null();
-            for (i,&(pipe,layout,set,dynamic,push)) in commands.iter().enumerate(){
+            for (i,command) in commands.iter().enumerate(){
+                let &(pipe,layout,set,dynamic,ref push)=command;
                 if i!=0{
                     let barriers=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -1533,7 +1575,9 @@ impl Store{
                     d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
                     previous=pipe;
                 }
-                d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
+                if !same_compute_push(i.checked_sub(1).map(|p|&commands[p]),command){
+                    d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,push);
+                }
                 d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[dynamic]);
                 d.cmd_dispatch(cb,1,1,1);
             }

@@ -1,12 +1,12 @@
 name: Native Vulkan command storage
 on:
   push:
-    branches: [perf/native-vulkan-command-storage]
+    branches: [perf/native-vulkan-command-storage, perf/native-vulkan-command-fastpath]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-command-storage.yml'
   pull_request:
-    branches: [perf/native-vulkan-resource-index]
+    branches: [perf/native-vulkan-resource-index, perf/native-vulkan-compiler-bounded-cache]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-command-storage.yml'
