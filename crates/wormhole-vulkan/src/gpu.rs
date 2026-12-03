@@ -2033,7 +2033,7 @@ impl RetailRasterKey{
         };
         let depth=match self.depth_stencil{
             0=>vk::Format::UNDEFINED,
-            20=>vk::Format::D32_SFLOAT_S8_UINT,
+            20|0x10014=>vk::Format::D32_SFLOAT_S8_UINT,
             _=>return Err("unsupported retail depth/stencil format".into()),
         };
         Ok((color,depth))
@@ -2127,12 +2127,15 @@ impl RetailRaster{
         let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).sample_mask(&mask);
         // A declared DSV format does not imply enabled depth/stencil tests.
         let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(false).depth_write_enable(false).stencil_test_enable(false);
+        let depth_test=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true)
+            .depth_compare_op(vk::CompareOp::LESS).stencil_test_enable(false);
         let attachments=[vk::PipelineColorBlendAttachmentState::default().blend_enable(false).color_write_mask(vk::ColorComponentFlags::from_raw(15))];
         let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
         let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
         let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
         let mut pipelines=BTreeMap::new();
-        for color in [28,29,26]{for depth_stencil in [0,20]{
+        for color in [28,29,26]{for depth_stencil in [0,20,0x10014]{
+            if depth_stencil==0x10014&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()!=Ok("1"){continue;}
             let key=RetailRasterKey{color,depth_stencil};let (color_format,depth_format)=key.formats()?;
             let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
             if !features(color_format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) ||
@@ -2143,7 +2146,8 @@ impl RetailRaster{
             let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats)
                 .depth_attachment_format(depth_format).stencil_attachment_format(depth_format);
             let info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)
-                .viewport_state(&viewport).rasterization_state(&raster).multisample_state(&samples).depth_stencil_state(&depth_state)
+                .viewport_state(&viewport).rasterization_state(&raster).multisample_state(&samples)
+                .depth_stencil_state(if depth_stencil==0x10014{&depth_test}else{&depth_state})
                 .color_blend_state(&blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
             let pipeline=r.save_pipeline(unsafe{d.create_graphics_pipelines(r.cache,&[info],None)})?;
             pipelines.insert(key,pipeline);
@@ -2172,14 +2176,18 @@ impl RetailRaster{
         unsafe{self.device.update_descriptor_sets(&writes,&[]);}
         Ok((pipeline,self.layout,set))
     }
-    pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,count:u32,first:u32,initialized:bool){
+    pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,count:u32,first:u32,initialized:bool,depth_view:Option<vk::ImageView>){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         // DXC used no invert-y switch. Negative viewport converts D3D clip Y.
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
         let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
             .load_op(if initialized{vk::AttachmentLoadOp::LOAD}else{vk::AttachmentLoadOp::DONT_CARE}).store_op(vk::AttachmentStoreOp::STORE)];
         unsafe{
-            d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments));
+            let depth=vk::RenderingAttachmentInfo::default().image_view(depth_view.unwrap_or(vk::ImageView::null()))
+                .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE);
+            let mut rendering=vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments);
+            if depth_view.is_some(){rendering=rendering.depth_attachment(&depth).stencil_attachment(&depth);}
+            d.cmd_begin_rendering(cb,&rendering);
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
             d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,3,&[set],&[]);
