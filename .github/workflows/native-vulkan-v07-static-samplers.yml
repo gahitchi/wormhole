@@ -69,6 +69,7 @@ jobs:
         run: |
           set -euo pipefail
           x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-guest-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-guest-e2e.exe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-texture-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-texture-e2e.exe"
           CARGO_TARGET_DIR="$RUNNER_TEMP/e2e-target" cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked --bin native-host
       - name: Real guest to native Vulkan execution
         shell: bash
@@ -83,6 +84,8 @@ jobs:
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-e2e" | tee "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1' "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
+          python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
+          grep -F 'V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1' "$RUNNER_TEMP/typed-texture-e2e.log"
       - name: Retain guest ABI control evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -93,4 +96,7 @@ jobs:
             ${{ runner.temp }}/typed-e2e.log
             ${{ runner.temp }}/typed-e2e/host.log
             ${{ runner.temp }}/typed-e2e/guest.log
+            ${{ runner.temp }}/typed-texture-e2e.log
+            ${{ runner.temp }}/typed-texture-e2e/host.log
+            ${{ runner.temp }}/typed-texture-e2e/guest.log
           if-no-files-found: warn
