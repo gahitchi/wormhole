@@ -18,3 +18,15 @@ jobs:
         run: cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib retail_
       - name: Native host typecheck
         run: cargo +1.85.1 check --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host
+      - name: Install software Vulkan and validation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvulkan1 mesa-vulkan-drivers vulkan-validationlayers glslang-tools
+      - name: Real descriptor dispatch and readback
+        run: |
+          set -euo pipefail
+          export VK_ICD_FILENAMES="$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)"
+          test -n "$VK_ICD_FILENAMES"
+          export WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV="$RUNNER_TEMP/retail-descriptor.spv"
+          glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/retail_descriptor.comp -o "$WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV"
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --test retail_descriptor_vulkan -- --ignored --nocapture
