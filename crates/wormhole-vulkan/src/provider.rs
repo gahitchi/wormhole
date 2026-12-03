@@ -622,6 +622,15 @@ pub unsafe extern "C" fn wh_native_bvh_prebuild_v2(id:u64,count:u32,stride:u64,f
         unsafe{out.write_unaligned(sizes.result);out.add(1).write_unaligned(sizes.scratch);}Ok(())})
 }
 
+/// Query the selected native device clock; unsupported timestamp domains
+/// leave the output untouched and do not poison a healthy session.
+pub fn queue_timestamp_frequency(id:u64,out:&mut u64)->i32{
+    status(||{
+        let hz=metadata_call(id,|s|s.queue_timestamp_frequency())?.ok_or(UNSUPPORTED)?;
+        *out=hz;Ok(())
+    })
+}
+
 /// Allocate a real native query pool; no query result is implied.
 /// Safety: out points to one writable u64.
 #[no_mangle]

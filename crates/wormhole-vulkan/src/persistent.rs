@@ -646,6 +646,32 @@ pub(crate) struct Store{
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
+// Vulkan timestampPeriod is nanoseconds per device timestamp tick.
+ // Round to the nearest representable whole tick per second; never saturate.
+fn timestamp_frequency_hz(period:f32,bits:u32)->Option<u64>{
+    if !(1..=64).contains(&bits)||!period.is_finite()||period<=0.0{return None;}
+    let hz=(1_000_000_000.0f64/f64::from(period)).round();
+    if !hz.is_finite()||hz<1.0||hz>=18_446_744_073_709_551_616.0{return None;}
+    Some(hz as u64)
+}
+
+#[cfg(test)]
+mod timestamp_frequency_tests{
+    use super::timestamp_frequency_hz;
+    #[test]
+    fn timestamp_frequency_conversion(){
+        for (period,bits,hz) in [(1.0,64,1_000_000_000),(2.0,36,500_000_000),
+            (0.5,64,2_000_000_000),(3.0,48,333_333_333),(6.0,64,166_666_667)]{
+            assert_eq!(timestamp_frequency_hz(period,bits),Some(hz));
+        }
+        for period in [0.0,-1.0,f32::NAN,f32::INFINITY,f32::NEG_INFINITY,f32::MAX,f32::MIN_POSITIVE]{
+            assert_eq!(timestamp_frequency_hz(period,64),None);
+        }
+        assert_eq!(timestamp_frequency_hz(1.0,0),None);
+        assert_eq!(timestamp_frequency_hz(1.0,65),None);
+    }
+}
+
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let raytrace=if raytrace{Some(crate::raytrace::NativeBuilder::new(instance,physical,device)?)}else{None};
@@ -2854,6 +2880,20 @@ impl Store{
     }
     pub(crate) fn raytrace_prebuild(&self,count:u32,stride:u64)->Result<crate::raytrace::Sizes>{
         self.raytrace.as_ref().ok_or(Error::Invalid)?.sizes(count,stride)
+    }
+    // Immutable properties of the physical queue family used by every logical queue.
+    // No queue drain, timestamp submission or CPU clock substitution is required.
+    pub(crate) fn queue_timestamp_frequency(&self)->Result<Option<u64>>{
+        let families=unsafe{self.instance.get_physical_device_queue_family_properties(self.physical)};
+        let family=families.get(self.family as usize).ok_or(Error::Backend)?;
+        let props=unsafe{self.instance.get_physical_device_properties(self.physical)};
+        let period=props.limits.timestamp_period;
+        let frequency=timestamp_frequency_hz(period,family.timestamp_valid_bits);
+        if let Some(hz)=frequency{
+            println!("V07 QUEUE_TIMESTAMP_FREQUENCY family={} valid_bits={} period_ns={} hz={hz}",
+                self.family,family.timestamp_valid_bits,period);
+        }
+        Ok(frequency)
     }
     // Query pools are device-owned objects; allocation does not imply a
     // query has been recorded, completed or made available for readback.

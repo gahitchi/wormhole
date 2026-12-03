@@ -1,0 +1,41 @@
+name: V07 native queue timestamp frequency
+on:
+  push:
+    branches: [v07/rtx4050-queue-timestamp-frequency]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  timestamp-software:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install software Vulkan and cross compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers gcc-mingw-w64-x86-64
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Conversion and wire regression
+        run: |
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib timestamp_frequency_conversion
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host transport_tests -- --skip retail_line_wire_vulkan --skip queue_timestamp_frequency_wire_vulkan
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host queue_timestamp_frequency_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/timestamp-wire.log"
+          grep -q 'V07 QUEUE_TIMESTAMP_FREQUENCY' "$RUNNER_TEMP/timestamp-wire.log"
+          ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/timestamp-wire.log"
+      - name: Compile production provider and retail interface control
+        run: |
+          cc=x86_64-w64-mingw32-gcc
+          f=crates/wormhole-vulkan/fixtures
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c "$f/xbox-native-provider.def" -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
+      - name: Retain software evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timestamp-software
+          path: ${{ runner.temp }}/timestamp-wire.log
+          if-no-files-found: warn

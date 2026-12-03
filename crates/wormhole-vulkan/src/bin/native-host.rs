@@ -153,6 +153,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
         },
         81 if b.len()==8=>result(p::retail_release_images(id,u64_at(b,0)),vec![]),
+        82 if b.is_empty()=>{
+            let mut hz=0u64;let code=p::queue_timestamp_frequency(id,&mut hz);
+            result(code,hz.to_le_bytes().to_vec())
+        },
         71 if (10..=2*1024*1024+8).contains(&b.len())=>{let mut out=0;let code=p::retail_compute_create(id,b,&mut out);result(code,out.to_le_bytes().to_vec())},
         24 if b.len()==8=>result(p::wh_native_graphics_destroy_v2(id,u64_at(b,0)),vec![]),
         25 if b.len()==8=>{let mut h=0;let code=unsafe{p::wh_native_heap_create_v2(id,u64_at(b,0),&mut h)};result(code,h.to_le_bytes().to_vec())},
@@ -283,6 +287,21 @@ mod transport_tests{
         try_resize(&mut buffer,2).unwrap();
         assert_eq!(buffer,[7,8]);
         assert_eq!(zeroed(4).unwrap(),[0,0,0,0]);
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3 and the validation layer"]
+    fn queue_timestamp_frequency_wire_vulkan(){
+        let mut session=Session{id:None};
+        let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
+        let mut call=|op,b:&[u8]|dispatch(&mut session,b"/",&arena,op,b,&mut scratch);
+        assert_eq!(call(82,&[]),Err(INVALID));
+        call(1,&0u32.to_le_bytes()).unwrap();
+        assert_eq!(call(82,&[0]),Err(INVALID));
+        let first=call(82,&[]).unwrap();
+        assert_eq!(first.len(),8);assert!(u64_at(&first,0)>0);
+        assert_eq!(call(82,&[]).unwrap(),first);
+        call(2,&[]).unwrap();
+        assert_eq!(call(82,&[]),Err(INVALID));
     }
     #[test]
     #[ignore="requires Vulkan 1.3 and the validation layer"]

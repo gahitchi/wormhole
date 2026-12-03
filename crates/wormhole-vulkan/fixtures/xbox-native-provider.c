@@ -2422,6 +2422,18 @@ static HRESULT WINAPI retail_queue_signal(RetailQueue *q,Fence *f,uint64_t value
 static HRESULT WINAPI retail_queue_wait(RetailQueue *q,Fence *f,uint64_t value){
     return queue_wait(q->core,f,value);
 }
+/* The guest queues share the native session's selected Vulkan queue family.
+ * Query the native clock domain, not the CPU performance counter. */
+static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *frequency){
+    if(!frequency)return E_POINTER;
+    uint8_t result[8];
+    HRESULT hr=status(wh_rpc_call(&q->core->obj.parent->rpc,82,NULL,0,result,sizeof(result)));
+    if(FAILED(hr))return hr;
+    uint64_t value=wh_get64(result);
+    if(!value)return E_FAIL;
+    *frequency=value;
+    return S_OK;
+}
 static HRESULT WINAPI retail_queue_signal_x(RetailQueue *q,Fence *f,uint64_t value,UINT flush){
     if (flush!=0 && flush!=0x08000000) return E_NOTIMPL;
     return queue_signal(q->core,f,value);
@@ -3094,6 +3106,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_queue_vt,10,retail_execute);
     SLOT(retail_queue_vt,16,retail_queue_signal);
     SLOT(retail_queue_vt,17,retail_queue_wait);
+    SLOT(retail_queue_vt,18,retail_queue_timestamp_frequency);
     SLOT(retail_queue_vt,25,retail_queue_signal_x);
     SLOT(retail_queue_vt,32,retail_present);
     return TRUE;
