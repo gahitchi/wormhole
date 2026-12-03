@@ -1,0 +1,33 @@
+{
+  "scope": "physical_consolidated_launch_qualification",
+  "revision": "88255520841b63c351ff3525e4c41703b2096636",
+  "passed": true,
+  "software": false,
+  "device": "10de:28e1",
+  "cargo_profile": "native-tuned",
+  "capacity_profile": {
+    "WORMHOLE_NATIVE_MVP_CAPACITY": "1",
+    "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB": "256",
+    "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB": "192",
+    "WORMHOLE_NATIVE_GPU_ARENA_MIB": "96",
+    "WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB": "512"
+  },
+  "dynamic_present": true,
+  "title_execution_authorized": false,
+  "title_execution_verified": false,
+  "actual_xmem_loaded": true,
+  "actual_xmem_transfer_verified": false,
+  "receipt_sha256": "d643a52621197d25c75750e47dd409a05c92e70d3690ba925c3504fc561cc7f1",
+  "supervision_sha256": "de8663e0218f654d9519b5dacb3cde0246052387e9d517944106e47b07f0cf7d",
+  "production_probe_sha256": "ff03fdd1099fa5b339425b865611dde1257bbecc870608145de043abc9786b04",
+  "summary_sha256": "8b5e2ea05600c71118c0a96c0a24e907bed69ba2fe1af9a08a3f6a513546ee73",
+  "bundle_manifest_sha256": "c9cd73fe33a630eeb2c9619b58bf22c408566fc650bf9bfd250ae8a6bf0c819e",
+  "allocator_state_control": {
+    "retained": 1,
+    "replacement": 1,
+    "invalid": 3,
+    "packet_rejected": 2,
+    "invoked": 0
+  },
+  "evidence": "User-reported local terminal output; raw receipts retained locally. Retail callback control and title execution remain pending."
+}
