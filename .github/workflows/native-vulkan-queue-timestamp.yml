@@ -37,6 +37,8 @@ jobs:
           ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/calibration.log"
           cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined crates/wormhole-vulkan/fixtures/clock-calibration-test.c -o "$RUNNER_TEMP/calibration-test"
           "$RUNNER_TEMP/calibration-test"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined,address crates/wormhole-vulkan/fixtures/timestamp-writeback-test.c -o "$RUNNER_TEMP/timestamp-writeback-test"
+          "$RUNNER_TEMP/timestamp-writeback-test"
       - name: Compile production provider and retail interface control
         run: |
           cc=x86_64-w64-mingw32-gcc

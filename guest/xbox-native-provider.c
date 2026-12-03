@@ -9,6 +9,7 @@
 #include "fence-state.h"
 #include "frame-clock.h"
 #include "clock-calibration.h"
+#include "timestamp-writeback.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -2165,7 +2166,7 @@ static int state_recording(List *l,int compute){
 }
 /* Xbox list slots 28/29/30, independently reviewed against the pinned
  * upstream ABI. Timestamp EndQuery writes a tick; BeginQuery is invalid.
- * Only direct/compute lists and native, non-external buffers are admitted. */
+ * Direct/compute lists; external destinations use staged writeback. */
 static int timestamp_heap_range(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT first,UINT count){
     if(!child(heap?&heap->obj:NULL,l->obj.parent,QUERYHEAP)||!count||
        first>=heap->desc.Count||count>heap->desc.Count-first){l->error=E_INVALIDARG;return 0;}
@@ -2669,12 +2670,43 @@ static HRESULT sync_xg_texture(Resource *r,int download){
     if(SUCCEEDED(hr)&&!download)hr=status(wh_rpc_call(&r->obj.parent->rpc,line?77:69,packet,bytes+8,NULL,0));
     free(packet);return hr;
 }
+/* A timestamp-only batch can publish final mirror bytes after retirement
+ * only when every overlapping physical interval refers to the same
+ * logical mirror bytes. Otherwise replaying final mirrors would reorder
+ * physical aliases. Guest CPU access/remapping is externally serialized. */
+static void preflight_timestamp_backings(UINT count,List *const *lists){
+    WhTimestampProjection plan={0};
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
+        TimestampOp *op=&lists[i]->timestamps[j];
+        if(!op->dst||!op->dst->backing)continue;
+        WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
+        uint64_t bytes=(uint64_t)op->count*8;
+        if(FAILED(writable_projection(op->dst,op->offset,bytes,&lease,runs,&n))){
+            wh_timestamp_projection_clear(&plan);fatal("invalid timestamp backing projection");
+        }
+        uint64_t pos=0;int valid=n>0&&n<=WH_MAX_RUNS;
+        for(uint32_t k=0;valid&&k<n;k++){
+            if(!runs[k].bytes||runs[k].bytes>bytes-pos){valid=0;break;}
+            valid=wh_timestamp_projection_add(&plan,(WhTimestampRange){
+                runs[k].address,runs[k].bytes,op->dst->id,op->offset+pos});
+            pos+=runs[k].bytes;
+        }
+        wh_backing_release(&lease);
+        if(!valid||pos!=bytes){
+            wh_timestamp_projection_clear(&plan);fatal("timestamp backing projection exceeds bounds");
+        }
+    }
+    int valid=wh_timestamp_projection_validate(&plan);
+    wh_timestamp_projection_clear(&plan);
+    if(!valid)fatal("aliased timestamp backing ranges unsupported");
+}
 static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,total_timestamps=0;
-    Resource *timestamp_backing=NULL;
+    int timestamp_backing=0;
+    size_t resolved_queries=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
@@ -2682,13 +2714,10 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->timestamp_count;j++){
             TimestampOp *op=&l->timestamps[j];
             if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count,op->direct_address))fatal("timestamp resolve destination changed");
-            if(op->dst&&op->dst->backing){
-                if(timestamp_backing&&timestamp_backing!=op->dst)fatal("multiple external timestamp destinations unsupported");
-                timestamp_backing=op->dst;
-                WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
-                if(FAILED(writable_projection(op->dst,op->offset,(uint64_t)op->count*8,&lease,runs,&n)))
-                    fatal("invalid timestamp backing projection");
-                wh_backing_release(&lease);
+            if(op->dst){
+                if(op->count>65536-resolved_queries)fatal("timestamp resolve exceeds native limit");
+                resolved_queries+=op->count;
+                if(op->dst->backing)timestamp_backing=1;
             }
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
@@ -2697,11 +2726,13 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
     }
-    // A single external timestamp mirror may be published after the
-    // synchronous ordered batch retires. Do not allow arbitrary consumers
-    // or other external aliases until point-of-use synchronization exists.
-    if(timestamp_backing&&(total_dispatch||total_copy||total_image))
-        fatal("mixed external timestamp submission unsupported");
+    // External timestamp mirrors may be published after retirement only
+    // if their physical projections cannot reorder aliased writes.
+    if(timestamp_backing){
+        if(total_dispatch||total_copy||total_image)
+            fatal("mixed external timestamp submission unsupported");
+        preflight_timestamp_backings(count,lists);
+    }
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
     int external=0;
@@ -2793,7 +2824,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             unsigned written=0;
             for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
                 TimestampOp *op=&lists[i]->timestamps[j];
-                if(op->dst!=timestamp_backing)continue;
+                if(!op->dst||!op->dst->backing)continue;
                 if(FAILED(download_virtual(op->dst,op->offset,(uint64_t)op->count*8)))
                     fatal("external timestamp writeback failed");
                 written+=op->count;
