@@ -37,6 +37,7 @@ typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
 typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
 typedef UINT64 (WINAPI *Address)(void *);
 typedef void (WINAPI *TimestampAt)(void *,UINT64,UINT,UINT,UINT);
+typedef void (WINAPI *DwordAt)(void *,UINT64,UINT,UINT,UINT);
 typedef void (WINAPI *Copy)(void *,void *,UINT64,void *,UINT64,UINT64);
 #define METHOD(obj,index,type) ((type)(*(Slot **)(obj))[index])
 #define CHECK(test) do{if(!(test)){fprintf(stderr,"timestamp control failed line %d\n",__LINE__);return 1;}}while(0)
@@ -141,6 +142,27 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
         if(!pass)CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     }
     CHECK(METHOD(source,2,Release)(source)==4);
+    /* Source remains retained by the list. Reacquire its caller reference
+     * before resetting, which releases the previous recording. */
+    METHOD(source,1,Release)(source);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    DwordAt dw=METHOD(list,71,DwordAt);
+    dw(list,va+1,1,0,0);CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    dw(list,va,1,1,0);CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    dw(list,va+4,0x11223344,0,0);
+    METHOD(list,15,Copy)(list,dst,0,source,4,4);
+    dw(list,va+4,0x55667788,0,0);
+    METHOD(list,15,Copy)(list,dst,4,source,4,4);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    void *data=NULL;D3D12_RANGE eight={0,8},none={0,0};
+    CHECK(METHOD(dst,8,Map)(dst,0,&eight,&data)==S_OK&&data);
+    UINT values[2];memcpy(values,data,8);CHECK(values[0]==0x11223344&&values[1]==0x55667788);
+    METHOD(dst,9,Unmap)(dst,0,&none);
+    CHECK(METHOD(source,2,Release)(source)==4);
+    printf("V07 GUEST DWORD NATIVE PASS type=%u exact=2 invalid=2\n",(unsigned)type);
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
@@ -251,8 +273,25 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     CHECK(!METHOD(readback,2,Release)(readback));CHECK(!METHOD(alloc,2,Release)(alloc));
     METHOD(dev,75,UnregisterPages)(dev,pool);
     CHECK(acquired()==released()&&notes()==2&&note_bytes()==64&&invalid()==0);
-    free_pages();FreeLibrary(xm);
     puts("V07 PRODUCTION XMEM TIMESTAMP PASS scatter=2 dependent_copy=1 guards=2 leases=balanced");
+    /* Raw arena control: no resource or registered pool names this page.
+     * The synthetic XMem export is the sole source of ownership. */
+    configure(9);memset(mem,0xa7,65536);
+    unsigned old_notes=notes(),old_bytes=note_bytes();
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    DwordAt dw=METHOD(list,71,DwordAt);
+    dw(list,0x10004,0x12345678,0,0);
+    dw(list,0x10008,0x87654321,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    UINT got[2];memcpy(got,mem+4,8);CHECK(got[0]==0x12345678&&got[1]==0x87654321);
+    for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
+    CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(acquired()==released()&&notes()==old_notes+2&&note_bytes()==old_bytes+8&&invalid()==0);
+    free_pages();FreeLibrary(xm);
+    puts("V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced");
     return 0;
 }
 static int base_control(Factory create){

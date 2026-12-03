@@ -18,9 +18,9 @@ typedef struct {
 static inline void wh_timestamp_projection_clear(WhTimestampProjection *p){
     free(p->ranges);*p=(WhTimestampProjection){0};
 }
-static inline int wh_timestamp_projection_add(WhTimestampProjection *p,WhTimestampRange r){
-    if(!r.resource||!r.physical||!r.bytes||
-       (r.physical|r.bytes|r.offset)%8||
+static inline int wh_timestamp_projection_add_aligned(WhTimestampProjection *p,WhTimestampRange r,unsigned alignment){
+    if((alignment!=4&&alignment!=8)||!r.resource||!r.physical||!r.bytes||
+       (r.physical|r.bytes|r.offset)%alignment||
        r.bytes>UINT64_MAX-r.physical||r.bytes>UINT64_MAX-r.offset||
        p->count>=WH_TIMESTAMP_PROJECTION_MAX)return 0;
     if(p->count==p->capacity){
@@ -32,6 +32,7 @@ static inline int wh_timestamp_projection_add(WhTimestampProjection *p,WhTimesta
     }
     p->ranges[p->count++]=r;return 1;
 }
+static inline int wh_timestamp_projection_add(WhTimestampProjection *p,WhTimestampRange r){return wh_timestamp_projection_add_aligned(p,r,8);}
 static inline int wh_timestamp_range_compare(const void *a,const void *b){
     const WhTimestampRange *x=a,*y=b;
     return (x->physical>y->physical)-(x->physical<y->physical);

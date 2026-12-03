@@ -36,6 +36,7 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalBackingRuns(uint64_t addr
     *count=needed;
     for(uint32_t i=0;i<needed;i++)runs[i]=(WhBackingRun){UINT64_C(0x200000)+i*WH_PAGE*2,WH_PAGE};
     if(mode==6||mode==7){if(needed!=2||!real_pages){SetLastError(ERROR_INVALID_ADDRESS);return FALSE;}runs[0]=(WhBackingRun){(uint64_t)(uintptr_t)real_pages,WH_PAGE};runs[1]=(WhBackingRun){(uint64_t)(uintptr_t)(real_pages+2*WH_PAGE),WH_PAGE};}
+    if(mode==9){if(needed!=1||address!=0x10000||!real_pages){SetLastError(ERROR_NOT_FOUND);return FALSE;}runs[0]=(WhBackingRun){(uint64_t)(uintptr_t)real_pages,WH_PAGE};}
     if(mode==2)runs[needed-1].bytes=WH_PAGE-4;
     if(mode==5)*count=needed+1;
     return hold(cookie);
@@ -45,7 +46,8 @@ __declspec(dllexport) unsigned WINAPI fixture_notes(void){return notes;}
 __declspec(dllexport) unsigned WINAPI fixture_note_bytes(void){return note_bytes;}
 __declspec(dllexport) unsigned WINAPI fixture_note_invalid(void){return note_invalid;}
 __declspec(dllexport) void WINAPI TuxBoxNotePhysicalWrite(uint64_t address,uint64_t bytes){
-    if(address!=UINT64_C(0x1ffe0)+note_bytes||!bytes||bytes>64-note_bytes||acquired==released)note_invalid++;
+    if(mode==9){if((address!=0x10004&&address!=0x10008)||bytes!=4||acquired==released)note_invalid++;}
+    else if(address!=UINT64_C(0x1ffe0)+note_bytes||!bytes||bytes>64-note_bytes||acquired==released)note_invalid++;
     notes++;note_bytes+=(unsigned)bytes;
 }
 __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalAccess(uint64_t address,uint64_t bytes,WhBackingRun *runs,uint32_t *count,uint64_t *cookie){

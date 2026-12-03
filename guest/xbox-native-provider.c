@@ -39,7 +39,7 @@ typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
 struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; WhAllocatorCallback command_memory; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
@@ -79,7 +79,7 @@ typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next; } List;
 _Static_assert(offsetof(List,write_cursor)==0x18 && offsetof(List,packet_end)==0x30 &&
                offsetof(List,pipeline_packets)==0x540,"retail command list packet layout");
-enum { ORDER_GLOBAL_BARRIER=192, ORDER_TIMESTAMP_FIRST=193, WIRE_GLOBAL_BARRIER=60, WIRE_TIMESTAMP_WRITE=83, WIRE_TIMESTAMP_RESOLVE=84 };
+enum { ORDER_GLOBAL_BARRIER=192, ORDER_TIMESTAMP_FIRST=193, WIRE_GLOBAL_BARRIER=60, WIRE_TIMESTAMP_WRITE=83, WIRE_TIMESTAMP_RESOLVE=84, WIRE_DWORD_WRITE=87 };
 typedef struct { Obj obj; WhFence backing; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 /* The Xbox Device11 startup ABI dispatches different queue methods and
@@ -167,7 +167,7 @@ static int pool_live(Device *d,uint64_t token){
     return 0;
 }
 static int backing_live(Resource *r){
-    return r->retail_addressed||!r->backing||(wh_mapping_live(&r->mapping)&&pool_live(r->obj.parent,r->pool));
+    return r->retail_addressed||!r->backing||(wh_mapping_live(&r->mapping)&&(r->dword_arena&&!r->pool?1:pool_live(r->obj.parent,r->pool)));
 }
 static int equal(const GUID *a,const GUID *b){return a&&b&&memcmp(a,b,sizeof(*a))==0;}
 static volatile LONG wh_xdxr_trace_active,wh_xdxr_trace_count;
@@ -305,7 +305,7 @@ static void clear_list(List *l){
     clear_args(&l->args);
     for(unsigned i=0;i<l->dispatch_count;i++){typed_release(l->dispatches[i].typed);release(&l->dispatches[i].pipeline->obj);if(l->dispatches[i].uav)release(&l->dispatches[i].uav->obj);clear_args(&l->dispatches[i].args);}
     for(unsigned i=0;i<l->timestamp_count;i++){
-        TimestampOp *op=&l->timestamps[i];release(&op->heap->obj);
+        TimestampOp *op=&l->timestamps[i];if(op->heap)release(&op->heap->obj);
         if(op->dst)release(&op->dst->obj);
     }
     l->timestamp_count=0;
@@ -2480,6 +2480,93 @@ static Resource *retain_addressed_buffer(Device *d,uint64_t address,uint64_t *of
  * lock and reject ambiguous ownership. External writes are staged.
  * One lazily allocated pool per recording; each packet is an ordered
  * EndQuery/Resolve pair. The list and deferred snapshots own the pool. */
+/* A null query heap tags a DWORD write; first holds the exact payload.
+ * Use the same ordered record ownership and deferred snapshot storage. */
+static uint64_t ordered_write_bytes(const TimestampOp *op){return op->heap?(uint64_t)op->count*8:4;}
+static unsigned ordered_write_kind(const TimestampOp *op){
+    return !op->heap?WIRE_DWORD_WRITE:op->dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE;
+}
+static void encode_ordered_write(uint8_t *p,const TimestampOp *op){
+    wh_put64(p,ordered_write_kind(op));
+    if(!op->heap){wh_put64(p+8,op->dst->id);wh_put64(p+16,op->offset);wh_put64(p+24,op->first);return;}
+    wh_put64(p+8,op->heap->id);wh_put64(p+16,op->first);
+    if(op->dst){wh_put64(p+24,op->count);wh_put64(p+32,op->dst->id);wh_put64(p+40,op->offset);}
+}
+static int dword_destination(List *l,Resource *dst,uint64_t offset){
+    if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+       dst->reserved||dst->mapped||!resource_resident(dst)||offset%4||!range(dst,offset,4))return 0;
+    if(dst->state!=D3D12_RESOURCE_STATE_COPY_DEST&&
+       !((dst->va||dst->retail_addressed)&&dst->state==D3D12_RESOURCE_STATE_COMMON))return 0;
+    return !dst->backing?!dst->retail_addressed:
+        l->obj.parent->xmem_writeback&&backing_live(dst)&&(dst->guest_va+offset)%4==0;
+}
+/* For a raw XMem address, create a private page mirror only after an
+ * authoritative dense access lease succeeds. No VirtualQuery-only fallback.
+ * Hold the mapping watch until the last list/snapshot reference retires. */
+static HRESULT dword_arena_mirror(Device *d,uint64_t base,Resource **out){
+    *out=NULL;
+    if(!d->xmem_access||!d->xmem_writeback||!base||base%WH_PAGE||base>UINT64_MAX-WH_PAGE)return E_NOTIMPL;
+    if(!d->xmem){
+        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))return E_NOTIMPL;
+        d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
+        if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;return E_NOTIMPL;}
+        subscribe_backing(d);
+    }
+    Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+    r->backing=calloc(1,sizeof(*r->backing));if(!r->backing){free(r);return E_OUTOFMEMORY;}
+    HRESULT hr=wh_mapping_attach(&r->mapping,base,WH_PAGE);
+    WhBacking lease={0};
+    if(SUCCEEDED(hr))hr=wh_access_acquire(base,WH_PAGE,&lease);
+    if(SUCCEEDED(hr)&&(!wh_mapping_live(&r->mapping)||!GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite")||
+        lease.count!=1||!writable_run(lease.runs[0].address,WH_PAGE)))hr=E_ACCESSDENIED;
+    wh_backing_release(&lease);
+    uint8_t b[8],result[8];wh_put64(b,WH_PAGE);
+    if(SUCCEEDED(hr))hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));
+    if(FAILED(hr)){wh_mapping_detach(&r->mapping);free(r->backing);free(r);return hr;}
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);
+    r->desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;r->desc.Width=WH_PAGE;
+    r->desc.Height=1;r->desc.DepthOrArraySize=1;r->desc.MipLevels=1;
+    r->desc.SampleDesc.Count=1;r->desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    r->heap.Type=D3D12_HEAP_TYPE_READBACK;r->state=D3D12_RESOURCE_STATE_COPY_DEST;
+    r->dword_arena=1;r->guest_va=base;r->backing->base=base;r->backing->bytes=WH_PAGE;
+    for(unsigned i=0;i<64;i++){
+        PagePool *pool=&d->pools[i];
+        if(pool->token&&base>=pool->base&&pool->bytes>=WH_PAGE&&base-pool->base<=pool->bytes-WH_PAGE){r->pool=pool->token;break;}
+    }
+    *out=r;return S_OK;
+}
+static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT mode){
+    if(!timestamp_recording(l))return;
+    if(flags||mode||!address||address%4||address>UINT64_MAX-4||
+       l->timestamp_count>=WH_TIMESTAMP_OPS||l->ordered_count>=sizeof(l->ordered)){
+        l->error=E_INVALIDARG;return;
+    }
+    Device *d=l->obj.parent;uint64_t offset=0;int ambiguous=0;
+    Resource *native=wh_va_find(&d->va_index,address,4);
+    Resource *external=retain_addressed_buffer(d,address,&offset,&ambiguous);
+    Resource *dst=NULL;const char *domain="unknown";
+    if(ambiguous||(native&&external)){if(external)release(&external->obj);l->error=E_INVALIDARG;return;}
+    if(native){dst=native;addref(&dst->obj);offset=address-dst->va;domain="native";}
+    else if(external){dst=external;domain="addressed";}
+    else{
+        uint64_t base=address&~(WH_PAGE-1);
+        for(unsigned i=0;i<l->timestamp_count;i++){
+            Resource *r=l->timestamps[i].dst;
+            if(r&&r->dword_arena&&r->guest_va==base){dst=r;addref(&dst->obj);break;}
+        }
+        HRESULT hr=dst?S_OK:dword_arena_mirror(d,base,&dst);
+        if(FAILED(hr)){fprintf(stderr,"V07 DWORD_WRITE_REJECT domain=unknown hr=%08lx\n",(unsigned long)hr);
+            l->error=hr;return;}
+        offset=address-base;domain="xmem-arena";
+    }
+    if(!dword_destination(l,dst,offset)){
+        release(&dst->obj);l->error=E_INVALIDARG;return;
+    }
+    l->ordered[l->ordered_count++]=(uint8_t)(ORDER_TIMESTAMP_FIRST+l->timestamp_count);
+    l->timestamps[l->timestamp_count++]=(TimestampOp){NULL,dst,offset,value,1,1};
+    static volatile LONG reports;
+    if(InterlockedIncrement(&reports)<=32)fprintf(stderr,"V07 DWORD_WRITE_RECORDED domain=%s type=%u\n",domain,(unsigned)l->allocator->type);
+}
 static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UINT mode){
     if(!timestamp_recording(l))return;
     if(arg||flags||mode!=1||!address||address%8||
@@ -2919,15 +3006,15 @@ static void preflight_timestamp_backings(UINT count,List *const *lists){
         TimestampOp *op=&lists[i]->timestamps[j];
         if(!op->dst||!op->dst->backing)continue;
         WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
-        uint64_t bytes=(uint64_t)op->count*8;
+        uint64_t bytes=ordered_write_bytes(op);
         if(FAILED(writable_projection(op->dst,op->offset,bytes,&lease,runs,&n))){
             wh_timestamp_projection_clear(&plan);fatal("invalid timestamp backing projection");
         }
         uint64_t pos=0;int valid=n>0&&n<=WH_MAX_RUNS;
         for(uint32_t k=0;valid&&k<n;k++){
             if(!runs[k].bytes||runs[k].bytes>bytes-pos){valid=0;break;}
-            valid=wh_timestamp_projection_add(&plan,(WhTimestampRange){
-                runs[k].address,runs[k].bytes,op->dst->id,op->offset+pos});
+            valid=wh_timestamp_projection_add_aligned(&plan,(WhTimestampRange){
+                runs[k].address,runs[k].bytes,op->dst->id,op->offset+pos},op->heap?8:4);
             pos+=runs[k].bytes;
         }
         wh_backing_release(&lease);
@@ -2980,7 +3067,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     if(!capacity||capacity>6464)fatal("invalid timestamp segment capacity");
     uint8_t *packet=calloc(capacity,56);
     if(!packet)fatal("timestamp segment allocation");
-    size_t rows=0,scratch_size=0;unsigned writes=0,external_copies=0;
+    size_t rows=0,scratch_size=0;unsigned writes=0,dwords=0,external_copies=0;
     /* Construct and validate the entire wire sequence before any upload,
      * download or native submit. Packet bytes are reused for execution. */
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -2991,12 +3078,8 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             unsigned index=op-ORDER_TIMESTAMP_FIRST;
             if(index>=l->timestamp_count)fatal("invalid timestamp segment index");
             TimestampOp *c=&l->timestamps[index];
-            wh_put64(p,c->dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE);
-            wh_put64(p+8,c->heap->id);wh_put64(p+16,c->first);
-            if(c->dst){
-                wh_put64(p+24,c->count);wh_put64(p+32,c->dst->id);wh_put64(p+40,c->offset);
-                if(c->dst->backing&&(uint64_t)c->count*8>scratch_size)scratch_size=(size_t)c->count*8;
-            }
+            encode_ordered_write(p,c);
+            if(c->dst&&c->dst->backing&&ordered_write_bytes(c)>scratch_size)scratch_size=(size_t)ordered_write_bytes(c);
         }else if(op==ORDER_GLOBAL_BARRIER)wh_put64(p,WIRE_GLOBAL_BARRIER);
         else if(op<64&&op<l->count){
             Copy *c=&l->copies[op];
@@ -3025,9 +3108,9 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             pending++;
             if(c->dst&&c->dst->backing){
                 flush_timestamp_rows(d,packet+first*56,&pending);first=index+1;
-                if(FAILED(download_virtual_into(c->dst,c->offset,(uint64_t)c->count*8,scratch,scratch_size)))
+                if(FAILED(download_virtual_into(c->dst,c->offset,ordered_write_bytes(c),scratch,scratch_size)))
                     fatal("dependent timestamp writeback failed");
-                writes+=c->count;
+                if(c->heap)writes+=c->count;else dwords++;
             }
         }else if(op<64){
             Copy *c=&l->copies[op];
@@ -3051,6 +3134,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     if(scratch!=local)free(scratch);
     queue->ticket=0;
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
+    if(dwords)printf("V07 EXTERNAL_DWORD_DEPENDENCIES PASS writes=%u\n",dwords);
 }
 static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
@@ -3065,7 +3149,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->timestamp_count;j++){
             TimestampOp *op=&l->timestamps[j];
-            if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count,op->direct_address))fatal("timestamp resolve destination changed");
+            if(op->dst&&!(op->heap?timestamp_destination(l,op->dst,op->offset,op->count,op->direct_address):dword_destination(l,op->dst,op->offset)))fatal("ordered write destination changed");
             if(op->dst){
                 if(op->count>65536-resolved_queries)fatal("timestamp resolve exceeds native limit");
                 resolved_queries+=op->count;
@@ -3168,7 +3252,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(op>=ORDER_TIMESTAMP_FIRST){
                 unsigned index=op-ORDER_TIMESTAMP_FIRST;
                 if(index>=l->timestamp_count)fatal("invalid timestamp order");
-                kind=l->timestamps[index].dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE;
+                kind=ordered_write_kind(&l->timestamps[index]);
             }else kind=op==ORDER_GLOBAL_BARRIER?WIRE_GLOBAL_BARRIER:op>=128?21:op>=64?38:16;
             if(kind==21&&!l->images[op-128].words[0])continue;
             if(kind==38&&l->dispatches[op-64].typed)kind=79;
@@ -3176,10 +3260,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(kind!=previous){groups++;previous=kind;}
             uint8_t *p=packet+n*56;wh_put64(p,kind);p+=8;
             if(kind==WIRE_GLOBAL_BARRIER){n++;continue;}
-            if(kind==WIRE_TIMESTAMP_WRITE||kind==WIRE_TIMESTAMP_RESOLVE){
-                TimestampOp *c=&l->timestamps[op-ORDER_TIMESTAMP_FIRST];
-                wh_put64(p,c->heap->id);wh_put64(p+8,c->first);
-                if(c->dst){wh_put64(p+16,c->count);wh_put64(p+24,c->dst->id);wh_put64(p+32,c->offset);}
+            if(kind==WIRE_TIMESTAMP_WRITE||kind==WIRE_TIMESTAMP_RESOLVE||kind==WIRE_DWORD_WRITE){
+                encode_ordered_write(p-8,&l->timestamps[op-ORDER_TIMESTAMP_FIRST]);
             }else if(kind==79){
                 TypedDispatch *t=l->dispatches[op-64].typed;
                 wh_put64(p,t->id);for(unsigned k=0;k<3;k++)wh_put64(p+8+8*k,t->groups[k]);
@@ -3205,15 +3287,16 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(rc)fatal("native unified batch failed");
         if(typed_count)printf("V07 RETAIL_TYPED_DISPATCH_COMPLETED count=%llu\n",(unsigned long long)typed_count);
         if(timestamp_backing){
-            unsigned written=0;
+            unsigned written=0,dwords=0;
             for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
                 TimestampOp *op=&lists[i]->timestamps[j];
                 if(!op->dst||!op->dst->backing)continue;
-                if(FAILED(download_virtual(op->dst,op->offset,(uint64_t)op->count*8)))
+                if(FAILED(download_virtual(op->dst,op->offset,ordered_write_bytes(op))))
                     fatal("external timestamp writeback failed");
-                written+=op->count;
+                if(op->heap)written+=op->count;else dwords++;
             }
             printf("V07 EXTERNAL_TIMESTAMP_WRITEBACK PASS queries=%u\n",written);
+            if(dwords)printf("V07 EXTERNAL_DWORD_WRITEBACK PASS writes=%u\n",dwords);
         }
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
@@ -3501,7 +3584,7 @@ static List *snapshot_list(List *l){
     }
     if(s->timestamp_page)addref(&s->timestamp_page->obj);
     for(unsigned i=0;i<s->timestamp_count;i++){
-        addref(&s->timestamps[i].heap->obj);
+        if(s->timestamps[i].heap)addref(&s->timestamps[i].heap->obj);
         if(s->timestamps[i].dst)addref(&s->timestamps[i].dst->obj);
     }
     if(s->root)addref(&s->root->obj);
@@ -4683,7 +4766,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
-    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,139,retail_pool_reset_139);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,139,retail_pool_reset_139);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
