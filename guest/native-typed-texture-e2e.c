@@ -297,7 +297,7 @@ int main(void){
                 // using a distinguishable pixel pattern and the same WSI.
                 for(unsigned y=0;y<2;y++)for(unsigned x=0;x<4;x++){
                     uint8_t pixel[4]={0,0,(uint8_t)(pass?127:255),255};
-                    memcpy(memory[4]+y*16+x*4,pixel,4);
+                    memcpy(memory[4]+y*256+x*4,pixel,4);
                 }
                 src[0]=external_present;plane.token++;
                 CHECK(SUCCEEDED(retail_present(&retail_q,1,&plane,NULL)));
