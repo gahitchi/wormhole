@@ -253,8 +253,10 @@ static int typed_address_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RET
 static int typed_texture_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
 static int typed_texture_profile(const Resource *r){
     return typed_texture_enabled()&&r->xg_addressed&&r->guest_va&&r->xg_bytes&&r->xg_bytes<=2u*1024u*1024u&&
-        r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&(UINT)r->desc.Layout==256&&
-        r->desc.DepthOrArraySize==1&&r->desc.MipLevels==1&&r->desc.SampleDesc.Count==1&&!r->desc.SampleDesc.Quality;
+        (UINT)r->desc.Layout==256&&r->desc.DepthOrArraySize==1&&r->desc.MipLevels==1&&
+        r->desc.SampleDesc.Count==1&&!r->desc.SampleDesc.Quality&&
+        (r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||
+         (r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&!(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
 }
 static void typed_register(Resource *r){
     if(!typed_enabled()||(r->xg_addressed&&!typed_texture_profile(r))||r->attachment_addressed||r->reserved||!r->id||
@@ -2384,6 +2386,39 @@ static int reserve_dispatch(List *l){
  * decode the exact float4-row profile and resolve to a native logical VA.
  * Addressed CBVs optionally use explicit read-only synchronization at
  * execution; other external descriptors remain unsupported. */
+static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI_FORMAT format,UINT mapping,UINT kind,UINT base,UINT count,UINT mip,UINT levels,uint32_t record[8]);
+/* Reconstruct the complete supported slot-70 linear record, not just
+ * its address. No hidden descriptor metadata is needed for inline copies. */
+static int typed_linear_address_words(const D3D12_RESOURCE_DESC *shape,uint64_t address,uint32_t record[8]){
+    unsigned texel,channels;
+    if(!retail_linear_desc(shape)||!address||(address&255)||address>=(UINT64_C(1)<<48))return 0;
+    UINT format=retail_typed_format(shape->Format,&texel,&channels),select=0;
+    for(UINT c=0;c<4;c++)select|=(c<channels?4+c:c==3?1u:0u)<<(3*c);
+    UINT w=(UINT)shape->Width-1,last=shape->MipLevels-1;
+    uint32_t words[8]={(uint32_t)(address>>8),(uint32_t)(address>>40)|(format<<20)|((w&3)<<30),
+        0x80000000u|((shape->Height-1)<<14)|(w>>2),((shape->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?12u:13u)<<28)|(last<<16)|select,
+        shape->DepthOrArraySize-1u,0x80400000u|(last<<4),0,0};
+    memcpy(record,words,sizeof(words));return 1;
+}
+static Resource *typed_retain_raw_texture(Device *d,const uint32_t words[8]){
+    if(!typed_texture_enabled()||words[5]!=0x80400000u)return NULL;
+    uint64_t address=((uint64_t)(words[1]&255)<<40)|((uint64_t)words[0]<<8);
+    Resource *found=NULL;
+    AcquireSRWLockShared(&d->addressed_lock);
+    for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
+        uint32_t expected[8];
+        if(!typed_texture_profile(r)||r->guest_va!=address||
+           !typed_linear_address_words(&r->desc,address,expected)||memcmp(words,expected,32))continue;
+        if(found){found=NULL;break;}
+        found=r;
+    }
+    if(found){
+        LONG refs=InterlockedCompareExchange(&found->obj.refs,0,0);
+        while(refs>0&&refs<LONG_MAX){LONG old=InterlockedCompareExchange(&found->obj.refs,refs+1,refs);if(old==refs)break;refs=old;}
+        if(refs<=0||refs==LONG_MAX)found=NULL;
+    }
+    ReleaseSRWLockShared(&d->addressed_lock);return found;
+}
 static HRESULT capture_typed_guest(List *l,TypedSnapshot **out){
     Device *d=l->obj.parent;Heap *h=l->bound_heaps[0];uint64_t handle=l->args.table_handle;
     uint8_t input[8+32*32]={0},masks[12],reply[8];
@@ -2411,8 +2446,21 @@ static HRESULT capture_typed_guest(List *l,TypedSnapshot **out){
             r=typed_retain(d,0,address,bytes,&offset);
             if(r){snapshot->offsets[i]=offset;snapshot->ranges[i]=bytes;wh_put64(record,r->id);wh_put64(record+8,offset);wh_put64(record+16,bytes);wh_put32(record+24,0x57484342);wh_put32(record+28,0);}
         }else{
-            uint32_t id=wh_get32(record);
-            if(id)r=typed_retain(d,id,0,0,NULL);
+            if(wh_get32(record+20)==0x80400000u){
+                uint32_t words[8],native[8];for(unsigned j=0;j<8;j++)words[j]=wh_get32(record+4*j);
+                // Raw slot-70 descriptors are sampled views, never UAVs.
+                if(!(read&bit)){hr=E_INVALIDARG;break;}
+                r=typed_retain_raw_texture(d,words);
+                if(r){
+                    hr=retail_native_image_record(d,r,1,r->desc.Format,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?12:13,0,1,0,1,native);
+                    if(FAILED(hr)){release(&r->obj);break;}
+                    for(unsigned j=0;j<8;j++)wh_put32(record+4*j,native[j]);
+                }
+            }else{
+                uint32_t id=wh_get32(record);
+                if(id)r=typed_retain(d,id,0,0,NULL);
+            }
         }
         if(!r){hr=E_NOTIMPL;break;}
         snapshot->owners[i]=r;
@@ -3996,7 +4044,7 @@ static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape
                                       D3D12_CPU_DESCRIPTOR_HANDLE dst){
     if(shape&&(shape->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(shape))){
         const int line=shape->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-        uint64_t bytes=0,align=0,checked=0;unsigned texel,channels;
+        uint64_t bytes=0,align=0,checked=0;
         int full=0;
         if(desc&&line&&desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE1DARRAY){
             const D3D12_TEX1D_ARRAY_SRV *v=&desc->view.Texture1DArray;
@@ -4014,12 +4062,10 @@ static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape
            retail_mapping_error(desc->address,bytes,&checked)){
             reject_retail_view(70,desc?desc->view.ViewDimension:0,shape->Format,desc&&desc->address,0,"unverified-linear-address-view");return;
         }
-        UINT format=retail_typed_format(shape->Format,&texel,&channels),select=0;
-        for(UINT c=0;c<4;c++)select|=(c<channels?4+c:c==3?1u:0u)<<(3*c);
-        UINT w=(UINT)shape->Width-1,last=shape->MipLevels-1;
-        uint32_t record[8]={(uint32_t)(desc->address>>8),(uint32_t)(desc->address>>40)|(format<<20)|((w&3)<<30),
-            0x80000000u|((shape->Height-1)<<14)|(w>>2),((line?12u:13u)<<28)|(last<<16)|select,
-            shape->DepthOrArraySize-1u,0x80400000u|(last<<4),0,0};
+        uint32_t record[8];
+        if(!typed_linear_address_words(shape,desc->address,record)){
+            reject_retail_view(70,desc->view.ViewDimension,shape->Format,1,0,"linear-record-encoding");return;
+        }
         store_retail_view(d,70,desc->view.ViewDimension,shape->Format,1,dst,record);return;
     }
     unsigned element_bytes,components;
