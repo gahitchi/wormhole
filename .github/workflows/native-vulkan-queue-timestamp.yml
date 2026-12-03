@@ -29,6 +29,9 @@ jobs:
           cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib native_timestamp_record_resolve_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/timestamp-execution.log"
           grep -q 'V07 NATIVE_TIMESTAMP_RECORD_RESOLVE PASS' "$RUNNER_TEMP/timestamp-execution.log"
           ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/timestamp-execution.log"
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host ordered_timestamp_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/ordered-timestamp.log"
+          grep -q 'V07 ORDERED_TIMESTAMP_WIRE PASS' "$RUNNER_TEMP/ordered-timestamp.log"
+          ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/ordered-timestamp.log"
       - name: Compile production provider and retail interface control
         run: |
           cc=x86_64-w64-mingw32-gcc
@@ -43,4 +46,5 @@ jobs:
           path: |
             ${{ runner.temp }}/timestamp-wire.log
             ${{ runner.temp }}/timestamp-execution.log
+            ${{ runner.temp }}/ordered-timestamp.log
           if-no-files-found: warn

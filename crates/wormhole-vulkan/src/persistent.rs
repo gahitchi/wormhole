@@ -459,7 +459,21 @@ type RootData=(u64,[u8;128]);
 struct ImageBatch {
     batch:crate::retail_vk_descriptor::Batch<RegisteredView>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
 }
+// Ordered query records operate on native clock ticks. Query availability
+// is published only after the synchronous batch has retired successfully.
+struct QueryPool {
+    handle:vk::QueryPool,
+    count:u32,
+    timestamp:bool,
+    written:Vec<bool>,
+}
+#[derive(Clone,Copy)]
+enum TimestampCommand {
+    Write{pool:vk::QueryPool,index:u32},
+    Resolve{pool:vk::QueryPool,first:u32,count:u32,buffer:vk::Buffer,offset:u64},
+}
 enum OrderedGroup{
+    Timestamp(TimestampCommand),
     Typed(std::sync::Arc<ImageBatch>,[u32;3]),
     GlobalBarrier,
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
@@ -632,7 +646,7 @@ mod color_capability_tests{
     }
 }
 pub(crate) struct Store{
-    query_pools:BTreeMap<u64,(vk::QueryPool,u32)>,
+    query_pools:BTreeMap<u64,QueryPool>,
     query_count:u32,
     raytrace:Option<crate::raytrace::NativeBuilder>,
     blas:BTreeMap<u64,crate::raytrace::NativeBlas>,
@@ -2568,6 +2582,7 @@ impl Store{
         if draws!=0{if asynchronous{return Err(Error::Invalid);}self.prepare_retail_draw_batch()?;}
         enum Plan{
             Typed(std::sync::Arc<ImageBatch>,[u32;3]),
+            Timestamp(TimestampCommand),
             GlobalBarrier,
             Copy(Vec<NativeCopy>),
             Compute(Vec<[u64;3]>,Vec<RootData>,usize),
@@ -2576,6 +2591,8 @@ impl Store{
         let mut plans=Vec::new();
         let mut table_uploads=BTreeMap::new();
         let mut initialized=ImageWrites::default();
+        let mut timestamp_writes=std::collections::BTreeSet::<(u64,u32)>::new();
+        let mut resolved_queries=0usize;
         let (mut copies,mut computes,mut images)=(0usize,0usize,0usize);
         let mut start=0;
         while start<items.len(){
@@ -2613,6 +2630,31 @@ impl Store{
                     }
                     computes+=group.len();
                 },
+                83|84=>{
+                    if asynchronous{return Err(Error::Invalid);}
+                    for row in group{
+                        let heap=self.query_pools.get(&row[1]).filter(|p|p.timestamp).ok_or(Error::Invalid)?;
+                        let first=u32::try_from(row[2]).map_err(|_|Error::Invalid)?;
+                        if first>=heap.count{return Err(Error::Invalid);}
+                        if kind==83{
+                            if row[3..]!=[0;4]{return Err(Error::Invalid);}
+                            plans.push(Plan::Timestamp(TimestampCommand::Write{pool:heap.handle,index:first}));
+                            timestamp_writes.insert((row[1],first));
+                        }else{
+                            let count=u32::try_from(row[3]).map_err(|_|Error::Invalid)?;
+                            let end=first.checked_add(count).filter(|&n|n<=heap.count).ok_or(Error::Invalid)?;
+                            if count==0||row[5]%8!=0||row[6]!=0{return Err(Error::Invalid);}
+                            resolved_queries=resolved_queries.checked_add(count as usize).ok_or(Error::Limit)?;
+                            if resolved_queries>65536{return Err(Error::Limit);}
+                            if (first..end).any(|i|!heap.written[i as usize]&&!timestamp_writes.contains(&(row[1],i))){
+                                return Err(Error::Invalid);
+                            }
+                            let (buffer,offset)=self.transfer_range(row[4],row[5],u64::from(count)*8)?;
+                            if offset%8!=0{return Err(Error::Invalid);}
+                            plans.push(Plan::Timestamp(TimestampCommand::Resolve{pool:heap.handle,first,count,buffer,offset}));
+                        }
+                    }
+                },
                 60=>{
                     if group.iter().any(|r|r[1..]!=[0;6]){return Err(Error::Invalid);}
                     // Adjacent global cache operations have no intervening work.
@@ -2645,6 +2687,7 @@ impl Store{
         let native=plans.into_iter().map(|plan|match plan{
             Plan::Typed(batch,groups)=>Ok(OrderedGroup::Typed(batch,groups)),
             Plan::GlobalBarrier=>Ok(OrderedGroup::GlobalBarrier),
+            Plan::Timestamp(cmd)=>Ok(OrderedGroup::Timestamp(cmd)),
             Plan::Copy(p)=>Ok(OrderedGroup::Copy(p)),
             Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
             Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,bank+base)?)),
@@ -2675,6 +2718,14 @@ impl Store{
                 match group{
                     OrderedGroup::Typed(b,g)=>unsafe{b.batch.dispatch(cb,b.native,*g).expect("preflighted pipeline and group dimensions");},
                     OrderedGroup::GlobalBarrier=>{},
+                    OrderedGroup::Timestamp(TimestampCommand::Write{pool,index})=>unsafe{
+                        d.cmd_reset_query_pool(cb,*pool,*index,1);
+                        d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::ALL_COMMANDS,*pool,*index);
+                    },
+                    OrderedGroup::Timestamp(TimestampCommand::Resolve{pool,first,count,buffer,offset})=>unsafe{
+                        d.cmd_copy_query_pool_results(cb,*pool,*first,*count,*buffer,*offset,8,
+                            vk::QueryResultFlags::TYPE_64|vk::QueryResultFlags::WAIT);
+                    },
                     OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
                     OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
                     OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
@@ -2686,6 +2737,12 @@ impl Store{
             let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
             println!("V07 COMPUTE_ASYNC ticket={ticket} bank={bank} unretired={unretired} dispatches={computes}");
         }else{self.drain()?;}
+        for &(id,index) in &timestamp_writes{
+            self.query_pools.get_mut(&id).ok_or(Error::Backend)?.written[index as usize]=true;
+        }
+        if !timestamp_writes.is_empty()||resolved_queries!=0{
+            println!("V07 ORDERED_TIMESTAMP_COMPLETED written={} resolved={resolved_queries}",timestamp_writes.len());
+        }
         let mut typed_dispatches=0;
         for row in items{
             match row[0]{
@@ -2909,17 +2966,20 @@ impl Store{
             _=>return Err(Error::Invalid),
         };
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let mut written=Vec::new();
+        written.try_reserve_exact(count as usize).map_err(|_|Error::Limit)?;
+        written.resize(count as usize,false);
         let pool=unsafe{self.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(ty).query_count(count),None)?};
-        self.query_pools.insert(id,(pool,count));self.query_count=total;self.next=next;
+        self.query_pools.insert(id,QueryPool{handle:pool,count,timestamp:ty==vk::QueryType::TIMESTAMP,written});self.query_count=total;self.next=next;
         println!("V07 QUERY_POOL_CREATE id={id} type={kind} count={count} timestamp_bits={}",family.timestamp_valid_bits);
         Ok(id)
     }
     pub(crate) fn query_heap_destroy(&mut self,id:u64)->Result<()>{
         if !self.query_pools.contains_key(&id){return Err(Error::Invalid);}
         self.drain()?;
-        let (pool,count)=self.query_pools.remove(&id).ok_or(Error::Backend)?;
-        unsafe{self.device.destroy_query_pool(pool,None);}
-        self.query_count-=count;println!("V07 QUERY_POOL_DESTROY id={id}");Ok(())
+        let pool=self.query_pools.remove(&id).ok_or(Error::Backend)?;
+        unsafe{self.device.destroy_query_pool(pool.handle,None);}
+        self.query_count-=pool.count;println!("V07 QUERY_POOL_DESTROY id={id}");Ok(())
     }
     pub(crate) fn raytrace_guest_prebuild(&self,count:u32,stride:u64,flags:u32,opaque:bool)->Result<crate::raytrace::Sizes>{
         self.raytrace.as_ref().ok_or(Error::Invalid)?.sizes_for(count,stride,flags,opaque)
@@ -2997,7 +3057,7 @@ impl Drop for Store{
             self.presenter.take();
             // Native AS handles must die before their backing buffers.
             self.blas.clear();
-            for (_, (pool,_)) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool,None);}
+            for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
             self.retail_handles.clear();self.retail_raster.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values(){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
@@ -3319,7 +3379,7 @@ mod timestamp_execution_controls{
         context.buffer_op(|s|{
             let hz=s.queue_timestamp_frequency()?.ok_or(Error::Invalid)?;
             let id=s.query_heap_create(1,2,0)?;
-            let pool=s.query_pools.get(&id).ok_or(Error::Backend)?.0;
+            let pool=s.query_pools.get(&id).ok_or(Error::Backend)?.handle;
             let buf=s.create(4096)?;
             let handle=s.range(buf,0,4096)?.handle;
             for pattern in [0x12345678,0x76543210]{

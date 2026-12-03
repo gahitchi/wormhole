@@ -305,6 +305,46 @@ mod transport_tests{
     }
     #[test]
     #[ignore="requires Vulkan 1.3 and the validation layer"]
+    fn ordered_timestamp_wire_vulkan(){
+        let mut session=Session{id:None};
+        let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
+        let mut call=|op,b:&[u8]|dispatch(&mut session,b"/",&arena,op,b,&mut scratch);
+        let wire=|rows:&[[u64;7]]|rows.iter().flatten().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let query=|heap:u64,index:u64|[83,heap,index,0,0,0,0];
+        let resolve=|heap:u64,first:u64,count:u64,buf:u64,off:u64|[84,heap,first,count,buf,off,0];
+        call(1,&0u32.to_le_bytes()).unwrap();
+        let heap=u64_at(&call(65,&[1u32,2,0].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>()).unwrap(),0);
+        let buf=u64_at(&call(10,&64u64.to_le_bytes()).unwrap(),0);
+        let src=u64_at(&call(10,&64u64.to_le_bytes()).unwrap(),0);
+        let mut upload=src.to_le_bytes().to_vec();upload.extend(0u64.to_le_bytes());upload.extend([0x5a;64]);
+        call(11,&upload).unwrap();
+        let mut upload=buf.to_le_bytes().to_vec();upload.extend(0u64.to_le_bytes());upload.extend([0xa7;64]);
+        call(11,&upload).unwrap();
+        let read=|id:u64|{let mut b=id.to_le_bytes().to_vec();b.extend(0u64.to_le_bytes());b.extend(64u32.to_le_bytes());b};
+        assert_eq!(call(40,&wire(&[resolve(heap,0,1,buf,0)])),Err(INVALID));
+        assert_eq!(call(40,&wire(&[query(heap,0),resolve(heap,0,2,buf,0)])),Err(INVALID));
+        assert_eq!(call(40,&wire(&[resolve(heap,0,1,buf,0)])),Err(INVALID));
+        assert_eq!(call(12,&read(buf)).unwrap(),vec![0xa7;64]);
+        let copy=[16,src,0,buf,32,16,0];
+        call(40,&wire(&[query(heap,0),copy,query(heap,1),resolve(heap,0,2,buf,0)])).unwrap();
+        let first=call(12,&read(buf)).unwrap();
+        assert_eq!(&first[16..32],&[0xa7;16]);assert_eq!(&first[32..48],&[0x5a;16]);
+        assert_eq!(&first[48..],&[0xa7;16]);
+        call(40,&wire(&[resolve(heap,0,2,buf,16)])).unwrap();
+        let second=call(12,&read(buf)).unwrap();assert_eq!(&second[..16],&second[16..32]);
+        assert_eq!(call(40,&wire(&[resolve(heap,0,2,buf,56)])),Err(INVALID));
+        assert_eq!(call(40,&wire(&[resolve(heap,0,2,buf,1)])),Err(INVALID));
+        assert_eq!(call(40,&wire(&[query(heap,2)])),Err(INVALID));
+        assert_eq!(call(59,&wire(&[query(heap,0)])),Err(INVALID));
+        call(40,&wire(&[query(heap,0),resolve(heap,0,1,buf,0)])).unwrap();
+        call(66,&heap.to_le_bytes()).unwrap();
+        assert_eq!(call(40,&wire(&[query(heap,0)])),Err(INVALID));
+        call(15,&src.to_le_bytes()).unwrap();call(15,&buf.to_le_bytes()).unwrap();
+        call(2,&[]).unwrap();
+        println!("V07 ORDERED_TIMESTAMP_WIRE PASS mixed_copy=1 reuse=1 invalid_rejected=8");
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3 and the validation layer"]
     fn retail_line_wire_vulkan(){
         let mut session=Session{id:None};
         let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
