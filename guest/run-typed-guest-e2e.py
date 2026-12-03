@@ -15,8 +15,10 @@ def words(*v):
 
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
-    texture = sys.argv[4:] == ['texture']
-    if sys.argv[4:] and not texture: raise ValueError('unknown fixture mode')
+    mode = sys.argv[4] if len(sys.argv)==5 else ""
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane"): raise ValueError("unknown fixture mode")
+    texture = bool(mode)
+    raw = mode.startswith("raw-")
     work.mkdir(parents=True, exist_ok=False)
     rts = words(1,1,24,1,104,0,0,0,36,3,44,0,1,3,1,2,1,1,5,1,0,2,1,7,1,1,
                 0,3,3,3,0,1,8,2,0,0,0,1,0)
@@ -34,6 +36,11 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
         glsl = glsl.replace(b"texture2D",b"texture1D").replace(b"image2D",b"image1D").replace(b"sampler2D",b"sampler1D")
         glsl = glsl.replace(b"ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/vec2(8,2);",b"int x=int(gl_GlobalInvocationID.x);float uv=(float(x)+0.5)/8.0;")
         shader = b"public synthetic guest texture e2e"
+        if mode=="raw-line":
+            glsl=glsl.replace(b"texture1D src",b"texture1DArray src").replace(b"sampler1D(src,sample_state),uv",b"sampler1DArray(src,sample_state),vec2(uv,0.0)")
+        elif mode=="raw-plane":
+            glsl=glsl.replace(b"texture1D src",b"texture2DArray src").replace(b"sampler1D(src,sample_state),uv",b"sampler2DArray(src,sample_state),vec3(uv,0.25,0.0)")
+        if raw: shader+=mode.encode()
     spv = subprocess.run(["glslc","-fshader-stage=compute","-o","-","-"],input=glsl,stdout=subprocess.PIPE,check=True).stdout
     pkg = b"WHCSO1\0\0" + words(1,len(root),len(shader),len(spv),4) + root + shader + spv + words(1,3,0,1,1029,1,1,2055,2,1,3072,3)
     digest = lambda b: hashlib.sha256(b).hexdigest()
@@ -46,6 +53,9 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
     if texture:
         for binding in bindings:
             if "dimension" in binding: binding["dimension"] = "1D"
+        if raw:
+            bindings[0]["arrayed"]=1
+            if mode=="raw-plane": bindings[0]["dimension"]="2D"
     (work/"public.pkg").write_bytes(pkg)
     (work/"public.json").write_text(json.dumps([dict(index=0,root_sha256=digest(root),shader_sha256=digest(shader),
         normalized_spirv_sha256=digest(spv),physical_resources=physical,bindings=bindings)]))
@@ -53,6 +63,7 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
     env = dict(os.environ,WORMHOLE_NATIVE_RETAIL_COMPUTE=str(work/"public.pkg"),
                WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"), WORMHOLE_REQUIRE_CPU="1")
     env.pop("WORMHOLE_NATIVE_ARENA",None)
+    env["WH_PUBLIC_TEXTURE_MODE"]=mode
     ready = work/"ready"
     with (work/"host.log").open("wb") as log:
         proc = subprocess.Popen([str(host),str(ready),str(work)],env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -77,6 +88,11 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                 assert guest_text.count("V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=2 writebacks=1 dispatches=1") == 2
                 assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
                 print("V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1")
+                if raw:
+                    dim="2D" if mode=="raw-plane" else "1D"
+                    marker=f"V07 RAW_LINEAR_SRV_E2E PASS dimension={dim} bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1"
+                    assert marker in guest_text
+                    print(f"V07 RAW_LINEAR_SRV_VULKAN PASS dimension={dim} bytes=256")
             else:
                 assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
                 assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
