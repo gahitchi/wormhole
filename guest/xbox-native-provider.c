@@ -2790,6 +2790,7 @@ static HRESULT typed_texture_preflight(TypedSnapshot *t){
     for(unsigned i=0;i<used;i++)wh_backing_release(&p[i].lease);
     free(p);return hr;
 }
+static HRESULT mixed_image_preflight(Device *d,const ImageOp *op);
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -2832,6 +2833,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
         if(states[k]!=op->before||op->image->mapped||!resource_resident(op->image)||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
+        if(op->words[0]==11&&FAILED(mixed_image_preflight(l->obj.parent,op)))fatal("depth clear ownership or values rejected");
         if(op->words[0]==6){
             Resource *r=op->buffer;
             if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||!backing_live(r)||
