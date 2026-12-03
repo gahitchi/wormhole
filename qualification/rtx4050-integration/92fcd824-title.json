@@ -1,0 +1,71 @@
+{
+  "scope": "v07_private_title_initialization",
+  "revision": "92fcd82445e223329b35abf2833cb91a4224a5db",
+  "observer_revision": "6d64fbaa4e034cf89197b9529417523e31e67b17",
+  "device": "10de:28e1",
+  "profile": "native-tuned",
+  "summary_sha256": "29f474093302a777cd336d8884c243bb82707f9c2c62c230bf20e8de8a08d8d9",
+  "observation_sha256": "b448d218fbe4ddb081afee8b6ea7bc197b6a23f6a154eeb269f7dfada3e50832",
+  "title_supervision_sha256": "16f9126fad1bf336eebd844893b8338135895ba47e360cbfb4f3b8a4aaf90677",
+  "retail_control_supervision_sha256": "bc5a235e3bcfdd5f71469fb9065b8108ecacff9a96b903d448aef4b723c4572f",
+  "title_started": true,
+  "native_rtx_workload_observed": true,
+  "gameplay_verified": false,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "successful_presents": 0,
+  "vulkan_validation_errors": 0,
+  "guest_exit": 1,
+  "retail_control_passed": true,
+  "accepted_structured_srv": [
+    {
+      "slot": 70,
+      "return_rva": "0x4ecc821",
+      "stride_bytes": 2048,
+      "elements": 1,
+      "count": 2
+    },
+    {
+      "slot": 70,
+      "return_rva": "0x4ecc821",
+      "stride_bytes": 320,
+      "elements": 1,
+      "count": 2
+    },
+    {
+      "slot": 70,
+      "return_rva": "0x4ecc821",
+      "stride_bytes": 180,
+      "elements": 3,
+      "count": 2
+    }
+  ],
+  "terminating_call": {
+    "interface": "XboxDevice11Queue",
+    "slot": 18,
+    "title_caller_return_rva": "0x24841ac",
+    "method": "GetTimestampFrequency",
+    "abi_reference_revision": "11a278a993652c6d0b39399531282d10705daddc",
+    "reason": "unsupported retail Xbox ABI method"
+  },
+  "graphics_pipeline_calls_succeeded": 6,
+  "unique_driver_compute_pipeline_indices": 42,
+  "allocation_contract_calls": 48,
+  "samples": 3,
+  "sample_window_seconds": 2.0426,
+  "process_samples": {
+    "title": {
+      "peak_sampled_rss_bytes": 677187584,
+      "peak_interval_cpu_pct_one_core_100": 199.9
+    },
+    "native_host": {
+      "peak_sampled_rss_bytes": 673136640,
+      "peak_interval_cpu_pct_one_core_100": 16.6
+    }
+  },
+  "minimum_sampled_device_free_vram_mib": 5702,
+  "peak_sampled_device_utilization_pct": 0,
+  "frame_time_ms": null,
+  "shader_compilation_latency_ms": null,
+  "actual_xmem_transfer_verified": false
+}
