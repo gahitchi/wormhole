@@ -1409,7 +1409,7 @@ fn transition_image(d:&Device,cb:vk::CommandBuffer,im:vk::Image,sub:Subresource,
         .image(im).subresource_range(sub_range(sub).aspect_mask(image_aspect(format)))];
     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
 }
-fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM,Format::Bc1=>vk::Format::BC1_RGBA_UNORM_BLOCK,Format::Bc3=>vk::Format::BC3_UNORM_BLOCK,Format::Depth32=>vk::Format::D32_SFLOAT}}
+fn image_format(format:Format)->vk::Format{match format{Format::Rgba8=>FORMAT,Format::Bgra8=>vk::Format::B8G8R8A8_UNORM,Format::Bc1=>vk::Format::BC1_RGBA_UNORM_BLOCK,Format::Bc3=>vk::Format::BC3_UNORM_BLOCK,Format::Depth32=>vk::Format::D32_SFLOAT,Format::R8=>vk::Format::R8_UNORM}}
 fn image_region(desc:ImageDesc,sub:Subresource,offset:u64,pitch:u32)->Result<vk::BufferImageCopy>{
     let (width,height)=desc.extent(sub.mip)?;
     let (block,bytes)=desc.format.block();
@@ -1864,6 +1864,88 @@ impl Drop for PersistentGraphics{
 
 // V06Q: persistent split-user-data compute pipeline. The guest supplies
 // a checked virtual buffer range, never a Vulkan physical address.
+pub(crate) const COMPUTE_ROOT_SLOTS:u32=256;
+
+// The current persistent compute layout exposes only set 1,
+// binding 0. Reject incompatible shader interfaces before
+// constructing a Vulkan pipeline with an invalid layout.
+fn require_persistent_compute_bindings(words:&[u32])->Result<()>{
+    if words.len()<5||words[0]!=0x07230203{
+        return Err("invalid SPIR-V header".into());
+    }
+
+    let mut i=5;
+
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;
+        let op=words[i]&0xffff;
+
+        if n==0||n>words.len()-i{
+            return Err("invalid SPIR-V instruction".into());
+        }
+
+        // Decoration groups require explicit reflection.
+        if (73..=75).contains(&op){
+            return Err("grouped shader decorations unsupported".into());
+        }
+
+        if op==71&&n>=3{
+            let decoration=words[i+2];
+
+            if decoration==33||decoration==34{
+                if n!=4{
+                    return Err("invalid descriptor decoration".into());
+                }
+
+                let value=words[i+3];
+                let expected=if decoration==34{1}else{0};
+
+                if value!=expected{
+                    eprintln!(
+                        "V07 SHADER_BINDING_REJECT target={} decoration={} value={} supported={}",
+                        words[i+1],decoration,value,expected
+                    );
+
+                    return Err(
+                        "persistent compute descriptor interface unsupported".into()
+                    );
+                }
+            }
+        }
+
+        i+=n;
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod persistent_binding_tests{
+    use super::*;
+
+    #[test]
+    fn supported_and_rejected_bindings(){
+        let mut words=vec![
+            0x07230203,0x00010500,0,8,0,
+            (4<<16)|71,1,34,1,
+            (4<<16)|71,1,33,0
+        ];
+
+        assert!(require_persistent_compute_bindings(&words).is_ok());
+
+        words[8]=0;
+        assert!(require_persistent_compute_bindings(&words).is_err());
+
+        words[8]=1;
+        words[12]=2;
+        assert!(require_persistent_compute_bindings(&words).is_err());
+
+        words[12]=0;
+        words.pop();
+        assert!(require_persistent_compute_bindings(&words).is_err());
+    }
+}
+
 pub(crate) struct PersistentCompute{
     device:Device,pub(crate) pipeline:vk::Pipeline,pub(crate) layout:vk::PipelineLayout,
     pub(crate) set:vk::DescriptorSet,pool:vk::DescriptorPool,sets:Vec<vk::DescriptorSetLayout>,ubo:vk::Buffer,memory:vk::DeviceMemory,stride:u32,mapped:std::ptr::NonNull<u8>,pub(crate) inline:Option<crate::rootsig::InlineComputeLayout>,
@@ -1871,11 +1953,12 @@ pub(crate) struct PersistentCompute{
 // SAFETY: this object exclusively owns the mapped Vulkan allocation. The
 // mapping is valid until Drop, can move across host threads, and is never
 // exposed as a Rust reference. The provider registry serializes Store
-// operations; Store drains prior GPU work before writing dynamic slots.
+// operations; Store retires the owning submission bank before writing dynamic slots.
 // Do not implement Sync: mapped writes require exclusive host access.
 unsafe impl Send for PersistentCompute {}
 impl PersistentCompute{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,words:&[u32],inline:Option<crate::rootsig::InlineComputeLayout>)->Result<Self>{
+        require_persistent_compute_bindings(words)?;
         let mut float=vk::PhysicalDeviceFloatControlsProperties::default();
         let props={let mut p=vk::PhysicalDeviceProperties2::default().push_next(&mut float);unsafe{instance.get_physical_device_properties2(physical,&mut p)};p.properties};
         if props.limits.max_push_constants_size<128||props.limits.max_compute_work_group_invocations<64||props.limits.max_compute_work_group_size[0]<64{return Err("compute profile limits".into());}
@@ -1890,7 +1973,7 @@ impl PersistentCompute{
         let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};r.set_layouts.push(set_layout);
         let stride=u32::try_from(props.limits.min_uniform_buffer_offset_alignment.max(16)).map_err(|_|"compute UBO alignment")?;
-        let ubo_bytes=u64::from(stride)*64;
+        let ubo_bytes=u64::from(stride)*u64::from(COMPUTE_ROOT_SLOTS);
         if ubo_bytes>1024*1024{return Err("compute batch UBO budget".into());}
         let ubo=r.staging_usage(ubo_bytes,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::UNIFORM_BUFFER_DYNAMIC).descriptor_count(1)];
@@ -1905,7 +1988,7 @@ impl PersistentCompute{
         let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(r.cache,&[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)],None)})?;
         // Map only after every fallible Vulkan construction step succeeds.
         // staging_usage requires HOST_VISIBLE | HOST_COHERENT. Store drains
-        // prior GPU use before writing any dynamic UBO slot.
+        // the owning bank before writing any dynamic UBO slot.
         let ptr=unsafe{d.map_memory(ubo.memory,0,ubo_bytes,vk::MemoryMapFlags::empty())?};
         let mapped=match std::ptr::NonNull::new(ptr.cast::<u8>()){
             Some(p)=>p,None=>{unsafe{d.unmap_memory(ubo.memory);}return Err("null compute UBO mapping".into());}
@@ -1913,14 +1996,14 @@ impl PersistentCompute{
         let pool=std::mem::replace(&mut r.descriptor_pool,vk::DescriptorPool::null());
         let sets=std::mem::take(&mut r.set_layouts);
         r.pipelines.pop();r.layouts.pop();r.buffers.retain(|&b|b!=ubo.handle);r.memory.retain(|&m|m!=ubo.memory);
-        println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots=64");
+        println!("V06 COMPUTE_UBO_MAP bytes={ubo_bytes} slots={COMPUTE_ROOT_SLOTS}");
         Ok(Self{device:d.clone(),pipeline,layout,set,pool,sets,ubo:ubo.handle,memory:ubo.memory,stride,mapped,inline})
     }
     pub(crate) fn bind_address(&mut self,slot:u32,address:u64)->Result<u32>{
-        if slot>=64{return Err("compute batch slot".into());}
+        if slot>=COMPUTE_ROOT_SLOTS{return Err("compute batch slot".into());}
         let offset=self.stride.checked_mul(slot).ok_or("compute dynamic offset overflow")?;
         let mut data=[0u8;16];data[..8].copy_from_slice(&address.to_le_bytes());
-        // Offset is checked against the 64-slot allocation made at creation.
+        // Offset is checked against the banked allocation made at creation.
         // Coherent memory requires no explicit flush; queue submission and
         // the existing host-write dependency publish it to the device.
         unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),self.mapped.as_ptr().add(offset as usize),16);}
@@ -1934,3 +2017,238 @@ impl Drop for PersistentCompute{fn drop(&mut self){unsafe{
     self.device.unmap_memory(self.memory);
     self.device.destroy_buffer(self.ubo,None);self.device.free_memory(self.memory,None);
 }}}
+
+// V07 retail root SRV raster profile. Unlike the fixture pipeline, this
+// constructor has no synthetic push constants. The GPU resources remain
+// isolated until the retail command encoder can supply real draw state.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+pub(crate) struct RetailRasterKey{pub color:u32,pub depth_stencil:u32}
+impl RetailRasterKey{
+    pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
+        let color=match self.color{
+            26=>vk::Format::B10G11R11_UFLOAT_PACK32,
+            28=>vk::Format::R8G8B8A8_UNORM,
+            29=>vk::Format::R8G8B8A8_SRGB,
+            _=>return Err("unsupported retail color format".into()),
+        };
+        let depth=match self.depth_stencil{
+            0=>vk::Format::UNDEFINED,
+            20=>vk::Format::D32_SFLOAT_S8_UINT,
+            _=>return Err("unsupported retail depth/stencil format".into()),
+        };
+        Ok((color,depth))
+    }
+}
+fn retail_srv_range(offset:u64,range:u64,size:u64,alignment:u64,limit:u64)->Result<()> {
+    if alignment==0 || offset%alignment!=0 || offset%4!=0 || range==0 || range%4!=0 || range>limit ||
+        offset.checked_add(range).is_none_or(|end|end>size){return Err("invalid retail root SRV range".into());}
+    Ok(())
+}
+fn retail_root(root:&[u8])->Result<()> {
+    use crate::rootsig::{Binding,Parameter};
+    let s=crate::containers::root_signature(root)?;
+    if s.version!=2 || s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.as_slice()!=[
+        Parameter{visibility:0,binding:Binding::Address{kind:3,register:0,space:3,flags:0}}
+    ]{return Err("unsupported retail raster root".into());}
+    Ok(())
+}
+// Check the small reflected resource contract before creating driver objects.
+// The pinned local inputs must also pass spirv-val; this is not a full validator.
+fn retail_module(words:&[u32],model:u32)->Result<()> {
+    if words.len()<5 || words[0]!=0x07230203{return Err("invalid retail SPIR-V".into());}
+    let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();let mut storage=BTreeSet::new();
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;
+        if n==0 || n>words.len()-i{return Err("invalid retail instruction length".into());}
+        let a=&words[i..i+n];
+        match op{
+            17=>if n!=2 || !(a[1]==1 || (model==4 && a[1]==5379)){return Err("unsupported retail capability".into());},
+            15=>{if n<5 || a[1]!=model || a[3]!=u32::from_le_bytes(*b"main") || a[4]!=0{return Err("retail entry mismatch".into());}entries+=1;},
+            73..=75=>return Err("grouped retail decorations unsupported".into()),
+            71 if n>=3 && matches!(a[2],33|34)=>{
+                if n!=4{return Err("invalid retail descriptor decoration".into());}
+                let m=if a[2]==33{&mut bindings}else{&mut sets};
+                if m.insert(a[1],a[3]).is_some(){return Err("duplicate retail descriptor decoration".into());}
+            },
+            59 if n>=4=>match a[3]{
+                12=>{storage.insert(a[2]);},
+                0|2|9=>return Err("unsupported retail variable storage".into()),
+                _=>{},
+            },
+            _=>{},
+        }
+        i+=n;
+    }
+    if entries!=1{return Err("retail entry count".into());}
+    if model==0{
+        if storage.len()!=1 || sets.len()!=1 || bindings.len()!=1 || storage.iter().any(|id|sets.get(id)!=Some(&3)||bindings.get(id)!=Some(&0)){
+            return Err("retail vertex root SRV mismatch".into());
+        }
+    }else if !storage.is_empty() || !sets.is_empty() || !bindings.is_empty(){return Err("unexpected fragment descriptors".into());}
+    Ok(())
+}
+
+// Ownership is separate from PersistentGraphics, whose record_images path
+// emits a fixture-only draw. All six variants share a compatible layout.
+pub(crate) struct RetailRaster{
+    device:Device,layout:vk::PipelineLayout,empty:vk::DescriptorSetLayout,srv:vk::DescriptorSetLayout,
+    pipelines:BTreeMap<RetailRasterKey,vk::Pipeline>,alignment:u64,max_range:u64,draw_pool:vk::DescriptorPool,
+}
+impl RetailRaster{
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
+        retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
+        let props=unsafe{instance.get_physical_device_properties(physical)};
+        if props.limits.max_bound_descriptor_sets<4 || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
+        let mut f13=vk::PhysicalDeviceVulkan13Features::default();
+        unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
+        if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}
+        if unsafe{instance.get_physical_device_features(physical)}.depth_clamp!=vk::TRUE{return Err("retail depth clamp feature unsupported".into());}
+        let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+        let mut r=Resources::new(d,memory,HeapLimits::new(vec![]),PlacementMode::Default);
+        if let Some(cache)=cache{r.cache=cache;}
+        let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
+        let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX)];
+        let srv=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None)?};r.set_layouts.push(srv);
+        let layout=r.layout(&[empty,empty,empty,srv],&[])?;
+        let vs=r.shader(vs)?;let ps=r.shader(ps)?;
+        let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
+        let vertex=vk::PipelineVertexInputStateCreateInfo::default();
+        let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        // This narrow retail profile requires DepthClipEnable == FALSE.
+        // Core Vulkan depth clamp disables z clipping and clamps fragment depth.
+        let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
+            .depth_clamp_enable(true).cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
+        println!("V07 RETAIL_DEPTH_PROFILE depth_clip=0 depth_clamp=1");
+        let mask=[u32::MAX];
+        let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).sample_mask(&mask);
+        // A declared DSV format does not imply enabled depth/stencil tests.
+        let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(false).depth_write_enable(false).stencil_test_enable(false);
+        let attachments=[vk::PipelineColorBlendAttachmentState::default().blend_enable(false).color_write_mask(vk::ColorComponentFlags::from_raw(15))];
+        let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
+        let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
+        let mut pipelines=BTreeMap::new();
+        for color in [28,29,26]{for depth_stencil in [0,20]{
+            let key=RetailRasterKey{color,depth_stencil};let (color_format,depth_format)=key.formats()?;
+            let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
+            if !features(color_format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) ||
+                (depth_stencil!=0 && !features(depth_format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)){
+                return Err(format!("unsupported retail attachment format {key:?}").into());
+            }
+            let formats=[color_format];
+            let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats)
+                .depth_attachment_format(depth_format).stencil_attachment_format(depth_format);
+            let info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)
+                .viewport_state(&viewport).rasterization_state(&raster).multisample_state(&samples).depth_stencil_state(&depth_state)
+                .color_blend_state(&blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
+            let pipeline=r.save_pipeline(unsafe{d.create_graphics_pipelines(r.cache,&[info],None)})?;
+            pipelines.insert(key,pipeline);
+            println!("V07 RETAIL_PIPELINE_CREATED color={color} dsv={depth_stencil}");
+        }}
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(256)];
+        let draw_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(256).pool_sizes(&sizes),None)?};
+        // Transfer the long-lived Vulkan objects out of the temporary scope.
+        r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
+        Ok(Self{device:d.clone(),layout,empty,srv,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
+            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool})
+    }
+    pub(crate) fn contains_key(&self,key:RetailRasterKey)->bool{self.pipelines.contains_key(&key)}
+    // Store drains its timeline before calling this. The descriptor sets
+    // remain alive through all submitted draws, including an error/timeout.
+    pub(crate) fn reset_draw_pool(&self)->Result<()> {
+        unsafe{self.device.reset_descriptor_pool(self.draw_pool,vk::DescriptorPoolResetFlags::empty())?;}Ok(())
+    }
+    pub(crate) fn draw_snapshot(&self,key:RetailRasterKey,buffer:vk::Buffer,offset:u64,range:u64,size:u64)->Result<(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet)> {
+        retail_srv_range(offset,range,size,self.alignment,self.max_range)?;
+        let pipeline=*self.pipelines.get(&key).ok_or("unknown retail raster key")?;
+        let layouts=[self.srv];
+        let set=unsafe{self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.draw_pool).set_layouts(&layouts))?}[0];
+        let data=[vk::DescriptorBufferInfo::default().buffer(buffer).offset(offset).range(range)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
+        unsafe{self.device.update_descriptor_sets(&writes,&[]);}
+        Ok((pipeline,self.layout,set))
+    }
+    pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,count:u32,first:u32,initialized:bool){
+        let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+        // DXC used no invert-y switch. Negative viewport converts D3D clip Y.
+        let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
+        let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(if initialized{vk::AttachmentLoadOp::LOAD}else{vk::AttachmentLoadOp::DONT_CARE}).store_op(vk::AttachmentStoreOp::STORE)];
+        unsafe{
+            d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments));
+            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
+            d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,3,&[set],&[]);
+            d.cmd_draw(cb,count,1,first,0);d.cmd_end_rendering(cb);
+        }
+    }
+    // The caller must retain the actual STORAGE_BUFFER allocation until this
+    // immutable descriptor snapshot and every referencing submission retire.
+    fn snapshot(&self,r:&mut Resources<'_>,buffer:&Buffer,offset:u64,range:u64)->Result<vk::DescriptorSet>{
+        retail_srv_range(offset,range,buffer.size,self.alignment,self.max_range)?;
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+        let pool=unsafe{self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
+        r.extra_pools.push(pool);
+        let layouts=[self.srv];
+        let set=unsafe{self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?}[0];
+        let data=[vk::DescriptorBufferInfo::default().buffer(buffer.handle).offset(offset).range(range)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
+        unsafe{self.device.update_descriptor_sets(&writes,&[]);}
+        Ok(set)
+    }
+}
+impl Drop for RetailRaster{
+    fn drop(&mut self){unsafe{
+        self.device.destroy_descriptor_pool(self.draw_pool,None);
+        for p in self.pipelines.values(){self.device.destroy_pipeline(*p,None);}
+        self.device.destroy_pipeline_layout(self.layout,None);
+        self.device.destroy_descriptor_set_layout(self.srv,None);self.device.destroy_descriptor_set_layout(self.empty,None);
+    }}
+}
+
+// Physical acceptance of the actual translated modules and all six PSOs.
+// Do not draw with invented title buffer contents. The command recorder and
+// actual guest virtual-address resolution are a separate integration gate.
+pub(crate) fn qualify_retail_raster(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,family:u32,root:&[u8],vs:&[u32],ps:&[u32])->Result<()> {
+    let raster=RetailRaster::new(instance,physical,d,None,root,vs,ps)?;
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect(); let mut r=Resources::new(d,memory,HeapLimits::new(caps),PlacementMode::Default);
+    let alignment=raster.alignment.max(4);
+    let size=alignment.checked_add(64).ok_or("root buffer size overflow")?;
+    let buffer=r.staging_usage(size,vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let set=raster.snapshot(&mut r,&buffer,alignment,64)?;
+    if raster.snapshot(&mut r,&buffer,alignment,68).is_ok() || raster.snapshot(&mut r,&buffer,alignment+1,4).is_ok(){return Err("root SRV negative control accepted".into());}
+    let pool=unsafe{d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family),None)?};r.command_pool=pool;
+    let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+    unsafe{
+        d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default())?;
+        for p in raster.pipelines.values(){
+            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,*p);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,raster.layout,3,&[set],&[]);
+        }
+        d.end_command_buffer(cb)?;
+    }
+    println!("V07 RETAIL_DESCRIPTOR_RECORD_PASS set=3 binding=0 variants={} draw=0",raster.pipelines.len());
+    Ok(())
+}
+#[cfg(test)]
+mod retail_raster_tests{
+    use super::*;
+    #[test]fn retail_keys_are_distinct_and_exact(){
+        let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey{color,depth_stencil})).collect();
+        assert_eq!(keys.len(),6);for key in keys{assert!(key.formats().is_ok());}
+        assert!(RetailRasterKey{color:61,depth_stencil:0}.formats().is_err());
+        assert!(RetailRasterKey{color:28,depth_stencil:40}.formats().is_err());
+    }
+    #[test]fn retail_root_buffer_ranges(){
+        assert!(retail_srv_range(256,64,320,256,1024).is_ok());
+        for (off,n,size,align,limit) in [(256,68,320,256,1024),(257,4,320,256,1024),(0,0,320,256,1024),
+            (0,64,320,0,1024),(0,64,320,256,32),(u64::MAX-3,8,u64::MAX,4,1024)]{
+            assert!(retail_srv_range(off,n,size,align,limit).is_err());
+        }
+    }
+}

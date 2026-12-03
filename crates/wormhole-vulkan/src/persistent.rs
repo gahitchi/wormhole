@@ -100,17 +100,73 @@ mod placement_index_tests{
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,ranges:BTreeMap<u64,(u64,u64)>}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
 const PLACEMENT_ALIGN:u64=65536;
-struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u32,height:u32,format:vk::Format,texel:u64,allocated:u64,initialized:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ImageDimension { Line { mips:u32 }, Plane, Volume }
+use ImageDimension::{Line,Plane,Volume};
+impl ImageDimension {
+    fn mips(self)->u32 { if let Line{mips}=self {mips} else {1} }
+    fn is_line(self)->bool { matches!(self,Line{..}) }
+    fn image_type(self)->vk::ImageType {
+        match self { Line{..}=>vk::ImageType::TYPE_1D,Plane=>vk::ImageType::TYPE_2D,Volume=>vk::ImageType::TYPE_3D }
+    }
+    fn view_type(self,layers:u32)->vk::ImageViewType {
+        match (self,layers) {
+            (Line{..},1)=>vk::ImageViewType::TYPE_1D,(Line{..},_)=>vk::ImageViewType::TYPE_1D_ARRAY,
+            (Plane,1)=>vk::ImageViewType::TYPE_2D,(Plane,_)=>vk::ImageViewType::TYPE_2D_ARRAY,
+            (Volume,_)=>vk::ImageViewType::TYPE_3D,
+        }
+    }
+}
+// A batch holds the registered view until its submission retires. The store
+// retains its image, bound memory and placement while any such pin exists.
+struct RegisteredView { handle:vk::ImageView, descriptor:Option<crate::retail_descriptor::View> }
+struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
-enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
-    Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
-    Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
+struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
+impl Image {
+    fn line_slice(&self,index:u64)->Result<(u32,LineSlice)> {
+        let Line{mips}=self.dimension else {return Err(Error::Invalid);};
+        let index=u32::try_from(index).map_err(|_|Error::Invalid)?;
+        let layer=index/mips;
+        if layer>=self.depth {return Err(Error::Invalid);}
+        let mip=index%mips;
+        Ok((index,LineSlice{image:self.handle,mip,layer,width:self.width>>mip}))
+    }
+}
+impl LineSlice {
+    fn layers(self)->vk::ImageSubresourceLayers {
+        vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+            .mip_level(self.mip).base_array_layer(self.layer).layer_count(1)
+    }
+    fn barrier(self,device:&Device,cb:vk::CommandBuffer,old:bool){
+        let range=vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+            .base_mip_level(self.mip).level_count(1).base_array_layer(self.layer).layer_count(1);
+        let barrier=[vk::ImageMemoryBarrier2::default().image(self.image).subresource_range(range)
+            .old_layout(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED}).new_layout(vk::ImageLayout::GENERAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_WRITE|vk::AccessFlags2::MEMORY_READ)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+        unsafe{device.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barrier));}
+    }
+}
+#[derive(Clone,Copy)]
+enum ImageCommand{
+    LineBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,x:u32,width:u32,upload:bool,old:bool},
+    LineCopy{src:LineSlice,dst:LineSlice,src_x:u32,dst_x:u32,width:u32,old:bool},
+    Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
+    Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,u32,u32,bool),
+    Resolve(vk::Image,vk::Image,u32,u32,bool),
+    Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
+    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,bool)}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
 // Union of half-open ranges; adjacent ranges are merged too. Queries need
 // only the last range whose start precedes the requested end.
-#[derive(Default)]
+#[derive(Default,Clone)]
 struct CopyRanges(BTreeMap<u64,u64>);
 impl CopyRanges{
+    fn covers(&self,start:u64,end:u64)->bool {
+        self.0.range(..=start).next_back().is_some_and(|(_, &limit)|end<=limit)
+    }
     fn intersects(&self,start:u64,end:u64)->bool{
         self.0.range(..end).next_back().is_some_and(|(_, &last)|last>start)
     }
@@ -122,6 +178,28 @@ impl CopyRanges{
             end=end.max(b);self.0.remove(&a);
         }
         self.0.insert(start,end);
+    }
+}
+// Accumulate changes across all command groups, then publish only on success.
+#[derive(Default)]
+struct ImageWrites {
+    whole:std::collections::BTreeSet<u64>,
+    lines:BTreeMap<(u64,u32),CopyRanges>,
+}
+impl ImageWrites {
+    fn coverage<'a>(&'a self,img:&'a Image,id:u64,sub:u32)->Option<&'a CopyRanges>{
+        self.lines.get(&(id,sub)).or_else(||img.defined_lines.get(&sub))
+    }
+    fn write(&mut self,img:&Image,id:u64,sub:u32,x:u32,width:u32)->Result<()> {
+        let spans=self.lines.entry((id,sub)).or_insert_with(||img.defined_lines.get(&sub).cloned().unwrap_or_default());
+        spans.insert(u64::from(x),u64::from(x)+u64::from(width));
+        if spans.0.len()>256{return Err(Error::Limit);}
+        Ok(())
+    }
+    fn commit(self,images:&mut BTreeMap<u64,Image>)->Result<()> {
+        for id in self.whole{images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        for ((id,sub),ranges) in self.lines{images.get_mut(&id).ok_or(Error::Backend)?.defined_lines.insert(sub,ranges);}
+        Ok(())
     }
 }
 #[derive(Default)]
@@ -305,7 +383,12 @@ mod copy_batch_tests{
 }
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
 type RootData=(u64,[u8;128]);
+struct ImageBatch {
+    batch:crate::retail_vk_descriptor::Batch<RegisteredView>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
+}
 enum OrderedGroup{
+    Typed(std::sync::Arc<ImageBatch>,[u32;3]),
+    GlobalBarrier,
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
 }
 // Idle objects have no guest handle. Retain only a small bounded FIFO of
@@ -372,6 +455,7 @@ mod idle_pipeline_tests{
 // successful wait proves completion; an issued ticket alone never does.
 // Context's independent batch backend invalidates the cached observation
 // before handing the same semaphore to another producer.
+const SUBMISSION_SLOTS:u64=4;
 #[derive(Debug)]
 struct TimelineProgress{completed:Option<u64>,pending:Option<u64>}
 impl TimelineProgress{
@@ -381,16 +465,27 @@ impl TimelineProgress{
         self.completed=Some(value);Ok(())
     }
     fn next(&self)->Result<(u64,u64)>{
-        if self.pending.is_some(){return Err(Error::Backend);}
-        let current=self.completed.ok_or(Error::Backend)?;
+        let current=self.pending.or(self.completed).ok_or(Error::Backend)?;
         Ok((current,current.checked_add(1).ok_or(Error::Backend)?))
     }
     fn issued(&mut self,ticket:u64){debug_assert_eq!(self.next().ok().map(|(_,n)|n),Some(ticket));self.pending=Some(ticket);}
-    fn finish(&mut self){if let Some(ticket)=self.pending.take(){self.completed=Some(ticket);}}
+    fn retire_through(&mut self,ticket:u64)->Result<()>{
+        let current=self.completed.ok_or(Error::Backend)?;
+        if ticket<=current{return Ok(());}
+        let last=self.pending.ok_or(Error::Backend)?;
+        if ticket>last{return Err(Error::Backend);}
+        self.completed=Some(ticket);
+        if ticket==last{self.pending=None;}
+        Ok(())
+    }
     fn needs_wait(&self,ticket:u64)->Result<bool>{
         let current=self.completed.ok_or(Error::Backend)?;
         if ticket==0||ticket>self.pending.unwrap_or(current){return Err(Error::Invalid);}
         Ok(ticket>current)
+    }
+    fn slot_wait(&self,next:u64)->Result<Option<u64>>{
+        let completed=self.completed.ok_or(Error::Backend)?;
+        Ok(next.checked_sub(SUBMISSION_SLOTS).filter(|old|*old>completed))
     }
 }
 #[cfg(test)]
@@ -399,11 +494,22 @@ mod timeline_progress_tests{
     #[test]fn issued_tickets_are_not_completed(){
         let mut p=TimelineProgress::new();
         assert!(p.next().is_err());p.observe(1).unwrap();
-        assert_eq!(p.next().unwrap(),(1,2));p.issued(2);
-        assert!(p.next().is_err());assert!(p.observe(2).is_err());
+        for n in 2..=5{
+            assert_eq!(p.next().unwrap(),(n-1,n));
+            assert_eq!(p.slot_wait(n).unwrap(),None);
+            p.issued(n);
+        }
+        assert_eq!(p.next().unwrap(),(5,6));assert!(p.observe(5).is_err());
+        assert_eq!(p.slot_wait(6).unwrap(),Some(2));
         assert!(!p.needs_wait(1).unwrap());assert!(p.needs_wait(2).unwrap());
-        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(3).is_err());
-        p.finish();assert!(!p.needs_wait(2).unwrap());assert_eq!(p.next().unwrap(),(2,3));
+        assert!(p.needs_wait(0).is_err());assert!(p.needs_wait(6).is_err());
+        assert!(p.retire_through(6).is_err());
+        p.retire_through(2).unwrap();assert_eq!(p.pending,Some(5));
+        assert_eq!(p.slot_wait(6).unwrap(),None);
+        p.issued(6);p.retire_through(5).unwrap();
+        assert!(!p.needs_wait(5).unwrap());assert!(p.needs_wait(6).unwrap());
+        p.retire_through(6).unwrap();assert_eq!(p.pending,None);
+        p.retire_through(2).unwrap();assert_eq!(p.completed,Some(6));
         assert!(p.observe(1).is_err());
         p.completed=None;assert!(p.next().is_err());p.observe(7).unwrap();
         assert_eq!(p.next().unwrap(),(7,8));assert!(!p.needs_wait(2).unwrap());
@@ -411,14 +517,23 @@ mod timeline_progress_tests{
     }
 }
 pub(crate) struct Store{
+    query_pools:BTreeMap<u64,(vk::QueryPool,u32)>,
+    query_count:u32,
+    raytrace:Option<crate::raytrace::NativeBuilder>,
+    blas:BTreeMap<u64,crate::raytrace::NativeBlas>,
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,props:vk::PhysicalDeviceMemoryProperties,
+    retail_raster:Option<(crate::programs::Package,crate::gpu::RetailRaster)>,
+    retail_handles:BTreeMap<u64,crate::gpu::RetailRasterKey>,
+    image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
+    retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
-    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
+    queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+        let raytrace=if raytrace{Some(crate::raytrace::NativeBuilder::new(instance,physical,device)?)}else{None};
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
         let runtime=runtime_budget()?;
@@ -463,11 +578,11 @@ impl Store{
             heap_limits[i]=if runtime.is_some(){(h.size-h.size/4).min(allocation_limit)}else{h.size.min(allocation_limit)};
         }
         if runtime.is_some(){println!("V06 RUNTIME_BUDGET bytes={allocation_limit} resource_limit={resource_limit} allocation_count={max_count}");}
-        let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT),None)?};
-        let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
-            Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
+        let pool=unsafe{device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::TRANSIENT|vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),None)?};
+        let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
+            Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -603,6 +718,7 @@ impl Store{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
+        if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
         let mut memory=vk::DeviceMemory::null();
         let result=(||->Result<(u64,usize)>{
@@ -1080,11 +1196,12 @@ impl Store{
         self.progress.completed.ok_or(Error::Backend)
     }
     pub(crate) fn has_pending_submission(&self)->bool{self.progress.pending.is_some()}
+    fn wait_through(&mut self,ticket:u64)->Result<()>{
+        unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
+        self.progress.retire_through(ticket)
+    }
     pub(crate) fn drain(&mut self)->Result<()>{
-        if let Some(ticket)=self.progress.pending{
-            unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-            self.progress.finish();
-        }
+        if let Some(ticket)=self.progress.pending{self.wait_through(ticket)?;}
         Ok(())
     }
     // A separate batch backend uses this semaphore only after draining.
@@ -1094,7 +1211,7 @@ impl Store{
     }
     pub(crate) fn wait_ticket(&mut self,ticket:u64)->Result<()>{
         self.completed_timeline()?;
-        if self.progress.needs_wait(ticket)?{self.drain()?;}
+        if self.progress.needs_wait(ticket)?{self.wait_through(ticket)?;}
         println!("V06R WAIT ticket={ticket}");
         Ok(())
     }
@@ -1104,14 +1221,32 @@ impl Store{
         if self.progress.completed!=Some(ticket){return Err(Error::Backend);}
         Ok(())
     }
+    // Reserve the next timeline bank before touching its mapped root data.
+    // The registry lock prevents another producer from changing the ticket
+    // between this reservation and enqueue.
+    fn reserve_submission_bank(&mut self)->Result<(u64,usize)>{
+        self.completed_timeline()?;
+        let (_,next)=self.progress.next()?;
+        if let Some(old)=self.progress.slot_wait(next)?{
+            self.wait_through(old)?;
+            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
+        }
+        Ok((next,(next%SUBMISSION_SLOTS) as usize*64))
+    }
     fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
     fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
-        self.drain()?;
+        // WSI and all synchronous callers keep their existing full drain.
+        // Only copy_many_async reaches here through the non-draining host path.
+        if wsi.is_some(){self.drain()?;}
         self.completed_timeline()?;
         let (current,next)=self.progress.next()?;
-        let d=&self.device;let cb=self.cb;
+        if let Some(old)=self.progress.slot_wait(next)?{
+            self.wait_through(old)?;
+            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
+        }
+        let d=&self.device;let cb=self.cbs[(next%SUBMISSION_SLOTS) as usize];
         unsafe{
-            d.reset_command_pool(self.pool,vk::CommandPoolResetFlags::empty())?;
+            d.reset_command_buffer(cb,vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             let barriers=[vk::MemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS|vk::PipelineStageFlags2::HOST)
@@ -1206,36 +1341,226 @@ impl Store{
         let native=self.plan_copies(items)?;
         let policy=self.copy_policy;
         let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
-        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
+        if asynchronous{
+            let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
+            println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());
+            println!("V07 SUBMISSION_RING issued={ticket} unretired={unretired} slots={SUBMISSION_SLOTS}");
+        }else{self.drain()?;}
         println!("V06C COPY_BATCH count={} submissions=1",native.len());
         Ok(ticket)
     }
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
+        if !matches!(dxgi,10|24|26|28|29|61|87|91){return Err(Error::Invalid);}
+        self.image_format(dxgi,vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST)
+    }
+    fn image_format(&self,dxgi:u32,required:vk::FormatFeatureFlags)->Result<(vk::Format,u64)>{
         let (format,texel)=match dxgi{
             10=>(vk::Format::R16G16B16A16_SFLOAT,8),
             24=>(vk::Format::A2B10G10R10_UNORM_PACK32,4),
+            26=>(vk::Format::B10G11R11_UFLOAT_PACK32,4),
             28=>(vk::Format::R8G8B8A8_UNORM,4),
             29=>(vk::Format::R8G8B8A8_SRGB,4),
+            // DXGI_FORMAT_R8_UNORM: one byte per texel, not RGBA8.
+            61=>(vk::Format::R8_UNORM,1),
             87=>(vk::Format::B8G8R8A8_UNORM,4),
             91=>(vk::Format::B8G8R8A8_SRGB,4),
-            _=>return Err(Error::Invalid),
+            _=>{let f=crate::retail_format::by_dxgi(dxgi).ok_or(Error::Invalid)?;(f.vk,u64::from(f.bytes))},
         };
         let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
-        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST){
+        if !props.optimal_tiling_features.contains(required){
             return Err(Error::Invalid);
         }
         Ok((format,texel))
     }
-    fn image_spec(&self,width:u32,height:u32,dxgi:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
-        let limit=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits.max_image_dimension2_d
-            .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
+    // The old wire records imply color-attachment usage. Extended records
+    // carry the actual supported D3D resource flags, not Vulkan bit values.
+    fn image_spec(&self,width:u32,height:u32,dxgi:u32,flags:Option<u32>,metadata_only:bool)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        self.image_spec_dim(width,height,1,Plane,dxgi,flags,metadata_only,1)
+    }
+    // Typeless depth resources use the matching native depth attachment format.
+    // This does not authorize typeless reinterpretation or plane sampling.
+    fn depth_format(dxgi:u32)->Option<(vk::Format,u64)>{
+        match dxgi{19|20=>Some((vk::Format::D32_SFLOAT_S8_UINT,8)),
+            39|40=>Some((vk::Format::D32_SFLOAT,4)),
+            44|45=>Some((vk::Format::D24_UNORM_S8_UINT,4)),
+            53|55=>Some((vk::Format::D16_UNORM,2)),_=>None}
+    }
+    fn depth_aspects(format:vk::Format)->vk::ImageAspectFlags{
+        match format{vk::Format::D32_SFLOAT_S8_UINT|vk::Format::D24_UNORM_S8_UINT=>vk::ImageAspectFlags::DEPTH|vk::ImageAspectFlags::STENCIL,
+            vk::Format::D32_SFLOAT|vk::Format::D16_UNORM=>vk::ImageAspectFlags::DEPTH,_=>vk::ImageAspectFlags::COLOR}
+    }
+    fn image_spec_dim(&self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,metadata_only:bool,samples:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        let volume=dimension==Volume;
+        let line=dimension.is_line();
+        let mips=dimension.mips();
+        if line && (height!=1 || samples!=1 || mips==0 || mips>u32::BITS-width.leading_zeros()
+            || !matches!(flags,Some(0|4)) || crate::retail_format::by_dxgi(dxgi).is_none()
+            || (dxgi==29 && flags==Some(4))) { return Err(Error::Invalid); }
+        let sample_flags=Self::image_sample_flags(samples)?;
+        if matches!(flags,Some(2)|Some(10)){
+            let (format,texel)=Self::depth_format(dxgi).ok_or(Error::Invalid)?;
+            if volume||depth!=1||width==0||height==0||width>16384||height>16384{return Err(Error::Invalid);}
+            let mut usage=vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+            let mut features=vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
+            if flags==Some(2){usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+            let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
+            if !props.optimal_tiling_features.contains(features){return Err(Error::Invalid);}
+            let limits=unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,vk::ImageType::TYPE_2D,vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())}?;
+            if width>limits.max_extent.width||height>limits.max_extent.height||!limits.sample_counts.contains(sample_flags){return Err(Error::Invalid);}
+            return Ok((vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
+                .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(sample_flags)
+                .tiling(vk::ImageTiling::OPTIMAL).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE)
+                .initial_layout(vk::ImageLayout::UNDEFINED),texel));
+        }
+        if samples!=1&&(volume||depth!=1||!matches!(dxgi,10|24|26|28|29|61|87|91)||!matches!(flags,Some(1)|Some(9))){return Err(Error::Invalid);}
+        if volume&&(flags!=Some(0)||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|f.single_volume_tile(width,height,depth))){return Err(Error::Invalid);}
+        if !volume&&(depth==0||depth>64||depth>1&&!line&&(samples!=1||flags!=Some(0))){return Err(Error::Invalid);}
+        let layers=if volume{1}else{depth};let image_depth=if volume{depth}else{1};
+        let create_flags=if dimension==Plane&&layers>=6&&width==height{vk::ImageCreateFlags::CUBE_COMPATIBLE}else{vk::ImageCreateFlags::empty()};
+        let image_type=dimension.image_type();
+        let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+        let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+        let flags=flags.unwrap_or(1|8);
+        if !line&&!matches!(dxgi,10|24|26|28|29|61|87|91)&&
+            ((flags!=0&&!(dxgi==2&&flags==4&&dimension==Plane&&layers==1&&samples==1))||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|if volume{f.single_tile(width,height)}else{f.small_native(width,height)})){return Err(Error::Invalid);}
+        if flags&!13!=0||flags==8{return Err(Error::Invalid);}
+        if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
+        if flags&4!=0{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
+        if flags&8==0{usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+        // Metadata queries create only a temporary unbound VkImage. They
+        // must not inherit the deliberately small allocation smoke profile.
+        let limit=if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048};
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
-        let (format,texel)=self.color_format(dxgi)?;
-        let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
-            .extent(vk::Extent3D{width,height,depth:1}).mip_levels(1).array_layers(1).samples(vk::SampleCountFlags::TYPE_1)
-            .tiling(vk::ImageTiling::OPTIMAL).usage(vk::ImageUsageFlags::COLOR_ATTACHMENT|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST)
+        let (format,texel)=self.image_format(dxgi,features)?;
+        let limits=match unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,image_type,vk::ImageTiling::OPTIMAL,usage,create_flags)}{
+            Ok(v)=>v,
+            Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED)=>return Err(Error::Invalid),
+            Err(_)=>return Err(Error::Backend),
+        };
+        if mips>limits.max_mip_levels||width>limits.max_extent.width||height>limits.max_extent.height||image_depth>limits.max_extent.depth||layers>limits.max_array_layers||!limits.sample_counts.contains(sample_flags){
+            return Err(Error::Invalid);
+        }
+        let info=vk::ImageCreateInfo::default().image_type(image_type).format(format)
+            .flags(create_flags).extent(vk::Extent3D{width,height,depth:image_depth}).mip_levels(mips).array_layers(layers).samples(sample_flags)
+            .tiling(vk::ImageTiling::OPTIMAL).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         Ok((info,texel))
+    }
+    fn image_sample_flags(samples:u32)->Result<vk::SampleCountFlags>{
+        match samples{1=>Ok(vk::SampleCountFlags::TYPE_1),2=>Ok(vk::SampleCountFlags::TYPE_2),
+            4=>Ok(vk::SampleCountFlags::TYPE_4),8=>Ok(vk::SampleCountFlags::TYPE_8),_=>Err(Error::Invalid)}
+    }
+    // Native UNKNOWN-layout color MSAA only. The guest default is 4 MiB;
+    // accept a conservative small-resource subset on explicit 64 KiB requests.
+    // Both query and creation check the same actual VkImage requirements.
+    fn msaa_extent(req:vk::MemoryRequirements,logical:u64,requested:u64,dedicated:bool)->Result<(u64,u64)>{
+        let alignment=match requested{0|4194304=>4194304,65536=>65536,_=>return Err(Error::Invalid)};
+        if logical==0||req.size<logical||!req.alignment.is_power_of_two()||req.alignment>alignment{return Err(Error::Invalid);}
+        if alignment==65536&&(logical>65536||req.size>4194304||dedicated){return Err(Error::Invalid);}
+        let bytes=req.size.checked_add(alignment-1).ok_or(Error::Limit)?&!(alignment-1);
+        Ok((bytes,alignment))
+    }
+    pub(crate) fn msaa_image_requirements(&self,width:u32,height:u32,dxgi:u32,flags:u32,samples:u32,alignment:u64)->Result<(u64,u64)>{
+        let depth=matches!(flags,2|10)&&Self::depth_format(dxgi).is_some();
+        if samples==1&&(!depth||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
+        let (info,texel)=self.image_spec_dim(width,height,1,Plane,dxgi,Some(flags),true,samples)?;
+        let logical=u64::from(width)*u64::from(height)*texel*u64::from(samples);
+        let handle=unsafe{self.device.create_image(&info,None)?};
+        let (req,dedicated)=self.image_requirements_native(handle);
+        unsafe{self.device.destroy_image(handle,None);}
+        let (bytes,align)=if samples==1{Self::image_extent(req)?}else{Self::msaa_extent(req,logical,alignment,dedicated)?};
+        if depth{println!("V07 DEPTH_REQUIREMENTS format={dxgi} samples={samples} bytes={bytes} alignment={align}");}
+        println!("V07 MSAA_REQUIREMENTS format={dxgi} samples={samples} requested={alignment} bytes={bytes} alignment={align} native_size={} native_alignment={}",req.size,req.alignment);
+        Ok((bytes,align))
+    }
+    pub(crate) fn msaa_image_create(&mut self,width:u32,height:u32,dxgi:u32,flags:u32,samples:u32,alignment:u64,place:Option<(u64,u64)>)->Result<u64>{
+        if samples==1&&(!matches!(flags,2|10)||Self::depth_format(dxgi).is_none()||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
+        self.image_create_dim(width,height,1,Plane,dxgi,Some(flags),place,false,samples,alignment)
+    }
+    fn array_profile(width:u32,height:u32,layers:u32,dxgi:u32,flags:u32,alignment:u64)->Result<()> {
+        let f=crate::retail_format::by_dxgi(dxgi).ok_or(Error::Invalid)?;
+        if !(2..=64).contains(&layers)||flags!=0||!matches!(alignment,0|4096|65536)||!f.small_native(width,height)||
+            u64::from(width)*u64::from(height)*u64::from(layers)*u64::from(f.bytes)>65536{return Err(Error::Invalid);}
+        Ok(())
+    }
+    pub(crate) fn array_requirements(&self,width:u32,height:u32,layers:u32,dxgi:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+        Self::array_profile(width,height,layers,dxgi,flags,alignment)?;
+        let (info,_)=self.image_spec_dim(width,height,layers,Plane,dxgi,Some(flags),true,1)?;
+        let handle=unsafe{self.device.create_image(&info,None)?};let (req,dedicated)=self.image_requirements_native(handle);
+        unsafe{self.device.destroy_image(handle,None);}
+        if alignment==4096{if dedicated{return Err(Error::Invalid);}Self::small_image_extent(req)}else{Self::image_extent(req)}
+    }
+    pub(crate) fn array_create(&mut self,width:u32,height:u32,layers:u32,dxgi:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>)->Result<u64>{
+        Self::array_profile(width,height,layers,dxgi,flags,alignment)?;
+        self.image_create_dim(width,height,layers,Plane,dxgi,Some(flags),place,alignment==4096,1,0)
+    }
+    pub(crate) fn retail_array_create(&mut self,width:u32,height:u32,layers:u32,dxgi:u32)->Result<u64>{
+        crate::xg::CopyPlan::retail_array(width,height,layers,dxgi).map_err(|_|Error::Invalid)?;
+        self.image_create_dim(width,height,layers,Plane,dxgi,Some(0),None,false,1,0)
+    }
+    pub(crate) fn line_requirements(&self,width:u32,height:u32,layers:u32,mips:u32,format:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+        Self::line_alignment(width,layers,format,alignment)?;
+        let (info,_)=self.image_spec_dim(width,height,layers,Line{mips},format,Some(flags),true,1)?;
+        let handle=unsafe{self.device.create_image(&info,None)?};
+        let (req,dedicated)=self.image_requirements_native(handle);
+        unsafe{self.device.destroy_image(handle,None);}
+        if alignment==4096 {
+            if dedicated {return Err(Error::Invalid);}
+            Self::small_image_extent(req)
+        } else {Self::image_extent(req)}
+    }
+    fn line_alignment(width:u32,layers:u32,format:u32,alignment:u64)->Result<()> {
+        let f=crate::retail_format::by_dxgi(format).ok_or(Error::Invalid)?;
+        let top=u64::from(width).checked_mul(u64::from(layers)).and_then(|n|n.checked_mul(u64::from(f.bytes))).ok_or(Error::Invalid)?;
+        if !matches!(alignment,0|4096|65536) || (alignment==4096 && top>65536) {return Err(Error::Invalid);}
+        Ok(())
+    }
+    pub(crate) fn line_create(&mut self,width:u32,height:u32,layers:u32,mips:u32,format:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>)->Result<u64>{
+        Self::line_alignment(width,layers,format,alignment)?;
+        self.image_create_dim(width,height,layers,Line{mips},format,Some(flags),place,alignment==4096,1,0)
+    }
+    pub(crate) fn linear_requirements(&self,desc:crate::xg::LinearDesc)->Result<(u64,u64)>{
+        let backing=desc.plan().map_err(|_|Error::Invalid)?;
+        let dim=if desc.dimension==2{Line{mips:desc.mips}}else{Plane};
+        let _spec=self.image_spec_dim(desc.width,desc.height,desc.layers,dim,desc.format,Some(desc.flags & 4),true,1)?;
+        Ok((backing.bytes,backing.alignment))
+    }
+    pub(crate) fn linear_create(&mut self,desc:crate::xg::LinearDesc)->Result<u64>{
+        let backing=desc.plan().map_err(|_|Error::Invalid)?;
+        let dim=if desc.dimension==2{Line{mips:desc.mips}}else{Plane};
+        let id=self.image_create_dim(desc.width,desc.height,desc.layers,dim,desc.format,Some(desc.flags & 4),None,false,1,0)?;
+        self.images.get_mut(&id).expect("created linear image").linear_backing=Some(backing);
+        Ok(id)
+    }
+    pub(crate) fn xg_line_transfer(&mut self,id:u64,input:&[u8],download:bool)->Result<Vec<u8>>{
+        let backing=self.images.get(&id).and_then(|i|i.linear_backing.as_ref()).ok_or(Error::Invalid)?;
+        let bytes=backing.bytes;
+        if input.len() as u64!=bytes{return Err(Error::Invalid);}
+        let d=backing.desc;
+        let exact=(d.dimension,d.width,d.height,d.layers,d.mips,d.format,d.flags)==(2,256,1,1,1,29,0x300000)
+            && matches!(d.requested,0|4096);
+        let mut ops:Vec<_>=if d.dimension==3 {
+            vec![[if download{2}else{4},id,0,0,backing.pitch,0]]
+        }else{
+            backing.rows.iter().enumerate().map(|(sub,&(offset,width))|
+                [if download{8}else{9},id,0,offset,u64::from(width),sub as u64]).collect()
+        };
+        let staging=self.create(bytes)?;
+        for row in &mut ops{row[2]=staging;}
+        let result=(||{
+            // Seed padding on download; Vulkan touches only the visible texels.
+            self.write(staging,0,input)?;
+            self.image_batch(&ops)?;
+            if download{self.read(staging,0,input.len())}else{Ok(Vec::new())}
+        })();
+        if self.has_pending_submission(){self.drain()?;}
+        self.destroy(staging)?;
+        let output=result?;
+        if exact {
+            let direction=if download{"READBACK"}else{"UPLOAD"};
+            println!("V07 MVP_LINEAR_1D_{direction} format=29 requested={} storage={bytes} id={id}",d.requested);
+        }
+        Ok(output)
     }
     fn image_requirements_native(&self,handle:vk::Image)->(vk::MemoryRequirements,bool){
         let mut dedicated=vk::MemoryDedicatedRequirements::default();
@@ -1252,12 +1577,40 @@ impl Store{
         let size=req.size.checked_add(alignment-1).ok_or(Error::Limit)?&!(alignment-1);
         Ok((size,alignment))
     }
-    pub(crate) fn image_requirements(&self,width:u32,height:u32,dxgi:u32)->Result<(u64,u64)>{
-        let (info,_)=self.image_spec(width,height,dxgi)?;
+    fn small_image_extent(req:vk::MemoryRequirements)->Result<(u64,u64)>{
+        const ALIGN:u64=4096;
+        if req.size<4||!req.alignment.is_power_of_two(){return Err(Error::Backend);}
+        if req.alignment>ALIGN{return Err(Error::Invalid);}
+        let size=req.size.checked_add(ALIGN-1).ok_or(Error::Limit)?&!(ALIGN-1);
+        Ok((size,ALIGN))
+    }
+    fn small_image_profile(width:u32,height:u32,dxgi:u32,flags:u32,alignment:u64)->Result<()>{
+        if flags!=0||alignment!=4096||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|f.small_native(width,height)){return Err(Error::Invalid);}
+        Ok(())
+    }
+    pub(crate) fn small_image_requirements(&self,width:u32,height:u32,dxgi:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+        Self::small_image_profile(width,height,dxgi,flags,alignment)?;
+        let (info,_)=self.image_spec(width,height,dxgi,Some(flags),true)?;
         let handle=unsafe{self.device.create_image(&info,None)?};
-        let (req,_)=self.image_requirements_native(handle);
+        let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
-        Self::image_extent(req)
+        if dedicated{return Err(Error::Invalid);}
+        let (size,align)=Self::small_image_extent(req)?;
+        println!("V07 SMALL_RGBA_REQUIREMENTS size={size} alignment={align} native_size={} native_alignment={}",req.size,req.alignment);
+        Ok((size,align))
+    }
+    pub(crate) fn image_requirements(&self,width:u32,height:u32,dxgi:u32)->Result<(u64,u64)>{
+        self.image_requirements_with_usage(width,height,dxgi,None)
+    }
+    pub(crate) fn image_requirements_with_usage(&self,width:u32,height:u32,dxgi:u32,flags:Option<u32>)->Result<(u64,u64)>{
+        let (info,texel)=self.image_spec(width,height,dxgi,flags,true)?;
+        let handle=unsafe{self.device.create_image(&info,None)?};
+        let (req,dedicated)=self.image_requirements_native(handle);
+        unsafe{self.device.destroy_image(handle,None);}
+        let (bytes,alignment)=Self::image_extent(req)?;
+        if bytes<u64::from(width)*u64::from(height)*texel{return Err(Error::Backend);}
+        println!("V07 IMAGE_REQUIREMENTS width={width} height={height} format={dxgi} bytes={bytes} alignment={alignment} dedicated={dedicated} usage=0x{:x}",info.usage.as_raw());
+        Ok((bytes,alignment))
     }
     pub(crate) fn image_heap_create(&mut self,bytes:u64)->Result<u64>{
         if bytes==0||bytes%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
@@ -1291,15 +1644,30 @@ impl Store{
         self.release_image_heap_if_unused(id)
     }
     pub(crate) fn image_create(&mut self,width:u32,height:u32,dxgi:u32)->Result<u64>{
-        self.image_create_internal(width,height,dxgi,None)
+        self.image_create_internal(width,height,dxgi,None,None,false)
     }
     pub(crate) fn image_placed_create(&mut self,heap:u64,offset:u64,width:u32,height:u32,dxgi:u32)->Result<u64>{
-        self.image_create_internal(width,height,dxgi,Some((heap,offset)))
+        self.image_create_internal(width,height,dxgi,None,Some((heap,offset)),false)
     }
-    fn image_create_internal(&mut self,width:u32,height:u32,dxgi:u32,place:Option<(u64,u64)>)->Result<u64>{
-        let (info,texel)=self.image_spec(width,height,dxgi)?;
+    pub(crate) fn image_create_with_usage(&mut self,width:u32,height:u32,dxgi:u32,flags:u32,place:Option<(u64,u64)>)->Result<u64>{
+        self.image_create_internal(width,height,dxgi,Some(flags),place,false)
+    }
+    pub(crate) fn small_image_create(&mut self,width:u32,height:u32,dxgi:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>)->Result<u64>{
+        Self::small_image_profile(width,height,dxgi,flags,alignment)?;
+        self.image_create_internal(width,height,dxgi,Some(flags),place,true)
+    }
+    pub(crate) fn retail_volume_create(&mut self,width:u32,height:u32,depth:u32,dxgi:u32)->Result<u64>{
+        crate::xg::retail_volume_requirements(width,height,depth,dxgi,261,0x00300000,4096).map_err(|_|Error::Invalid)?;
+        self.image_create_dim(width,height,depth,Volume,dxgi,Some(0),None,false,1,0)
+    }
+    fn image_create_internal(&mut self,width:u32,height:u32,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool)->Result<u64>{
+        self.image_create_dim(width,height,1,Plane,dxgi,flags,place,small,1,0)
+    }
+    fn image_create_dim(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64)->Result<u64>{
+        let volume=dimension==Volume;
+        let (info,texel)=self.image_spec_dim(width,height,depth,dimension,dxgi,flags,false,samples)?;
         let format=info.format;
-        let logical=u64::from(width)*u64::from(height)*texel;
+        let logical=(0..dimension.mips()).map(|m|u64::from(width>>m)*u64::from(height)*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
         if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
             (place.is_none()&&self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit){return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
@@ -1308,8 +1676,12 @@ impl Store{
         let mut memory=vk::DeviceMemory::null();let mut owns_memory=false;
         let result=(||->Result<(vk::ImageView,u64,usize,Option<(u64,u64,u64)>)>{
             let (req,dedicated)=self.image_requirements_native(handle);
+            let small_extent=if samples!=1{Some(Self::msaa_extent(req,logical,msaa_alignment,dedicated)?)}else if small{
+                if dedicated{return Err(Error::Invalid);}
+                Some(Self::small_image_extent(req)?)
+            }else{None};
             let (allocated,heap,placement,offset)=if let Some((pool,offset))=place{
-                let (size,align)=Self::image_extent(req)?;
+                let (size,align)=match small_extent{Some(v)=>v,None=>Self::image_extent(req)?};
                 let p=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Invalid)?;
                 let end=offset.checked_add(size).ok_or(Error::Invalid)?;
                 if dedicated||offset%align!=0||end>p.bytes||req.memory_type_bits&(1<<p.ty)==0||
@@ -1325,8 +1697,8 @@ impl Store{
                 (req.size,heap,None,0)
             };
             unsafe{d.bind_image_memory(handle,memory,offset)?;}
-            let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(vk::ImageViewType::TYPE_2D)
-                .format(format).subresource_range(Self::image_range()),None)?};
+            let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(dimension.view_type(depth))
+                .format(format).subresource_range(Self::image_range().level_count(dimension.mips()).layer_count(if volume{1}else{depth}).aspect_mask(Self::depth_aspects(format))),None)?};
             Ok((view,allocated,heap,placement))
         })();
         let (view,allocated,heap,placement)=match result{Ok(v)=>v,Err(e)=>{unsafe{d.destroy_image(handle,None);if owns_memory{d.free_memory(memory,None);}}return Err(e);}};
@@ -1338,7 +1710,13 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,memory,width,height,format,texel,allocated,initialized:false,heap,placement});
+        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
+        if matches!(flags,Some(2)|Some(10)){println!("V07 DEPTH_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
+        else if samples!=1{println!("V07 MSAA_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
+        if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
+        if dimension==Plane&&depth>1{println!("V07 ARRAY_NATIVE_CREATE format={dxgi} layers={depth} id={id}");}
+        if volume{println!("V07 XG_VOLUME_NATIVE_CREATE width={width} height={height} depth={depth} format={dxgi} id={id}");}
+        if flags.is_some(){println!("V07 IMAGE_USAGE_CREATE id={id} width={width} height={height} usage=0x{:x}",info.usage.as_raw());}
         self.next=next;Ok(id)
     }
     pub(crate) fn compute_create(&mut self,dir:&std::path::Path,data:&[u8])->Result<u64>{
@@ -1377,7 +1755,65 @@ impl Store{
         }
         self.compute_handles.insert(id,identity);self.next=next;Ok(id)
     }
+    pub(crate) fn retail_compute_create(&mut self,data:&[u8])->Result<u64>{
+        if self.retail_compute_handles.len()>=256{return Err(Error::Limit);}
+        if self.retail_compute.is_none(){
+            let path=std::env::var_os("WORMHOLE_NATIVE_RETAIL_COMPUTE").ok_or(Error::Invalid)?;
+            self.retail_compute=Some(crate::retail_compute::Library::load(std::path::Path::new(&path)).map_err(|e|{eprintln!("V07 RETAIL_COMPUTE_PACKAGE_ERROR {e}");Error::Invalid})?);
+        }
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let index=self.retail_compute.as_mut().ok_or(Error::Invalid)?.create(&self.device,self.cache,data)?;
+        self.retail_compute_handles.insert(id,index);self.next=next;
+        println!("V07 RETAIL_COMPUTE_PSO index={index} id={id}");Ok(id)
+    }
+    pub(crate) fn image_binding_masks(&self,pipeline:u64)->Result<[u32;2]>{
+        let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let plan=self.retail_compute.as_ref().and_then(|lib|lib.image_plan(index)).ok_or(Error::Invalid)?;
+        let mut masks=[0;2];
+        for r in plan.requirements(){
+            let crate::retail_descriptor::Source::Table{root_parameter:0,byte_offset}=r.source else{return Err(Error::Invalid)};
+            let access=usize::from(r.binding.kind==crate::retail_descriptor::Kind::StorageImage);
+            masks[access]|=1u32.checked_shl(byte_offset/32).ok_or(Error::Limit)?;
+        }
+        Ok(masks)
+    }
+
+    pub(crate) fn capture_image_table(&mut self,pipeline:u64,table:&[crate::descriptor::Key])->Result<u64>{
+        use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
+        if self.image_batches.len()>=256{return Err(Error::Limit);}
+        let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
+        let plan=lib.image_plan(index).ok_or(Error::Invalid)?;
+        let native=lib.pipeline(index).ok_or(Error::Invalid)?;
+        let masks=self.image_binding_masks(pipeline)?;
+        if table.len()!=(32-(masks[0]|masks[1]).leading_zeros()) as usize{return Err(Error::Invalid);}
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let error=|e|match e{vd::Error::Vulkan(v)=>Error::from(v),_=>Error::Invalid};
+        let layout=unsafe{vd::Layout::new(&self.device,plan.clone(),&limits)}.map_err(error)?;
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let mut owners=BTreeMap::new();
+        let batch=unsafe{layout.allocate(id,|source|{
+            let rd::Source::Table{byte_offset,..}=source else{return None};
+            let slot=byte_offset/32;
+            let write=(masks[1]>>slot)&1!=0;
+            let key=table.get(slot as usize)?;
+            let view=self.resolve_descriptor_view(key,if write{2}else{1})?;
+            let resource=view.view.resource().id;
+            let image=self.images.get(&resource)?;
+            // No sampling through an integer view or an unverified alias.
+            if !matches!(image.format,vk::Format::R32_SFLOAT|vk::Format::R32G32B32A32_SFLOAT|vk::Format::R8G8B8A8_UNORM|vk::Format::R8G8B8A8_SRGB)
+                ||owners.insert(resource,write).is_some_and(|prior|prior||write){return None;}
+            Some(view)
+        })}.map_err(error)?;
+        self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count}));
+        self.next=next;Ok(id)
+    }
+    pub(crate) fn release_image_table(&mut self,id:u64)->Result<()>{
+        self.image_batches.remove(&id).map(|_|()).ok_or(Error::Invalid)
+    }
     pub(crate) fn compute_destroy(&mut self,id:u64)->Result<()>{
+        if self.image_batches.values().any(|b|b.pipeline==id){return Err(Error::Invalid);}
+        if self.retail_compute_handles.remove(&id).is_some(){return Ok(());}
         let identity=*self.compute_handles.get(&id).ok_or(Error::Invalid)?;
         let (_,refs)=self.compute.get_mut(&identity).ok_or(Error::Backend)?;
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
@@ -1407,7 +1843,7 @@ impl Store{
         Ok(addresses)
     }
     fn prepare_compute(&mut self,items:&[[u64;3]],addresses:Vec<RootData>,base:usize)->Result<Vec<NativeDispatch>>{
-        if base.checked_add(items.len()).filter(|&n|n<=64).is_none(){return Err(Error::Invalid);}
+        if items.len()>64||base.checked_add(items.len()).filter(|&n|n<=crate::gpu::COMPUTE_ROOT_SLOTS as usize).is_none(){return Err(Error::Invalid);}
         let mut commands=Vec::with_capacity(items.len());
         for (i,(&[pipeline,_,_],(address,push))) in items.iter().zip(addresses).enumerate(){
             let identity=self.compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
@@ -1451,7 +1887,7 @@ impl Store{
         if !self.graphics{return Err(Error::Invalid);}
         let resolve_start=pipeline_timing(self.pipeline_timings);
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
-        if self.graphics_handles.len()>=128{return Err(Error::Limit);}
+        if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         if self.library.is_none(){
             self.library=Some(crate::programs::Library::load(dir).map_err(|e|{eprintln!("V06I library: {e}");Error::Backend})?);
         }
@@ -1483,7 +1919,30 @@ impl Store{
         self.graphics_handles.insert(id,identity);self.next=next;
         Ok(id)
     }
+    // Distinct handles cannot enter the fixture draw path or its push-constant ABI.
+    pub(crate) fn retail_graphics_create(&mut self,data:&[u8],color:u32,depth_stencil:u32)->Result<u64>{
+        if !self.graphics || !matches!(color,26|28|29) || !matches!(depth_stencil,0|20){return Err(Error::Invalid);}
+        if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
+        let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
+        let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
+        if self.retail_raster.is_none(){
+            let path=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO").ok_or(Error::Invalid)?;
+            let package=crate::programs::load_retail(std::path::Path::new(&path)).map_err(|e|{eprintln!("V07 RETAIL_PACKAGE_ERROR {e}");Error::Invalid})?;
+            if !matches(&package){return Err(Error::Invalid);}
+            let raster=crate::gpu::RetailRaster::new(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps)
+                .map_err(|e|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {e}");Error::Backend})?;
+            self.retail_raster=Some((package,raster));
+        }
+        let (package,raster)=self.retail_raster.as_ref().ok_or(Error::Backend)?;
+        let key=crate::gpu::RetailRasterKey{color,depth_stencil};
+        if !matches(package)||!raster.contains_key(key){return Err(Error::Invalid);}
+        let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
+        self.retail_handles.insert(id,key);
+        println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id}");
+        Ok(id)
+    }
     pub(crate) fn graphics_destroy(&mut self,id:u64)->Result<()>{
+        if self.retail_handles.remove(&id).is_some(){return Ok(());}
         let identity=*self.graphics_handles.get(&id).ok_or(Error::Invalid)?;
         let (_,refs)=self.pipelines.get_mut(&identity).ok_or(Error::Backend)?;
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
@@ -1501,47 +1960,106 @@ impl Store{
     // Packet records: op,image, arguments. Validate all records against a
     // shadow initialization state before any GPU work. Every image returns
     // to GENERAL between operations. The C ABI is explicitly not guest state.
-    fn plan_images(&self,items:&[[u64;6]],initialized:&mut std::collections::BTreeSet<u64>)->Result<Vec<ImageCommand>>{
+    fn plan_images(&self,items:&[[u64;6]],initialized:&mut ImageWrites)->Result<Vec<ImageCommand>>{
         if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
         let mut native=Vec::with_capacity(items.len());
         for &[op,id,a,b,c,e] in items{
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
+            if img.dimension.is_line() {
+                match op {
+                    // Single row: byte offset in the buffer, texel count, packed image x and subresource.
+                    8|9=>{
+                        let (sub,slice)=img.line_slice(e & 0xffff_ffff)?;
+                        let x=(e>>32) as u32;
+                        let width=u32::try_from(c).map_err(|_|Error::Invalid)?;
+                        if width==0||x.checked_add(width).is_none_or(|end|end>slice.width){return Err(Error::Invalid);}
+                        let coverage=initialized.coverage(img,id,sub);
+                        let old=coverage.is_some();
+                        if op==8&&!coverage.is_some_and(|v|v.covers(u64::from(x),u64::from(x+width))){return Err(Error::Invalid);}
+                        let (buffer,offset)=self.transfer_range(a,b,u64::from(width)*img.texel)?;
+                        if offset%img.texel!=0{return Err(Error::Invalid);}
+                        native.push(ImageCommand::LineBuffer{slice,buffer,offset,x,width,upload:op==9,old});
+                        if op==9{initialized.write(img,id,sub,x,width)?;}
+                    }
+                    // Whole resource (5) or one selected interval between subresources (10).
+                    5|10=>{
+                        let src=self.images.get(&a).ok_or(Error::Invalid)?;
+                        if id==a||!src.dimension.is_line()||src.format!=img.format{return Err(Error::Invalid);}
+                        let count=if op==5 {
+                            if b!=0||c!=0||e!=0||src.width!=img.width||src.depth!=img.depth||src.dimension!=img.dimension{return Err(Error::Invalid);}
+                            u64::from(img.depth*img.dimension.mips())
+                        }else{1};
+                        if native.len()+count as usize>4096{return Err(Error::Limit);}
+                        for i in 0..count {
+                            let (from,source)=src.line_slice((c&0xffff_ffff)+i)?;
+                            let (to,dest)=img.line_slice((b&0xffff_ffff)+i)?;
+                            let src_x=(c>>32) as u32;let dst_x=(b>>32) as u32;
+                            let width=if e==0{source.width}else{u32::try_from(e).map_err(|_|Error::Invalid)?};
+                            if src_x.checked_add(width).is_none_or(|end|end>source.width)||
+                               dst_x.checked_add(width).is_none_or(|end|end>dest.width)||
+                               !initialized.coverage(src,a,from).is_some_and(|r|r.covers(u64::from(src_x),u64::from(src_x+width))){return Err(Error::Invalid);}
+                            let old=initialized.coverage(img,id,to).is_some();
+                            native.push(ImageCommand::LineCopy{src:source,dst:dest,src_x,dst_x,width,old});
+                            initialized.write(img,id,to,dst_x,width)?;
+                        }
+                    }
+                    _=>return Err(Error::Invalid)
+                }
+                continue;
+            }
+            // No depth operation is routed through the color transfer/render path.
+            if img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
+            if img.samples!=1&&!matches!(op,1|5){return Err(Error::Invalid);}
+            if img.dimension!=Volume&&img.depth>1&&!matches!(op,2|4|5){return Err(Error::Invalid);}
+            let (depth,layers)=if img.dimension==Volume{(img.depth,1)}else{(1,img.depth)};
             match op{
                 1=>{
+                    if !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let rgba=[a,b,c,e].map(|x|u32::try_from(x).map(f32::from_bits));
                     let [Ok(r),Ok(g),Ok(b),Ok(alpha)]=rgba else{return Err(Error::Invalid);};
                     if ![r,g,b,alpha].iter().all(|v|v.is_finite()&&*v>=0.0&&*v<=1.0){return Err(Error::Invalid);}
-                    let old=img.initialized||initialized.contains(&id);
+                    let old=img.initialized||initialized.whole.contains(&id);
                     native.push(ImageCommand::Clear(img.view,img.width,img.height,[r,g,b,alpha],old,img.handle));
-                    initialized.insert(id);
+                    initialized.whole.insert(id);
                 },
                 2=>{
-                    if e!=0||(!img.initialized&&!initialized.contains(&id))||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
-                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
+                    if e!=0||(!img.initialized&&!initialized.whole.contains(&id))||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
+                    let n=c.checked_mul(u64::from(img.height)*u64::from(img.depth)-1).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(a,b,n)?;
                     if offset%img.texel!=0{return Err(Error::Invalid);}
-                    native.push(ImageCommand::Read(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height));
+                    native.push(ImageCommand::Read(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height,depth,layers));
                 },
                 4=>{
                     if e!=0||b%img.texel!=0||c%img.texel!=0||c<u64::from(img.width)*img.texel||c>u64::from(u32::MAX){return Err(Error::Invalid);}
-                    let n=c.checked_mul(u64::from(img.height-1)).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
+                    let n=c.checked_mul(u64::from(img.height)*u64::from(img.depth)-1).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(a,b,n)?;
                     if offset%img.texel!=0{return Err(Error::Invalid);}
-                    let old=img.initialized||initialized.contains(&id);
-                    native.push(ImageCommand::Upload(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height,old));
-                    initialized.insert(id);
+                    let old=img.initialized||initialized.whole.contains(&id);
+                    native.push(ImageCommand::Upload(img.handle,buf,offset,(c/img.texel) as u32,img.width,img.height,depth,layers,old));
+                    initialized.whole.insert(id);
                 },
                 5=>{
                     if id==a||b!=0||c!=0||e!=0{return Err(Error::Invalid);}
                     let src=self.images.get(&a).ok_or(Error::Invalid)?;
-                    if src.format!=img.format||src.width!=img.width||src.height!=img.height||
-                        (!src.initialized&&!initialized.contains(&a)){return Err(Error::Invalid);}
-                    let old=img.initialized||initialized.contains(&id);
-                    native.push(ImageCommand::Copy(src.handle,img.handle,img.width,img.height,old));
-                    initialized.insert(id);
+                    if src.format!=img.format||src.width!=img.width||src.height!=img.height||src.depth!=img.depth||src.dimension!=img.dimension||src.samples!=img.samples||
+                        (!src.initialized&&!initialized.whole.contains(&a)){return Err(Error::Invalid);}
+                    let old=img.initialized||initialized.whole.contains(&id);
+                    native.push(ImageCommand::Copy(src.handle,img.handle,img.width,img.height,depth,layers,old));
+                    initialized.whole.insert(id);
+                },
+                7=>{
+                    // Full color resolve. No reinterpretation, no depth/stencil,
+                    // no partial subresources, no fabricated sample data.
+                    if id==a||b!=0||c!=0||e!=0||img.dimension!=Plane||img.samples!=1{return Err(Error::Invalid);}
+                    let src=self.images.get(&a).ok_or(Error::Invalid)?;
+                    if src.samples<=1||src.dimension!=Plane||src.format!=img.format||src.width!=img.width||src.height!=img.height||
+                        (!src.initialized&&!initialized.whole.contains(&a)){return Err(Error::Invalid);}
+                    let old=img.initialized||initialized.whole.contains(&id);
+                    native.push(ImageCommand::Resolve(src.handle,img.handle,img.width,img.height,old));
+                    initialized.whole.insert(id);
                 },
                 3=>{
-                    if !img.initialized&&!initialized.contains(&id){return Err(Error::Invalid);}
+                    if !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)||(!img.initialized&&!initialized.whole.contains(&id)){return Err(Error::Invalid);}
                     let identity=self.graphics_handles.get(&a).ok_or(Error::Invalid)?;
                     let pipeline=self.pipelines.get(identity).map(|(p,_)|p).filter(|p|p.format==img.format).ok_or(Error::Invalid)?;
                     let color=[b as u32,(b>>32) as u32,c as u32,(c>>32) as u32];
@@ -1552,6 +2070,34 @@ impl Store{
                     for (i,v) in color.iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&v.to_ne_bytes());}
                     native.push(ImageCommand::Draw(img.handle,img.view,img.width,img.height,pipeline.pipeline,pipeline.layout,push,rect));
                 },
+                6=>{
+                    // [6, image, retail PSO, root buffer, byte offset, first<<32|count]
+                    if !self.bda || !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
+                    let key=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
+                    if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
+                    let count=e as u32;let first=(e>>32) as u32;
+                    if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
+                    let (size,physical_size)=if let Some(p)=self.placed.get(&b){
+                        let heap=self.live.get(&p.heap).ok_or(Error::Backend)?;
+                        let physical=if heap.arena_slot.is_some(){self.arena.as_ref().ok_or(Error::Backend)?.backing.size}else{heap.size};
+                        (p.size,physical)
+                    }else{
+                        if self.heaps.contains_key(&b){return Err(Error::Invalid);}
+                        let buf=self.live.get(&b).ok_or(Error::Invalid)?;
+                        if buf.arena_slot.is_some(){return Err(Error::Invalid);}
+                        (buf.size,buf.size)
+                    };
+                    let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
+                    let (buf,offset)=self.transfer_range(b,c,range)?;
+                    let (_,raster)=self.retail_raster.as_ref().ok_or(Error::Invalid)?;
+                    let (pipeline,layout,set)=raster.draw_snapshot(key,buf,offset,range,physical_size)
+                        .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
+                    let old=img.initialized||initialized.whole.contains(&id);
+                    // Do not invent a clear color for an undefined target.
+                    // The title determines coverage; unrendered texels remain undefined.
+                    native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,count,first,old));
+                    initialized.whole.insert(id);
+                },
                 _=>return Err(Error::Invalid)
             }
         }
@@ -1561,7 +2107,7 @@ impl Store{
         let transition=|d:&Device,cb:vk::CommandBuffer,image:vk::Image,old:vk::ImageLayout,new:vk::ImageLayout|{
             let (stage,access)=if old==vk::ImageLayout::UNDEFINED{(vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE)}else{
                 (vk::PipelineStageFlags2::ALL_COMMANDS,vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)};
-            let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+            let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range().layer_count(vk::REMAINING_ARRAY_LAYERS))
                 .old_layout(old).new_layout(new).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .src_stage_mask(stage).src_access_mask(access).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
@@ -1570,6 +2116,20 @@ impl Store{
         unsafe{
             for cmd in native.iter().copied(){
                 match cmd{
+                    ImageCommand::LineBuffer{slice,buffer,offset,x,width,upload,old}=>{
+                        slice.barrier(d,cb,old);
+                        let region=[vk::BufferImageCopy::default().buffer_offset(offset).image_subresource(slice.layers())
+                            .image_offset(vk::Offset3D{x:x as i32,y:0,z:0}).image_extent(vk::Extent3D{width,height:1,depth:1})];
+                        if upload{d.cmd_copy_buffer_to_image(cb,buffer,slice.image,vk::ImageLayout::GENERAL,&region);}
+                        else{d.cmd_copy_image_to_buffer(cb,slice.image,vk::ImageLayout::GENERAL,buffer,&region);}
+                    }
+                    ImageCommand::LineCopy{src,dst,src_x,dst_x,width,old}=>{
+                        src.barrier(d,cb,true);dst.barrier(d,cb,old);
+                        let region=[vk::ImageCopy::default().src_subresource(src.layers()).dst_subresource(dst.layers())
+                            .src_offset(vk::Offset3D{x:src_x as i32,y:0,z:0}).dst_offset(vk::Offset3D{x:dst_x as i32,y:0,z:0})
+                            .extent(vk::Extent3D{width,height:1,depth:1})];
+                        d.cmd_copy_image(cb,src.image,vk::ImageLayout::GENERAL,dst.image,vk::ImageLayout::GENERAL,&region);
+                    }
                     ImageCommand::Clear(view,width,height,rgba,old,image)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                         let attachment=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -1580,28 +2140,37 @@ impl Store{
                         d.cmd_end_rendering(cb);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::Read(image,buffer,offset,row,width,height)=>{
+                    ImageCommand::Read(image,buffer,offset,row,width,height,depth,layers)=>{
                         transition(d,cb,image,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                         let copy=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).buffer_image_height(height)
-                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                            .image_extent(vk::Extent3D{width,height,depth:1})];
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(layers))
+                            .image_extent(vk::Extent3D{width,height,depth})];
                         d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,buffer,&copy);
                         transition(d,cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::Upload(image,buffer,offset,row,width,height,old)=>{
+                    ImageCommand::Upload(image,buffer,offset,row,width,height,depth,layers,old)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                         let copy=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).buffer_image_height(height)
-                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
-                            .image_extent(vk::Extent3D{width,height,depth:1})];
+                            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(layers))
+                            .image_extent(vk::Extent3D{width,height,depth})];
                         d.cmd_copy_buffer_to_image(cb,buffer,image,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&copy);
                         transition(d,cb,image,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::Copy(source,dest,width,height,old)=>{
+                    ImageCommand::Copy(source,dest,width,height,depth,layers,old)=>{
+                        transition(d,cb,source,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+                        transition(d,cb,dest,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+                        let sub=vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(layers);
+                        let region=[vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D{width,height,depth})];
+                        d.cmd_copy_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region);
+                        transition(d,cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
+                        transition(d,cb,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::Resolve(source,dest,width,height,old)=>{
                         transition(d,cb,source,vk::ImageLayout::GENERAL,vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
                         transition(d,cb,dest,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::TRANSFER_DST_OPTIMAL);
                         let sub=vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1);
-                        let region=[vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D{width,height,depth:1})];
-                        d.cmd_copy_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region);
+                        let region=[vk::ImageResolve::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D{width,height,depth:1})];
+                        d.cmd_resolve_image(cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,&region);
                         transition(d,cb,source,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,vk::ImageLayout::GENERAL);
                         transition(d,cb,dest,vk::ImageLayout::TRANSFER_DST_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
@@ -1610,6 +2179,11 @@ impl Store{
                         crate::gpu::draw_push_view(d,cb,view,pipeline,layout,width,height,
                             crate::texture::DrawRect{x:rect[0],y:rect[1],width:rect[2],height:rect[3]},
                             vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None);
+                        transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::RetailDraw(image,view,width,height,pipeline,layout,set,count,first,old)=>{
+                        transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,count,first,old);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
@@ -1621,13 +2195,73 @@ impl Store{
             }
         }
     }
+    // Provenance is conservative: full overwrite/clear invalidates a prior
+    // retail draw, image copies propagate it. This is not a pixel-correctness proof.
+    fn update_retail_provenance(&mut self,items:impl Iterator<Item=[u64;6]>)->Result<()> {
+        for [op,id,a,_,_,_] in items {
+            if op==8{
+                let image=self.images.get(&id).ok_or(Error::Backend)?;
+                let f=crate::retail_format::by_vk(image.format).ok_or(Error::Backend)?;
+                println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
+            }
+            let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6=>true,_=>continue};
+            self.images.get_mut(&id).ok_or(Error::Backend)?.retail_drawn=flag;
+        }Ok(())
+    }
+    fn prepare_retail_draw_batch(&mut self)->Result<()> {
+        self.drain()?;
+        let (_,raster)=self.retail_raster.as_ref().ok_or(Error::Invalid)?;
+        raster.reset_draw_pool().map_err(|_|Error::Backend)
+    }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
-        let mut initialized=std::collections::BTreeSet::new();
+        let draws=items.iter().filter(|r|r[0]==6).count();
+        if draws!=0{self.prepare_retail_draw_batch()?;}
+        let mut initialized=ImageWrites::default();
         let native=self.plan_images(items,&mut initialized)?;
         self.submit(|d,cb|Self::record_images(d,cb,&native))?;
-        for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        initialized.commit(&mut self.images)?;
+        self.update_retail_provenance(items.iter().copied())?;
+        let resolves=items.iter().filter(|r|r[0]==7).count();if resolves!=0{println!("V07 MSAA_RESOLVE_COMPLETED count={resolves}");}
+        if draws!=0{println!("V07 RETAIL_DRAW_COMPLETED count={draws}");}
         println!("V06G IMAGE_BATCH count={} submissions=1",native.len());
         Ok(())
+    }
+    /// Import/export the real guest 4 KiB tiled backing through a checked
+    /// CPU swizzle plan and a synchronous native image transfer. The guest
+    /// must serialize CPU access and remapping across this operation.
+    fn retail_xg_plan(&self,id:u64)->Result<crate::xg::CopyPlan>{
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if img.dimension.is_line()||img.samples!=1{return Err(Error::Invalid);}
+        let format=crate::retail_format::by_vk(img.format).ok_or(Error::Invalid)?;
+        if img.texel!=u64::from(format.bytes){return Err(Error::Backend);}
+        if img.dimension==Volume{crate::xg::CopyPlan::retail_volume(img.width,img.height,img.depth,format.dxgi)}else if img.depth>1{crate::xg::CopyPlan::retail_array(img.width,img.height,img.depth,format.dxgi)}else{crate::xg::CopyPlan::retail(img.width,img.height,format.dxgi)}.map_err(|_|Error::Invalid)
+    }
+    pub(crate) fn retail_xg_upload(&mut self,id:u64,tiled:&[u8])->Result<()> {
+        let plan=self.retail_xg_plan(id)?;let mut linear=vec![0;plan.linear_bytes as usize];
+        plan.copy(tiled,&mut linear).map_err(|_|Error::Invalid)?;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        let pitch=u64::from(img.width)*img.texel;let volume=img.dimension==Volume;
+        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
+        let result=(||{self.write(staging,0,&linear)?;self.image_batch(&[[4,id,staging,0,pitch,0]])})();
+        if self.has_pending_submission(){self.drain()?;}
+        let cleanup=self.destroy(staging);result?;cleanup?;
+        println!("V07 RETAIL_XG_UPLOAD bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(())
+    }
+    pub(crate) fn retail_xg_read(&mut self,id:u64,original:&[u8])->Result<Vec<u8>> {
+        let plan=self.retail_xg_plan(id)?;
+        let mut tiled=match (plan.source_bytes,plan.linear_bytes,original.len()){
+            (32768,32768,0)=>vec![0;32768],
+            (bytes,linear,n) if bytes>=4096&&bytes<=64*32768&&linear<=bytes&&n==bytes as usize=>original.to_vec(),
+            _=>return Err(Error::Invalid),
+        };
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        let pitch=u64::from(img.width)*img.texel;let volume=img.dimension==Volume;
+        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
+        let result=(||{self.image_batch(&[[2,id,staging,0,pitch,0]])?;self.read(staging,0,plan.linear_bytes as usize)})();
+        if self.has_pending_submission(){self.drain()?;}
+        let cleanup=self.destroy(staging);let linear=result?;cleanup?;
+        plan.retile(&linear,&mut tiled).map_err(|_|Error::Invalid)?;
+        println!("V07 RETAIL_XG_READBACK bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(tiled)
     }
     /// One native command buffer for the complete ordered guest submission.
     /// Validate resource ranges and image initialization across the whole
@@ -1639,6 +2273,31 @@ impl Store{
         let mut result=[0u32;32];result[0]=layout.parameters.len() as u32;result[1]=layout.user_sgprs;
         for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
         Ok(result)
+    }
+    pub(crate) fn retail_root_profile(&self,data:&[u8])->Result<[u32;32]>{
+        let signature=crate::containers::root_signature(data).map_err(|why|{
+            eprintln!("V07 ROOT_REJECT bytes={} reason={}",data.len(),why);Error::Invalid
+        })?;
+        let cost=crate::rootsig::retained_root_cost(&signature).map_err(|why|{
+            eprintln!("V07 ROOT_REJECT version={} flags=0x{:x} params={} reason={}",signature.version,signature.flags,signature.parameters.len(),why);Error::Invalid
+        })?;
+        if let Ok(layout)=self.inline_layout(data){
+            eprintln!("V07 ROOT_PROFILE executable=inline version={} flags=0x{:x} params={} cost={}",signature.version,signature.flags,signature.parameters.len(),cost);
+            return Ok(layout);
+        }
+        eprintln!("V07 ROOT_PROFILE executable=none version={} flags=0x{:x} params={} static_samplers={} cost={}",signature.version,signature.flags,signature.parameters.len(),signature.static_samplers.len(),cost);
+        for (i,p) in signature.parameters.iter().take(64).enumerate(){
+            use crate::rootsig::Binding;
+            match &p.binding{
+                Binding::Table(r)=>{
+                    eprintln!("V07 ROOT_PARAMETER index={} visibility={} table_ranges={}",i,p.visibility,r.len());
+                    for v in r.iter().take(16){eprintln!("V07 ROOT_RANGE kind={} count={} register={} space={} flags=0x{:x} offset={}",v.kind,v.count,v.register,v.space,v.flags,v.offset);}
+                },
+                Binding::Constants{register,space,words}=>eprintln!("V07 ROOT_PARAMETER index={} visibility={} constants={} register={} space={}",i,p.visibility,words,register,space),
+                Binding::Address{kind,register,space,flags}=>eprintln!("V07 ROOT_PARAMETER index={} visibility={} address_kind={} register={} space={} flags=0x{:x}",i,p.visibility,kind,register,space,flags),
+            }
+        }
+        Ok([0;32])
     }
     fn plan_inline(&self,pipeline:u64,args:&[[u64;7]],uploads:&mut BTreeMap<u64,[u8;32]>)->Result<RootData>{
         if args.len()!=32{return Err(Error::Invalid);}
@@ -1676,15 +2335,28 @@ impl Store{
         Ok((arena.backing.address,push))
     }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
+        self.ordered_batch_inner(items,false).map(|_|())
+    }
+    pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
+        // Admit only non-inline compute/copy packets in this gate. Images
+        // and inline table updates keep their synchronous path.
+        if !items.iter().any(|r|r[0]==38)||items.iter().any(|r|r[0]!=16&&r[0]!=38){return Err(Error::Invalid);}
+        self.ordered_batch_inner(items,true)
+    }
+    fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
+        let draws=items.iter().filter(|r|r[0]==21&&r[1]==6).count();
+        if draws!=0{if asynchronous{return Err(Error::Invalid);}self.prepare_retail_draw_batch()?;}
         enum Plan{
+            Typed(std::sync::Arc<ImageBatch>,[u32;3]),
+            GlobalBarrier,
             Copy(Vec<NativeCopy>),
             Compute(Vec<[u64;3]>,Vec<RootData>,usize),
             Image(Vec<ImageCommand>),
         }
         let mut plans=Vec::new();
         let mut table_uploads=BTreeMap::new();
-        let mut initialized=std::collections::BTreeSet::new();
+        let mut initialized=ImageWrites::default();
         let (mut copies,mut computes,mut images)=(0usize,0usize,0usize);
         let mut start=0;
         while start<items.len(){
@@ -1698,6 +2370,35 @@ impl Store{
             let end=start+items[start..].iter().take_while(|r|r[0]==kind).count();
             let group=&items[start..end];
             match kind{
+                79=>{
+                    if asynchronous||computes+group.len()>64{return Err(Error::Invalid);}
+                    for row in group{
+                        let batch=self.image_batches.get(&row[1]).ok_or(Error::Invalid)?;
+                        if row[5..]!=[0;2]{return Err(Error::Invalid);}
+                        let mut groups=[0u32;3];
+                        for i in 0..3{
+                            groups[i]=row[2+i].try_into().map_err(|_|Error::Invalid)?;
+                            if groups[i]==0||groups[i]>batch.group_limit[i]{return Err(Error::Invalid);}
+                        }
+                        for w in batch.batch.snapshot().writes(){
+                            let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
+                            let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
+                            if image.dimension.is_line(){
+                                for layer in first_layer..first_layer+layers{for mip in first_mip..first_mip+mips{
+                                    let sub=layer*image.dimension.mips()+mip;
+                                    if !initialized.coverage(image,resource.id,sub).is_some_and(|r|r.covers(0,(image.width>>mip).into())){return Err(Error::Invalid);}
+                                }}
+                            }else if !image.initialized&&!initialized.whole.contains(&resource.id){return Err(Error::Invalid);}
+                        }
+                        plans.push(Plan::Typed(batch.clone(),groups));
+                    }
+                    computes+=group.len();
+                },
+                60=>{
+                    if group.iter().any(|r|r[1..]!=[0;6]){return Err(Error::Invalid);}
+                    // Adjacent global cache operations have no intervening work.
+                    plans.push(Plan::GlobalBarrier);
+                },
                 16=>{
                     copies+=group.len();if copies>4096||group.iter().any(|r|r[6]!=0){return Err(Error::Invalid);}
                     let values:Vec<[u64;5]>=group.iter().map(|r|r[1..6].try_into().unwrap()).collect();
@@ -1719,15 +2420,19 @@ impl Store{
             }
             start=end;
         }
-        self.drain()?;
+        let (expected,bank)=if asynchronous{
+            self.reserve_submission_bank()?
+        }else{self.drain()?;(0,0)};
         let native=plans.into_iter().map(|plan|match plan{
+            Plan::Typed(batch,groups)=>Ok(OrderedGroup::Typed(batch,groups)),
+            Plan::GlobalBarrier=>Ok(OrderedGroup::GlobalBarrier),
             Plan::Copy(p)=>Ok(OrderedGroup::Copy(p)),
             Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
-            Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,base)?)),
+            Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,bank+base)?)),
         }).collect::<Result<Vec<_>>>()?;
         let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
         let policy=self.copy_policy;
-        self.submit(|d,cb|{
+        let ticket=self.enqueue(|d,cb|{
             if let Some(buffer)=table_buffer{
                 unsafe{
                     for (&offset,data) in &table_uploads{d.cmd_update_buffer(cb,buffer,offset,data);}
@@ -1740,7 +2445,7 @@ impl Store{
                 }
             }
             for (i,group) in native.iter().enumerate(){
-                if i!=0{
+                if i!=0 || matches!(group,OrderedGroup::GlobalBarrier|OrderedGroup::Typed(..)){
                     let barriers=[vk::MemoryBarrier2::default()
                         .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                         .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
@@ -1749,22 +2454,48 @@ impl Store{
                     unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
                 }
                 match group{
+                    OrderedGroup::Typed(b,g)=>unsafe{b.batch.dispatch(cb,b.native,*g).expect("preflighted pipeline and group dimensions");},
+                    OrderedGroup::GlobalBarrier=>{},
                     OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
                     OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
                     OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
                 }
             }
         })?;
-        for id in initialized{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
+        if asynchronous{
+            if ticket!=expected{return Err(Error::Backend);}
+            let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
+            println!("V07 COMPUTE_ASYNC ticket={ticket} bank={bank} unretired={unretired} dispatches={computes}");
+        }else{self.drain()?;}
+        let mut typed_dispatches=0;
+        for row in items{
+            match row[0]{
+                21=>self.update_retail_provenance(std::iter::once(row[1..].try_into().unwrap()))?,
+                79=>{
+                    let batch=self.image_batches.get(&row[1]).ok_or(Error::Backend)?;
+                    for w in batch.batch.snapshot().writes(){
+                        if let crate::retail_descriptor::View::Image{resource,writable:true,..}=w.view{
+                            self.images.get_mut(&resource.id).ok_or(Error::Backend)?.retail_drawn=false;
+                        }
+                    }
+                    typed_dispatches+=1;
+                },
+                _=>{}
+            }
+        }
+        if typed_dispatches!=0{println!("V07 IMAGE_TABLE_DISPATCH_COMPLETED count={typed_dispatches}");}
+        initialized.commit(&mut self.images)?;
         if !table_uploads.is_empty(){
             println!("V06 TABLE_BATCH_UPLOAD snapshots={} bytes={} extra_submissions=0",table_uploads.len(),table_uploads.len()*32);
         }
+        let resolves=items.iter().filter(|r|r[0]==21&&r[1]==7).count();if resolves!=0{println!("V07 MSAA_RESOLVE_COMPLETED count={resolves}");}
+        if draws!=0{println!("V07 RETAIL_DRAW_COMPLETED count={draws}");}
         println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
-        Ok(())
+        Ok(ticket)
     }
     pub(crate) fn present(&mut self,id:u64,token:u64)->Result<()>{
-        let image=self.images.get(&id).filter(|i|i.initialized&&i.format==vk::Format::R8G8B8A8_UNORM).ok_or(Error::Invalid)?;
-        let (source,width,height)=(image.handle,image.width,image.height);
+        let image=self.images.get(&id).filter(|i|i.dimension==Plane&&i.depth==1&&i.samples==1&&i.initialized&&i.format==vk::Format::R8G8B8A8_UNORM).ok_or(Error::Invalid)?;
+        let (source,width,height,retail_drawn)=(image.handle,image.width,image.height,image.retail_drawn);
         let loaders=self.present_loaders.clone().ok_or(Error::Invalid)?;
         let mut presenter=match self.presenter.take(){
             Some(p)=>p,
@@ -1800,30 +2531,216 @@ impl Store{
             },Some((acquired,finished)))?;
             let presented=presenter.present(self.queue,index,token).map_err(|e|{eprintln!("V06S present: {e}");Error::Backend});
             self.drain()?;
-            if presented?{return Ok(());}
+            if presented?{if retail_drawn{println!("V07 RETAIL_DRAW_PRESENTED image={id}");}return Ok(());}
             }
             eprintln!("MVP WSI out of date after bounded retry");Err(Error::Backend)
         })();
         self.presenter=Some(presenter);result
     }
+
+    pub(crate) fn retail_image_key(
+        &self,id:u64,access:u32
+    )->Result<crate::descriptor::Key>{
+        let image=self.images.get(&id).ok_or(Error::Invalid)?;
+
+        let required=match access{
+            1=>vk::ImageUsageFlags::SAMPLED,
+            2=>vk::ImageUsageFlags::STORAGE,
+            _=>return Err(Error::Invalid),
+        };
+
+        if image.dimension!=Plane||image.depth!=1||image.samples!=1||image.format!=vk::Format::R8G8B8A8_UNORM||
+            !image.usage.contains(required)||
+            image.view==vk::ImageView::null(){
+            return Err(Error::Invalid);
+        }
+
+        crate::descriptor::retail_rgba8_key(
+            id,image.width,image.height
+        ).map_err(|_|Error::Invalid)
+    }
+
+    // Extended view contract: validate the actual resource usage, numeric
+    // format, aspect, dimensionality and swizzle. The registry owns genuine
+    // Vulkan views until the image is destroyed; no descriptor is executed yet.
+    pub(crate) fn retail_native_view(&mut self,id:u64,access:u32,dxgi:u32,mapping:u32,kind:u32,range:Option<(u32,u32)>,mip:(u32,u32))->Result<crate::descriptor::Key>{
+        use crate::descriptor::{retail_color_encoding,retail_native_view_range_key,retail_view_selectors};
+        let image=self.images.get(&id).ok_or(Error::Invalid)?;
+        let required=match access{1=>vk::ImageUsageFlags::SAMPLED,2=>vk::ImageUsageFlags::STORAGE,_=>return Err(Error::Invalid)};
+        let (base,count)=range.unwrap_or((0,image.depth));
+        if count==0||base.checked_add(count).is_none_or(|end|end>image.depth)||
+            !image.usage.contains(required)||
+            mip.1==0||mip.0.checked_add(mip.1).is_none_or(|end|end>image.dimension.mips())||(access==2&&mip.1!=1)||
+            !matches!((kind,image.dimension,image.samples),(8|12,Line{..},1)|(9|11|13|16,Plane,1)|(10,Volume,1)|(14|15,Plane,2|4|8))||
+            (matches!(kind,8|9|14)&&(image.depth!=1||base!=0||count!=1))||
+            (kind==10&&(base!=0||count!=image.depth))||
+            (matches!(kind,11|16)&&(base%6!=0||count%6!=0||(kind==11&&count!=6)||image.width!=image.height||access!=1))||
+            (kind==16&&!self.cube_array)||
+            (access==2&&(image.samples!=1||mapping!=5768)){return Err(Error::Invalid);}
+        let aspects=Self::depth_aspects(image.format);
+        let (aspect,code,channels)=if aspects==vk::ImageAspectFlags::COLOR{
+            let (format,_)=self.image_format(dxgi,vk::FormatFeatureFlags::empty())?;
+            if format!=image.format{return Err(Error::Invalid);}
+            let (code,n)=retail_color_encoding(dxgi).ok_or(Error::Invalid)?;
+            // Logical Vulkan channels are RGBA, including BGR storage formats.
+            let ch=match n{1=>[4,0,0,1],2=>[4,5,0,1],3=>[4,5,6,1],4=>[4,5,6,7],_=>return Err(Error::Invalid)};
+            (aspects,code,ch)
+        }else{
+            if access!=1{return Err(Error::Invalid);}
+            match (image.format,dxgi){
+                (vk::Format::D32_SFLOAT_S8_UINT,21)|(vk::Format::D32_SFLOAT,41)=>(vk::ImageAspectFlags::DEPTH,22,[4,0,0,1]),
+                (vk::Format::D16_UNORM,56)=>(vk::ImageAspectFlags::DEPTH,7,[4,0,0,1]),
+                (vk::Format::D24_UNORM_S8_UINT,46)=>(vk::ImageAspectFlags::DEPTH,141,[4,0,0,1]),
+                (vk::Format::D32_SFLOAT_S8_UINT,22)|(vk::Format::D24_UNORM_S8_UINT,47)=>(vk::ImageAspectFlags::STENCIL,5,[0,4,0,1]),
+                _=>return Err(Error::Invalid),
+            }
+        };
+        let sw=retail_view_selectors(mapping,channels).map_err(|_|Error::Invalid)?;
+        // BGR metadata uses physical channel ordering, while VkImageView
+        // component mapping uses logical RGBA. Keep these separate.
+        let mut encoded=sw;
+        if matches!(dxgi,87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
+        let mut key=retail_native_view_range_key(id,image.width,image.height,image.depth,image.samples,kind,code,encoded,base,count).map_err(|_|Error::Invalid)?;
+        if image.dimension.is_line(){key[6]=mip.0 | ((mip.1-1)<<16);}
+        if image.retail_views.contains_key(&(key,access)){return Ok(key);}
+        if image.retail_views.len()>=256{return Err(Error::Limit);}
+        let component=|n:u32|match n{0=>vk::ComponentSwizzle::ZERO,1 if aspects!=vk::ImageAspectFlags::COLOR=>vk::ComponentSwizzle::A,1=>vk::ComponentSwizzle::ONE,4=>vk::ComponentSwizzle::R,5=>vk::ComponentSwizzle::G,6=>vk::ComponentSwizzle::B,7=>vk::ComponentSwizzle::A,_=>unreachable!()};
+        let mapping=if access==2{vk::ComponentMapping::default()}else{vk::ComponentMapping{r:component(sw[0]),g:component(sw[1]),b:component(sw[2]),a:component(sw[3])}};
+        let ty=match kind{8=>vk::ImageViewType::TYPE_1D,12=>vk::ImageViewType::TYPE_1D_ARRAY,10=>vk::ImageViewType::TYPE_3D,11=>vk::ImageViewType::CUBE,16=>vk::ImageViewType::CUBE_ARRAY,13|15=>vk::ImageViewType::TYPE_2D_ARRAY,_=>vk::ImageViewType::TYPE_2D};
+        let mut usage=vk::ImageViewUsageCreateInfo::default().usage(required);
+        let view=unsafe{self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image.handle).view_type(ty)
+            .format(image.format).components(mapping).subresource_range(Self::image_range().base_mip_level(mip.0).level_count(mip.1).base_array_layer(if image.dimension==Volume{0}else{base}).layer_count(if image.dimension==Volume{1}else{count}).aspect_mask(aspect)).push_next(&mut usage),None)?};
+        let descriptor=if image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
+            use crate::retail_descriptor::{View,Resource,Dimension};
+            Some(View::Image{resource:Resource{id,generation:id},dimension:if image.dimension.is_line(){Dimension::D1}else{Dimension::D2},
+                writable:access==2,arrayed:matches!(kind,12|13),format:image.format.as_raw() as u32,
+                first_mip:mip.0,mips:mip.1,total_mips:image.dimension.mips(),first_layer:base,layers:count,total_layers:image.depth})
+        }else{None};
+        self.images.get_mut(&id).expect("live image").retail_views.insert((key,access),std::sync::Arc::new(RegisteredView{handle:view,descriptor}));
+        println!("V07 NATIVE_VIEW_REGISTER format={dxgi} kind={kind} access={access} samples={} id={id}",self.images[&id].samples);
+        println!("V07 NATIVE_LAYER_VIEW format={dxgi} kind={kind} access={access} base={base} count={count}");
+        Ok(key)
+    }
+
+    fn resolve_descriptor_view(&self,key:&crate::descriptor::Key,access:u32)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>> {
+        let image=self.images.get(&u64::from(key[0]))?;
+        let pin=image.retail_views.get(&(*key,access))?;
+        Some(crate::retail_vk_descriptor::Resolved{view:pin.descriptor?,native:crate::retail_vk_descriptor::NativeView::Image(pin.handle),pin:pin.clone()})
+    }
+    pub(crate) fn resolve_retail_image(
+        &self,key:&crate::descriptor::Key,access:u32
+    )->Result<u64>{
+        let id=u64::from(key[0]);
+
+        if let Some(view)=self.resolve_descriptor_view(key,access){return Ok(view.view.resource().id);}
+        if self.images.get(&id).is_some_and(|img|img.retail_views.contains_key(&(*key,access))){return Ok(id);}
+        if self.retail_image_key(id,access)?!=*key{
+            return Err(Error::Invalid);
+        }
+
+        Ok(id)
+    }
+
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if img.retail_views.values().any(|view|std::sync::Arc::strong_count(view)>1){return Err(Error::Invalid);}
         if let Some((pool,offset,size))=img.placement{
             let h=self.image_heaps.get(&pool).ok_or(Error::Backend)?;
             if h.ranges.get(&offset).copied()!=Some((offset+size,id)){return Err(Error::Backend);}
         }
         let img=self.images.remove(&id).ok_or(Error::Backend)?;
-        unsafe{self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);}
+        unsafe{for view in img.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);}
         if let Some((pool,offset,_))=img.placement{
             let h=self.image_heaps.get_mut(&pool).ok_or(Error::Backend)?;
             h.ranges.remove(&offset);
             self.release_image_heap_if_unused(pool)
         }else{
             unsafe{self.device.free_memory(img.memory,None);}
-            self.logical-=u64::from(img.width)*u64::from(img.height)*img.texel;self.allocated-=img.allocated;self.heap_usage[img.heap]-=img.allocated;Ok(())
+            self.logical-=img.logical;self.allocated-=img.allocated;self.heap_usage[img.heap]-=img.allocated;Ok(())
         }
     }
+    pub(crate) fn raytrace_prebuild(&self,count:u32,stride:u64)->Result<crate::raytrace::Sizes>{
+        self.raytrace.as_ref().ok_or(Error::Invalid)?.sizes(count,stride)
+    }
+    // Query pools are device-owned objects; allocation does not imply a
+    // query has been recorded, completed or made available for readback.
+    pub(crate) fn query_heap_create(&mut self,kind:u32,count:u32,node:u32)->Result<u64>{
+        if node>1||count==0||count>65536{return Err(Error::Invalid);}
+        let total=self.query_count.checked_add(count).ok_or(Error::Limit)?;
+        if total>1048576||self.query_pools.len()>=256{return Err(Error::Limit);}
+        let families=unsafe{self.instance.get_physical_device_queue_family_properties(self.physical)};
+        let family=families.get(self.family as usize).ok_or(Error::Backend)?;
+        let ty=match kind{
+            0 if family.queue_flags.contains(vk::QueueFlags::GRAPHICS)=>vk::QueryType::OCCLUSION,
+            1|5 if family.timestamp_valid_bits!=0=>vk::QueryType::TIMESTAMP,
+            _=>return Err(Error::Invalid),
+        };
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let pool=unsafe{self.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(ty).query_count(count),None)?};
+        self.query_pools.insert(id,(pool,count));self.query_count=total;self.next=next;
+        println!("V07 QUERY_POOL_CREATE id={id} type={kind} count={count} timestamp_bits={}",family.timestamp_valid_bits);
+        Ok(id)
+    }
+    pub(crate) fn query_heap_destroy(&mut self,id:u64)->Result<()>{
+        if !self.query_pools.contains_key(&id){return Err(Error::Invalid);}
+        self.drain()?;
+        let (pool,count)=self.query_pools.remove(&id).ok_or(Error::Backend)?;
+        unsafe{self.device.destroy_query_pool(pool,None);}
+        self.query_count-=count;println!("V07 QUERY_POOL_DESTROY id={id}");Ok(())
+    }
+    pub(crate) fn raytrace_guest_prebuild(&self,count:u32,stride:u64,flags:u32,opaque:bool)->Result<crate::raytrace::Sizes>{
+        self.raytrace.as_ref().ok_or(Error::Invalid)?.sizes_for(count,stride,flags,opaque)
+    }
+    fn raytrace_range(&self,id:u64,size:u64)->Result<crate::raytrace::Range>{
+        if self.blas.contains_key(&id){return Err(Error::Invalid);}
+        let b=self.range(id,0,size)?;
+        if b.arena_slot.is_some()||b.offset!=0||b.address==0{return Err(Error::Invalid);}
+        Ok(crate::raytrace::Range{buffer:b.handle,address:b.address,bytes:b.size})
+    }
+    pub(crate) fn raytrace_build(&mut self,vertex:u64,result:u64,scratch:u64,count:u32,stride:u64)->Result<u64>{
+        if vertex==result||vertex==scratch||result==scratch||self.blas.len()>=128{return Err(Error::Invalid);}
+        let engine=self.raytrace.as_ref().ok_or(Error::Invalid)?.clone();
+        let sizes=engine.sizes(count,stride)?;
+        let v=self.raytrace_range(vertex,crate::raytrace::vertex_bytes(count,stride)?)?;
+        let r=self.raytrace_range(result,sizes.result)?;
+        let s=self.raytrace_range(scratch,sizes.scratch)?;
+        // Preflight every range before creating a Vulkan object or submitting.
+        let build=engine.prepare(&self.device,v,r,s,count,stride,sizes)?;
+        if let Err(e)=self.submit(|d,cb|build.record(d,cb)){
+            // A submitted command may still reference the temporary query/AS.
+            unsafe{let _=self.device.device_wait_idle();}
+            return Err(e);
+        }
+        let (blas,compacted)=build.finish(&self.device)?;
+        self.blas.insert(result,blas);
+        println!("V07 NATIVE_BLAS_BUILD result_bytes={} scratch_bytes={} compacted_bytes={compacted} primitives={count}",sizes.result,sizes.scratch);
+        Ok(compacted)
+    }
+    pub(crate) fn raytrace_destroy(&mut self,id:u64)->Result<()>{
+        self.drain()?;
+        drop(self.blas.remove(&id).ok_or(Error::Invalid)?);
+        Ok(())
+    }
+    pub(crate) fn raytrace_control(&mut self)->Result<()>{
+        if self.raytrace.is_none()||self.arena_capacity.is_some(){return Err(Error::Invalid);}
+        let sizes=self.raytrace_prebuild(1,12)?;
+        if !matches!(self.raytrace_prebuild(0,12),Err(Error::Invalid))||
+           !matches!(self.raytrace_prebuild(1,8),Err(Error::Invalid)){return Err(Error::Backend);}
+        let v=self.create(36)?;
+        let r=self.allocate(sizes.result,true)?;
+        let s=self.allocate(sizes.scratch,true)?;
+        let data:Vec<u8>=[0f32,0.,0.,1.,0.,0.,0.,1.,0.].into_iter().flat_map(f32::to_le_bytes).collect();
+        self.write(v,0,&data)?;
+        if !matches!(self.raytrace_build(v,r,r,1,12),Err(Error::Invalid))||
+           !matches!(self.raytrace_build(v,r,s,2,12),Err(Error::Invalid)){return Err(Error::Backend);}
+        let compacted=self.raytrace_build(v,r,s,1,12)?;
+        if compacted==0||!matches!(self.destroy(r),Err(Error::Invalid)){return Err(Error::Backend);}
+        self.raytrace_destroy(r)?;
+        self.destroy(r)?;self.destroy(s)?;self.destroy(v)?;
+        Ok(())
+    }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
@@ -1846,9 +2763,12 @@ impl Drop for Store{
         unsafe{
             let _=self.device.device_wait_idle();
             self.presenter.take();
+            // Native AS handles must die before their backing buffers.
+            self.blas.clear();
+            for (_, (pool,_)) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
-            for i in self.images.values(){self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
+            self.retail_handles.clear();self.retail_raster.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            for i in self.images.values(){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
             for b in self.sparse.values(){
@@ -1897,5 +2817,259 @@ mod sparse_transition_tests{
         assert!(matches!(tile_transition(1,65536,5,10,old,Some((2,0))),Err(Error::Invalid)));
         assert!(matches!(tile_transition(1,65536,5,10,None,Some((1,0))),Err(Error::Invalid)));
         assert!(matches!(tile_transition(1,65536,5,10,Some(SparsePage::Owned(vk::DeviceMemory::null())),None),Err(Error::Invalid)));
+    }
+}
+
+#[cfg(test)]
+mod retail_small_image_tests {
+    use super::*;
+    #[test] fn exact_small_extent_and_profile(){
+        let req=|size,alignment|vk::MemoryRequirements{size,alignment,memory_type_bits:1};
+        assert_eq!(Store::small_image_extent(req(256,256)).unwrap(),(4096,4096));
+        assert_eq!(Store::small_image_extent(req(4097,4096)).unwrap(),(8192,4096));
+        assert!(Store::small_image_extent(req(4096,65536)).is_err());
+        assert!(Store::small_image_extent(req(0,4096)).is_err());
+        assert!(Store::small_image_extent(req(4096,0)).is_err());
+        assert!(Store::small_image_extent(req(u64::MAX,4096)).is_err());
+        assert!(Store::small_image_profile(1,1,28,0,4096).is_ok());
+        for f in crate::retail_format::FORMATS{assert!(Store::small_image_profile(1,1,f.dxgi,0,4096).is_ok());}
+        for (w,h,f,flags,a) in [(16385,1,28,0,4096),(1,1,27,0,4096),(1,1,28,4,4096),(1,1,28,0,65536)]{
+            assert!(Store::small_image_profile(w,h,f,flags,a).is_err());
+        }
+        assert!(Store::small_image_profile(256,128,61,0,4096).is_ok());
+        assert!(Store::small_image_profile(65,1,28,0,4096).is_ok());
+        assert!(Store::small_image_profile(256,128,28,0,4096).is_err());
+        assert_eq!(Store::image_extent(req(256,256)).unwrap(),(65536,65536));
+    }
+}
+
+#[cfg(test)]
+mod retail_msaa_tests{
+    use super::*;
+    #[test]fn retail_depth_format_contract(){
+        for (typeless,typed,bytes) in [(19,20,8),(39,40,4),(44,45,4),(53,55,2)]{
+            let (f,n)=Store::depth_format(typeless).unwrap();
+            assert_eq!(Store::depth_format(typed),Some((f,bytes)));assert_eq!(n,bytes);
+            assert!(Store::depth_aspects(f).contains(vk::ImageAspectFlags::DEPTH));
+            assert_eq!(Store::depth_aspects(f).contains(vk::ImageAspectFlags::STENCIL),matches!(typeless,19|44));
+        }
+        assert!(Store::depth_format(28).is_none());
+    }
+    #[test]fn retail_msaa_alignment_and_samples(){
+        let req=vk::MemoryRequirements{size:1024,alignment:1024,memory_type_bits:1};
+        assert_eq!(Store::msaa_extent(req,16,0,false).unwrap(),(4194304,4194304));
+        assert_eq!(Store::msaa_extent(req,16,65536,false).unwrap(),(65536,65536));
+        assert!(Store::msaa_extent(req,16,4096,false).is_err());
+        assert!(Store::msaa_extent(req,16,65536,true).is_err());
+        assert!(Store::msaa_extent(req,2048,0,false).is_err());
+        assert!(Store::msaa_extent(vk::MemoryRequirements{alignment:131072,..req},16,65536,false).is_err());
+        assert_eq!(Store::image_sample_flags(4).unwrap(),vk::SampleCountFlags::TYPE_4);
+        assert!(Store::image_sample_flags(3).is_err());
+    }
+}
+
+#[cfg(test)]
+mod retail_line_controls {
+    use super::*;
+    #[test]
+    fn retail_line_dimension_and_placement() {
+        assert_eq!(Line{mips:3}.image_type(),vk::ImageType::TYPE_1D);
+        assert_eq!(Line{mips:3}.view_type(2),vk::ImageViewType::TYPE_1D_ARRAY);
+        assert!(Store::line_alignment(256,1,29,4096).is_ok());
+        assert!(Store::line_alignment(256,1,29,512).is_err());
+        assert!(Store::line_alignment(u32::MAX,u32::MAX,2,4096).is_err());
+        assert!(Store::line_alignment(16384,2,29,4096).is_err());
+    }
+    #[test]
+    #[ignore="requires a Vulkan 1.3 adapter and validation layer"]
+    fn retail_line_transfer_vulkan() {
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let buf=s.create(16384)?;
+            let mut storage=0;
+            for f in crate::retail_format::FORMATS {
+                let single=s.line_create(17,1,1,1,f.dxgi,0,0,None)?;
+                let view=s.retail_native_view(single,1,f.dxgi,5768,8,None,(0,1))?;
+                assert_eq!(view[3]>>28,8);
+                let bytes=(0..17*f.bytes).map(|i|(i*31+f.dxgi) as u8).collect::<Vec<_>>();
+                s.write(buf,0,&bytes)?;s.image_batch(&[[9,single,buf,0,17,0],[8,single,buf,4096,17,0]])?;
+                assert_eq!(s.read(buf,4096,bytes.len())?,bytes);
+                s.image_destroy(single)?;
+                match s.line_requirements(37,1,2,3,f.dxgi,4,0) {
+                    Ok(_)=>{
+                        assert_ne!(f.dxgi,29);
+                        let uav=s.line_create(37,1,2,3,f.dxgi,4,0,None)?;
+                        let key=s.retail_native_view(uav,2,f.dxgi,5768,12,Some((1,1)),(2,1))?;
+                        assert_eq!((key[3]>>28,key[4],key[6]),(12,65537,2));
+                        s.image_destroy(uav)?;storage+=1;
+                    },
+                    Err(Error::Invalid)=>println!("V07 LINE_STORAGE_UNSUPPORTED format={}",f.dxgi),
+                    Err(other)=>return Err(other),
+                }
+                let (size,align)=s.line_requirements(37,1,2,3,f.dxgi,0,0)?;
+                let heap=s.image_heap_create(size+align)?;
+                let src=s.line_create(37,1,2,3,f.dxgi,0,0,None)?;
+                assert!(s.line_create(37,1,2,3,f.dxgi,0,0,Some((heap,1))).is_err());
+                let dst=s.line_create(37,1,2,3,f.dxgi,0,0,Some((heap,align)))?;
+                let key=s.retail_native_view(dst,1,f.dxgi,5768,12,Some((1,1)),(1,2))?;
+                assert_eq!(key[4],65537);assert_eq!(key[6],65537);
+                assert!(s.retail_native_view(dst,1,f.dxgi,5768,13,None,(0,1)).is_err());
+                assert!(s.retail_native_view(dst,1,if f.dxgi==29{28}else{29},5768,12,None,(0,1)).is_err());
+                assert!(s.retail_native_view(dst,1,f.dxgi,5768,12,Some((1,u32::MAX)),(0,1)).is_err());
+                assert!(s.retail_native_view(dst,1,f.dxgi,5768,12,None,(1,u32::MAX)).is_err());
+                assert!(s.retail_xg_plan(dst).is_err());
+                assert!(s.image_batch(&[[8,dst,buf,0,37,0]]).is_err());
+                assert!(s.image_batch(&[[9,src,buf,u64::MAX,37,0]]).is_err());
+                assert!(s.image_batch(&[[9,src,buf,0,37,6]]).is_err());
+                assert!(s.image_batch(&[[9,src,buf,0,37,0],[9,src,buf,0,37,6]]).is_err());
+                assert!(s.image_batch(&[[8,src,buf,0,37,0]]).is_err());
+                let mut expected=vec![0xa7;6144];
+                s.write(buf,8192,&expected)?;
+                let mut ops=Vec::new();
+                for sub in 0..6 {
+                    let width=37u64>>(sub%3);
+                    let offset=sub as usize*1024;
+                    let data=&mut expected[offset..offset+width as usize*f.bytes as usize];
+                    for (j,b) in data.iter_mut().enumerate(){*b=(j+27*sub as usize+f.dxgi as usize) as u8;}
+                    s.write(buf,offset as u64,data)?;
+                    ops.push([9,src,buf,offset as u64,width,sub]);
+                }
+                ops.push([5,dst,src,0,0,0]);
+                for sub in 0..6 {ops.push([8,dst,buf,8192+1024*sub,37>>(sub%3),sub]);}
+                s.image_batch(&ops)?;
+                assert_eq!(s.read(buf,8192,expected.len())?,expected,"DXGI {}",f.dxgi);
+                s.image_destroy(src)?;s.image_heap_destroy(heap)?;s.image_destroy(dst)?;
+                assert!(s.resolve_retail_image(&key,1).is_err());
+            }
+            assert!(storage>0);println!("V07 LINE_STORAGE_CONTROL supported={storage} tested=37");
+            // Independent linear layout control: three 256-byte mip rows, smallest
+            // first, repeated for each slice. Native optimal placement is separate.
+            for requested in [0,4096] {
+                let d=crate::xg::LinearDesc{dimension:2,width:256,height:1,layers:1,mips:1,format:29,flags:0x300000,requested};
+                assert_eq!(s.linear_requirements(d)?,(1024,requested.max(256)));
+                let id=s.linear_create(d)?;
+                let pattern:Vec<_>=(0..1024).map(|i|((i*37+i/11+requested as usize/256)%251) as u8).collect();
+                s.xg_line_transfer(id,&pattern,false)?;
+                assert_eq!(s.xg_line_transfer(id,&[0xa7;1024],true)?,pattern);
+                s.image_destroy(id)?;
+                assert!(s.xg_line_transfer(id,&pattern,true).is_err());
+                for bad in [crate::xg::LinearDesc{flags:0x300004,..d},crate::xg::LinearDesc{flags:0x80000000,..d},
+                    crate::xg::LinearDesc{height:2,..d},crate::xg::LinearDesc{requested:512,..d},
+                    crate::xg::LinearDesc{width:1,mips:3,..d},crate::xg::LinearDesc{width:u32::MAX,..d}] {
+                    assert!(s.linear_requirements(bad).is_err());
+                    assert!(s.linear_create(bad).is_err());
+                }
+            }
+            // Two padded R16_UINT rows exercise 2D pitch independently of the 1D adapter.
+            let d=crate::xg::LinearDesc{dimension:3,width:13,height:2,layers:1,mips:1,format:57,flags:0x300000,requested:4096};
+            let plane=s.linear_create(d)?;
+            let mut input=vec![0x51;512];let mut expected=vec![0xa7;512];
+            for y in 0..2 {for x in 0..26 {input[256*y+x]=(53*y+7*x) as u8;expected[256*y+x]=input[256*y+x];}}
+            s.xg_line_transfer(plane,&input,false)?;
+            assert_eq!(s.xg_line_transfer(plane,&[0xa7;512],true)?,expected);
+            s.image_destroy(plane)?;
+            let line=s.linear_create(crate::xg::LinearDesc{dimension:2,width:37,height:1,layers:3,mips:3,format:29,flags:0,requested:0})?;
+            let mut original=vec![0x51;2304];let mut expected=vec![0xa7;2304];
+            for layer in 0..3 {for mip in 0..3 {
+                let base=768*layer+(2-mip)*256;
+                for x in 0..(37>>mip) {for b in 0..4 {
+                    let byte=(layer*47+mip*23+x*4+b) as u8;
+                    original[base+4*x+b]=byte;expected[base+4*x+b]=byte;
+                }}
+            }}
+            s.xg_line_transfer(line,&original,false)?;
+            assert_eq!(s.xg_line_transfer(line,&vec![0xa7;2304],true)?,expected);
+            assert!(s.xg_line_transfer(line,&original[..2048],false).is_err());
+            s.image_destroy(line)?;
+            let (_,align)=s.line_requirements(256,1,1,1,29,0,4096)?;
+            assert_eq!(align,4096);
+            let image=s.line_create(256,1,1,1,29,0,4096,None)?;
+            let view=s.retail_native_view(image,1,29,5768,8,None,(0,1))?;assert_eq!(view[3]>>28,8);
+            let pixels=(0..1024).map(|i|(i*31) as u8).collect::<Vec<_>>();
+            s.write(buf,0,&pixels)?;
+            s.image_batch(&[[9,image,buf,512,128,128<<32]])?;
+            assert!(s.image_batch(&[[8,image,buf,4096,256,0]]).is_err());
+            s.image_batch(&[[9,image,buf,0,128,0],[8,image,buf,4096,256,0]])?;
+            let copy=s.line_create(17,1,1,1,29,0,0,None)?;
+            s.image_batch(&[[10,copy,image,1<<32,13<<32,16],[8,copy,buf,2048,16,1<<32]])?;
+            assert_eq!(s.read(buf,2048,64)?,pixels[52..116]);
+            assert!(s.image_batch(&[[8,copy,buf,2048,17,0]]).is_err());
+            s.image_destroy(copy)?;
+            assert_eq!(s.read(buf,4096,1024)?,pixels);
+            assert!(s.line_requirements(256,2,1,1,29,0,0).is_err());
+            assert!(s.line_create(256,1,1,1,29,4,0,None).is_err());
+            s.image_destroy(image)?;s.destroy(buf)
+        }).unwrap();
+        context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod retail_dispatch_control {
+    use super::*;
+    use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
+    #[test]
+    #[ignore="requires Vulkan 1.3, the validation layer and glslc"]
+    fn retail_native_line_dispatch_vulkan() {
+        use std::{io::Write,process::{Command,Stdio}};
+        // Public synthetic shader and explicit physical table slots for this control.
+        let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        compiler.stdin.take().unwrap().write_all(br#"#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=1) in;
+layout(set=0,binding=0) uniform utexture1D src;
+layout(set=1,binding=1024,r32ui) uniform writeonly uimage1D dst;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    imageStore(dst,x,uvec4(3u*texelFetch(src,x,0).r+7u));
+}
+"#).unwrap();
+        let out=compiler.wait_with_output().unwrap();assert!(out.status.success());
+        let words=ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap();
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let src=s.line_create(32,1,1,1,42,0,0,None)?;
+            let dst=s.line_create(32,1,1,1,42,4,0,None)?;
+            let staging=s.create(512)?;
+            let input=(0..32u32).map(|i|i*19+5).collect::<Vec<_>>();
+            s.write(staging,0,&input.iter().flat_map(|i|i.to_le_bytes()).collect::<Vec<_>>())?;
+            s.image_batch(&[[9,src,staging,0,32,0],[9,dst,staging,0,32,0]])?;
+            let read=s.retail_native_view(src,1,42,5768,8,None,(0,1))?;
+            let write=s.retail_native_view(dst,2,42,5768,8,None,(0,1))?;
+            let source=|byte_offset|rd::Source::Table{root_parameter:0,byte_offset};
+            let requirements=|dimension|vec![
+                rd::Requirement{binding:rd::Binding{set:0,register:0,kind:rd::Kind::SampledImage},source:source(0),
+                    shape:rd::Shape::Image{dimension,arrayed:false,storage_format:None}},
+                rd::Requirement{binding:rd::Binding{set:1,register:0,kind:rd::Kind::StorageImage},source:source(32),
+                    shape:rd::Shape::Image{dimension,arrayed:false,storage_format:Some(vk::Format::R32_UINT.as_raw() as u32)}},
+            ];
+            let limits=unsafe{s.instance.get_physical_device_properties(s.physical)}.limits;
+            let make_layout=|dim|unsafe{vd::Layout::new(&s.device,rd::Plan::new(requirements(dim)).unwrap(),&limits).unwrap()};
+            let resolve=|slot|if slot==source(0){s.resolve_descriptor_view(&read,1)}else if slot==source(32){s.resolve_descriptor_view(&write,2)}else{None};
+            assert!(unsafe{make_layout(rd::Dimension::D2).allocate(1,resolve)}.is_err());
+            let layout=make_layout(rd::Dimension::D1);
+            let batch=unsafe{layout.allocate(1,resolve)}.unwrap();
+            assert!(s.image_destroy(dst).is_err());
+            let module=unsafe{s.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words),None)?};
+            let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+            let info=[vk::ComputePipelineCreateInfo::default().layout(layout.pipeline_layout()).stage(stage)];
+            let pipeline=unsafe{s.device.create_compute_pipelines(vk::PipelineCache::null(),&info,None)}.unwrap()[0];
+            unsafe{s.device.destroy_shader_module(module,None);}
+            s.submit(|device,cb|unsafe{
+                let barrier=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ|vk::AccessFlags2::SHADER_WRITE)];
+                device.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barrier));
+                batch.dispatch(cb,pipeline,[32,1,1]).unwrap();
+            })?;
+            unsafe{s.device.destroy_pipeline(pipeline,None);}
+            drop(batch);
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            let expected=input.into_iter().flat_map(|i|(3*i+7).to_le_bytes()).collect::<Vec<_>>();
+            assert_eq!(s.read(staging,256,128)?,expected);
+            s.image_destroy(src)?;s.image_destroy(dst)?;s.destroy(staging)
+        }).unwrap();
+        context.close().unwrap();
     }
 }

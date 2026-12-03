@@ -24,6 +24,114 @@ pub fn raw_buffer_vsharp(offset:u64,bytes:u64)->Result<[u8;32]>{
     }
     Ok(result)
 }
+
+/// Single-mip RGBA8 texture identity for the reviewed 64 KiB
+/// no-metadata profile. The first word is an opaque resource token.
+/// Never interpret it as a physical or Vulkan device address.
+pub fn retail_rgba8_key(
+    id:u64,width:u32,height:u32
+)->Result<Key>{
+    let token=u32::try_from(id)
+        .map_err(|_|"image identity overflow")?;
+
+    if token==0||width==0||height==0||
+        width>16384||height>16384{
+        return Err("invalid image identity or extent".into());
+    }
+
+    let w=width-1;
+    let h=height-1;
+
+    Ok([
+        token,
+        ((w&3)<<30)|(56<<20),
+        0x80000000|(h<<14)|(w>>2),
+        (13<<28)|(27<<20)|0xfac,
+        0,
+        0x80400000,
+        0,
+        0,
+    ])
+}
+
+// The new registry stores VkImageViews separately. The key carries shape,
+// format, sample count and component selection for guest inspection/copy.
+// No bit is a native or console GPU address, and native sampling is not
+// qualified merely by generating this identity. Legacy RGBA8 keys stay intact.
+pub(crate) fn retail_color_encoding(dxgi:u32)->Option<(u32,u32)>{
+    Some(match dxgi{
+        2=>(77,4),
+        3=>(75,4),
+        4=>(76,4),
+        10=>(71,4),
+        11=>(65,4),
+        12=>(69,4),
+        13=>(66,4),
+        14=>(70,4),
+        16=>(64,2),
+        17=>(62,2),
+        18=>(63,2),
+        28=>(56,4),
+        29=>(130,4),
+        30=>(60,4),
+        31=>(57,4),
+        32=>(61,4),
+        34=>(29,2),
+        35=>(23,2),
+        36=>(27,2),
+        37=>(24,2),
+        38=>(28,2),
+        41=>(22,1),
+        42=>(20,1),
+        43=>(21,1),
+        49=>(14,2),
+        50=>(18,2),
+        51=>(15,2),
+        52=>(19,2),
+        54=>(13,1),
+        56=>(7,1),
+        57=>(11,1),
+        58=>(8,1),
+        59=>(12,1),
+        61=>(1,1),
+        62=>(5,1),
+        63=>(2,1),
+        64=>(6,1),
+        24=>(50,4),26=>(36,3),87=>(56,4),91=>(130,4),_=>return None,
+    })
+}
+// Mapping uses logical channels (0..3), constant 0/1 (4/5). The physical
+// GFX selects and Vulkan channel mapping are derived from the same swizzle.
+pub(crate) fn retail_view_selectors(mapping:u32,channels:[u32;4])->Result<[u32;4]>{
+    if mapping&!0xfff!=0x1000{return Err("invalid component mapping".into());}
+    let mut out=[0;4];
+    for (i,dst) in out.iter_mut().enumerate(){
+        *dst=match (mapping>>(3*i))&7{n@0..=3=>channels[n as usize],4=>0,5=>1,_=>return Err("invalid component selector".into())};
+    }
+    Ok(out)
+}
+#[cfg(test)]
+pub(crate) fn retail_native_view_key(id:u64,width:u32,height:u32,depth:u32,samples:u32,kind:u32,format:u32,select:[u32;4])->Result<Key>{
+    retail_native_view_range_key(id,width,height,depth,samples,kind,format,select,0,depth)
+}
+// kind 16 is an internal VkImageView type discriminator. GFX10 uses type 11
+// for both cube and cube array; synthetic registry keys need distinct identities
+// even for a one-cube array. Word 7 tags only the native synthetic key.
+pub(crate) fn retail_native_view_range_key(id:u64,width:u32,height:u32,depth:u32,samples:u32,kind:u32,format:u32,select:[u32;4],base:u32,count:u32)->Result<Key>{
+    let token=u32::try_from(id).map_err(|_|"image identity overflow")?;
+    if token==0||width==0||height==0||width>16384||height>16384||depth==0||depth>2048||format==0||format>511||
+        select.iter().any(|&v|!matches!(v,0|1|4..=7))||
+        !matches!((kind,samples),(8|9|10|11|12|13|16,1)|(14|15,2|4|8))||
+        count==0||base.checked_add(count).is_none_or(|end|end>depth)||
+        (matches!(kind,8|12)&&height!=1)||(matches!(kind,8|9|14)&&(depth!=1||base!=0||count!=1))||(kind==10&&(base!=0||count!=depth))||
+        (matches!(kind,11|16)&&(width!=height||base%6!=0||count%6!=0||(kind==11&&count!=6))){return Err("invalid native view profile".into());}
+    let w=width-1;let h=height-1;let level=samples.trailing_zeros();
+    let selectors=select.iter().enumerate().fold(0u32,|a,(i,v)|a|(*v<<(3*i)));
+    Ok([token,((w&3)<<30)|(format<<20),0x80000000|(h<<14)|(w>>2),
+        ((if kind==16{11}else{kind})<<28)|(level<<16)|selectors,
+        if matches!(kind,10|11|12|13|15|16){(base+count-1)|(base<<16)}else{0},4<<20,0,u32::from(kind==16)])
+}
+
 pub fn hash(key:&Key)->u32{
     key.iter().fold(2166136261u32,|h,w|(h^w).wrapping_mul(16777619))
 }
@@ -144,5 +252,88 @@ mod tests{
             assert!(Snapshot::build(&e,3,16).is_err());
         }
         assert!(Snapshot::build(&[],1,MAX_CAPACITY+1).is_err());
+    }
+}
+
+
+#[cfg(test)]
+mod retail_image_tests{
+    use super::*;
+
+    #[test]
+    fn exact_extent_and_identity(){
+        let a=retail_rgba8_key(1,3840,2160).unwrap();
+        let b=retail_rgba8_key(2,3840,2160).unwrap();
+
+        assert_ne!(a,b);
+        assert_eq!(a[0],1);
+        assert_eq!((a[1]>>20)&511,56);
+
+        assert_eq!(
+            1+((a[2]&0x3fff)<<2|(a[1]>>30)),
+            3840
+        );
+
+        assert_eq!(1+((a[2]>>14)&0xffff),2160);
+        assert_eq!(a[3]>>28,13);
+        assert_eq!((a[3]>>20)&31,27);
+
+        let snapshot=Snapshot::build(
+            &[(a,1),(b,2)],3,16
+        ).unwrap();
+
+        assert_eq!(snapshot.lookup(&a),1);
+        assert_eq!(snapshot.lookup(&b),2);
+
+        let mut damaged=a;
+        damaged[5]^=1;
+        assert_eq!(snapshot.lookup(&damaged),0);
+    }
+
+    #[test]
+    fn invalid_identity_and_extent(){
+        for (id,w,h) in [
+            (0,1,1),
+            (u64::MAX,1,1),
+            (1,0,1),
+            (1,1,0),
+            (1,16385,1),
+            (1,1,16385)
+        ]{
+            assert!(retail_rgba8_key(id,w,h).is_err());
+        }
+    }
+}
+
+#[cfg(test)]
+mod retail_native_view_tests{
+    use super::*;
+    #[test] fn retail_array_view_ranges(){
+        let sw=[4,5,6,7];
+        let key=|kind,base,count|retail_native_view_range_key(8,1,1,12,1,kind,56,sw,base,count);
+        let full=key(16,0,12).unwrap();assert_eq!(full[3]>>28,11);assert_eq!(full[4],11);
+        let sub=key(16,6,6).unwrap();assert_eq!(sub[4],(6<<16)|11);
+        assert_ne!(key(11,0,6).unwrap(),key(16,0,6).unwrap());
+        assert_eq!(key(13,2,3).unwrap()[4],(2<<16)|4);
+        for (b,c) in [(0,0),(1,6),(6,12),(u32::MAX,6),(0,u32::MAX),(0,7)]{assert!(key(16,b,c).is_err());}
+        assert!(key(11,0,12).is_err());assert!(key(13,12,1).is_err());
+    }
+    #[test] fn retail_native_view_shape_and_mapping(){
+        let sw=retail_view_selectors(5768,[4,5,6,7]).unwrap();assert_eq!(sw,[4,5,6,7]);
+        let ms=retail_native_view_key(8,1,1,1,4,14,56,sw).unwrap();
+        assert_eq!(ms[3]>>28,14);assert_eq!((ms[3]>>16)&15,2);
+        assert_eq!(ms[3]&0xfff,0xfac);
+        let v=retail_native_view_key(8,2,3,4,1,10,60,sw).unwrap();assert_eq!(v[4],3);assert_ne!(v,ms);
+        assert!(retail_native_view_key(8,1,1,1,4,9,56,sw).is_err());
+        assert!(retail_native_view_key(0,1,1,1,4,14,56,sw).is_err());
+        assert!(retail_native_view_key(8,1,1,2,4,14,56,sw).is_err());
+        let cube=retail_native_view_key(8,1,1,6,1,11,56,sw).unwrap();assert_eq!(cube[4],5);
+        let array=retail_native_view_key(8,1,1,6,1,13,56,sw).unwrap();assert_ne!(cube,array);assert_eq!(array[4],5);
+        assert!(retail_native_view_key(8,1,2,6,1,11,56,sw).is_err());
+        assert!(retail_view_selectors(0x1fff,[4,5,6,7]).is_err());
+        assert_eq!(retail_view_selectors(5768,[4,0,0,1]).unwrap(),[4,0,0,1]);
+        assert_eq!(retail_view_selectors(5768,[0,4,0,1]).unwrap(),[0,4,0,1]);
+        for f in crate::retail_format::FORMATS{assert!(retail_color_encoding(f.dxgi).is_some());}
+        assert_ne!(retail_color_encoding(28),retail_color_encoding(30));
     }
 }

@@ -101,6 +101,80 @@ pub fn table_spans(ranges:&[Range])->Result<Vec<TableSpan>,String>{
     }
     Ok(spans)
 }
+/// Bounded metadata profile for root objects that have not yet been lowered
+/// to a native pipeline layout. Never authorizes GPU execution.
+pub(crate) fn retained_root_cost(s:&Signature)->Result<u32,String>{
+    // Observed Xbox RTS0 1.1 flag combination. Preserve it as opaque
+    // metadata only; no native binding or ray-tracing semantics are inferred.
+    let opaque_console = s.version==2 && s.flags==0x0300_0000;
+    if !opaque_console && (s.flags & !0xfff != 0 || (s.flags & 0x80 != 0 && s.flags != 0x80)){
+        return Err("unsupported root flags".into());
+    }
+    let mut cost=0u32;
+    for p in &s.parameters{
+        let n=match &p.binding{
+            Binding::Constants{words,..} if *words!=0=>*words,
+            Binding::Address{..}=>2,
+            Binding::Table(r) if !r.is_empty()=>{
+                let sampler=r[0].kind==3;
+                if r.iter().any(|v|(v.kind==3)!=sampler){return Err("mixed sampler/resource table".into());}
+                let mut spans=table_spans(r)?;
+                spans.sort_unstable_by_key(|s|s.start);
+                let mut end=0u64;
+                for a in spans{
+                    if u64::from(a.start)<end{return Err("overlapping table spans".into());}
+                    end=a.count.map(|n|u64::from(a.start)+u64::from(n)).unwrap_or(u64::MAX);
+                }
+                1
+            },
+            _=>return Err("empty root parameter".into()),
+        };
+        cost=cost.checked_add(n).filter(|v|*v<=64).ok_or("root DWORD limit")?;
+    }
+    if s.static_samplers.iter().any(|v|v[12]>7){return Err("static sampler visibility".into());}
+    Ok(cost)
+}
+
+#[cfg(test)]
+mod retained_tests{
+    use super::*;
+    #[test]fn local_root_metadata_is_not_inline_execution(){
+        let mut s=Signature{version:1,flags:0x80,parameters:vec![Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:1}}],static_samplers:vec![]};
+        assert_eq!(retained_root_cost(&s).unwrap(),1);
+        assert!(inline_compute_layout(&s).is_err());
+        s.flags=0x81;assert!(retained_root_cost(&s).is_err());
+        s.flags=0x80;s.parameters[0].binding=Binding::Constants{register:0,space:0,words:65};
+        assert!(retained_root_cost(&s).is_err());
+        s.parameters.clear();assert_eq!(retained_root_cost(&s).unwrap(),0);
+    }
+    #[test]fn observed_console_flags_are_metadata_only(){
+        let mut s=Signature{version:2,flags:0x0300_0000,parameters:vec![
+            Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:1}},
+            Parameter{visibility:0,binding:Binding::Constants{register:1,space:0,words:2}},
+            Parameter{visibility:0,binding:Binding::Constants{register:2,space:0,words:3}},
+        ],static_samplers:vec![]};
+        assert_eq!(retained_root_cost(&s).unwrap(),6);
+        assert!(inline_compute_layout_profile(&s,false).is_err());
+        assert!(inline_compute_layout_profile(&s,true).is_err());
+        s.version=1;assert!(retained_root_cost(&s).is_err());
+        s.version=2;
+        for flags in [0x0100_0000,0x0200_0000,0x0400_0000,0x0300_0080]{
+            s.flags=flags;assert!(retained_root_cost(&s).is_err());
+        }
+        s.flags=0x0300_0000;
+        s.parameters[0].binding=Binding::Constants{register:0,space:0,words:65};
+        assert!(retained_root_cost(&s).is_err());
+    }
+    #[test]fn table_profile_bounds(){
+        let mut s=Signature{version:2,flags:0,parameters:vec![Parameter{visibility:0,binding:Binding::Table(vec![
+            Range{kind:0,count:8,register:0,space:0,flags:0,offset:0},
+            Range{kind:1,count:4,register:0,space:0,flags:0,offset:8}])}],static_samplers:vec![]};
+        assert_eq!(retained_root_cost(&s).unwrap(),1);
+        let Binding::Table(r)=&mut s.parameters[0].binding else{unreachable!()};r[1].offset=7;
+        assert!(retained_root_cost(&s).is_err());
+    }
+}
+
 /// Register-resident compute arguments, starting after the four driver
 /// SGPRs. Reject any ABI that needs spill memory or descriptor-table backing.
 #[derive(Clone,Debug,PartialEq,Eq)]

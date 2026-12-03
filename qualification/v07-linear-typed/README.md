@@ -1,0 +1,29 @@
+# V07 candidate handoff
+
+The software-qualified source checkpoint is `48a51599c74a46593422bfe2ab8b0bb29dcc8b49`, on branch `mvp/v07-linear-typed-dispatch` in the independent local repository. Its direct parent is the last hardware-qualified revision, `98df2738e409f9547ea0551589617d9b5dbf93ba`. The qualifier requires the original editing worktree to remain detached at `423a0c9379dfdf80d853b22fe0bee340bf4d5211`. Its working files match the checkpoint. The cumulative source patch SHA-256 is `585ae7489807ddf327c740f0e149b6dd65d30d92724d3057baa1db1d45068276`. Both the preimages and postimages of all twelve changed files were independently verified with a clean replay. The accepted patch and three accepted binaries still match their original receipt.
+
+## Implementation and evidence
+
+| Area | Completed | Outstanding |
+| --- | --- | --- |
+| M1 placement | Traced the pinned XG adapter and caller's allocation semantics. Admitted the observed layout 256 RGBA8 sRGB, flags 0x300000, with both requested alignments. SwiftShader round-tripped 1024 nonconstant bytes in each case. Requested 0 produced placement 1024/256. Requested 4096 produced 4096/4096. Padded R16_UINT rows, line mips/layers, bounds, stale handles and usage checks passed. Added MinGW-built guest controls across slots 25, 108, 27 and 133, backing guards, CopyResource and alias checks. | Execute the Windows fixture to obtain its new linear marker. The relationship between the allocation refusals and the prior breakpoint remains unconfirmed. |
+| M2 bindings | Joined exact root, CS and normalized SPIR-V hashes across all 42 existing packages. Independently mapped 32, including one image-only pipeline. Native operations 79/80/81 expose read/write slot masks, capture immutable descriptor sets, and release snapshots. Registered views and pipelines are pinned through completion. Two ordered dispatches used swapped immutable tables with a gap at a nonzero offset, and exact 512-byte output. Rejected missing, truncated, stale, uninitialized and zero-group inputs. | The host manifest is an explicit trusted input. Windows heap writes/copies and device-scoped guest ownership still need to reach snapshot capture. Thirty-one mapped packages also require sampler bindings. Ten lack a physical source map. The combined live guest texture/sampler/storage-buffer/uniform gate is pending. |
+| M3 execution | Ordered native record 79 dispatches genuine Vulkan compute with checked dimensions. Global barriers work across split external transfers. Small native RGBA32F planes support sampled/storage usage. The public depth control verified six draws in two batches through the provider ABI against 144 independent bytes. Graphics state checks verified 80 bytes, three draws, scissor and blend. Both graphics controls rejected a mutated shader. | Windows retail compute dispatch retains its explicit unsupported result. Guest-address-backed resources need synchronization and per-device ownership before use in an executable table. Candidate has no retail command completion observation. Unverified layouts and indirect paths retain their existing restrictions. |
+| M4 pipelines | Added bounded sequence, caller RVA and HRESULT correlation across slots 57, 60, 62, 67 and 86. The last qualified title created six pipeline-stream graphics PSOs and 42 compute PSOs. It made 10,241 slot 57 refusals at RVA 0x247757e. | No verified slot 57 reconstruction or observed direct slot 60 fallback. Read the new correlation trace after a hardware run. |
+| M5 presentation | Checked surface formats, acquire/rebuild and presentation paths and exercised real provider offscreen rendering. Current WSI session open returned -3 because the software ICD lacks VK_KHR_xlib_surface. XOpenDisplay also failed. | No on-screen frame for this candidate. Lock failure stopped the normal hardware qualifier before title launch. Last qualified retail counts were zero dispatches, completed draws and presents. Current candidate retail counts are unmeasured. |
+
+## Reproduction and hardware status
+
+This branch carries the tested crate, separately compiled guest sources, cumulative patch against the original lab baseline, public provider check, and sanitized receipts. The private title inputs and machine-specific outputs stay in the local workspace. The source branch uses the shared public ancestor c1e09de190ab377b5e5a844ae55a0a246e946397 for publication. The local checkpoint in the receipt preserves direct ancestry from the previous hardware-qualified revision.
+
+Run the Rust checks from the repository root with a Vulkan 1.3 ICD, validation layer and glslc installed.
+
+```sh
+cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked -- --include-ignored --test-threads=1
+```
+
+The optional private package inventory audit is available only in the local lab. The normal hardware resume command in the prepared lab workspace is `python3 qualify-next.py --qualify`. The local hardware-attempt count for this checkpoint is zero. The public JSON receipt records which results are software-only.
+
+## Additional regression coverage
+
+Both SwiftShader and Lavapipe passed all 104 Rust tests with synchronization validation. Eleven observer tests and the independent R8 provider control passed. Ten further GPU suites passed across the two adapters, covering XG, formats, sampling, persistent state, MSAA/stencil, raster, mixed command lists, staging, pooling and addresses. The mixed command fixture checked 1024 bytes on Lavapipe. Its SwiftShader dispatch-limit rejection reproduced on the previous qualified source. Both CPU adapters lack the separate non-device-local host memory type required by the strict placement fixture. That rejection also reproduced on the previous qualified source. The MSAA fixture used the public stencil fragment compiled for Vulkan 1.1 and validated for Vulkan 1.3, avoiding an optional shader capability absent from the device configuration.

@@ -1,0 +1,145 @@
+{
+  "scope": "software_candidate_with_blocked_hardware_qualification",
+  "qualified_revision": "98df2738e409f9547ea0551589617d9b5dbf93ba",
+  "qualified_cumulative_patch_sha256": "2590d85973e3b760487b515f7de2b74c664cffecb4f1b6589e05f200fa9bb907",
+  "original_worktree_head": "423a0c9379dfdf80d853b22fe0bee340bf4d5211",
+  "candidate_source_commit": "48a51599c74a46593422bfe2ab8b0bb29dcc8b49",
+  "cumulative_patch_sha256": "585ae7489807ddf327c740f0e149b6dd65d30d92724d3057baa1db1d45068276",
+  "binary_sha256": {
+    "d3d12_xs.dll": "e501466a7b719bbef08bad91d6a405a352c3412ce89f050803da756571c17889",
+    "libwormhole_vulkan.so": "dfd801146b9ef07159f3f16b3a00292b07a2e6b84819afd15553ab9219e5d608",
+    "native-host": "32e0787869e8a4adcf918bb6544080a09c9ef9252a37786310019502124912da",
+    "retail-device.exe": "32dc03d70402141801a6a82475523cf018742e1bbd93901aa3baec5c97d00061",
+    "wormhole-vulkan": "fbaa8b739044b132e6ece1d7265dc6d3c2495b66005ef55ba308a6a4a8e84bc3"
+  },
+  "rust_tests": {
+    "library": 100,
+    "native_host": 4,
+    "failed": 0,
+    "ignored": 0,
+    "software_icd": "SwiftShader",
+    "synchronization_validation_rerun": true,
+    "validation_errors_in_passing_controls": 0
+  },
+  "exact_linear_profiles": [
+    {
+      "alignment": 0,
+      "placement_size": 1024,
+      "placement_alignment": 256,
+      "logical_readback_bytes": 1024,
+      "flags": 3145728,
+      "dxgi": 29
+    },
+    {
+      "alignment": 4096,
+      "placement_size": 4096,
+      "placement_alignment": 4096,
+      "logical_readback_bytes": 1024,
+      "flags": 3145728,
+      "dxgi": 29
+    }
+  ],
+  "typed_tables": {
+    "native_wire_dispatches": 2,
+    "wire_readback_bytes": 512,
+    "windows_guest_control": "unverified",
+    "qualified_package_identities_joined": 42,
+    "physical_plans": 32,
+    "image_only_plans": 1
+  },
+  "depth": {
+    "scope": "synthetic_persistent_depth_state",
+    "checked_bytes": 144,
+    "batches": 2,
+    "draws": 6,
+    "pipeline_variants": 4,
+    "negative_controls": 8,
+    "mutation_rejected": true,
+    "wire_sha256": "e01afba2236e6a3915f857c03746696e1933f6768125ac7cfa1000212afe0721"
+  },
+  "depth_provider": {
+    "draws": 6,
+    "checked_bytes": 144
+  },
+  "graphics": {
+    "scope": "synthetic_configured_graphics_state",
+    "checked_bytes": 80,
+    "batches": 2,
+    "draws": 3,
+    "pipeline_variants": 2,
+    "negative_controls": 7,
+    "mutation_rejected": true,
+    "wire_sha256": "3d80533393856d46fc2b6dc4bd9aadd30b643fd6e3598dbbae6a230f7d5bd0ef"
+  },
+  "pe_exports_verified": 7,
+  "replay_files": 12,
+  "current_title": {
+    "launches": 0,
+    "dispatches": null,
+    "draws": null,
+    "presents": null,
+    "gameplay_verified": false
+  },
+  "last_hardware_title": {
+    "compute_psos": 42,
+    "graphics_psos": 6,
+    "dispatches": 0,
+    "completed_draws": 0,
+    "presents": 0,
+    "slot57_refusals": 10241
+  },
+  "hardware": {
+    "helper_exit": 2,
+    "self_test_passed": true,
+    "lock_errno": 30,
+    "title_started": false,
+    "discrete_device_visible": false,
+    "loopback_errno": 1
+  },
+  "presentation": {
+    "session_open": -3,
+    "reason": "VK_KHR_xlib_surface unavailable",
+    "x_display_available": false
+  },
+  "receipt_sha256": {
+    "final-tests.log": "bb4c0fa7ff0b4ae1666427ab2ad699d4c635fbd6aa31d3105cb2cd230eff4694",
+    "sync-validation-tests.log": "86659cb3d789d4e4bdacb080e93d364edef3c8c8d837aea74acd6eb94fbc9f8e",
+    "final-build.log": "e26a64472f8dfbda0f73f98afd2430b2429e7561672c26e093ce2b55f507bc60",
+    "hardware-attempt.log": "94b291d04536d7068d8665f339a62b311cd2cef246c1df655e58c8bf268fff25",
+    "pe-exports.log": "58ad8f9d12dc65eeb17b3b7591c68e52fdea53505b143ec6f056d25f9184ae62",
+    "depth-provider.log": "22cfb8405e17f6a3447657778657e3c0e8b2f4fdafcc599b2eab98dbc9fdbc1f",
+    "depth-final/receipt.json": "3ed67b2ca4f52be05520e845368b26ebe3e8581e004307a5081353ea6706e135",
+    "graphics-final/receipt.json": "ef0feb67b1b920b85d5f514c68bd4d1063d0c9005cfee064b7f8a8b92072a9f3",
+    "replay-receipt.json": "9cbcfe28a2b21c517c7b265525aa5b541bded5d435e3527d516e020e3ed003d2",
+    "presentation-probe.log": "3b54a1d82fd4a1956155bcf23226196f1db4e3cf6349662ba419fcc0ad90019a",
+    "mesa-tests.log": "e8ca9133ed651c47a73290ccf7bd9ec77c172836a5be2d045dc6e745c7e9df04",
+    "r8-provider.log": "28ecbb12ae5e3b8735563238567fab010a04b5267c369a55e21349330fd3c328",
+    "observer-tests.log": "86957db5acea453befd84038ccd284de12918f41b981b0ffd1b398a8e6e3eb5c",
+    "regressions/mesa-command.log": "eed0d34e075c309837371e707d3cd8ef1ec2e60e66e850bdae2b01799cf0c4c3",
+    "regressions/msaa-compatible.log": "a5843b57a5c7858b26db75b5dd1c02e9b0bb9985e6dace6cb84c4344eeb9f85c",
+    "regressions/accepted-command.log": "fe801940d26dfe214b1c7fd8df85edf7757c7dbc3d518b84508dee43fcc7d58c",
+    "regressions/accepted-placement.log": "88f30f01b9eade8060c9976be88ca597969a979f497849cc8f510a9b9a30cc93"
+  },
+  "additional_regressions": {
+    "lavapipe_rust_tests_passed": 104,
+    "observation_unit_tests_passed": 11,
+    "r8_provider_control": "passed",
+    "public_gpu_suites_passed": [
+      "xg",
+      "format",
+      "sample",
+      "persistent",
+      "msaa_stencil",
+      "raster",
+      "command",
+      "staging",
+      "pool",
+      "address"
+    ],
+    "mixed_command_backend": "lavapipe",
+    "mixed_command_bytes": 1024,
+    "strict_host_placement": "unavailable on both installed CPU adapters; SwiftShader has the same result with the accepted revision",
+    "swiftshader_mixed_command": "device storage buffer or dispatch limit, reproduced on the accepted revision",
+    "stencil_shader": "Vulkan 1.1 target validated for Vulkan 1.3, retaining discard without optional DemoteToHelperInvocation"
+  }
+}

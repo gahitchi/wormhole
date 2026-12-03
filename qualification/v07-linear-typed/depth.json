@@ -1,0 +1,10 @@
+{
+  "scope": "synthetic_persistent_depth_state",
+  "checked_bytes": 144,
+  "batches": 2,
+  "draws": 6,
+  "pipeline_variants": 4,
+  "negative_controls": 8,
+  "mutation_rejected": true,
+  "wire_sha256": "e01afba2236e6a3915f857c03746696e1933f6768125ac7cfa1000212afe0721"
+}
