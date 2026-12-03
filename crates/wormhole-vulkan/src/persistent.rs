@@ -2011,7 +2011,8 @@ impl Store{
     }
     // Distinct handles cannot enter the fixture draw path or its push-constant ABI.
     pub(crate) fn retail_graphics_create(&mut self,data:&[u8],color:u32,depth_stencil:u32)->Result<u64>{
-        let depth_test=depth_stencil==0x10014&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()==Ok("1");
+        let key=crate::gpu::RetailRasterKey{color,depth_stencil};
+        let depth_test=key.depth_mode().is_some()&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()==Ok("1");
         if !self.graphics || !matches!(color,26|28|29) || (!matches!(depth_stencil,0|20)&&!depth_test){return Err(Error::Invalid);}
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
@@ -2025,7 +2026,6 @@ impl Store{
             self.retail_raster=Some((package,raster));
         }
         let (package,raster)=self.retail_raster.as_ref().ok_or(Error::Backend)?;
-        let key=crate::gpu::RetailRasterKey{color,depth_stencil};
         if !matches(package)||!raster.contains_key(key){return Err(Error::Invalid);}
         let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
         self.retail_handles.insert(id,key);
@@ -2182,7 +2182,7 @@ impl Store{
                     let key=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
                     if key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
                     let depth=if let Some(did)=depth_id{
-                        if did==0||did==id||!matches!(key.depth_stencil,20|0x10014)||
+                        if did==0||did==id||(key.depth_stencil!=20&&key.depth_mode().is_none())||
                             !(img.initialized||initialized.whole.contains(&id)){return Err(Error::Invalid);}
                         let ds=self.images.get(&did).ok_or(Error::Invalid)?;
                         if ds.format!=vk::Format::D32_SFLOAT_S8_UINT||ds.width!=img.width||ds.height!=img.height||
