@@ -3,6 +3,7 @@
 """Run the public guest ABI fixture against the actual native Linux server."""
 import argparse
 import re
+import shutil
 import hashlib
 import json
 import os
@@ -47,6 +48,7 @@ def main():
         p.add_argument(name,type=Path)
     p.add_argument("mode",nargs="?",default="")
     p.add_argument("--device",help="Require exact non-CPU Vulkan vendor:device instead of CPU qualification")
+    p.add_argument("--synthetic-xmem",type=Path,help="Public fixture DLL only; never use a real runtime DLL")
     a=p.parse_args()
     host,guest,work=(x.resolve() for x in (a.host,a.guest,a.work))
     mode=a.mode
@@ -59,6 +61,10 @@ def main():
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
     work.mkdir(parents=True, exist_ok=False)
+    if a.synthetic_xmem is not None:
+        require(mode=="mixed-buffer" and device is None,"synthetic XMem fixture is CPU qualification only")
+        require(a.synthetic_xmem.is_file() and a.synthetic_xmem.name=="typed-xmem-fixture.dll","invalid synthetic XMem input")
+        shutil.copyfile(a.synthetic_xmem,work/"xmem.dll")
     rts = words(1,1,24,1,104,0,0,0,36,3,44,0,1,3,1,2,1,1,5,1,0,2,1,7,1,1,
                 0,3,3,3,0,1,8,2,0,0,0,1,0)
     root = b"DXBC" + bytes(16) + words(1,44+len(rts),1,36) + b"RTS0" + words(len(rts)) + rts
@@ -110,6 +116,9 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
     env.update(WORMHOLE_NATIVE_RETAIL_COMPUTE=str(work/"public.pkg"),
                WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"))
     env["WH_PUBLIC_TEXTURE_MODE"]=mode
+    if a.synthetic_xmem is not None:
+        env["WH_PUBLIC_XMEM"]="1"
+        env["WINEDLLOVERRIDES"]="xmem=n;mscoree=d;mshtml=d"
     if mode in ("mixed-raster","mixed-present") or depth_profile:
         # Public synthetic raster pair using the exact supported root ABI.
         # Neither the title's root hash nor its bytecode is embedded.
@@ -241,6 +250,10 @@ void main(){out_color=color;}
                 require(guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2, "qualification check 38 failed")
                 receipts.append(f"V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only={int(device is None)}")
                 receipts.append("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
+            if a.synthetic_xmem is not None:
+                require("V07 TYPED_XMEM_E2E PASS nonidentity=1 remap=1 aliases_rejected=1 leases_balanced=1 writes=8" in guest_text,
+                        "missing nonidentity XMem qualification")
+                receipts.append("V07 SYNTHETIC_XMEM_VULKAN PASS remap=1 writes=8 leases_balanced=1")
             for receipt in receipts: print(receipt)
             print(f"V07 FIXTURE_DEVICE_PASS mode={mode or 'compute'} selector={device or 'cpu'}")
         finally:
