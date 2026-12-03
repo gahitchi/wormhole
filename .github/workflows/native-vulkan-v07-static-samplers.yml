@@ -125,6 +125,25 @@ jobs:
           grep -F 'V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2' "$RUNNER_TEMP/typed-mixed.log"
           grep -F 'V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1' "$RUNNER_TEMP/typed-mixed-buffer.log"
           grep -F 'V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2' "$RUNNER_TEMP/typed-mixed-raster.log"
+          "$audit" --raster "$RUNNER_TEMP/typed-mixed-raster/public-raster.whpso" > "$RUNNER_TEMP/raster-audit.json"
+          python3 -O - "$RUNNER_TEMP/typed-mixed-raster/public-raster.whpso" "$RUNNER_TEMP/raster-audit.json" "$RUNNER_TEMP/invalid-raster.whpso" <<'PY'
+          import hashlib,json,struct,sys,pathlib
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          r=json.load(open(sys.argv[2]))
+          names=("root_sha256","vertex_guest_sha256","fragment_guest_sha256","vertex_spirv_sha256","fragment_spirv_sha256")
+          lengths=struct.unpack_from("<5I",data,8)
+          at=28
+          for name,length in zip(names,lengths):
+              if r[name]!=hashlib.sha256(data[at:at+length]).hexdigest(): raise SystemExit("raster part digest mismatch")
+              at+=length
+          if r["package_sha256"]!=hashlib.sha256(data).hexdigest() or r["guest_root_prefilter_matches"] or r["gpu_execution_verified"] or r["title_identity_verified"]: raise SystemExit("unexpected raster scope")
+          pathlib.Path(sys.argv[3]).write_bytes(data[:-1])
+          print("V07 OFFLINE_RASTER_AUDIT PASS identities=5 synthetic_root=1")
+          PY
+          if "$audit" --raster "$RUNNER_TEMP/invalid-raster.whpso" > "$RUNNER_TEMP/rejected-raster-audit.json"; then
+            echo "truncated raster package accepted" >&2; exit 1
+          fi
+          test ! -s "$RUNNER_TEMP/rejected-raster-audit.json"
           grep -F 'V07 MIXED_MSAA_VULKAN PASS samples=4 bytes=64 resolves=2' "$RUNNER_TEMP/typed-mixed-msaa.log"
           grep -F 'V07 MIXED_DEPTH_VULKAN PASS clears=2 aspects=depth,stencil' "$RUNNER_TEMP/typed-mixed-depth.log"
           grep -F 'V07 MIXED_DEPTH_DRAW_VULKAN PASS bytes=64 draws=4 depth_write=1 less_rejection=1' "$RUNNER_TEMP/typed-mixed-depth-draw.log"
@@ -171,6 +190,7 @@ jobs:
             ${{ runner.temp }}/typed-exports.log
             ${{ runner.temp }}/typed-loader.log
             ${{ runner.temp }}/compute-audit.json
+            ${{ runner.temp }}/raster-audit.json
             ${{ runner.temp }}/typed-guest.log
             ${{ runner.temp }}/typed-e2e.log
             ${{ runner.temp }}/typed-e2e/host.log
