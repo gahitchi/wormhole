@@ -255,7 +255,42 @@ static int inline_compute(void){
     AT(readback,9,Unmap)(readback,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(readback,2,Release)(readback);
     CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);if(slot67)puts("V06 DESERIALIZE COMPUTE PASS slot=67 malformed_rejected=1");puts("V06 INLINE COMPUTE PASS dispatches=2 words=256 roots=3 snapshots=2 missing_rejected=1");return 0;
 }
+static int heap_capacity_control(void){
+    const char *value=getenv("WORMHOLE_NATIVE_GPU_ARENA_MIB");CHECK(value);
+    uint64_t mib=strtoull(value,NULL,10);CHECK(mib>=16&&mib<=4095);
+    uint64_t capacity=mib*1024*1024;
+    HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
+    Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+    void *d=NULL,*h=NULL,*bad=(void *)1,*resource=NULL;
+    CHECK(!factory(NULL,params,&IID_ID3D12Device,&d));
+    D3D12_HEAP_DESC hd={0};hd.SizeInBytes=capacity;
+    hd.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;hd.Properties.CreationNodeMask=hd.Properties.VisibleNodeMask=1;
+    hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    CHECK(AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&bad)==E_INVALIDARG&&!bad);
+    hd.SizeInBytes-=65536;
+    CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&h)&&h);
+    D3D12_RESOURCE_DESC shape={0};shape.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;shape.Width=65536;
+    shape.Height=1;shape.DepthOrArraySize=shape.MipLevels=1;shape.SampleDesc.Count=1;
+    shape.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;shape.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    CHECK(!AT(d,29,CreatePlaced)(d,h,hd.SizeInBytes-65536,&shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&resource));
+    CHECK(AT(resource,11,Address)(resource)!=0);
+    if(hd.SizeInBytes>UINT64_C(1024)*1024*1024){
+        D3D12_RESOURCE_DESC large=shape;large.Width=UINT64_C(1024)*1024*1024+65536;
+        CHECK(FAILED(AT(d,29,CreatePlaced)(d,h,0,&large,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+    }
+    CHECK(AT(h,2,Release)(h)==1);
+    D3D12_HEAP_DESC small=hd;small.SizeInBytes=65536;
+    CHECK(AT(d,28,CreateMemoryHeap)(d,&small,&IID_ID3D12Heap,&bad)==E_OUTOFMEMORY&&!bad);
+    CHECK(AT(resource,2,Release)(resource)==0);
+    h=NULL;CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&h)&&h);
+    CHECK(AT(h,2,Release)(h)==0&&AT(d,2,Release)(d)==0);
+    FreeLibrary(m);
+    puts("V02 HEAP CAPACITY PASS boundary=1 retained=1 reclaimed=1");
+    return 0;
+}
 int main(void){
+    if(getenv("WORMHOLE_NATIVE_TEST_HEAP_CAPACITY"))return heap_capacity_control();
     if(getenv("WORMHOLE_NATIVE_BUFFER_TABLES"))return table_compute();
     if(getenv("WORMHOLE_NATIVE_INLINE_ROOTS"))return inline_compute();
     const char *multi_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MULTI");int multi=multi_flag&&strcmp(multi_flag,"1")==0;
