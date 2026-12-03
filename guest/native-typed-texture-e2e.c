@@ -21,11 +21,15 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
+    const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
+    const int raw=mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane"));
+    const int plane=raw&&!strcmp(mode,"raw-plane");
     BYTE *memory[3];Resource *images[2]={0};
     for(unsigned i=0;i<3;i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
     uint64_t extent[2],align;
     for(unsigned i=0;i<2;i++){
-        D3D12_RESOURCE_DESC shape={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE1D,.Width=8,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
+        D3D12_RESOURCE_DESC shape={.Dimension=(!i&&plane)?D3D12_RESOURCE_DIMENSION_TEXTURE2D:D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            .Width=8,.Height=(!i&&plane)?2:1,.DepthOrArraySize=1,.MipLevels=1,
             .Format=DXGI_FORMAT_R32G32B32A32_FLOAT,.SampleDesc={1,0},.Layout=(D3D12_TEXTURE_LAYOUT)256,
             .Flags=i?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:0};
         CHECK(SUCCEEDED(retail_xg_requirements(&d,&shape,&extent[i],&align)));
@@ -42,17 +46,36 @@ int main(void){
     heap.base=(uintptr_t)records;heap.desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     heap.desc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;heap.desc.NumDescriptors=4;
     heap.free_arena=(DescriptorFree)(uintptr_t)1;d.heaps=&heap;
-    retail_srv(&d,images[0],NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+64});
+    uint32_t raw_words[8]={0};
+    if(raw){
+        XboxAddressSrv view={0};view.address=(uintptr_t)memory[0];
+        view.view.Format=images[0]->desc.Format;view.view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if(plane){view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;view.view.Texture2DArray.MipLevels=1;view.view.Texture2DArray.ArraySize=1;}
+        else{view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1DARRAY;view.view.Texture1DArray.MipLevels=1;view.view.Texture1DArray.ArraySize=1;}
+        // The title may copy this record inline to another heap slot.
+        retail_address_srv(&d,&images[0]->desc,&view,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+32});
+        memcpy(records+16,records+8,32);memset(records+8,0,32);memcpy(raw_words,records+16,32);
+        CHECK(!images[0]->typed_registered);
+    }else retail_srv(&d,images[0],NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+64});
     retail_uav(&d,images[1],NULL,NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base});
     D3D12_CONSTANT_BUFFER_VIEW_DESC desc={.BufferLocation=(uintptr_t)memory[2]+256,.SizeInBytes=32};
     retail_cbv(&d,&desc,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+96});
-    CHECK(images[0]->typed_registered&&images[1]->typed_registered&&cb->typed_registered);
+    CHECK((raw||images[0]->typed_registered)&&images[1]->typed_registered&&cb->typed_registered);
     Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
     List list={0};list.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};list.phase=OPEN;list.allocator=&alloc;
     bind_compute_root(&list,root);bind_pipeline(&list,&pipeline);
     Heap *heaps[]={&heap};bind_descriptor_heaps(&list,1,heaps);
     bind_compute_table(&list,0,(D3D12_GPU_DESCRIPTOR_HANDLE){.ptr=heap.base});
+    if(raw){
+        TypedSnapshot *invalid=NULL;
+        records[18]^=1;CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);records[18]^=1;
+        CHECK(typed_linear_address_words(&images[0]->desc,(uintptr_t)memory[2],records+16));
+        CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);
+        memcpy(records+16,raw_words,32);
+        CHECK(images[0]->obj.refs==1);
+    }
     dispatch_compute(&list,4,1,1);CHECK(SUCCEEDED(list.error)&&list.dispatch_count==1);
+    if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
     list.phase=CLOSED;
     TypedSnapshot *t=list.dispatches[0].typed;
     CHECK(SUCCEEDED(typed_texture_preflight(t)));
@@ -79,5 +102,6 @@ int main(void){
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
+    if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
     puts("V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2");return 0;
 }
