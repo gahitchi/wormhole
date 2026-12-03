@@ -1,0 +1,41 @@
+{
+  "scope": "v07_title_observation",
+  "engine_revision": "c096a8128b2ff991a782c84657cb32bfb386d3a5",
+  "observer_revision": "e9d2d9b4e90be3190834828c00da7f866516d5af",
+  "qualified_summary_sha256": "4dadf1c999b2518839c03389086c0628a60999f3eb20d0ac16bbe07fbaa359c9",
+  "title_started": true,
+  "gameplay_verified": false,
+  "namespace_exit": 1,
+  "timestamp_control": {
+    "passed": true,
+    "supervision_sha256": "49006fe7edddbeef54406d2a24b0ac5743d87c25882b28ed3c523f539a62baee"
+  },
+  "retail_control": {
+    "passed": true,
+    "supervision_sha256": "201b15bd5c1086f729608d24d2b6d7289e5134e74094a176ae267ef2ada8194a"
+  },
+  "execution": {
+    "passed": false,
+    "guest_exit": 1,
+    "host_exit": -15,
+    "supervision_sha256": "2a176870ba2819e73d93338ae4049b2d7e6a51fd6d8cb8285054a040e0b6360b"
+  },
+  "timestamp_result": {
+    "frequency_hz": 1000000000,
+    "valid_bits": 64,
+    "calibration": "PASS",
+    "queues": 6
+  },
+  "timestamp_result_sha256": "5e1e78c95e0068a60c4e0cefc2ffe2eb75177ec513dfe505f77bf16558ef747a",
+  "clzero_install_observed": true,
+  "clzero_progress_observed": true,
+  "native_rtx_workload_observed": true,
+  "successful_presents": 0,
+  "vulkan_validation_errors": 0,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "first_explicit_unsupported_interface": "Allocator",
+  "unsupported_slot": 9,
+  "caller_rva": null,
+  "evidence": "User-reported local terminal output; raw receipts retained locally. Subsequent allocator failure followed repeated illegal-instruction events; no title gameplay verified."
+}

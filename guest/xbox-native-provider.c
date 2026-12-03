@@ -182,11 +182,27 @@ static void fatal(const char *msg){
     fprintf(stderr,"Wormhole native experimental ABI: %s\n",msg);fflush(stderr);
     TerminateProcess(GetCurrentProcess(),0xe001);abort();
 }
-// On x86-64 all COM methods receive their object as the first argument.
- // A missing method must terminate rather than return a fabricated HRESULT.
-static void unsupported_at(const Obj *o,unsigned slot){
-    static const char *const names[]={"Device","Resource","Allocator","GraphicsCommandList","Queue","Fence","DescriptorHeap","RootSignature","PipelineState","Heap"};
-    const char *name=o&&o->kind<sizeof(names)/sizeof(names[0])?names[o->kind]:"unknown";
+/* Unknown signatures can include hidden structure-return arguments.
+ * Do not assume the first argument is a valid object or print raw pointers.
+ * Report only a checked interface identity and image-relative caller. */
+static void report_missing_caller(const char *name,unsigned slot,const void *caller){
+    MEMORY_BASIC_INFORMATION region;
+    if(VirtualQuery(caller,&region,sizeof(region))==sizeof(region)&&region.Type==MEM_IMAGE&&
+       region.AllocationBase==GetModuleHandleW(NULL)&&(uintptr_t)caller>=(uintptr_t)region.AllocationBase)
+        fprintf(stderr,"WORMHOLE_NATIVE_RETAIL_CALLER interface=%s slot=%u return_rva=%llx\n",
+            name,slot,(unsigned long long)((uintptr_t)caller-(uintptr_t)region.AllocationBase));
+}
+static void unsupported_at(const Obj *o,unsigned slot,const void *caller){
+    static const char *const names[]={"Device","Resource","Allocator","GraphicsCommandList","Queue","Fence","DescriptorHeap","RootSignature","PipelineState","Heap","QueryHeap","CommandSignature"};
+    static Slot *const tables[]={dev_vt,res_vt,alloc_vt,list_vt,queue_vt,fence_vt,heap_vt,root_vt,pipeline_vt,memory_heap_vt,native_query_vt,native_command_signature_vt};
+    Obj value={0};SIZE_T got=0;
+    const char *name="unknown";
+    if(o&&ReadProcessMemory(GetCurrentProcess(),o,&value,sizeof(value),&got)&&got==sizeof(value)&&
+       value.kind<sizeof(names)/sizeof(names[0])&&
+       (value.vt==tables[value.kind]||(value.kind==LIST&&value.vt==retail_list6_vt)||
+        (value.kind==DEV&&value.vt==retail_device_vt)))
+        name=names[value.kind];
+    report_missing_caller(name,slot,caller);
     fprintf(stderr,"WORMHOLE_NATIVE_UNSUPPORTED interface=%s slot=%u\n",name,slot);
     fatal("unsupported Xbox vtable slot");
 }
@@ -211,7 +227,7 @@ static void unsupported_at(const Obj *o,unsigned slot){
     X(136) X(137) X(138) X(139) X(140) X(141) X(142) X(143) \
     X(144) X(145) X(146) X(147) X(148) X(149) X(150) X(151) \
     X(152) X(153) X(154) X(155) X(156) X(157) X(158) X(159)
-#define WH_STUB(n) static void WINAPI unsupported_##n(Obj *o){unsupported_at(o,n);}
+#define WH_STUB(n) static void WINAPI unsupported_##n(Obj *o){unsupported_at(o,n,__builtin_return_address(0));}
 WH_SLOTS(WH_STUB)
 #undef WH_STUB
 #define WH_ENTRY(n) (Slot)unsupported_##n,
@@ -220,12 +236,14 @@ static const Slot unsupported_slots[]={WH_SLOTS(WH_ENTRY)};
 /* Unmapped structure-return methods can receive the caller's result pointer
  * first. Never inspect that pointer to identify the object in a diagnostic. */
 static void retail_missing(const char *interface_name,unsigned slot,const void *caller){
-    MEMORY_BASIC_INFORMATION region;
-    if(VirtualQuery(caller,&region,sizeof(region)) && region.AllocationBase==GetModuleHandleW(NULL))
-        fprintf(stderr,"WORMHOLE_NATIVE_RETAIL_CALLER interface=%s slot=%u return_rva=%llx\n",
-                interface_name,slot,(unsigned long long)((uintptr_t)caller-(uintptr_t)region.AllocationBase));
+    report_missing_caller(interface_name,slot,caller);
     fprintf(stderr,"WORMHOLE_NATIVE_UNSUPPORTED interface=%s slot=%u\n",interface_name,slot);
     fatal("unsupported retail Xbox ABI method");
+}
+/* Exact interface and slot are observed. Method signature is not known.
+ * No object/argument dereference and no fabricated result. */
+static void WINAPI missing_allocator_9(void){
+    retail_missing("Allocator",9,__builtin_return_address(0));
 }
 #define RETAIL_STUB(n) \
     static void WINAPI retail_dev_##n(void){retail_missing("XboxDevice11",n,__builtin_return_address(0));} \
@@ -4621,7 +4639,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(dev_vt,26,custom_heap_properties);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
-    SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
+    SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,missing_allocator_9);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
     SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);
