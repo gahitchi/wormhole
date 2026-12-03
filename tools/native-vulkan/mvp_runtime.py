@@ -18,6 +18,7 @@ import tempfile
 import launch_supervisor as supervisor
 from binary_input import assemble_fixture
 from check_mvp_exports import RETAIL_ABI, verify as verify_exports
+from check_provider_imports import verify as verify_imports
 from prepare_compute_library import fspx_container
 from qualify_leonida_compiler import PIN, TREE, TRANSLATOR, git
 
@@ -201,16 +202,14 @@ def build(a):
         copy_file(target / profile / "native-host", stage / "native-host")
         cc = "x86_64-w64-mingw32-gcc"
         run([cc, "-Wl,--no-insert-timestamp", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
-             "-shared", guest / "xbox-native-provider.c", guest / "rpc-client.c",
+             "-shared", "-static-libgcc", guest / "xbox-native-provider.c", guest / "rpc-client.c",
              guest / "xmem-backing.c", fixture / "xbox-native-provider.def", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
         verify_exports(stage / "d3d12_xs_native.dll", abi=RETAIL_ABI)
         run([cc, "-Wl,--no-insert-timestamp", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", fixture / "xbox-compute-guest.c",
              "-luuid", "-o", stage / "xbox-compute-guest.exe"])
         imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p",
                                            str(stage / "d3d12_xs_native.dll")], text=True)
-        dlls = [l.split("DLL Name:")[1].strip().lower() for l in imports.splitlines() if "DLL Name:" in l]
-        require(bool(dlls) and not set(dlls).intersection(("d3d12.dll", "dxgi.dll", "d3d12_xs.dll")),
-                "unexpected reference provider import")
+        verify_imports(stage / "d3d12_xs_native.dll")
         (stage / "pe-imports.txt").write_text(imports)
         for name in BRIDGES:
             copy_file(pathlib.Path(__file__).with_name(name), stage / "bridge" / name)

@@ -41,7 +41,9 @@ jobs:
         run: |
           cc=x86_64-w64-mingw32-gcc
           f=crates/wormhole-vulkan/fixtures
-          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c "$f/xbox-native-provider.def" -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c "$f/xbox-native-provider.def" -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          python3 tools/native-vulkan/check_provider_imports.py "$RUNNER_TEMP/d3d12_xs.dll"
+          python3 -m unittest discover -s tools/native-vulkan -p test_mvp_imports.py
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
       - name: Retain software evidence
         if: always()

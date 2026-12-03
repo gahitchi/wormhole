@@ -45,5 +45,20 @@ class Imports(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"unterminated import descriptor"):
             imports(b)
 
+class ProviderImports(unittest.TestCase):
+    def test_system_dependencies(self):
+        from check_provider_imports import validate
+        for crt in ("msvcrt.dll", "ucrtbase.dll", "api-ms-win-crt-private-l1-1-0.dll"):
+            self.assertEqual(validate([{"dll":"KERNEL32.dll"},{"dll":crt}]),sorted(["kernel32.dll",crt]))
+    def test_reject_unbundled_and_reference(self):
+        from check_provider_imports import validate
+        for name in ("libgcc_s_seh-1.dll","libwinpthread-1.dll","libstdc++-6.dll","d3d12.dll","dxgi.dll","xmem.dll"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError,"unexpected provider dependency"):
+                validate([{"dll":"kernel32.dll"},{"dll":name,"delay":True}])
+    def test_reject_empty(self):
+        from check_provider_imports import validate
+        with self.assertRaisesRegex(ValueError,"no imports"):
+            validate([])
+
 if __name__=="__main__":
     unittest.main()
