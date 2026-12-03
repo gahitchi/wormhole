@@ -48,7 +48,7 @@ jobs:
       - name: Install MinGW and Wine
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers libvulkan1 vulkan-validationlayers glslc
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64 mesa-vulkan-drivers libvulkan1 vulkan-validationlayers glslc xvfb xauth libx11-6
           rustup toolchain install 1.85.1 --profile minimal
       - name: Build actual retail guest provider and ABI control
         run: |
@@ -96,6 +96,8 @@ jobs:
           grep -F 'V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2' "$RUNNER_TEMP/typed-mixed.log"
           grep -F 'V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1' "$RUNNER_TEMP/typed-mixed-buffer.log"
           grep -F 'V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2' "$RUNNER_TEMP/typed-mixed-raster.log"
+          xvfb-run -a -s '-screen 0 640x480x24' python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-present" mixed-present | tee "$RUNNER_TEMP/typed-mixed-present.log"
+          grep -F 'V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128' "$RUNNER_TEMP/typed-mixed-present.log"
       - name: Retain guest ABI control evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -130,4 +132,7 @@ jobs:
             ${{ runner.temp }}/typed-mixed-raster.log
             ${{ runner.temp }}/typed-mixed-raster/host.log
             ${{ runner.temp }}/typed-mixed-raster/guest.log
+            ${{ runner.temp }}/typed-mixed-present.log
+            ${{ runner.temp }}/typed-mixed-present/host.log
+            ${{ runner.temp }}/typed-mixed-present/guest.log
           if-no-files-found: warn
