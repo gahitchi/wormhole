@@ -20,10 +20,10 @@ import prepare_v07_support as support
 import production_launch as production
 import v07_runtime_control as runtime
 
-REVISION = "c119d595b2781cb10293f6ea2f48979703818595"
-SUMMARY = "b82e16420c58c624484a17949132c20eca5cbdbcce4c2ceedad960daae4bd259"
+REVISION = "f7f2ebfab668798bb00b08c276a6e8cb530f1b57"
+SUMMARY = "7c6cbc26ef01cc8d2f958c7ea6bb199ac60c55b6f12d3f22e79e9afeba6a2073"
 BASELINE_CONFIG = "1774740600ef74f1f1521517e5275410920912feb2e196afcabc714913686f94"
-CONTROL = "32dc03d70402141801a6a82475523cf018742e1bbd93901aa3baec5c97d00061"
+CONTROL = "a9615c5e2eb1c78ddc50173a28d459272dcb76ba4afa818fe4019e63f911246f"
 PACKAGES = {
     "retail-pso.private.whpso": "9950eca36b86f66cdc39e1e553380ed8d42e88ccf72bf86730911f91cd068db4",
     "retail-compute.private.whcso": "2cfb6bbb1c67edc4bad1b34ba388db5e550f28c8f29d26b8fc3af057f7930701",
@@ -134,7 +134,8 @@ def worker(config):
     try:
         sup.run_peer(bundle/"native-host",control/"retail-device.exe",bundle,out/"retail-control",control_env,
                      cfg["wine"],cfg["wineserver"],marker="V07 retail addressed raw SRV and UAV passed",
-                     guest_markers=("V07_MVP_LINEAR_1D_CONTROL=PASS requested=0,4096 payload_each=1024",),
+                     guest_markers=("V07_MVP_LINEAR_1D_CONTROL=PASS requested=0,4096 payload_each=1024",
+                                    "V07_LINEAR_1D_ADDRESS_SRV=PASS kind=8 bytes=32 requested=0,4096"),
                      host_markers=host_markers,guard=sample,timeout=600)
         env.update(WORMHOLE_NATIVE_RETAIL_PSO=str(baseline/"retail-pso.private.whpso"),
                    WORMHOLE_NATIVE_RETAIL_COMPUTE=str(baseline/"retail-compute.private.whcso"),
