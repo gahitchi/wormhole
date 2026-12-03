@@ -22,18 +22,21 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
-    const int raw=mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane"));
-    const int plane=raw&&!strcmp(mode,"raw-plane");
+    const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
+    const int array=tiled&&!strcmp(mode,"tiled-array");
+    const int raw=tiled||(mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane")));
+    const int plane=tiled||(raw&&!strcmp(mode,"raw-plane"));
     BYTE *memory[3];Resource *images[2]={0};
     for(unsigned i=0;i<3;i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
     uint64_t extent[2],align;
     for(unsigned i=0;i<2;i++){
         D3D12_RESOURCE_DESC shape={.Dimension=(!i&&plane)?D3D12_RESOURCE_DIMENSION_TEXTURE2D:D3D12_RESOURCE_DIMENSION_TEXTURE1D,
-            .Width=8,.Height=(!i&&plane)?2:1,.DepthOrArraySize=1,.MipLevels=1,
-            .Format=DXGI_FORMAT_R32G32B32A32_FLOAT,.SampleDesc={1,0},.Layout=(D3D12_TEXTURE_LAYOUT)256,
-            .Flags=i?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:0};
+            .Width=(!i&&tiled)?1:8,.Height=(!i&&plane&&!tiled)?2:1,.DepthOrArraySize=(!i&&array)?3:1,.MipLevels=1,
+            .Format=DXGI_FORMAT_R32G32B32A32_FLOAT,.SampleDesc={1,0},.Layout=(D3D12_TEXTURE_LAYOUT)((!i&&tiled)?261:256),
+            .Flags=i?D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS:(!i&&tiled)?(D3D12_RESOURCE_FLAGS)0x00300000u:0};
         CHECK(SUCCEEDED(retail_xg_requirements(&d,&shape,&extent[i],&align)));
-        CHECK(extent[i]>128&&extent[i]<=65536&&align==256);
+        CHECK(extent[i]>128&&extent[i]<=65536&&align==((!i&&tiled)?4096:256));
+        if(!i&&tiled)CHECK(extent[i]==(array?12288:4096));
         CHECK(SUCCEEDED(retail_address_texture(&d,(uintptr_t)memory[i],&shape,
             i?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void **)&images[i])));
         memset(memory[i],i?0x5a:0xa5,(size_t)extent[i]);
@@ -50,7 +53,9 @@ int main(void){
     if(raw){
         XboxAddressSrv view={0};view.address=(uintptr_t)memory[0];
         view.view.Format=images[0]->desc.Format;view.view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        if(plane){view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;view.view.Texture2DArray.MipLevels=1;view.view.Texture2DArray.ArraySize=1;}
+        if(tiled&&!array){view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;view.view.Texture2D.MipLevels=1;}
+        else if(plane){view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;view.view.Texture2DArray.MipLevels=1;
+            view.view.Texture2DArray.ArraySize=array?2:1;view.view.Texture2DArray.FirstArraySlice=array?1:0;}
         else{view.view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1DARRAY;view.view.Texture1DArray.MipLevels=1;view.view.Texture1DArray.ArraySize=1;}
         // The title may copy this record inline to another heap slot.
         retail_address_srv(&d,&images[0]->desc,&view,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+32});
@@ -69,8 +74,22 @@ int main(void){
     if(raw){
         TypedSnapshot *invalid=NULL;
         records[18]^=1;CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);records[18]^=1;
-        CHECK(typed_linear_address_words(&images[0]->desc,(uintptr_t)memory[2],records+16));
+        if(tiled){
+            CHECK(!retail_xg_srv_words(&images[0]->desc,(uintptr_t)memory[2],D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,array?13:9,array?1:0,array?2:1,records+16));
+        }else CHECK(typed_linear_address_words(&images[0]->desc,(uintptr_t)memory[2],records+16));
         CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);
+        if(tiled){
+            memcpy(records+16,raw_words,32);
+            // Same virtual range with a second resource is ambiguous even
+            // when only one exact raw descriptor encoding matches it.
+            Resource *alias=NULL;D3D12_RESOURCE_DESC alias_shape=images[0]->desc;alias_shape.Width=2;
+            CHECK(SUCCEEDED(retail_address_texture(&d,(uintptr_t)memory[0],&alias_shape,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,NULL,&IID_ID3D12Resource,(void **)&alias)));
+            CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);
+            release(&alias->obj);
+            if(array){
+                records[20]=(2u<<16)|3u;CHECK(FAILED(capture_typed_guest(&list,&invalid))&&!invalid);
+            }
+        }
         memcpy(records+16,raw_words,32);
         CHECK(images[0]->obj.refs==1);
     }
@@ -87,13 +106,33 @@ int main(void){
         float input[32],initial[32],output[32],params[8];float mul=pass?3.0f:2.0f,add=pass?7.0f:1.0f;
         for(unsigned j=0;j<32;j++){input[j]=(float)j+(float)pass*100;initial[j]=(float)j-200-(float)pass*100;}
         for(unsigned j=0;j<4;j++){params[j]=mul;params[j+4]=add;}
-        memcpy(memory[0],input,sizeof(input));memcpy(memory[1],initial,sizeof(initial));memcpy(memory[2]+256,params,sizeof(params));
+        if(tiled){
+            // A 1x1 RGBA32F texel is at offset zero of each independently
+            // allocated 4 KiB slice. Distinct layer values catch view-base
+            // and layer-selection mistakes without round-tripping the DUT.
+            for(unsigned layer=0;layer<(array?3u:1u);layer++){
+                float pixel[4];for(unsigned c=0;c<4;c++)pixel[c]=100.0f*(float)pass+20.0f*(float)layer+(float)c;
+                memcpy(memory[0]+4096*layer,pixel,sizeof(pixel));
+            }
+        }else memcpy(memory[0],input,sizeof(input));
+        memcpy(memory[1],initial,sizeof(initial));memcpy(memory[2]+256,params,sizeof(params));
         execute_ordered(&q,1,submitted);
         memcpy(output,memory[1],sizeof(output));
-        for(unsigned j=0;j<32;j++)CHECK(output[j]==(j<16?input[j]*mul+add:initial[j]));
-        CHECK(!memcmp(memory[0],input,sizeof(input)));
+        for(unsigned j=0;j<32;j++){
+            float v=tiled?100.0f*(float)pass+20.0f*(float)(array?1+(j/4)%2:0)+(float)(j%4):input[j];
+            CHECK(output[j]==(j<16?v*mul+add:initial[j]));
+        }
+        if(tiled){
+            for(unsigned layer=0;layer<(array?3u:1u);layer++){
+                float pixel[4];memcpy(pixel,memory[0]+4096*layer,sizeof(pixel));
+                for(unsigned c=0;c<4;c++)CHECK(pixel[c]==100.0f*(float)pass+20.0f*(float)layer+(float)c);
+                for(unsigned j=16;j<4096;j++)CHECK(memory[0][4096*layer+j]==0xa5);
+            }
+        }else{
+            CHECK(!memcmp(memory[0],input,sizeof(input)));
+            for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
+        }
         for(uint64_t j=128;j<extent[1];j++)CHECK(memory[1][j]==0x5a);
-        for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
     }
     clear_list(&list);free(list.dispatches);
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
@@ -102,6 +141,7 @@ int main(void){
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
-    if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
+    if(tiled)printf("V07 RAW_TILED_SRV_E2E PASS shape=%s bytes=256 alias_rejected=1 layer_range=%s\n",array?"array":"plane",array?"1:2":"0:1");
+    else if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
     puts("V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2");return 0;
 }
