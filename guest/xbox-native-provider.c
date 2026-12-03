@@ -2640,6 +2640,13 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                    ((r->backing||r->retail_addressed)&&!addressed_cbv))
                     fatal("typed resource ownership or mapping mismatch");
                 if(addressed_cbv){
+                    uint64_t resolved=0;
+                    Resource *owner=typed_retain(r->obj.parent,0,r->guest_va+t->offsets[slot],t->ranges[slot],&resolved);
+                    if(owner!=r||resolved!=t->offsets[slot]){
+                        if(owner)release(&owner->obj);
+                        fatal("typed addressed CBV owner changed");
+                    }
+                    release(&owner->obj);
                     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t nr=WH_MAX_RUNS;
                     if(FAILED(project_virtual(r,t->offsets[slot],t->ranges[slot],&lease,runs,&nr)))
                         fatal("typed addressed CBV preflight failed");
