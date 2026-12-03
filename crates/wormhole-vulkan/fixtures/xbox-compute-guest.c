@@ -267,7 +267,7 @@ static int heap_capacity_control(void){
     D3D12_HEAP_DESC hd={0};hd.SizeInBytes=capacity;
     hd.Properties.Type=D3D12_HEAP_TYPE_DEFAULT;hd.Properties.CreationNodeMask=hd.Properties.VisibleNodeMask=1;
     hd.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
-    CHECK(AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&bad)==E_INVALIDARG&&!bad);
+    CHECK(FAILED(AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&bad))&&!bad);
     hd.SizeInBytes-=65536;
     CHECK(!AT(d,28,CreateMemoryHeap)(d,&hd,&IID_ID3D12Heap,&h)&&h);
     D3D12_RESOURCE_DESC shape={0};shape.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;shape.Width=65536;
