@@ -66,7 +66,7 @@ jobs:
           trap 'wineserver -k 2>/dev/null || true' EXIT
           timeout 120s wineboot --init
           timeout 60s wineserver -w
-          WORMHOLE_NATIVE_TEST_IMAGE_PLACEMENT=1 WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-memory-guest.exe" --shaders "$out" --out "$out/run" --marker "V02M IMAGE INDEX PASS replacements=16 isolated_heaps=2 live_overlap_rejected=16" --guest-marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --host-marker "V02M IMAGE_HEAP_CLOSE"
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 WORMHOLE_NATIVE_TEST_IMAGE_PLACEMENT=1 WORMHOLE_NATIVE_RESIDENCY=1 WORMHOLE_NATIVE_TEXTURE_HEAPS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=64 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-memory-guest.exe" --shaders "$out" --out "$out/run" --marker "V02M IMAGE INDEX PASS replacements=16 isolated_heaps=2 live_overlap_rejected=16" --guest-marker "V02M TEXTURE HEAP GUEST PASS images=2 pixels=6 overlap_rejected=1 misaligned_rejected=1 bounds_rejected=1 retained=1 cleanup=1" --host-marker "V02M IMAGE_HEAP_CLOSE"
           grep -Fxq 'V02L RESIDENCY GUEST PASS restored=2 bytes=512 refcount=1 invalid_rejected=4' "$out/run/guest.log"
           test "$(grep -c '^V02M IMAGE_PLACE ' "$out/run/host.log")" -eq 19
           test "$(grep -c '^V02M IMAGE_HEAP_FREE ' "$out/run/host.log")" -eq 2
