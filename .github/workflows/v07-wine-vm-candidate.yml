@@ -30,7 +30,7 @@ jobs:
         run: |
           python3 -B tools/native-vulkan/prepare_wine_vm_candidate.py --wine wine-source
           git -C wine-source diff --check
-          git -C wine-source diff --exit-code -- dlls/ntdll/ntdll.spec dlls/ntdll/ntsyscalls.h
+          git -C wine-source diff --exit-code -- dlls/ntdll/ntsyscalls.h
       - name: Install build tools
         run: |
           sudo apt-get update
@@ -44,6 +44,8 @@ jobs:
       - name: Compile authoritative VM translation unit
         run: |
           cd "$RUNNER_TEMP/wine-build"
-          make -j2 dlls/ntdll/unix/virtual.o
+          make -j2 dlls/ntdll/unix/virtual.o dlls/ntdll/unix/loader.o dlls/ntdll/x86_64-windows/time.o
           test -s dlls/ntdll/unix/virtual.o
+          test -s dlls/ntdll/unix/loader.o
+          test -s dlls/ntdll/x86_64-windows/time.o
           echo "V07 WINE VM INTERNAL COMPILE PASS production_authorized=0"

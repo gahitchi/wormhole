@@ -70,7 +70,7 @@ def render_import_thunks(mapping):
 def digest(p):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
-def compile_bridge(out, mapping, compiler, *, mode="forwarder", dlltool="x86_64-w64-mingw32-dlltool"):
+def compile_bridge(out, mapping, compiler, *, mode="forwarder", dlltool="x86_64-w64-mingw32-dlltool", runtime_vm=False):
     defs,header,expected=render(mapping)
     extra=[]
     probe_flags=[]
@@ -87,8 +87,9 @@ def compile_bridge(out, mapping, compiler, *, mode="forwarder", dlltool="x86_64-
         raise ValueError("unknown bridge mode")
     (out/"bridge.def").write_text(defs)
     (out/"bridge-original-exports.h").write_text(header)
+    source="guest/xmem-wine-vm-bridge.c" if runtime_vm else "guest/xmem-cooperative-bridge.c"
     subprocess.run([compiler,"-std=c11","-O2","-Wall","-Wextra","-Werror","-shared",
-                    str(ROOT/"guest/xmem-cooperative-bridge.c"),str(out/"bridge.def"),
+                    str(ROOT/source),str(out/"bridge.def"),
                     *extra,"-o",str(out/"xmem.dll")],check=True)
     data=(out/"xmem.dll").read_bytes()
     targets={}
@@ -116,6 +117,7 @@ def main():
     p.add_argument("--cc",default="x86_64-w64-mingw32-gcc")
     p.add_argument("--dlltool",default="x86_64-w64-mingw32-dlltool")
     p.add_argument("--mode",choices=("forwarder","import-thunks"),default="forwarder")
+    p.add_argument("--runtime-vm",action="store_true",help="Separate custom Wine lease candidate; never enable on stock Wine")
     a=p.parse_args()
     mapping=xmem_exports(a.xmem)
     a.out.mkdir(mode=0o700,parents=True,exist_ok=False)
@@ -123,11 +125,11 @@ def main():
     shutil.copyfile(a.xmem,out/"wh_actual_xmem.dll")
     if digest(out/"wh_actual_xmem.dll")!=ACCEPTED_XMEM:
         raise ValueError("copied original changed")
-    expected=compile_bridge(out,mapping,a.cc,mode=a.mode,dlltool=a.dlltool)
+    expected=compile_bridge(out,mapping,a.cc,mode=a.mode,dlltool=a.dlltool,runtime_vm=a.runtime_vm)
     files=("xmem.dll","wh_actual_xmem.dll","bridge.def","bridge-original-exports.h","bridge-probe.exe")
     if a.mode=="import-thunks":
         files+=("bridge-import.def","bridge-import.a","bridge-thunks.S")
-    receipt={"scope":"cooperative_bridge_build_only","mode":a.mode,"original_exports":len(mapping),
+    receipt={"scope":"cooperative_bridge_build_only","mode":a.mode,"runtime_vm":a.runtime_vm,"original_exports":len(mapping),
              "lease_exports":len(EXTENSIONS),"control_exports":len(CONTROL),
              "export_map":expected,"production_authorized":False,
              "mutation_coverage_verified":False,"runtime_verified":False,

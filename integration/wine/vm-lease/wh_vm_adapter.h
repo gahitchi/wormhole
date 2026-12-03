@@ -100,3 +100,39 @@ NTSTATUS wine_wh_vm_publish(ULONGLONG cookie, ULONG offset, ULONG value)
     server_leave_uninterrupted_section(&virtual_mutex, &sigset);
     return status;
 }
+
+/* Called only by the appended Wine private Unix-call entry. No Windows
+ * syscall number or information class is used. */
+NTSTATUS wine_wh_vm_dispatch(void *args)
+{
+#if defined(__x86_64__) && defined(_WIN64)
+    struct wh_vm_call *p = args;
+    void *base = NULL;
+    NTSTATUS status;
+    if (!p || p->reserved) return STATUS_INVALID_PARAMETER;
+    switch (p->op)
+    {
+    case WH_VM_QUERY:
+        if (p->arg || p->offset || p->value) return STATUS_INVALID_PARAMETER;
+        p->result = WH_VM_ABI_MAGIC;
+        return STATUS_SUCCESS;
+    case WH_VM_ALLOCATE:
+        if (p->arg || p->offset || p->value) return STATUS_INVALID_PARAMETER;
+        status = wine_wh_vm_allocate(&base);
+        if (!status) p->result = (ULONG_PTR)base;
+        return status;
+    case WH_VM_ACQUIRE:
+        if (p->offset || p->value) return STATUS_INVALID_PARAMETER;
+        return wine_wh_vm_acquire((void *)(ULONG_PTR)p->arg, &p->result);
+    case WH_VM_RELEASE:
+        if (p->offset || p->value) return STATUS_INVALID_PARAMETER;
+        return wine_wh_vm_release(p->arg);
+    case WH_VM_PUBLISH:
+        return wine_wh_vm_publish(p->arg, p->offset, p->value);
+    default:
+        return STATUS_INVALID_PARAMETER;
+    }
+#else
+    return STATUS_NOT_SUPPORTED;
+#endif
+}

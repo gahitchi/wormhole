@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Apply a bounded internal lease candidate to a clean pinned Wine checkout.
-No PE exports or syscall numbering changes, no system installation.
+Append one private AMD64 PE/Unix call; no syscall numbering changes or system installation.
 """
 import argparse
 import pathlib
@@ -62,6 +62,9 @@ def transform(vm, private):
         "extern NTSTATUS wine_wh_vm_acquire(void *base, ULONGLONG *cookie);\n"
         "extern NTSTATUS wine_wh_vm_release(ULONGLONG cookie);\n"
         "extern NTSTATUS wine_wh_vm_publish(ULONGLONG cookie, ULONG offset, ULONG value);")
+    private = replace(private, "extern NTSTATUS wine_wh_vm_publish(ULONGLONG cookie, ULONG offset, ULONG value);",
+        "extern NTSTATUS wine_wh_vm_publish(ULONGLONG cookie, ULONG offset, ULONG value);\n"
+        "extern NTSTATUS wine_wh_vm_dispatch(void *args);")
     return vm, private
 
 def run(root, *args):
@@ -76,18 +79,50 @@ def prepare(root):
     p = UNIX / "unix_private.h"
     vm, private = transform(run(root, "show", WINE_REV + ":" + VM).decode(),
                             run(root, "show", WINE_REV + ":" + p.as_posix()).decode())
+    def original(name):
+        return run(root, "show", WINE_REV + ":" + name).decode()
+    unixlib = "dlls/ntdll/unixlib.h"
+    loader = "dlls/ntdll/unix/loader.c"
+    time = "dlls/ntdll/time.c"
+    unix_text = replace(original(unixlib), '#include "wine/unixlib.h"',
+        '#include "wine/unixlib.h"\n#include "wh_vm_abi.h"')
+    unix_text = replace(unix_text, "    unix_system_time_precise,",
+        "    unix_system_time_precise,\n    unix_wh_vm_control,")
+    loader_text = original(loader)
+    anchor = "    system_time_precise,\n};"
+    if loader_text.count(anchor) != 2:
+        raise ValueError("unexpected Unix-call tables")
+    loader_text = loader_text.replace(anchor,
+        "    system_time_precise,\n    wine_wh_vm_dispatch,\n};", 1)
+    loader_text = replace(loader_text, "const unixlib_entry_t unix_call_wow64_funcs[] =",
+        "static NTSTATUS wow64_wh_vm_control(void *args) { return STATUS_NOT_SUPPORTED; }\n\n"
+        "const unixlib_entry_t unix_call_wow64_funcs[] =")
+    loader_text = replace(loader_text, anchor,
+        "    system_time_precise,\n    wow64_wh_vm_control,\n};")
+    spec = original(SPEC)
+    # Explicit high ordinal avoids renumbering existing automatically assigned exports.
+    if any(line.startswith("4096 ") for line in spec.splitlines()):
+        raise ValueError("private export ordinal collision")
+    spec = spec.rstrip() + "\n4096 stdcall -arch=x86_64 wine_wh_vm_control_v1(long int64 long long ptr)\n"
     files = {pathlib.Path(VM): vm, p: private,
              UNIX / "wh_vm_state.h": (SOURCES / "wh_vm_state.h").read_text(),
-             UNIX / "wh_vm_adapter.h": (SOURCES / "wh_vm_adapter.h").read_text()}
+             UNIX / "wh_vm_adapter.h": (SOURCES / "wh_vm_adapter.h").read_text(),
+             pathlib.Path("dlls/ntdll/wh_vm_abi.h"): (SOURCES / "wh_vm_abi.h").read_text(),
+             pathlib.Path(unixlib): unix_text, pathlib.Path(loader): loader_text,
+             pathlib.Path(time): original(time) + "\n" + (SOURCES / "wh_vm_pe.h").read_text(),
+             pathlib.Path(SPEC): spec}
     for name in files:
         dest = root / name
         if dest.is_symlink() or (name.name.startswith("wh_") and dest.exists()):
             raise ValueError("unexpected destination: " + str(name))
     for name, content in files.items():
         (root / name).write_text(content, encoding="utf-8")
-    if (root / SPEC).read_bytes() != run(root, "show", WINE_REV + ":" + SPEC):
-        raise ValueError("syscall spec changed")
-    print("V07 WINE VM INTERNAL CANDIDATE PREPARED files=4 pe_exports=0 production_authorized=0")
+    if (root / "dlls/ntdll/ntsyscalls.h").read_bytes() != run(root, "show", WINE_REV + ":dlls/ntdll/ntsyscalls.h"):
+        raise ValueError("syscall table changed")
+    old_syscalls = [line for line in original(SPEC).splitlines() if "-syscall" in line]
+    if [line for line in spec.splitlines() if "-syscall" in line] != old_syscalls:
+        raise ValueError("existing syscall exports changed")
+    print("V07 WINE VM CANDIDATE PREPARED files=9 pe_exports=1 production_authorized=0")
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
