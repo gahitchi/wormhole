@@ -1,12 +1,12 @@
 name: Native Vulkan pipeline quality
 on:
   push:
-    branches: [perf/native-vulkan-pipeline-quality]
+    branches: [perf/native-vulkan-pipeline-quality, perf/native-vulkan-graphics-state]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-pipeline-quality.yml'
   pull_request:
-    branches: [perf/native-vulkan-compiler-quality]
+    branches: [perf/native-vulkan-compiler-quality, perf/native-vulkan-command-fastpath]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-pipeline-quality.yml'
@@ -72,7 +72,7 @@ jobs:
           timeout 120s wineboot --init
           timeout 60s wineserver -w
           WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_TEST_COMPUTE_IDLE_CACHE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/compute/xbox-compute-guest.exe" --shaders "$out/compute" --out "$out/compute-run" --marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --guest-marker "V06 COMPUTE IDLE RECREATE PASS" --host-marker "V06 COMPUTE_IDLE_HIT"
-          WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/graphics/xbox-pso-guest.exe" --shaders "$out/graphics" --out "$out/graphics-run" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_IDLE_HIT"
+          WORMHOLE_NATIVE_GRAPHICS=1 WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 WORMHOLE_NATIVE_TEST_DRAW_REUSE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/graphics/xbox-pso-guest.exe" --shaders "$out/graphics" --out "$out/graphics-run" --marker "V06I XBOX PSO PASS draws=4 pixels=64 unknown_shader_rejected=1" --guest-marker "V06 DRAW STATE REUSE PASS repeated=1 changed_scissor=1 changed_push=1 pixels=64" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_IDLE_HIT"
           for kind in compute graphics; do
             log="$out/$kind-run/host.log"
             grep -Eq '^selected_identity .*type=CPU' "$log"
