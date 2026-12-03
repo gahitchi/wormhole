@@ -103,6 +103,9 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/frame-submission-test.c -o "$RUNNER_TEMP/frame-submission-test.exe"
           timeout 30s wine "$RUNNER_TEMP/frame-submission-test.exe" 2>&1 | tee "$RUNNER_TEMP/frame-submission.log"
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 FRAME SUBMISSION TOKEN PASS issued=1 pending=1 retired=2 repeat=1 epoch=1")==1' "$RUNNER_TEMP/frame-submission.log"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/virtual-owned-memory-test.c -o "$RUNNER_TEMP/virtual-owned-memory-test.exe"
+          timeout 30s wine "$RUNNER_TEMP/virtual-owned-memory-test.exe" 2>&1 | tee "$RUNNER_TEMP/virtual-owned-memory.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 VIRTUAL OWNED MEMORY PASS bounds=1 guards=1 busy=1 stale=1 release=1 thread=1")==1' "$RUNNER_TEMP/virtual-owned-memory.log"
           timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |
@@ -164,6 +167,7 @@ jobs:
             ${{ runner.temp }}/timestamp-base/*.log
             ${{ runner.temp }}/timestamp-xmem/*.log
             ${{ runner.temp }}/frame-submission.log
+            ${{ runner.temp }}/virtual-owned-memory.log
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
             ${{ runner.temp }}/typed-guest/*.log
