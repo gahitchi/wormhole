@@ -2011,7 +2011,8 @@ impl Store{
     }
     // Distinct handles cannot enter the fixture draw path or its push-constant ABI.
     pub(crate) fn retail_graphics_create(&mut self,data:&[u8],color:u32,depth_stencil:u32)->Result<u64>{
-        if !self.graphics || !matches!(color,26|28|29) || !matches!(depth_stencil,0|20){return Err(Error::Invalid);}
+        let depth_test=depth_stencil==0x10014&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()==Ok("1");
+        if !self.graphics || !matches!(color,26|28|29) || (!matches!(depth_stencil,0|20)&&!depth_test){return Err(Error::Invalid);}
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
