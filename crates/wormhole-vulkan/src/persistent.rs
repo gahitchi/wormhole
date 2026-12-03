@@ -833,7 +833,11 @@ impl Store{
             if size>self.arena_capacity.ok_or(Error::Invalid)?.saturating_sub(PLACEMENT_ALIGN){return Err(Error::Limit);}
             self.ensure_arena()?;
             let a=self.arena.as_mut().ok_or(Error::Backend)?;
-            let slot=a.ranges.allocate(size,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
+            let slot=a.ranges.allocate(size,PLACEMENT_ALIGN).map_err(|_|{
+                let (free,largest,extents)=a.ranges.free_extent_stats(PLACEMENT_ALIGN);
+                println!("V02L ARENA_RANGE_REJECT requested={size} free={free} largest_aligned={largest} extents={extents}");
+                Error::Limit
+            })?;
             let address=a.backing.address.checked_add(slot.offset).ok_or(Error::Backend)?;
             println!("V06 GPU_ARENA_SUBALLOC id={id} offset={} bytes={size}",slot.offset);
             Buffer{handle:a.backing.handle,memory:a.backing.memory,size,allocated:0,address,heap:a.backing.heap,offset:slot.offset,arena_slot:Some(slot.id),mapped:None}
@@ -931,7 +935,11 @@ impl Store{
         let logical=self.logical.checked_add(32).filter(|&n|n<=self.logical_limit).ok_or(Error::Limit)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let arena=self.arena.as_mut().ok_or(Error::Backend)?;
-        let slot=arena.ranges.allocate(32,32).map_err(|_|Error::Limit)?;
+        let slot=arena.ranges.allocate_tail(32,32).map_err(|_|{
+            let (free,largest,extents)=arena.ranges.free_extent_stats(32);
+            println!("V02L TABLE_RANGE_REJECT requested=32 free={free} largest_aligned={largest} extents={extents}");
+            Error::Limit
+        })?;
         self.table_snapshots.insert(id,(backing,offset,size,slot));
         self.next=next;self.logical=logical;
         println!("V06 TABLE_SNAPSHOT id={id} bytes=32 backing={backing} offset={offset} range={size}");
