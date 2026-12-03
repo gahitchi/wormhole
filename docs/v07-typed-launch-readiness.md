@@ -148,3 +148,18 @@ python3 tools/native-vulkan/typed_launch_plan.py \
 The example capacity is an explicit bounded trial profile, not a measured game requirement. Review it against available physical memory and actual title allocation demand. The plan selects a physical device without retaining CPU-only CI selectors or RPC credentials. Typed features, staged XMem access, and depth testing are proposed for integration qualification, not evidence that the combined profile runs the title. It hashes the raster package but does not yet verify its shader identities. An incomplete static compute inventory is recorded as such; it does not authorize or deny execution by itself. The private plan and audit report are not public CI artifacts.
 
 To complete the physical handoff, the exact candidate must pass the public controls on the chosen GPU, then the combined production-provider/runtime and actual backing integration gates. Verify both hosted CI jobs independently and preserve all previous accepted receipts; do not modify the old launcher's accepted revision constants merely to admit this candidate.
+
+## Offline raster audit and physical public fixture harness
+
+The packaged `retail-compute-audit --raster ABSOLUTE_PACKAGE` uses the real WHPSO1 parser and native raster root/module admission checks. It reports SHA-256 identities for the whole package and its five parts, and whether the root satisfies the existing guest prefilter. The prefilter is only a fingerprint: the actual retail pipeline still requires exact root and both shader byte sequences. The audit does not validate title identity, stage linkage or hardware capability, and is not a substitute for full SPIR-V validation. The private launch plan now records its result in `raster-admission.json`.
+
+Once both CI jobs for a revision containing the device-aware runner have passed, the physical public control command is:
+
+```sh
+python3 tools/native-vulkan/qualify_typed_hardware.py \
+  --bundle "$CANDIDATE" --revision "$REVISION" --ci-run "$RUN_ID" \
+  --device 10de:28e1 --out "$NEW_HARDWARE_RECEIPTS" \
+  --authorize-public-controls
+```
+
+This runs 18 public fixture modes, with no title or proprietary assets. It requires Wine, glslc, a working X11/Xwayland DISPLAY, an appropriate Vulkan ICD and validation layer. It uses a new isolated Wine prefix and exact GPU identity checks, rejects CPU substitution, and retains per-fixture host/guest logs and an aggregate receipt. It does not execute the game, validate actual XMem or authorize title launch. Hardware execution has not yet been performed. Existing legacy launch authorization constants are unchanged.
