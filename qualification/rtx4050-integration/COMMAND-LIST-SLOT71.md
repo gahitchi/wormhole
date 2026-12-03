@@ -1,0 +1,5 @@
+# V07 command-list slot 71 — 2026-12-03
+
+Engine ae8cef80 with observer 80cd91b6 passed all five observer tests and both physical retail controls. Direct and compute pool reset controls each executed four successful resets, and the title itself recorded one successful direct pool reset at slot 139. The next unsupported method is GraphicsCommandList slot 71, main-image return RVA 0x4ed46aa (vtable byte offset 0x238). No successful title presentations or reported Vulkan validation errors. The host log ends with peer disconnected with live session.
+
+Slot 71 is not bound in the current base list table or its retail copy. Slot 72 is the existing address-based timestamp method; adjacency is not sufficient to infer the slot 71 contract. Establish argument and return semantics from authorized local evidence before adding a binding. Preserve all prior qualification gates and avoid guessing raw packet or synchronization semantics. Raw private artifacts stay local. See ae8cef80-title.json for the reported receipt. No new implementation or gameplay success claimed.

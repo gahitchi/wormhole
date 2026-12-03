@@ -11,3 +11,7 @@ The previously qualified engine and older observers are retained unchanged. This
 ## Bounded reset candidate
 
 The local caller sets R8/R9 to zero, passes an object through RDX, and checks EAX as a signed status. Its surrounding acquisition helpers appear to manage reusable objects. This supports a reset hypothesis but does not establish a named SDK method or general argument contract. The candidate binds slot 139 only for closed native-owned retail base pool lists with flags 6, a checked same-device allocator with registered callback, matching type, no active/deferred allocator work and empty packet bounds. Nonzero arguments, unsupported interfaces and invalid objects fail. The existing reset implementation performs the actual ownership and state transition. The timestamp fixture covers direct and compute pool-list recording, invalid state/arguments, reset and readback. Base-device control requires rejection. Physical retail control and the title must validate the candidate; no full ABI or game success is claimed.
+
+## Physical retail acceptance
+
+Engine ae8cef80 and observer 80cd91b6 passed both physical retail controls, including four direct and four compute resets, and recorded one successful direct slot 139 reset in the title. The next observed terminal method is GraphicsCommandList slot 71. See ae8cef80-title.json and COMMAND-LIST-SLOT71.md. This qualifies the tested closed native-owned pool-list subset, not arbitrary extended reset arguments.
