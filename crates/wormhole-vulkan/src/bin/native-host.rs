@@ -7,6 +7,7 @@ use wormhole_vulkan::provider as p;
 const MAX:usize=16*1024*1024;
 const SCRATCH_RETAIN:usize=1024*1024;
 const INVALID:i32=-1;
+const SIZE:i32=-2;
 const BACKEND:i32=-3;
 type Reply=std::result::Result<Vec<u8>,i32>;
 
@@ -15,6 +16,17 @@ impl Drop for Session{fn drop(&mut self){if let Some(id)=self.id.take(){let _=p:
 fn u64_at(b:&[u8],i:usize)->u64{u64::from_le_bytes(b[i..i+8].try_into().unwrap())}
 fn u32_at(b:&[u8],i:usize)->u32{u32::from_le_bytes(b[i..i+4].try_into().unwrap())}
 fn result(code:i32,data:Vec<u8>)->Reply{if code==0{Ok(data)}else{Err(code)}}
+// Preserve existing bytes and length on reservation failure. Do not rely on
+// infallible Vec growth while handling bounded but potentially large frames.
+fn try_resize(buffer:&mut Vec<u8>,n:usize)->std::result::Result<(),i32>{
+    if n>buffer.len(){
+        buffer.try_reserve_exact(n-buffer.len()).map_err(|_|SIZE)?;
+    }
+    buffer.resize(n,0);Ok(())
+}
+fn zeroed(n:usize)->Reply{
+    let mut buffer=Vec::new();try_resize(&mut buffer,n)?;Ok(buffer)
+}
 fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec<u8>)->Reply{
     if op==1{
         if s.id.is_some()||b.len()!=4{return Err(INVALID);}
@@ -28,7 +40,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         2 if b.is_empty()=>{s.id=None;result(p::wh_native_close_v2(id),vec![])},
         3 if (16..=4+wormhole_vulkan::commands::MAX_INPUT).contains(&b.len())=>{
             let n=u32_at(b,0) as usize;if n==0||n>MAX{return Err(INVALID);}
-            let mut out=vec![0;n];
+            let mut out=zeroed(n)?;
             let code=unsafe{p::wh_native_submit_v2(id,b[4..].as_ptr(),b.len()-4,out.as_mut_ptr(),n)};
             result(code,out)
         },
@@ -37,7 +49,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         11 if (17..=16+MAX).contains(&b.len())=>result(unsafe{p::wh_native_buffer_write_v2(id,u64_at(b,0),u64_at(b,8),b[16..].as_ptr(),b.len()-16)},vec![]),
         12 if b.len()==20=>{
             let n=u32_at(b,16) as usize;if n==0||n>MAX{return Err(INVALID);}
-            let mut out=vec![0;n];
+            let mut out=zeroed(n)?;
             let code=unsafe{p::wh_native_buffer_read_v2(id,u64_at(b,0),u64_at(b,8),out.as_mut_ptr(),n)};
             result(code,out)
         },
@@ -93,7 +105,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             // Keep a private staging copy: rejected readbacks must not
             // modify shared guest memory, and uploads must not borrow a
             // concurrently writable mapping as an immutable Rust slice.
-            scratch.resize(n,0);
+            try_resize(scratch,n)?;
             let data=&mut scratch[..];
             if op==30{
                 arena.read_exact_at(data,0).map_err(|_|BACKEND)?;
@@ -154,6 +166,16 @@ mod transport_tests{
         reply(&mut writer,Err(INVALID)).unwrap();
         assert_eq!(writer.bytes,[255,255,255,255,0,0,0,0]);
     }
+    #[test]fn fallible_resize_preserves_state_on_failure(){
+        let mut buffer=vec![7,8,9];
+        assert_eq!(try_resize(&mut buffer,usize::MAX),Err(SIZE));
+        assert_eq!(buffer,[7,8,9]);
+        try_resize(&mut buffer,5).unwrap();
+        assert_eq!(buffer,[7,8,9,0,0]);
+        try_resize(&mut buffer,2).unwrap();
+        assert_eq!(buffer,[7,8]);
+        assert_eq!(zeroed(4).unwrap(),[0,0,0,0]);
+    }
     #[test]fn scratch_retention_bound(){
         let mut buffer=vec![7;4096];let cap=buffer.capacity();
         trim_scratch(&mut buffer);assert_eq!(buffer.capacity(),cap);
@@ -185,7 +207,13 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
         stream.read_exact(&mut head[1..])?;
         let op=u32_at(&head,0);let n=u32_at(&head,4) as usize;
         if n>MAX+16||(!runtime&&requests>=4096){reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("frame limit"));}
-        body.resize(n,0);stream.read_exact(&mut body)?;
+        if try_resize(&mut body,n).is_err(){
+            // The body is still unread; terminate rather than misinterpret it
+            // as another request after reporting resource exhaustion.
+            reply(&mut stream,Err(SIZE))?;
+            return Err(io::Error::other("request allocation failed"));
+        }
+        stream.read_exact(&mut body)?;
         let r=dispatch(&mut session,dir,arena,op,&body,&mut scratch);
         trim_scratch(&mut body);trim_scratch(&mut scratch);
         let fatal=matches!(&r,Err(BACKEND|-4));
