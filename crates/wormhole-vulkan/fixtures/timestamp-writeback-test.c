@@ -52,5 +52,15 @@ int main(void){
         assert(wh_timestamp_projection_validate(&p)==expected);
         wh_timestamp_projection_clear(&p);
     }
+    /* Mixed-width writes may share an affine mirror, never two owners. */
+    assert(wh_timestamp_projection_add_aligned(&p,(WhTimestampRange){0x1004,4,1,4},4));
+    assert(!wh_timestamp_projection_add(&p,(WhTimestampRange){0x1004,4,1,4}));
+    assert(wh_timestamp_projection_add(&p,(WhTimestampRange){0x1000,8,1,0}));
+    assert(wh_timestamp_projection_validate(&p));
+    assert(wh_timestamp_projection_add_aligned(&p,(WhTimestampRange){0x1004,4,2,4},4));
+    assert(!wh_timestamp_projection_validate(&p));wh_timestamp_projection_clear(&p);
+    assert(!wh_timestamp_projection_add_aligned(&p,(WhTimestampRange){0x1004,4,1,4},0));
+    assert(!wh_timestamp_projection_add_aligned(&p,(WhTimestampRange){0x1002,4,1,4},4));
     puts("V07 TIMESTAMP_PROJECTION PASS oracle=20000 cap=65536");
+    puts("V07 DWORD_PROJECTION PASS mixed_width=1 conflict=1 invalid=3");
 }

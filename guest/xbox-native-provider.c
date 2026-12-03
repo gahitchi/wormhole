@@ -162,6 +162,21 @@ static void unsubscribe_backing(Device *d){
     if(subscriptions&&!--subscriptions)d->set_invalidation(NULL);
     ReleaseSRWLockExclusive(&subscription_lock);
 }
+/* Serialize first-use subscription across command-list recorders and page
+ * registration. The callback topology lock is never held across XMem calls. */
+static SRWLOCK xmem_setup_lock=SRWLOCK_INIT;
+static HRESULT ensure_xmem_subscription(Device *d){
+    HRESULT hr=S_OK;AcquireSRWLockExclusive(&xmem_setup_lock);
+    if(!d->xmem){
+        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))hr=E_NOTIMPL;
+        else{
+            d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
+            if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;hr=E_NOTIMPL;}
+            else subscribe_backing(d);
+        }
+    }
+    ReleaseSRWLockExclusive(&xmem_setup_lock);return hr;
+}
 static int pool_live(Device *d,uint64_t token){
     for(unsigned i=0;i<64;i++)if(d->pools[i].token==token)return 1;
     return 0;
@@ -1316,12 +1331,7 @@ static HRESULT WINAPI register_pages(Device *d,uint64_t base,UINT count,SIZE_T *
         if(base<p->base+p->bytes&&p->base<base+bytes)return E_INVALIDARG;
     }
     if(free_slot==64||d->next_pool==UINT64_MAX)return E_OUTOFMEMORY;
-    if(!d->xmem){
-        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))return E_NOTIMPL;
-        d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
-        if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;return E_NOTIMPL;}
-        subscribe_backing(d);
-    }
+    HRESULT setup=ensure_xmem_subscription(d);if(FAILED(setup))return setup;
     WhBacking probe={0};WhMapping guard={0};
     HRESULT hr=wh_mapping_attach(&guard,base,bytes);if(FAILED(hr))return hr;
     hr=wh_access_acquire(base,bytes,&probe);
@@ -1370,12 +1380,7 @@ static HRESULT retail_register_interval(Device *d,uint64_t base,UINT count,SIZE_
     if(slot==64||d->next_pool==UINT64_MAX){*reason="pool-capacity";return E_OUTOFMEMORY;}
     /* Keep the same callback subscription as the legacy path. Registering
      * a pool does not authorize later access to missing or stale backing. */
-    if(!d->xmem){
-        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem)){*reason="xmem-module";return E_NOTIMPL;}
-        d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
-        if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;*reason="xmem-callback";return E_NOTIMPL;}
-        subscribe_backing(d);
-    }
+    hr=ensure_xmem_subscription(d);if(FAILED(hr)){*reason="xmem-subscription";return hr;}
     uint64_t token=++d->next_pool;
     d->pools[slot]=(PagePool){base,bytes,token};*out=(SIZE_T)token;
     *reason="ok";return S_OK;
@@ -2059,6 +2064,10 @@ static HRESULT WINAPI close_list(List *l){
             fprintf(stderr,"WORMHOLE_NATIVE_RETAIL_POOL_CLOSE type=%u count=%ld\n",
                     (unsigned)l->allocator->type,count);
     }
+    for(unsigned i=0;i<l->timestamp_count;i++){
+        TimestampOp *op=&l->timestamps[i];
+        if(!op->heap&&op->dst&&!backing_live(op->dst))l->error=E_FAIL;
+    }
     l->phase=CLOSED;return l->error;
 }
 static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src,uint64_t so,uint64_t n){
@@ -2506,12 +2515,7 @@ static int dword_destination(List *l,Resource *dst,uint64_t offset){
 static HRESULT dword_arena_mirror(Device *d,uint64_t base,Resource **out){
     *out=NULL;
     if(!d->xmem_access||!d->xmem_writeback||!base||base%WH_PAGE||base>UINT64_MAX-WH_PAGE)return E_NOTIMPL;
-    if(!d->xmem){
-        if(!GetModuleHandleExW(0,L"xmem.dll",&d->xmem))return E_NOTIMPL;
-        d->set_invalidation=(SetInvalidation)(Slot)GetProcAddress(d->xmem,"TuxBoxSetBackingInvalidationCallback");
-        if(!d->set_invalidation){FreeLibrary(d->xmem);d->xmem=NULL;return E_NOTIMPL;}
-        subscribe_backing(d);
-    }
+    HRESULT setup=ensure_xmem_subscription(d);if(FAILED(setup))return setup;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     r->backing=calloc(1,sizeof(*r->backing));if(!r->backing){free(r);return E_OUTOFMEMORY;}
     HRESULT hr=wh_mapping_attach(&r->mapping,base,WH_PAGE);
@@ -3141,7 +3145,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
-    int timestamp_backing=0,external_copy=0;
+    int timestamp_backing=0,dword_backing=0,external_copy=0;
     size_t resolved_queries=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
@@ -3153,7 +3157,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(op->dst){
                 if(op->count>65536-resolved_queries)fatal("timestamp resolve exceeds native limit");
                 resolved_queries+=op->count;
-                if(op->dst->backing)timestamp_backing=1;
+                if(op->dst->backing){timestamp_backing=1;if(!op->heap)dword_backing=1;}
             }
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
@@ -3163,7 +3167,9 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)external_copy=1;
     }
-    if(external_copy){
+    /* A transfer-only external DWORD stream publishes each write after
+     * its segment retires, including repeated writes to the same address. */
+    if(external_copy||(dword_backing&&!total_dispatch&&!total_image)){
         if(!timestamp_backing||total_dispatch||total_image||!d->xmem_writeback)
             fatal("XMem mixed copy unsupported");
         preflight_timestamp_backings(count,lists);
@@ -3708,7 +3714,7 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
              * A deferred resolve cannot pin mapping identity across a wait. */
             for(unsigned j=0;j<l->timestamp_count;j++)
                 if(l->timestamps[j].dst&&l->timestamps[j].dst->backing)
-                    fatal("deferred external timestamp unsupported");
+                    fatal("deferred external ordered write unsupported");
             for(unsigned j=0;j<l->count;j++)
                 if(l->copies[j].src->backing||l->copies[j].dst->backing)
                     fatal("deferred XMem copy unsupported");

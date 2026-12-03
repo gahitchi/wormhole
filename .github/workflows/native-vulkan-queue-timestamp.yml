@@ -90,8 +90,9 @@ jobs:
           export WINEDLLOVERRIDES='d3d12_xs=n;xmem=n;mscoree=d;mshtml=d'
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-xmem" --marker "V07 PRODUCTION XMEM TIMESTAMP PASS scatter=2 dependent_copy=1 guards=2 leases=balanced" --guest-marker "V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=8 copies=1" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED written=8 resolved=8"
           grep -Fq 'V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2' "$RUNNER_TEMP/timestamp-xmem/guest.log"
-          grep -Fq 'V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced' "$RUNNER_TEMP/timestamp-xmem/guest.log"
+          grep -Fq 'V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced repeated=1 unknown=1 retired=1' "$RUNNER_TEMP/timestamp-xmem/guest.log"
           for type in 0 2; do grep -Fq "V07 GUEST DWORD NATIVE PASS type=$type exact=2 invalid=2" "$RUNNER_TEMP/timestamp-base/guest.log"; done
+          grep -Fq "V07 GUEST DWORD DEFERRED PASS list_released=1 source_retained=1" "$RUNNER_TEMP/timestamp-base/guest.log"
           timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |

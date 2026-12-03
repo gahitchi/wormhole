@@ -25,6 +25,8 @@ typedef HRESULT (WINAPI *CreateAddressed)(void *,UINT64,const D3D12_RESOURCE_DES
 typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,UINT64,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *NoArg)(void *);
+typedef HRESULT (WINAPI *CreateFence)(void *,UINT64,D3D12_FENCE_FLAGS,const GUID *,void **);
+typedef HRESULT (WINAPI *QueueFence)(void *,void *,UINT64);
 typedef void (WINAPI *RegisterAlloc)(void *,uintptr_t,uintptr_t);
 static volatile LONG callback_invocations;
 static void WINAPI unexpected_alloc_callback(void){InterlockedIncrement(&callback_invocations);}
@@ -106,7 +108,7 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int 
     printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
     return 0;
 }
-static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int retail){
     void *alloc=NULL,*list=NULL,*source=NULL,*dst=NULL,*memory=NULL;
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR,.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
@@ -144,7 +146,7 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(METHOD(source,2,Release)(source)==4);
     /* Source remains retained by the list. Reacquire its caller reference
      * before resetting, which releases the previous recording. */
-    METHOD(source,1,Release)(source);
+    CHECK(METHOD(source,1,Release)(source)==5);
     CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     DwordAt dw=METHOD(list,71,DwordAt);
     dw(list,va+1,1,0,0);CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
@@ -156,14 +158,27 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     dw(list,va+4,0x55667788,0,0);
     METHOD(list,15,Copy)(list,dst,4,source,4,4);
     CHECK(METHOD(list,9,NoArg)(list)==S_OK);
-    METHOD(queue,10,Execute)(queue,1,&list);
+    if(!retail&&type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
+        void *fence=NULL,*signaler=NULL;D3D12_COMMAND_QUEUE_DESC qd={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
+        CHECK(METHOD(dev,36,CreateFence)(dev,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,&fence)==S_OK);
+        CHECK(METHOD(dev,8,CreateQueue)(dev,&qd,&IID_ID3D12CommandQueue,&signaler)==S_OK);
+        CHECK(METHOD(queue,15,QueueFence)(queue,fence,1)==S_OK);
+        METHOD(queue,10,Execute)(queue,1,&list);
+        CHECK(METHOD(alloc,8,NoArg)(alloc)==E_FAIL);
+        CHECK(METHOD(source,2,Release)(source)==8);source=NULL;
+        CHECK(!METHOD(list,2,Release)(list));list=NULL;
+        CHECK(METHOD(signaler,14,QueueFence)(signaler,fence,1)==S_OK);
+        CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
+        CHECK(!METHOD(signaler,2,Release)(signaler));CHECK(!METHOD(fence,2,Release)(fence));
+        puts("V07 GUEST DWORD DEFERRED PASS list_released=1 source_retained=1");
+    }else METHOD(queue,10,Execute)(queue,1,&list);
     void *data=NULL;D3D12_RANGE eight={0,8},none={0,0};
     CHECK(METHOD(dst,8,Map)(dst,0,&eight,&data)==S_OK&&data);
     UINT values[2];memcpy(values,data,8);CHECK(values[0]==0x11223344&&values[1]==0x55667788);
     METHOD(dst,9,Unmap)(dst,0,&none);
-    CHECK(METHOD(source,2,Release)(source)==4);
+    if(source)CHECK(METHOD(source,2,Release)(source)==4);
     printf("V07 GUEST DWORD NATIVE PASS type=%u exact=2 invalid=2\n",(unsigned)type);
-    CHECK(!METHOD(list,2,Release)(list));
+    if(list)CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     CHECK(!METHOD(memory,2,Release)(memory));
@@ -281,6 +296,7 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
     DwordAt dw=METHOD(list,71,DwordAt);
+    dw(list,0x10004,0x11111111,0,0);
     dw(list,0x10004,0x12345678,0,0);
     dw(list,0x10008,0x87654321,0,0);
     CHECK(METHOD(list,9,NoArg)(list)==S_OK);
@@ -289,9 +305,20 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     UINT got[2];memcpy(got,mem+4,8);CHECK(got[0]==0x12345678&&got[1]==0x87654321);
     for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
     CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
-    CHECK(acquired()==released()&&notes()==old_notes+2&&note_bytes()==old_bytes+8&&invalid()==0);
+    CHECK(acquired()==released()&&notes()==old_notes+3&&note_bytes()==old_bytes+12&&invalid()==0);
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    dw(list,0x20004,1,0,0);CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    dw(list,0x10004,0,0,0);
+    FixtureFree invalidate=(FixtureFree)(Slot)GetProcAddress(xm,"fixture_invalidate");CHECK(invalidate);
+    invalidate();
+    CHECK(METHOD(list,9,NoArg)(list)==E_FAIL);
+    CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+    memcpy(got,mem+4,8);CHECK(got[0]==0x12345678&&got[1]==0x87654321);
+    CHECK(acquired()==released()&&notes()==old_notes+3&&note_bytes()==old_bytes+12&&invalid()==0);
     free_pages();FreeLibrary(xm);
-    puts("V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced");
+    puts("V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced repeated=1 unknown=1 retired=1");
     return 0;
 }
 static int base_control(Factory create){
@@ -316,7 +343,7 @@ static int base_control(Factory create){
         CHECK(QueryPerformanceCounter(&after));
         if(calibrated==S_OK)CHECK(cpu>=(UINT64)before.QuadPart&&cpu<=(UINT64)after.QuadPart);
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
-        CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type));
+        CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type,0));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
@@ -366,7 +393,7 @@ int main(void){
         }
         if(i==0||i==2){
             D3D12_COMMAND_LIST_TYPE type=i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
-            CHECK(!query_control(dev,q,type,1));CHECK(!address_control(dev,q,type));
+            CHECK(!query_control(dev,q,type,1));CHECK(!address_control(dev,q,type,1));
             if(getenv("WORMHOLE_TEST_EXTERNAL_TIMESTAMP"))CHECK(!external_control(dev,q,type));
         }
         CHECK(!METHOD(q,2,Release)(q));
