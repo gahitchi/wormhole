@@ -11,7 +11,9 @@ int main(void){
     const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int present=test_mode&&!strcmp(test_mode,"mixed-present");
     const int raster=present||(test_mode&&!strcmp(test_mode,"mixed-raster"));
+    const int msaa=test_mode&&!strcmp(test_mode,"mixed-msaa");
     if(raster)wh_put32(b,34); // graphics + buffer device address
+    else if(msaa)wh_put32(b,2);
     CALL(1,b,4,NULL,0);
     FILE *f=fopen("request.bin","rb");CHECK(f);
     size_t n=fread(b,1,sizeof(b),f);CHECK(!ferror(f)&&feof(f));fclose(f);
@@ -27,7 +29,7 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int external_buffer=raster||(mode&&!strcmp(mode,"mixed-buffer"));
-    const int mixed=external_buffer||(mode&&!strcmp(mode,"mixed"));
+    const int mixed=msaa||external_buffer||(mode&&!strcmp(mode,"mixed"));
     if(mixed)CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1"));
     const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
     const int array=tiled&&!strcmp(mode,"tiled-array");
@@ -89,7 +91,7 @@ int main(void){
     D3D12_CONSTANT_BUFFER_VIEW_DESC desc={.BufferLocation=(uintptr_t)memory[2]+256,.SizeInBytes=32};
     retail_cbv(&d,&desc,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+96});
     CHECK((raw||images[0]->typed_registered)&&images[1]->typed_registered&&cb->typed_registered);
-    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=raster?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=(raster||msaa)?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
     List list={0};list.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};list.phase=OPEN;list.allocator=&alloc;
     bind_compute_root(&list,root);bind_pipeline(&list,&pipeline);
     Heap *heaps[]={&heap};bind_descriptor_heaps(&list,1,heaps);
@@ -123,6 +125,28 @@ int main(void){
         CHECK(SUCCEEDED(retail_address_texture(&d,(uintptr_t)memory[4],&pshape,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,&IID_ID3D12Resource,(void **)&external_present)));
     }
     Resource staging[3]={0};
+    Resource *msaa_src=NULL;void *msaa_range=NULL;Heap *rtv=NULL;
+    if(msaa){
+        D3D12_RESOURCE_DESC color={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Alignment=65536,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
+            .Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={4,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        uint64_t size,alignment;
+        CHECK(SUCCEEDED(retail_msaa_requirements(&d,&color,&size,&alignment))&&alignment==65536&&size<=4194304);
+        msaa_range=VirtualAlloc(NULL,(SIZE_T)size,MEM_RESERVE,PAGE_NOACCESS);CHECK(msaa_range);
+        CHECK(SUCCEEDED(retail_address_attachment(&d,(uintptr_t)msaa_range,&color,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,(void **)&msaa_src)));
+        CHECK(SUCCEEDED(mixed_color_attachment(&d,msaa_src)));
+        // A CPU-committed page would invalidate the native-owned profile.
+        CHECK(VirtualAlloc(msaa_range,4096,MEM_COMMIT,PAGE_READWRITE)==msaa_range);
+        CHECK(FAILED(mixed_color_attachment(&d,msaa_src)));
+        CHECK(VirtualFree(msaa_range,4096,MEM_DECOMMIT));
+        CHECK(SUCCEEDED(mixed_color_attachment(&d,msaa_src)));
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+        CHECK(SUCCEEDED(create_heap(&d,&hd,&IID_ID3D12DescriptorHeap,(void **)&rtv)));
+        create_rtv(&d,msaa_src,NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=rtv->base});
+        wh_put32(b,4);wh_put32(b+4,2);wh_put32(b+8,28);wh_put32(b+12,1);CALL(20,b,16,reply,8);
+        target.obj=(Obj){.refs=1,.kind=RES,.parent=&d};target.id=wh_get64(reply);
+        target.desc=color;target.desc.Alignment=0;target.desc.SampleDesc.Count=1;
+        target.state=D3D12_RESOURCE_STATE_RESOLVE_DEST;
+    }
     if(raster){
         f=fopen("raster-request.bin","rb");CHECK(f);
         n=fread(b,1,sizeof(b),f);CHECK(!ferror(f)&&feof(f));fclose(f);
@@ -208,6 +232,30 @@ int main(void){
         transition(&list,1,&tr);
         CHECK(SUCCEEDED(list.error)&&list.image_count==10);
     }
+    if(msaa){
+        FLOAT color[]={0,1,1,1};
+        clear_rtv(&list,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=rtv->base},color,0,NULL);
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=(ID3D12Resource *)msaa_src;tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
+        transition(&list,1,&tr);
+        resolve_subresource(&list,&target,0,msaa_src,0,DXGI_FORMAT_R8G8B8A8_UNORM);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==9);
+        CHECK(SUCCEEDED(mixed_image_preflight(&d,&list.images[8])));
+        ImageOp invalid=list.images[8];invalid.words[3]=1;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+        invalid=list.images[8];invalid.buffer=&target;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RESOLVE_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
+        transition(&list,1,&tr);
+        tr.Transition.pResource=(ID3D12Resource *)&target;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RESOLVE_DEST;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        transition(&list,1,&tr);
+        sub.pResource=(ID3D12Resource *)&target;footprint.pResource=(ID3D12Resource *)&staging[2];
+        footprint.PlacedFootprint.Offset=0;
+        footprint.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,4,2,1,256};
+        copy_texture(&list,&footprint,0,0,0,&sub,NULL);
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RESOLVE_DEST;
+        transition(&list,1,&tr);CHECK(SUCCEEDED(list.error)&&list.image_count==13);
+    }
     if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
     list.phase=CLOSED;
     TypedSnapshot *t=list.dispatches[0].typed;
@@ -276,6 +324,12 @@ int main(void){
             for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
         }
         for(uint64_t j=128;j<extent[1];j++)CHECK(memory[1][j]==0x5a);
+        if(msaa){
+            uint8_t rgba[16];for(unsigned y=0;y<2;y++){
+                wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
+                for(unsigned x=0;x<4;x++)CHECK(rgba[4*x]==0&&rgba[4*x+1]==255&&rgba[4*x+2]==255&&rgba[4*x+3]==255);
+            }
+        }
         if(raster){
             uint8_t rgba[16];for(unsigned y=0;y<2;y++){
                 wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
@@ -313,6 +367,11 @@ int main(void){
     }
     clear_list(&list);free(list.dispatches);
     if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
+    if(msaa){
+        CHECK(target.obj.refs==1);wh_put64(b,target.id);CALL(22,b,8,NULL,0);
+        release(&rtv->obj);CHECK(msaa_src->obj.refs==1);release(&msaa_src->obj);
+        CHECK(VirtualFree(msaa_range,0,MEM_RELEASE));
+    }
     if(raster){
         CHECK(target.obj.refs==1&&raster_pipeline.obj.refs==1&&raster_root->obj.refs==1);
         wh_put64(b,target.id);CALL(22,b,8,NULL,0);
@@ -326,6 +385,7 @@ int main(void){
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
+    if(msaa)puts("V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3");
     if(present)puts("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2");
     if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
     else if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
