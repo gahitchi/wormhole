@@ -15,7 +15,7 @@ import tempfile
 
 import mvp_runtime as mvp
 from audit_mvp_imports import imports
-from check_mvp_exports import verify as native_exports, exports
+from check_mvp_exports import LEGACY_ABI, verify as native_exports, exports
 from reconcile_mvp_dependencies import ACCEPTED_XMEM, XMEM
 
 FORMAT = "wormhole-production-provider-overlay-v1"
@@ -79,13 +79,14 @@ def verify_overlay(overlay, bundle, revision, software):
                                        "xmem.dll":ACCEPTED_XMEM},"overlay identity mismatch")
     for name in FILES:
         mvp.require(mvp.sha(entries[name])==receipt["files"][name],"overlay hash mismatch: "+name)
-    native_exports(entries["d3d12_xs.dll"])
+    mvp.require(receipt.get("provider_abi") == manifest.get("provider_abi"), "overlay provider ABI mismatch")
+    native_exports(entries["d3d12_xs.dll"], abi=manifest.get("provider_abi", LEGACY_ABI))
     xmem_exports(entries["xmem.dll"])
     return receipt
 
 def prepare(bundle, revision, software, xmem, modules, out):
     manifest = mvp.verify_bundle(bundle,revision,software)
-    native = native_exports(bundle/"d3d12_xs_native.dll")
+    native = native_exports(bundle/"d3d12_xs_native.dll", abi=manifest.get("provider_abi", LEGACY_ABI))
     memory = xmem_exports(xmem)
     records = audit_modules(modules,native,memory)
     mvp.require(not out.exists() and out!=bundle and bundle not in out.parents and
@@ -103,6 +104,8 @@ def prepare(bundle, revision, software, xmem, modules, out):
                    "static_imports":records,"dynamic_lookup_verified":False,
                    "com_slots_verified":False,"title_execution_authorized":False,
                    "title_execution_verified":False}
+        if "provider_abi" in manifest:
+            receipt["provider_abi"] = manifest["provider_abi"]
         (stage/"manifest.json").write_text(json.dumps(receipt,indent=2)+"\n")
         verify_overlay(stage,bundle,revision,software)
         mvp.require(not out.exists(),"output appeared during staging")

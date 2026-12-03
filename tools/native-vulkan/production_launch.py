@@ -110,7 +110,8 @@ def verify_plan(root, *, accepted_revision=None):
     mods=[resolved_file(x["path"]) for x in p["modules"]]
     mvp.require(len(mods)==len(set(mods)) and all(supervisor.digest(q)==x["sha256"] for q,x in zip(mods,p["modules"])),
                 "private module changed")
-    entries=overlay.audit_modules(mods,overlay.native_exports(providers/"d3d12_xs.dll"),overlay.xmem_exports(providers/"xmem.dll"))
+    native=overlay.native_exports(providers/"d3d12_xs.dll", abi=r.get("provider_abi", overlay.LEGACY_ABI))
+    entries=overlay.audit_modules(mods,native,overlay.xmem_exports(providers/"xmem.dll"))
     mvp.require(entries==r["static_imports"],"provider import inventory changed")
     c=p["capacity_profile"]
     def num(key):

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
+import pathlib
+import tempfile
+from unittest.mock import patch
 import struct
 import unittest
-from check_mvp_exports import EXPECTED, exports
+from check_mvp_exports import EXPECTED, RETAIL_ABI, exports, verify
 
 def fixture():
     b = bytearray(0x600)
@@ -29,6 +32,24 @@ def fixture():
     return b
 
 class Exports(unittest.TestCase):
+    def test_versioned_bvh_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            provider = pathlib.Path(tmp) / "provider.dll"
+            provider.write_bytes(fixture())
+            self.assertEqual(verify(provider), EXPECTED)
+            with self.assertRaises(ValueError):
+                verify(provider, abi=RETAIL_ABI)
+            for ordinal in (4095, 4096):
+                found = {**EXPECTED, "WhNativeBvhPrebuild": ordinal}
+                with patch("check_mvp_exports.exports", return_value=found):
+                    with self.assertRaises(ValueError):
+                        verify(provider)
+                    if ordinal == 4096:
+                        self.assertEqual(verify(provider, abi=RETAIL_ABI), found)
+                    else:
+                        with self.assertRaises(ValueError):
+                            verify(provider, abi=RETAIL_ABI)
+
     def test_exact(self):
         self.assertEqual(exports(fixture()), EXPECTED)
 

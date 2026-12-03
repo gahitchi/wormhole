@@ -16,6 +16,10 @@ EXPECTED = {"GetFrameBufferPreserveMemorySizeBytes": 2,
             "D3D12XboxGetProcessDebugFlags": 15,
             "D3D12XboxSetProcessDebugFlags": 16}
 
+LEGACY_ABI = "mvp"
+RETAIL_ABI = "v07-bvh"
+CONTRACTS = {LEGACY_ABI: EXPECTED, RETAIL_ABI: {**EXPECTED, "WhNativeBvhPrebuild": 4096}}
+
 def exports(data, *, reference=False):
     def fail(msg):
         raise ValueError(msg)
@@ -96,19 +100,20 @@ def exports(data, *, reference=False):
         fail("unexpected ordinal-only export")
     return result
 
-def verify(path):
+def verify(path, *, abi=LEGACY_ABI):
     if path.stat().st_size > 64*1024*1024:
         raise ValueError("provider exceeds size limit")
     found = exports(path.read_bytes())
-    if found != EXPECTED:
+    if abi not in CONTRACTS or found != CONTRACTS[abi]:
         raise ValueError("native export contract mismatch: " + json.dumps(found, sort_keys=True))
     return found
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("provider", type=pathlib.Path)
+    p.add_argument("--abi", choices=CONTRACTS, default=LEGACY_ABI)
     a = p.parse_args()
-    print("MVP ABI EXPORT PASS " + json.dumps(verify(a.provider), sort_keys=True))
+    print("MVP ABI EXPORT PASS " + json.dumps(verify(a.provider, abi=a.abi), sort_keys=True))
 
 if __name__ == "__main__":
     main()

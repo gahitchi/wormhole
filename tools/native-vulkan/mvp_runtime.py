@@ -17,7 +17,7 @@ import tempfile
 
 import launch_supervisor as supervisor
 from binary_input import assemble_fixture
-from check_mvp_exports import verify as verify_exports
+from check_mvp_exports import RETAIL_ABI, verify as verify_exports
 from prepare_compute_library import fspx_container
 from qualify_leonida_compiler import PIN, TREE, TRANSLATOR, git
 
@@ -107,6 +107,8 @@ def verify_bundle(bundle, revision, software):
         require(sha(bundle / name) == manifest["files"][name], "bundle hash mismatch: " + name)
     # Legacy accepted manifests did not have this top-level field.
     # A new explicit profile must match the sealed build inventory.
+    if "provider_abi" in manifest:
+        require(manifest["provider_abi"] == RETAIL_ABI, "unknown provider ABI")
     if "cargo_profile" in manifest:
         profile = build_profile(manifest["cargo_profile"])
         inventory = json.loads((bundle / "build-inventory.json").read_text())
@@ -178,6 +180,7 @@ def build(a):
     require(not out.exists(), "bundle output already exists")
     crate = ROOT / "crates/wormhole-vulkan"
     fixture = crate / "fixtures"
+    guest = ROOT / "guest"
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".mvp-build-", dir=out.parent) as tmp:
         tmp = pathlib.Path(tmp)
@@ -198,9 +201,9 @@ def build(a):
         copy_file(target / profile / "native-host", stage / "native-host")
         cc = "x86_64-w64-mingw32-gcc"
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
-             "-shared", fixture / "xbox-native-provider.c", fixture / "rpc-client.c",
-             fixture / "xmem-backing.c", fixture / "xbox-native-provider.def", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
-        verify_exports(stage / "d3d12_xs_native.dll")
+             "-shared", guest / "xbox-native-provider.c", guest / "rpc-client.c",
+             guest / "xmem-backing.c", fixture / "xbox-native-provider.def", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
+        verify_exports(stage / "d3d12_xs_native.dll", abi=RETAIL_ABI)
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", fixture / "xbox-compute-guest.c",
              "-luuid", "-o", stage / "xbox-compute-guest.exe"])
         imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p",
@@ -239,7 +242,7 @@ def build(a):
         manifest = {"format": FORMAT, "backend": "native-vulkan", "revision": a.revision,
                     "software": a.software, "title_execution_authorized": False,
                     "compiler": {"commit": PIN, "tree": TREE, "translator": TRANSLATOR},
-                    "profile": PROFILE, "cargo_profile": profile, "files": {n: sha(stage / n) for n in sorted(FILES)}}
+                    "profile": PROFILE, "cargo_profile": profile, "provider_abi": RETAIL_ABI, "files": {n: sha(stage / n) for n in sorted(FILES)}}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         verify_bundle(stage, a.revision, a.software)
         require(not out.exists(), "bundle output appeared during build")
