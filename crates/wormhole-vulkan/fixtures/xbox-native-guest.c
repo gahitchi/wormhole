@@ -94,6 +94,41 @@ static int descriptor_metadata(void *dev){
     AT(dev,24,CopySimple)(dev,2,slots[0],slots[4],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     if(AT(other,2,Release)(other)!=0)return 18;
     puts("V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact");
+    if(getenv("WORMHOLE_NATIVE_TEST_DESCRIPTOR_INDEX")){
+        /* Grow the live range index, remove interior entries, then look
+           up surviving heaps and append fresh monotonic handles. */
+        D3D12_DESCRIPTOR_HEAP_DESC single={0};single.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;single.NumDescriptors=1;
+        void *many[48]={0};
+        SIZE_T last=0;
+        for(unsigned i=0;i<48;i++){
+            if(AT(dev,14,CreateHeap)(dev,&single,&IID_ID3D12DescriptorHeap,&many[i]))return 19;
+            SIZE_T address=AT(many[i],9,CpuHandle)(many[i]);
+            if(address<=last)return 20;
+            last=address;
+        }
+        for(unsigned i=1;i<48;i+=2){if(AT(many[i],2,Release)(many[i]))return 21;many[i]=NULL;}
+        for(unsigned i=0;i<48;i+=2){
+            D3D12_CPU_DESCRIPTOR_HANDLE h={AT(many[i],9,CpuHandle)(many[i])};
+            AT(dev,24,CopySimple)(dev,1,h,entries[0],D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+        AT(buffer,1,Release)(buffer);
+        if(AT(buffer,2,Release)(buffer)!=28)return 22;
+        for(unsigned i=0;i<48;i+=2)if(AT(many[i],2,Release)(many[i]))return 23;
+        if(AT(dev,14,CreateHeap)(dev,&single,&IID_ID3D12DescriptorHeap,&many[0]))return 24;
+        if(AT(many[0],9,CpuHandle)(many[0])<=last||AT(many[0],2,Release)(many[0]))return 25;
+        /* Exercise both sides of the stack/heap snapshot threshold. */
+        D3D12_CPU_DESCRIPTOR_HANDLE sources[33],target={base.ptr+64*stride},empty={base.ptr+128*stride};
+        for(unsigned i=0;i<33;i++)sources[i]=entries[0];
+        for(UINT n=32;n<=33;n++){
+            AT(dev,23,CopyDescriptors)(dev,1,&target,&n,n,sources,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            AT(buffer,1,Release)(buffer);
+            if(AT(buffer,2,Release)(buffer)!=4+n)return 26;
+            AT(dev,24,CopySimple)(dev,n,target,empty,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            AT(buffer,1,Release)(buffer);
+            if(AT(buffer,2,Release)(buffer)!=4)return 27;
+        }
+        puts("V06 DESCRIPTOR INDEX PASS heaps=48 retired=48 stack=32 heap=33 refs=exact");
+    }
     UINT three=3;
     AT(dev,23,CopyDescriptors)(dev,1,&dest,&three,3,entries,NULL,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     D3D12_CPU_DESCRIPTOR_HANDLE s={AT(sampler,9,CpuHandle)(sampler)},s2={s.ptr+AT(dev,15,Increment)(dev,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)};

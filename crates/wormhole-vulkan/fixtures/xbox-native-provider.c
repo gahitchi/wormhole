@@ -23,7 +23,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; WhRpc rpc; Heap *heaps; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; };
+struct Device { Obj obj; WhRpc rpc; WhVaIndex descriptor_index; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; uint64_t next_va; };
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; D3D12_COMMAND_LIST_TYPE type; } Allocator;
@@ -34,7 +34,7 @@ typedef struct {
     union { D3D12_CONSTANT_BUFFER_VIEW_DESC cbv; D3D12_SHADER_RESOURCE_VIEW_DESC srv;
         D3D12_UNORDERED_ACCESS_VIEW_DESC uav; D3D12_SAMPLER_DESC sampler; } data;
 } Descriptor;
-struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t base; Descriptor slots[]; };
+struct Heap { Obj obj; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t base; Descriptor slots[]; };
 #define WH_DESCRIPTOR_MAX 65536u
 #define WH_DESCRIPTOR_TOTAL 262144u
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
@@ -194,9 +194,9 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(d->va_index.count)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
+    case DEV:{Device *d=(Device *)o;if(d->va_index.count)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(d->descriptor_index.count||d->descriptor_count)fatal("live descriptor heaps at device destruction");wh_va_clear(&d->descriptor_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
     case RES:{Resource *r=(Resource *)o;if(r->va&&!wh_va_remove(&parent->va_index,r->va,r))fatal("VA resource missing");if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);break;}
-    case HEAP:{Heap *h=(Heap *)o;Heap **link=&parent->heaps;while(*link&&*link!=h)link=&(*link)->next;if(!*link)fatal("descriptor heap missing");*link=h->next;for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
+    case HEAP:{Heap *h=(Heap *)o;if(!wh_va_remove(&parent->descriptor_index,h->base,h))fatal("descriptor heap missing");for(unsigned i=0;i<h->desc.NumDescriptors;i++)if(h->slots[i].resource)release(&h->slots[i].resource->obj);parent->descriptor_count-=h->desc.NumDescriptors;break;}
     case MEMHEAP:{MemoryHeap *h=(MemoryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,h->image_heap?55:h->tile_pool?50:26,b,8,NULL,0))fatal("memory heap destruction failed");break;}
     case ROOT:break;
     case PIPELINE:{Pipeline *p=(Pipeline *)o;uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");release(&p->root->obj);break;}
@@ -831,9 +831,11 @@ static HRESULT WINAPI create_heap(Device *d,const D3D12_DESCRIPTOR_HEAP_DESC *de
     if(desc->NumDescriptors>limit||desc->NumDescriptors>WH_DESCRIPTOR_TOTAL-d->descriptor_count)return E_OUTOFMEMORY;
     uint64_t extent=(uint64_t)desc->NumDescriptors*32;
     if(d->next_descriptor>WH_DESCRIPTOR_GPU_TAG-extent-32)return E_OUTOFMEMORY;
+    if(!wh_va_reserve(&d->descriptor_index))return E_OUTOFMEMORY;
     Heap *h=calloc(1,sizeof(*h)+(size_t)desc->NumDescriptors*sizeof(Descriptor));if(!h)return E_OUTOFMEMORY;
     init_obj(&h->obj,heap_vt,HEAP,d);h->desc=*desc;h->base=d->next_descriptor;d->next_descriptor+=extent+32;
-    h->next=d->heaps;d->heaps=h;d->descriptor_count+=desc->NumDescriptors;*out=h;return S_OK;
+    if(!wh_va_append(&d->descriptor_index,h->base,extent,h))fatal("descriptor index publication failed");
+    d->descriptor_count+=desc->NumDescriptors;*out=h;return S_OK;
 }
 static UINT WINAPI increment_size(Device *d,D3D12_DESCRIPTOR_HEAP_TYPE type){if(!descriptor_type(d,type))fatal("unsupported descriptor type");return 32;}
 static D3D12_DESCRIPTOR_HEAP_DESC * WINAPI heap_desc(Heap *h,D3D12_DESCRIPTOR_HEAP_DESC *out){if(!out)fatal("null heap desc");*out=h->desc;return out;}
@@ -842,12 +844,9 @@ static SIZE_T WINAPI cpu_handle(Heap *h){return (SIZE_T)h->base;}
 static UINT64 WINAPI gpu_handle(Heap *h){return h->desc.Flags==D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE?h->base|WH_DESCRIPTOR_GPU_TAG:0;}
 static Descriptor *descriptor_span(Device *d,D3D12_DESCRIPTOR_HEAP_TYPE type,uint64_t handle,UINT count){
     if(!count||!descriptor_type(d,type))return NULL;
-    for(Heap *h=d->heaps;h;h=h->next){
-        if(h->desc.Type!=type||handle<h->base||(handle-h->base)%32)continue;
-        uint64_t index=(handle-h->base)/32;
-        if(index<h->desc.NumDescriptors&&count<=h->desc.NumDescriptors-index)return &h->slots[index];
-    }
-    return NULL;
+    Heap *h=wh_va_find(&d->descriptor_index,handle,(uint64_t)count*32);
+    if(!h||h->desc.Type!=type||(handle-h->base)%32)return NULL;
+    return &h->slots[(handle-h->base)/32];
 }
 static Resource **rtv_slot(Device *d,uint64_t handle){
     Descriptor *s=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_RTV,handle,1);
@@ -932,8 +931,14 @@ static void WINAPI copy_descriptors(Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR
         }
         return;
     }
-    Descriptor *snapshot=calloc((size_t)dn,sizeof(*snapshot));Descriptor **targets=calloc((size_t)dn,sizeof(*targets));
-    if(!snapshot||!targets)fatal("descriptor copy allocation");
+    /* Small scattered copies use bounded stack storage. Every entry
+       is assigned before use; large copies retain the heap fallback. */
+    Descriptor small_snapshot[32];Descriptor *small_targets[32];
+    Descriptor *snapshot=small_snapshot;Descriptor **targets=small_targets;
+    if(dn>32){
+        snapshot=malloc((size_t)dn*sizeof(*snapshot));targets=malloc((size_t)dn*sizeof(*targets));
+        if(!snapshot||!targets)fatal("descriptor copy allocation");
+    }
     size_t at=0;
     for(UINT i=0;i<nd;i++){
         UINT n=ds?ds[i]:1;if(!n)continue;
@@ -953,7 +958,7 @@ static void WINAPI copy_descriptors(Device *d,UINT nd,const D3D12_CPU_DESCRIPTOR
         if(targets[i]->resource)release(&targets[i]->resource->obj);
         *targets[i]=snapshot[i];
     }
-    free(targets);free(snapshot);
+    if(dn>32){free(targets);free(snapshot);}
 }
 static void WINAPI copy_descriptors_simple(Device *d,UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type){
     copy_descriptors(d,1,&dst,&n,1,&src,&n,type);
