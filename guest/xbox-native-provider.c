@@ -2610,8 +2610,26 @@ static void WINAPI resolve_subresource(List *l,Resource *dst,UINT dst_sub,Resour
 }
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
-    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
-        ImageOp *op=&lists[i]->images[j];size_t k=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+        List *l=lists[i];unsigned order=l->ordered[j];
+        if(order>=64&&order<128){
+            TypedSnapshot *t=l->dispatches[order-64].typed;
+            if(t)for(unsigned slot=0;slot<32;slot++){
+                Resource *r=t->owners[slot];if(!r)continue;
+                size_t k=0;while(k<used&&resources[k]!=r)k++;
+                if(k==used){if(used==256)fatal("too many typed resources");resources[used]=r;states[used++]=r->state;}
+                uint32_t bit=UINT32_C(1)<<slot;
+                if(r->mapped||!resource_resident(r)||r->backing||r->xg_addressed||r->retail_addressed||r->attachment_addressed)
+                    fatal("typed resource ownership or mapping mismatch");
+                if(t->masks[1]&bit){if(states[k]!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS)fatal("typed UAV state mismatch");}
+                else if(t->masks[0]&bit){if(!(states[k]&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))fatal("typed SRV state mismatch");}
+                else if(states[k]!=D3D12_RESOURCE_STATE_COMMON&&!(states[k]&D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
+                    fatal("typed CBV state mismatch");
+            }
+            continue;
+        }
+        if(order<128||order>=192)continue;
+        ImageOp *op=&l->images[order-128];size_t k=0;
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
         if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
