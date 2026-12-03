@@ -139,7 +139,7 @@ def worker(config):
         if revision!=v07.ACCEPTED:
             v07.require_hash(bundle/"manifest.json",cfg["bundle_manifest_sha256"])
 
-def mount_command(out,records,config,display):
+def mount_command(out,records,config,display,*,worker_script=__file__):
     bwrap=shutil.which("bwrap")
     mvp.require(bwrap,"bubblewrap unavailable")
     # Isolate mount, network and process lifetimes. This is not a full
@@ -161,7 +161,7 @@ def mount_command(out,records,config,display):
     for r in records:
         args.extend(["--ro-bind",r["source"],str(stage/r["name"])])
     args.extend(["--remount-ro",str(stage),"--chdir",str(out),"--",sys.executable,
-                 "-E","-B",str(pathlib.Path(__file__).resolve()),"--worker",str(config),"--authorize-initialization"])
+                 "-E","-B",str(pathlib.Path(worker_script).resolve()),"--worker",str(config),"--authorize-initialization"])
     return args
 
 def launch(a):

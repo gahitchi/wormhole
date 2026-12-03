@@ -1,0 +1,39 @@
+{
+  "passed": true,
+  "scope": "physical_consolidated_launch_qualification",
+  "revision": "c119d595b2781cb10293f6ea2f48979703818595",
+  "software": false,
+  "device": "10de:28e1",
+  "cargo_profile": "native-tuned",
+  "capacity_profile": {
+    "WORMHOLE_NATIVE_MVP_CAPACITY": "1",
+    "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB": "256",
+    "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB": "192",
+    "WORMHOLE_NATIVE_GPU_ARENA_MIB": "96",
+    "WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB": "512"
+  },
+  "dynamic_present": true,
+  "title_execution_verified": false,
+  "title_execution_authorized": false,
+  "receipt_sha256": "9e0747ee90883611b325fa863b80e041e8e7cdba77a420efbb0d315c29b37754",
+  "supervision_sha256": "cf114b11b278c54ecd016d3dadd37ba03f08f3d021174de5cc94e08af801023d",
+  "production_probe_sha256": "e1d080f82acfa62a86339e085f11153c1be526782c126a399d02d6b768cce659",
+  "actual_xmem_transfer_verified": false,
+  "summary_sha256": "b82e16420c58c624484a17949132c20eca5cbdbcce4c2ceedad960daae4bd259",
+  "portable_tests_passed": 129,
+  "actual_xmem_loaded": true,
+  "synthetic_xmem_transfer_verified": true,
+  "synthetic_workload": {
+    "dispatches": 2,
+    "draws": 2,
+    "readback_words": 128,
+    "readback_pixels": 64,
+    "presents": 1
+  },
+  "binary_sha256": {
+    "native-host": "88e8697a228dcefaba6559689278c7e70f6779c542a65436622d68f80c3ecffb",
+    "d3d12_xs_native.dll": "86e5b9e90891ba593f55f5c302664272c68a486522bfbe2be7d39fadc361c748",
+    "xbox-compute-guest.exe": "f7087824e81eff30ddb9cc07ed6fb4e1630e34d68a5acecbf3317390f7ce54b8"
+  },
+  "bundle_manifest_sha256": "ce076d5d71001d137ebd2bce7c366c81ed605be9254b09e3e047b4aab47838fa"
+}
