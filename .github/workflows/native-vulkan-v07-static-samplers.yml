@@ -31,6 +31,7 @@ jobs:
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/v07-tests.log"
           grep -F 'V07 STATIC_SAMPLER_ORDERED PASS bytes=128 border=opaque_white invalid=4' "$RUNNER_TEMP/v07-tests.log"
+          grep -F 'V07 MIXED_UNIFORM_WIRE PASS bytes=512 snapshots=2 backing=direct,placed' "$RUNNER_TEMP/v07-tests.log"
       - name: Retain software-only qualification evidence
         if: always()
         uses: actions/upload-artifact@v4
