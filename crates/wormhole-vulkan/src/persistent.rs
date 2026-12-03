@@ -1278,15 +1278,19 @@ impl Store{
     pub(crate) fn copy_many_async(&mut self,items:&[[u64;5]])->Result<u64>{
         self.copy_many_inner(items,true)
     }
+    fn plan_copy(&self,[src,so,dst,doff,size]:[u64;5])->Result<NativeCopy>{
+        if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
+        let (a,so)=self.transfer_range(src,so,size)?;let (b,doff)=self.transfer_range(dst,doff,size)?;
+        let se=so.checked_add(size).ok_or(Error::Invalid)?;
+        let de=doff.checked_add(size).ok_or(Error::Invalid)?;
+        if a==b&&so<de&&doff<se{return Err(Error::Invalid);}
+        Ok((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)))
+    }
     fn plan_copies(&self,items:&[[u64;5]])->Result<Vec<NativeCopy>>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
-        let mut native=Vec::with_capacity(items.len());
-        for &[src,so,dst,doff,size] in items{
-            if so%4!=0||doff%4!=0||size%4!=0{return Err(Error::Invalid);}
-            let (a,so)=self.transfer_range(src,so,size)?;let (b,doff)=self.transfer_range(dst,doff,size)?;
-            if a==b&&so<doff+size&&doff<so+size{return Err(Error::Invalid);}
-            native.push((a,b,vk::BufferCopy::default().src_offset(so).dst_offset(doff).size(size)));
-        }
+        let mut native=Vec::new();
+        native.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
+        for &item in items{native.push(self.plan_copy(item)?);}
         Ok(native)
     }
     fn record_copies(d:&Device,cb:vk::CommandBuffer,native:&[NativeCopy],policy:CopyPolicy){
@@ -1317,11 +1321,18 @@ impl Store{
         });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
-        let native=self.plan_copies(items)?;
         let policy=self.copy_policy;
-        let ticket=self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?;
-        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",native.len());}else{self.drain()?;}
-        println!("V06C COPY_BATCH count={} submissions=1",native.len());
+        // A common one-region upload/copy needs neither a heap allocation
+        // nor a dependency scan. Use the same preflight as larger batches.
+        let ticket=if let [item]=items{
+            let (src,dst,region)=self.plan_copy(*item)?;
+            self.enqueue(|d,cb|unsafe{d.cmd_copy_buffer(cb,src,dst,&[region])})?
+        }else{
+            let native=self.plan_copies(items)?;
+            self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
+        };
+        if asynchronous{println!("V06R COPY_ASYNC ticket={ticket} count={}",items.len());}else{self.drain()?;}
+        println!("V06C COPY_BATCH count={} submissions=1",items.len());
         Ok(ticket)
     }
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
