@@ -251,9 +251,15 @@ static ULONG WINAPI release(Obj *o);
 static int typed_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_GUEST");return v&&strcmp(v,"1")==0;}
 static int typed_address_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
 static int typed_texture_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
+static size_t retail_xg_bytes(const D3D12_RESOURCE_DESC *d);
+static int typed_tiled_shape(const D3D12_RESOURCE_DESC *d){
+    return typed_texture_enabled()&&d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+        (UINT)d->Layout==261&&(UINT)d->Flags==0x00300000u&&retail_xg_bytes(d)!=0;
+}
 static int typed_texture_profile(const Resource *r){
-    return typed_texture_enabled()&&r->xg_addressed&&r->guest_va&&r->xg_bytes&&r->xg_bytes<=2u*1024u*1024u&&
-        (UINT)r->desc.Layout==256&&r->desc.DepthOrArraySize==1&&r->desc.MipLevels==1&&
+    if(!typed_texture_enabled()||!r->xg_addressed||!r->guest_va||!r->xg_bytes||r->xg_bytes>2u*1024u*1024u)return 0;
+    if(typed_tiled_shape(&r->desc))return r->xg_bytes==retail_xg_bytes(&r->desc);
+    return (UINT)r->desc.Layout==256&&r->desc.DepthOrArraySize==1&&r->desc.MipLevels==1&&
         r->desc.SampleDesc.Count==1&&!r->desc.SampleDesc.Quality&&
         (r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||
          (r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&!(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)));
@@ -688,6 +694,10 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
+    if(typed_tiled_shape(desc)){
+        const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        return (state&~shader)==0;
+    }
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         return (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
@@ -2400,17 +2410,46 @@ static int typed_linear_address_words(const D3D12_RESOURCE_DESC *shape,uint64_t 
         shape->DepthOrArraySize-1u,0x80400000u|(last<<4),0,0};
     memcpy(record,words,sizeof(words));return 1;
 }
-static Resource *typed_retain_raw_texture(Device *d,const uint32_t words[8]){
-    if(!typed_texture_enabled()||words[5]!=0x80400000u)return NULL;
+static const char *retail_xg_srv_words(const D3D12_RESOURCE_DESC *shape,uint64_t address,UINT mapping,UINT kind,UINT base,UINT count,uint32_t record[8]);
+static int typed_raw_tiled(const uint32_t words[8]){
+    return words[5]==0x00400000u&&(words[3]&0x0ff00000u)==0x00500000u;
+}
+/* Caller holds addressed_lock. Reject even differently described aliases
+ * before resolving a tiled image to an independent native allocation. */
+static int typed_unique_address_locked(Device *d,Resource *owner){
+    if(!owner->guest_va||!owner->xg_bytes||owner->xg_bytes>UINT64_MAX-owner->guest_va)return 0;
+    uint64_t end=owner->guest_va+owner->xg_bytes;
+    for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
+        uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
+        if(r!=owner&&r->guest_va<end&&owner->guest_va<r->guest_va+size)return 0;
+    }
+    for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
+        if(r->guest_va<end&&owner->guest_va<r->guest_va+r->desc.Width)return 0;
+    return 1;
+}
+static Resource *typed_retain_raw_texture(Device *d,const uint32_t words[8],UINT *kind,UINT *base,UINT *count){
+    int tiled=typed_raw_tiled(words);
+    if(!typed_texture_enabled()||(!tiled&&words[5]!=0x80400000u))return NULL;
     uint64_t address=((uint64_t)(words[1]&255)<<40)|((uint64_t)words[0]<<8);
     Resource *found=NULL;
     AcquireSRWLockShared(&d->addressed_lock);
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
-        uint32_t expected[8];
-        if(!typed_texture_profile(r)||r->guest_va!=address||
-           !typed_linear_address_words(&r->desc,address,expected)||memcmp(words,expected,32))continue;
+        uint32_t expected[8];UINT k=0,b=0,n=1;
+        if(!typed_texture_profile(r)||r->guest_va!=address)continue;
+        if(tiled){
+            if(!typed_tiled_shape(&r->desc)||!typed_unique_address_locked(d,r))continue;
+            k=words[3]>>28;
+            if(k==9){if(r->desc.DepthOrArraySize!=1)continue;}
+            else if(k==13){b=words[4]>>16;UINT last=words[4]&65535;if(last<b)continue;n=last-b+1;}
+            else continue;
+            if(retail_xg_srv_words(&r->desc,address,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,k,b,n,expected))continue;
+        }else{
+            if(!typed_linear_address_words(&r->desc,address,expected))continue;
+            k=r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?12:13;
+        }
+        if(memcmp(words,expected,32))continue;
         if(found){found=NULL;break;}
-        found=r;
+        found=r;*kind=k;*base=b;*count=n;
     }
     if(found){
         LONG refs=InterlockedCompareExchange(&found->obj.refs,0,0);
@@ -2446,14 +2485,15 @@ static HRESULT capture_typed_guest(List *l,TypedSnapshot **out){
             r=typed_retain(d,0,address,bytes,&offset);
             if(r){snapshot->offsets[i]=offset;snapshot->ranges[i]=bytes;wh_put64(record,r->id);wh_put64(record+8,offset);wh_put64(record+16,bytes);wh_put32(record+24,0x57484342);wh_put32(record+28,0);}
         }else{
-            if(wh_get32(record+20)==0x80400000u){
-                uint32_t words[8],native[8];for(unsigned j=0;j<8;j++)words[j]=wh_get32(record+4*j);
+            if(wh_get32(record+20)==0x80400000u||
+               (wh_get32(record+20)==0x00400000u&&(wh_get32(record+12)&0x0ff00000u)==0x00500000u)){
+                uint32_t words[8],native[8];UINT kind=0,base=0,count=0;
+                for(unsigned j=0;j<8;j++)words[j]=wh_get32(record+4*j);
                 // Raw slot-70 descriptors are sampled views, never UAVs.
                 if(!(read&bit)){hr=E_INVALIDARG;break;}
-                r=typed_retain_raw_texture(d,words);
+                r=typed_retain_raw_texture(d,words,&kind,&base,&count);
                 if(r){
-                    hr=retail_native_image_record(d,r,1,r->desc.Format,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                        r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D?12:13,0,1,0,1,native);
+                    hr=retail_native_image_record(d,r,1,r->desc.Format,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,kind,base,count,0,1,native);
                     if(FAILED(hr)){release(&r->obj);break;}
                     for(unsigned j=0;j<8;j++)wh_put32(record+4*j,native[j]);
                 }
@@ -2693,6 +2733,11 @@ static HRESULT typed_texture_preflight(TypedSnapshot *t){
         uint32_t bit=UINT32_C(1)<<i;
         if(r->xg_addressed){
             if(!typed_texture_profile(r)||(!(t->masks[0]&bit)&&!(t->masks[1]&bit))){hr=E_INVALIDARG;break;}
+            if(typed_tiled_shape(&r->desc)){
+                Device *d=r->obj.parent;
+                AcquireSRWLockShared(&d->addressed_lock);int unique=typed_unique_address_locked(d,r);ReleaseSRWLockShared(&d->addressed_lock);
+                if(!unique||(t->masks[1]&bit)){hr=E_INVALIDARG;break;}
+            }
             for(unsigned k=0;k<i;k++)if(t->owners[k]==r){hr=E_INVALIDARG;break;}
             if(FAILED(hr))break;
         }
