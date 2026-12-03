@@ -1,0 +1,83 @@
+{
+  "scope": "v07_title_observation",
+  "engine_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "observer_revision": "cffd13fc9827ec60edcbd553b682033ff638d0d9",
+  "qualified_summary_sha256": "97bfa4a7ac801b49c0611daf1c9cee0e1a1947dc5a4ebf8546c359d3f665c031",
+  "qualified_manifest_sha256": "a5a895cea8c9c36c481ab6b85ebe9c33751a7ac95a6771e05860f09591fd0227",
+  "title_started": true,
+  "gameplay_verified": false,
+  "namespace_exit": 1,
+  "timestamp-control": {
+    "passed": true,
+    "phase": "complete",
+    "guest_exit": 0,
+    "host_exit": 0,
+    "failure": null,
+    "supervision_sha256": "fdfaa10525286b2e74fb6b87b162e50f4ea1822982f84cdc1d425e86a7896d4d"
+  },
+  "retail-control": {
+    "passed": true,
+    "phase": "complete",
+    "guest_exit": 0,
+    "host_exit": 0,
+    "failure": null,
+    "supervision_sha256": "90806b9665ca861147f2b785faca22d145d097eef6a688fd7f9590637b9e7587"
+  },
+  "execution": {
+    "passed": false,
+    "phase": "guest_execution",
+    "guest_exit": 1,
+    "host_exit": -15,
+    "failure": "guest returned nonzero status",
+    "supervision_sha256": "c0ac603396a83058a81fc875370b676f352bf585d7f891d05f61205b792606b2"
+  },
+  "timestamp_result": {
+    "frequency_hz": 1000000000,
+    "valid_bits": 64,
+    "calibration": "PASS",
+    "queues": 6,
+    "native_allocator_registration_verified": true,
+    "callback_invocation_verified": false,
+    "native_pool_reset_control_verified": true,
+    "pool_reset_counts": {
+      "direct": 4,
+      "compute": 4
+    },
+    "native_dword_control_verified": true,
+    "dword_counts": {
+      "direct": 2,
+      "compute": 2
+    }
+  },
+  "timestamp_result_sha256": "cd340b6128420343e18768fce662fa54aa11bef9ea9f6975614d4b3b84f7b013",
+  "clzero_install_observed": true,
+  "title_allocator_registration_markers": 1,
+  "title_pool_reset_markers": {
+    "direct": 1,
+    "compute": 0
+  },
+  "title_dword_domains": {
+    "native": 0,
+    "addressed": 0,
+    "xmem-arena": 0
+  },
+  "title_dword_unknown_rejections": 1,
+  "unsupported_callers": [
+    {
+      "interface": "GraphicsCommandList",
+      "slot": 74,
+      "return_rva": "0x2484b12"
+    },
+    {
+      "interface": "XboxDevice11Queue",
+      "slot": 35,
+      "return_rva": "0x248268f"
+    }
+  ],
+  "native_rtx_workload_observed": true,
+  "successful_presents": 0,
+  "vulkan_validation_errors": 0,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "evidence": "User-reported terminal output; raw logs and receipts remain local. The slot 71 rejection HRESULT in the actual game was not present in the pasted tail. Do not equate synthetic ERROR_NOT_FOUND with the title rejection."
+}
