@@ -141,6 +141,15 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
         },
         81 if b.len()==8=>result(p::retail_release_images(id,u64_at(b,0)),vec![]),
+        82 if b.len()==8=>{
+            let mut out=[0;3];let code=p::retail_typed_masks(id,u64_at(b,0),&mut out);
+            result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
+        83 if (40..=1032).contains(&b.len())&&(b.len()-8)%32==0=>{
+            let table:Vec<_>=b[8..].chunks_exact(32).map(|v|std::array::from_fn(|i|u32_at(v,i*4))).collect();
+            let mut out=0;let code=p::retail_capture_typed(id,u64_at(b,0),&table,&mut out);
+            result(code,out.to_le_bytes().to_vec())
+        },
         71 if (10..=2*1024*1024+8).contains(&b.len())=>{let mut out=0;let code=p::retail_compute_create(id,b,&mut out);result(code,out.to_le_bytes().to_vec())},
         24 if b.len()==8=>result(p::wh_native_graphics_destroy_v2(id,u64_at(b,0)),vec![]),
         25 if b.len()==8=>{let mut h=0;let code=unsafe{p::wh_native_heap_create_v2(id,u64_at(b,0),&mut h)};result(code,h.to_le_bytes().to_vec())},
@@ -382,6 +391,111 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,x,texelFetch(
         for id in images{call(22,&wide(&[id])).unwrap();}
         table[72..104].copy_from_slice(&keys[2]);assert!(call(80,&table).is_err());
         call(37,&pipeline).unwrap();call(15,&wide(&[buffer])).unwrap();call(2,&[]).unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3, the validation layer and glslc"]
+    fn mixed_uniform_tables_wire_vulkan(){
+        use std::{fs,process::{Command,Stdio}};
+        use sha2::{Digest,Sha256};
+        let words=|v:&[u32]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let wide=|v:&[u64]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let fixture=b"public synthetic mixed uniform image table";
+        let rts=words(&[1,1,24,1,104,0,0,0,36,3,44,0,1,3,1,2,1,1,5,1,0,2,1,7,1,1, 0,3,3,3,0,1,8,2,0,0,0,1,0]);
+        let mut root=b"DXBC".to_vec();root.resize(20,0);
+        root.extend(words(&[1,44+rts.len() as u32,1,36]));root.extend(b"RTS0");
+        root.extend(words(&[rts.len() as u32]));root.extend(rts);
+        if std::env::var_os("WH_TEST_UNIFORM_CHILD").is_none(){
+            // Run with process-local package paths even under parallel cargo test.
+            let dir=std::env::temp_dir().join(format!("wh-public-uniform-table-{}",std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            compiler.stdin.take().unwrap().write_all(br#"#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x=1) in;
+layout(set=1,binding=3) uniform texture2D src;
+layout(set=1,binding=1029,rgba32f) uniform writeonly image2D dst;
+layout(set=1,binding=2055,std140) uniform Params { vec4 mul; vec4 add; } params;
+layout(set=1,binding=3072) uniform sampler sample_state;
+void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/vec2(8,2);imageStore(dst,x,textureLod(sampler2D(src,sample_state),uv,0.0)*params.mul+params.add);}
+"#).unwrap();
+            let compiled=compiler.wait_with_output().unwrap();assert!(compiled.status.success());
+            let spv=compiled.stdout;
+            let mut pkg=b"WHCSO1\0\0".to_vec();
+            pkg.extend(words(&[1,root.len() as u32,fixture.len() as u32,spv.len() as u32,4]));
+            pkg.extend(&root);pkg.extend(fixture);pkg.extend(&spv);pkg.extend(words(&[1,3,0,1,1029,1,1,2055,2,1,3072,3]));
+            let hash=|bytes:&[u8]|Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
+            let meta=serde_json::json!([{"index":0,"root_sha256":hash(&root),"shader_sha256":hash(fixture),
+                "normalized_spirv_sha256":hash(&spv),"physical_resources":[
+                {"set":1,"register":3,"kind":0,"normalized_binding":3,"byte_offset":64},
+                {"set":1,"register":5,"kind":1,"normalized_binding":1029,"byte_offset":0},
+                {"set":1,"register":7,"kind":2,"normalized_binding":2055,"byte_offset":96}],"bindings":[
+                {"set":1,"binding":3,"kind":"sampled_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Unknown"},
+                {"set":1,"binding":1029,"kind":"storage_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Rgba32f"},
+                {"set":1,"binding":2055,"kind":"uniform_buffer","count":1},
+                {"set":1,"binding":3072,"kind":"sampler","count":1}]}]);
+            fs::write(dir.join("public.pkg"),&pkg).unwrap();
+            fs::write(dir.join("public.json"),meta.to_string()).unwrap();
+            let child=Command::new(std::env::current_exe().unwrap())
+                .args(["--exact","transport_tests::mixed_uniform_tables_wire_vulkan","--ignored","--nocapture"])
+                .env("WH_TEST_UNIFORM_CHILD","1").env("WORMHOLE_NATIVE_RETAIL_COMPUTE",dir.join("public.pkg"))
+                .env("WORMHOLE_NATIVE_RETAIL_BINDINGS",dir.join("public.json")).status().unwrap();
+            fs::remove_dir_all(&dir).unwrap();assert!(child.success());return;
+        }
+        let mut session=Session{id:None};let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
+        let mut call=|op,b:&[u8]|dispatch(&mut session,b"/",&arena,op,b,&mut scratch);
+        call(1,&words(&[0])).unwrap();
+        let mut request=words(&[root.len() as u32,fixture.len() as u32]);request.extend(root);request.extend(fixture);
+        let pipeline=call(71,&request).unwrap();assert!(call(79,&pipeline).is_err());assert_eq!(call(82,&pipeline).unwrap(),words(&[4,1,8]));
+        let mut images=Vec::new();let mut keys=Vec::new();
+        for flags in [0,4,0,4]{
+            let image=call(20,&words(&[8,2,2,flags])).unwrap();
+            let mut view=image.clone();view.extend(words(&[if flags==0{1}else{2},2,5768,9,0,1,0,1]));
+            keys.push(call(61,&view).unwrap());images.push(u64_at(&image,0));
+        }
+        let buffer=u64_at(&call(10,&wide(&[1024])).unwrap(),0);
+        let values=(0..256).map(|i|(i as f32)-30.0).collect::<Vec<_>>();
+        let mut write=wide(&[buffer,0]);write.extend(values.iter().flat_map(|v|v.to_le_bytes()));
+        call(11,&write).unwrap();
+        let uniforms=u64_at(&call(10,&wide(&[1024])).unwrap(),0);
+        let cbv=|id,offset,bytes|{let mut b=wide(&[id,offset,bytes]);b.extend(words(&[0x57484342,0]));b};
+        let mut data=wide(&[uniforms,0]);data.extend([2.0f32;4].into_iter().chain([1.0;4]).flat_map(f32::to_le_bytes));
+        call(11,&data).unwrap();
+        let mut data=wide(&[uniforms,256]);data.extend([3.0f32;4].into_iter().chain([7.0;4]).flat_map(f32::to_le_bytes));
+        call(11,&data).unwrap();
+        let mut table=pipeline.clone();table.extend(&keys[1]);table.extend([0;32]);table.extend(&keys[0]);table.extend(cbv(uniforms,0,32));
+        assert!(call(80,&table).is_err());
+        let first=u64_at(&call(83,&table).unwrap(),0);
+        table[8..40].copy_from_slice(&keys[3]);table[72..104].copy_from_slice(&keys[2]);
+        table[104..136].copy_from_slice(&cbv(uniforms,256,32));
+        let second=u64_at(&call(83,&table).unwrap(),0);
+        for bad in [cbv(uniforms,1,32),cbv(uniforms,0,0),cbv(uniforms,1024,32),cbv(u64::MAX,0,32),cbv(uniforms,0,65552)]{
+            table[104..136].copy_from_slice(&bad);assert!(call(83,&table).is_err());
+        }
+        assert!(call(83,&table[..104]).is_err());assert!(call(37,&pipeline).is_err());
+        assert!(call(15,&wide(&[uniforms])).is_err());
+        assert!(call(22,&wide(&[images[0]])).is_err());
+        let dispatch_row=|id,x|wide(&[79,id,x,2,1,0,0]);
+        assert!(call(40,&dispatch_row(first,8)).is_err());
+        let upload:Vec<_>=images.iter().enumerate().flat_map(|(i,&id)|wide(&[4,id,buffer,256*i as u64,128,0])).collect();
+        call(21,&upload).unwrap();
+        assert!(call(40,&dispatch_row(first,0)).is_err());
+        let mut ordered=dispatch_row(first,8);ordered.extend(wide(&[60,0,0,0,0,0,0]));ordered.extend(dispatch_row(second,8));
+        call(40,&ordered).unwrap();
+        for (src,dst) in [(0,1),(2,3)]{
+            call(21,&wide(&[2,images[dst],buffer,256*dst as u64,128,0])).unwrap();
+            let mut read=wide(&[buffer,256*dst as u64]);read.extend(words(&[256]));
+            let (mul,add)=if src==0{(2.0,1.0)}else{(3.0,7.0)};
+            let expected:Vec<_>=values[64*src..64*(src+1)].iter().flat_map(|v|(v*mul+add).to_le_bytes()).collect();
+            assert_eq!(call(12,&read).unwrap(),expected);
+        }
+        for snapshot in [first,second]{
+            call(81,&wide(&[snapshot])).unwrap();assert!(call(40,&dispatch_row(snapshot,8)).is_err());
+        }
+        for id in images{call(22,&wide(&[id])).unwrap();}
+        table[104..136].copy_from_slice(&cbv(uniforms,0,32));assert!(call(83,&table).is_err());
+        call(15,&wide(&[uniforms])).unwrap();call(37,&pipeline).unwrap();call(15,&wide(&[buffer])).unwrap();call(2,&[]).unwrap();
+        println!("V07 MIXED_UNIFORM_WIRE PASS bytes=512 snapshots=2");
     }
     #[test]fn scratch_retention_bound(){
         let mut buffer=vec![7;4096];let cap=buffer.capacity();
