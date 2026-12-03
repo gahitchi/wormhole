@@ -2651,14 +2651,23 @@ static HRESULT typed_texture_preflight(TypedSnapshot *t){
         TypedProjection *q=&p[used++];q->resource=r;q->count=WH_MAX_RUNS;
         hr=project_retail(r,r->xg_addressed?0:t->offsets[i],r->xg_addressed?r->xg_bytes:t->ranges[i],&q->lease,q->runs,&q->count);
         if(FAILED(hr))break;
+        if(!q->count||q->count>WH_MAX_RUNS){hr=E_INVALIDARG;break;}
         if(r->xg_addressed&&(t->masks[1]&bit)&&q->lease.module&&!GetProcAddress(q->lease.module,"TuxBoxNotePhysicalWrite")){hr=E_NOTIMPL;break;}
+        uint64_t expected=r->xg_addressed?r->xg_bytes:t->ranges[i],projected=0;
         for(uint32_t a=0;a<q->count&&SUCCEEDED(hr);a++){
-            WhBackingRun x=q->runs[a];if(!writable_run(x.address,x.bytes)){hr=E_ACCESSDENIED;break;}
+            WhBackingRun x=q->runs[a];
+            if(!x.bytes||x.bytes>expected-projected||x.bytes>UINT64_MAX-x.address||!writable_run(x.address,x.bytes)){hr=E_ACCESSDENIED;break;}
+            projected+=x.bytes;
+            for(uint32_t b=0;b<a;b++){
+                WhBackingRun y=q->runs[b];
+                if(x.address<y.address+y.bytes&&y.address<x.address+x.bytes){hr=E_INVALIDARG;break;}
+            }
             for(unsigned j=0;j+1<used&&SUCCEEDED(hr);j++)for(uint32_t b=0;b<p[j].count;b++){
                 WhBackingRun y=p[j].runs[b];
                 if(x.address<y.address+y.bytes&&y.address<x.address+x.bytes){hr=E_INVALIDARG;break;}
             }
         }
+        if(SUCCEEDED(hr)&&projected!=expected)hr=E_INVALIDARG;
     }
     for(unsigned i=0;i<used;i++)wh_backing_release(&p[i].lease);
     free(p);return hr;
@@ -2797,6 +2806,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 if(op<64||op>=128)fatal("addressed CBV dispatch order");
                 ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
                 if(!t)fatal("missing typed snapshot");
+                if(FAILED(typed_texture_preflight(t)))fatal("typed texture projection changed before dispatch");
                 for(unsigned k=0;k<32;k++){
                     Resource *r=t->owners[k];if(!r)continue;
                     if(r->retail_addressed){
