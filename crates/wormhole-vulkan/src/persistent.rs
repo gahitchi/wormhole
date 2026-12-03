@@ -115,7 +115,7 @@ mod placement_index_tests{
 // Each image heap owns its nonoverlapping physical extents. The range
 // inventory is also the retention count; no separate counter can drift.
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,ranges:BTreeMap<u64,(u64,u64)>}
-struct Placed{heap:u64,offset:u64,size:u64,reserved:u64}
+struct Placed{heap:u64,offset:u64,size:u64,reserved:u64,pin:std::sync::Arc<()>}
 const PLACEMENT_ALIGN:u64=65536;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum ImageDimension { Line { mips:u32 }, Plane, Volume }
@@ -921,7 +921,7 @@ impl Store{
     fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
-        if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
+        if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::UNIFORM_BUFFER;}
         if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
         let mut memory=vk::DeviceMemory::null();
@@ -1029,7 +1029,7 @@ impl Store{
         if placement_conflicts(&h.ranges,offset,end){return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let count=h.views.checked_add(1).ok_or(Error::Limit)?;
-        self.placed.insert(id,Placed{heap,offset,size,reserved});self.next=next;
+        self.placed.insert(id,Placed{heap,offset,size,reserved,pin:std::sync::Arc::new(())});self.next=next;
         let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
         h.ranges.insert(offset,(end,id));h.views=count;
         println!("V06J PLACED_CREATE heap={heap} id={id} offset={offset} bytes={size}");
@@ -1062,6 +1062,7 @@ impl Store{
             return Ok(());
         }
         let p=self.placed.get(&id).ok_or(Error::Invalid)?;
+        if std::sync::Arc::strong_count(&p.pin)>1{return Err(Error::Invalid);}
         let heap=p.heap;let offset=p.offset;
         let h=self.heaps.get_mut(&heap).ok_or(Error::Backend)?;
         if h.ranges.get(&offset).copied()!=Some((offset+p.reserved,id)){return Err(Error::Backend);}
@@ -1993,13 +1994,23 @@ impl Store{
         println!("V07 RETAIL_COMPUTE_PSO index={index} id={id}");Ok(id)
     }
     pub(crate) fn image_binding_masks(&self,pipeline:u64)->Result<[u32;2]>{
+        let [read,write,uniform]=self.typed_binding_masks(pipeline)?;
+        if uniform!=0{return Err(Error::Invalid);}
+        Ok([read,write])
+    }
+    pub(crate) fn typed_binding_masks(&self,pipeline:u64)->Result<[u32;3]>{
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
-        let mut masks=[0;2];
+        let mut masks=[0;3];
         for r in plan.requirements(){
             if matches!(r.source,crate::retail_descriptor::Source::StaticSampler{..}){continue;}
             let crate::retail_descriptor::Source::Table{root_parameter:0,byte_offset}=r.source else{return Err(Error::Invalid)};
-            let access=usize::from(r.binding.kind==crate::retail_descriptor::Kind::StorageImage);
+            let access=match r.binding.kind{
+                crate::retail_descriptor::Kind::SampledImage=>0,
+                crate::retail_descriptor::Kind::StorageImage=>1,
+                crate::retail_descriptor::Kind::UniformBuffer=>2,
+                _=>return Err(Error::Invalid),
+            };
             masks[access]|=1u32.checked_shl(byte_offset/32).ok_or(Error::Limit)?;
         }
         Ok(masks)
@@ -2012,8 +2023,8 @@ impl Store{
         let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
         let plan=lib.dispatch_plan(index).ok_or(Error::Invalid)?;
         let native=lib.pipeline(index).ok_or(Error::Invalid)?;
-        let masks=self.image_binding_masks(pipeline)?;
-        if table.len()!=(32-(masks[0]|masks[1]).leading_zeros()) as usize{return Err(Error::Invalid);}
+        let masks=self.typed_binding_masks(pipeline)?;
+        if table.len()!=(32-(masks[0]|masks[1]|masks[2]).leading_zeros()) as usize{return Err(Error::Invalid);}
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
         let error=|e|match e{vd::Error::Vulkan(v)=>Error::from(v),_=>Error::Invalid};
         let layout=lib.layout(index).ok_or(Error::Invalid)?;
@@ -2034,6 +2045,20 @@ impl Store{
             let slot=byte_offset/32;
             let write=(masks[1]>>slot)&1!=0;
             let key=table.get(slot as usize)?;
+            if (masks[2]>>slot)&1!=0{
+                // Canonical native CBV record, not an Xbox physical address.
+                // Only live placed buffers with real uniform-buffer usage.
+                if !self.bda||key[6]!=0x57484342||key[7]!=0{return None;}
+                let wide=|i:usize|u64::from(key[i])|(u64::from(key[i+1])<<32);
+                let (buffer_id,offset,bytes)=(wide(0),wide(2),wide(4));
+                if offset%256!=0||bytes==0||bytes%256!=0||bytes>65536{return None;}
+                let p=self.placed.get(&buffer_id)?;
+                let b=self.live.get(&p.heap)?;
+                let base=b.offset.checked_add(p.offset)?;
+                let buffer_bytes=if b.arena_slot.is_some(){self.arena.as_ref()?.backing.size}else{b.size};
+                return Some(vd::Resolved{view:rd::View::Uniform{resource:rd::Resource{id:buffer_id,generation:1},
+                    offset,bytes,resource_bytes:p.size},native:vd::NativeView::Uniform{buffer:b.handle,base,buffer_bytes},pin:p.pin.clone()});
+            }
             let view=self.resolve_descriptor_view(key,if write{2}else{1})?;
             let resource=view.view.resource().id;
             let image=self.images.get(&resource)?;
@@ -2680,6 +2705,11 @@ impl Store{
                         }
                         for w in batch.batch.snapshot().writes(){
                             if matches!(w.view,crate::retail_descriptor::View::Sampler{..}){continue;}
+                            if let crate::retail_descriptor::View::Uniform{resource,offset,bytes,..}=w.view{
+                                let placed=self.placed.get(&resource.id).ok_or(Error::Invalid)?;
+                                if offset.checked_add(bytes).is_none_or(|end|end>placed.size)||std::sync::Arc::strong_count(&placed.pin)<2{return Err(Error::Backend);}
+                                continue;
+                            }
                             let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
                             let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
                             if image.dimension.is_line(){

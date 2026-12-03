@@ -66,7 +66,7 @@ typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
 #define WH_TIMESTAMP_OPS 63u
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
-typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask; Resource *images[32]; UINT groups[3]; } TypedDispatch;
+typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask,uniform_mask; Resource *images[32]; UINT groups[3]; } TypedDispatch;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; TypedDispatch *typed; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
  * Empty bounds route commands through the vtable. Keep guest writes away
@@ -2504,26 +2504,40 @@ static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch
     if(!x||!y||!z||x>65535||y>65535||z>65535||!root_equal(l->pipeline->root,l->compute_root)||!h||!l->args.table_handle)return E_INVALIDARG;
     uint64_t base=gpu_handle(h),handle=l->args.table_handle;
     if(!base||handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
-    uint8_t input[8+32*32]={0},masks[8],result[8];
+    uint8_t input[8+32*32]={0},masks[12],result[8];
     wh_put64(input,l->pipeline->id);
-    HRESULT hr=status(wh_rpc_call(&d->rpc,79,input,8,masks,sizeof(masks)));
+    HRESULT hr=status(wh_rpc_call(&d->rpc,87,input,8,masks,sizeof(masks)));
     if(FAILED(hr))return hr;
-    uint32_t reads=wh_get32(masks),writes=wh_get32(masks+4),active=reads|writes;
-    if(!active||(reads&writes))return E_NOTIMPL;
+    uint32_t reads=wh_get32(masks),writes=wh_get32(masks+4),uniforms=wh_get32(masks+8),active=reads|writes|uniforms;
+    if(!active||(reads&writes)||((reads|writes)&uniforms))return E_NOTIMPL;
+    /* Xbox physical CBV records require separate guest-address/backing
+     * qualification. The existing native base descriptors have exact owners. */
+    if(h->free_arena&&uniforms)return E_NOTIMPL;
     unsigned slots=0;for(uint32_t n=active;n;n>>=1)slots++;
     uint64_t first=(handle-base)/WH_DESCRIPTOR_STRIDE;
     if(first>=h->desc.NumDescriptors||slots>h->desc.NumDescriptors-first)return E_INVALIDARG;
     TypedDispatch *t=calloc(1,sizeof(*t));if(!t)return E_OUTOFMEMORY;
-    t->refs=1;t->device=d;t->read_mask=reads;t->write_mask=writes;t->groups[0]=x;t->groups[1]=y;t->groups[2]=z;
+    t->refs=1;t->device=d;t->read_mask=reads;t->write_mask=writes;t->uniform_mask=uniforms;t->groups[0]=x;t->groups[1]=y;t->groups[2]=z;
     AcquireSRWLockShared(&d->heap_lock);
     if(h->free_arena)memcpy(input+8,(const void *)(uintptr_t)handle,slots*WH_DESCRIPTOR_STRIDE);
     else for(unsigned k=0;k<slots;k++)if(active&(1u<<k)){
         Descriptor *v=&h->slots[first+k];
-        if(v->kind!=((writes&(1u<<k))?VIEW_NATIVE_UAV:VIEW_NATIVE_SRV)){hr=E_INVALIDARG;break;}
-        memcpy(input+8+k*32,v->data.native_key,32);
+        if(uniforms&(1u<<k)){
+            Resource *r=v->resource;
+            if(v->kind!=VIEW_CBV||!r||!r->va||!r->placed||r->backing||r->mapped||
+               r->retail_addressed||r->reserved||!resource_resident(r)||
+               r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||v->data.cbv.BufferLocation<r->va){hr=E_INVALIDARG;break;}
+            uint64_t offset=v->data.cbv.BufferLocation-r->va,bytes=v->data.cbv.SizeInBytes;
+            if(offset%256||!bytes||bytes%256||bytes>65536||!range(r,offset,bytes)){hr=E_INVALIDARG;break;}
+            uint8_t *key=input+8+k*32;wh_put64(key,r->id);wh_put64(key+8,offset);wh_put64(key+16,bytes);wh_put32(key+24,0x57484342);
+            addref(&r->obj);t->images[k]=r;
+        }else{
+            if(v->kind!=((writes&(1u<<k))?VIEW_NATIVE_UAV:VIEW_NATIVE_SRV)){hr=E_INVALIDARG;break;}
+            memcpy(input+8+k*32,v->data.native_key,32);
+        }
     }
     ReleaseSRWLockShared(&d->heap_lock);
-    for(unsigned k=0;SUCCEEDED(hr)&&k<slots;k++)if(active&(1u<<k)){
+    for(unsigned k=0;SUCCEEDED(hr)&&k<slots;k++)if((reads|writes)&(1u<<k)){
         Resource *r=retain_native_view_owner(d,wh_get32(input+8+k*32));
         if(!r){hr=E_INVALIDARG;break;}
         t->images[k]=r;
@@ -2756,7 +2770,12 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 if(k==used){if(used==256)fatal("too many typed image resources");resources[used]=r;states[used++]=r->state;}
                 if(r->mapped||!resource_resident(r)||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed)
                     fatal("typed compute resource ownership changed");
-                if(t->write_mask&(1u<<slot)){
+                if(t->uniform_mask&(1u<<slot)){
+                    // Native default buffers in COMMON may promote for CBV reads.
+                    if(!r->placed||r->reserved||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+                       (states[k]!=D3D12_RESOURCE_STATE_COMMON&&!(states[k]&D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER)))
+                        fatal("typed compute CBV state mismatch");
+                }else if(t->write_mask&(1u<<slot)){
                     if(states[k]!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS)fatal("typed compute UAV state mismatch");
                 }else if(!(states[k]&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)||
                     (states[k]&~(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)))

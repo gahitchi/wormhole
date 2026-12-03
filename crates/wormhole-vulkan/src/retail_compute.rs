@@ -277,7 +277,7 @@ impl Library{
         let mut table=false;
         for r in plan.requirements(){
             match (r.shape,r.source){
-                (rd::Shape::Image{..},rd::Source::Table{..})=>table=true,
+                (rd::Shape::Image{..}|rd::Shape::Uniform,rd::Source::Table{..})=>table=true,
                 (rd::Shape::Sampler,rd::Source::StaticSampler{space,register})=>{
                     self.pipelines.get(&index)?.samplers.get(&(space,register))?;
                 },

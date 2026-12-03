@@ -148,6 +148,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=[0;2];let code=p::retail_image_masks(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
+        87 if b.len()==8=>{
+            let mut out=[0;3];let code=p::retail_typed_masks(id,u64_at(b,0),&mut out);
+            result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
         80 if (40..=1032).contains(&b.len())&&(b.len()-8)%32==0=>{
             let table:Vec<_>=b[8..].chunks_exact(32).map(|v|std::array::from_fn(|i|u32_at(v,i*4))).collect();
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
@@ -472,6 +476,7 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,x,texelFetch(
         call(1,&words(&[0])).unwrap();
         let mut request=words(&[root.len() as u32,fixture.len() as u32]);request.extend(root);request.extend(fixture);
         let pipeline=call(71,&request).unwrap();assert_eq!(call(79,&pipeline).unwrap(),words(&[4,1]));
+        assert_eq!(call(87,&pipeline).unwrap(),words(&[4,1,0]));assert!(call(87,&pipeline[..7]).is_err());
         let mut images=Vec::new();let mut keys=Vec::new();
         for flags in [0,4,0,4]{
             let image=call(20,&words(&[8,2,2,flags])).unwrap();

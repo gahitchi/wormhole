@@ -112,6 +112,20 @@ jobs:
           export WORMHOLE_NATIVE_RETAIL_BINDINGS="$RUNNER_TEMP/public-sampler/public.json"
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-sampler" --marker "V07 STATIC SAMPLER PASS linear_midpoints=112 clamp_edges=16" --guest-marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=2 invalid=2" --guest-marker "V07 PRODUCTION TYPED DEFERRED PASS list_released=1 allocator_retained=1" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
           timeout 45s wineserver -w
+      - name: Execute combined native CBV sampler and image dataflow
+        run: |
+          set -euo pipefail
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/timestamp-base-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='d3d12_xs=n;mscoree=d;mshtml=d'
+          export WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_TEST_TYPED_SAMPLER=1 WORMHOLE_TEST_TYPED_COMPUTE_QUEUE=1 WORMHOLE_TEST_TYPED_UNIFORM=1
+          python3 tools/native-vulkan/prepare_public_typed_compute.py "$RUNNER_TEMP/public-uniform" --sampler --uniform
+          export WORMHOLE_NATIVE_RETAIL_COMPUTE="$RUNNER_TEMP/public-uniform/public.pkg"
+          export WORMHOLE_NATIVE_RETAIL_BINDINGS="$RUNNER_TEMP/public-uniform/public.json"
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-uniform" --marker "V07 NATIVE CBV PASS placed_offset=65536 ranges=256,512 exact_floats=128" --guest-marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=2 invalid=2" --guest-marker "V07 PRODUCTION TYPED DEFERRED PASS list_released=1 allocator_retained=1" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
+          timeout 45s wineserver -w
       - name: Retain software evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -129,4 +143,5 @@ jobs:
             ${{ runner.temp }}/typed-guest/*.log
             ${{ runner.temp }}/typed-deferred/*.log
             ${{ runner.temp }}/typed-sampler/*.log
+            ${{ runner.temp }}/typed-uniform/*.log
           if-no-files-found: warn

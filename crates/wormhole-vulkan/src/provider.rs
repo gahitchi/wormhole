@@ -371,6 +371,9 @@ pub fn retail_xg_read(id:u64,image:u64,original:&[u8],out:&mut [u8])->i32{
 pub fn retail_image_masks(id:u64,pipeline:u64,out:&mut [u32;2])->i32{
     status(||{*out=metadata_call(id,|s|s.image_binding_masks(pipeline))?;Ok(())})
 }
+pub fn retail_typed_masks(id:u64,pipeline:u64,out:&mut [u32;3])->i32{
+    status(||{*out=metadata_call(id,|s|s.typed_binding_masks(pipeline))?;Ok(())})
+}
 pub fn retail_capture_images(id:u64,pipeline:u64,table:&[crate::descriptor::Key],out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.capture_image_table(pipeline,table))?;Ok(())})
 }
