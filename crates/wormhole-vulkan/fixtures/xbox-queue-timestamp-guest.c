@@ -143,14 +143,20 @@ static int external_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,1,dst2,8);
     METHOD(list,72,TimestampAt)(list,(UINT64)(uintptr_t)(memory+32),0,0,1);
     METHOD(list,15,Copy)(list,readback,32,upload,32,32);
+    /* Resolve -> external mirror read -> external mirror write -> readback.
+     * Each subsequent command must see the just-published value. */
+    METHOD(list,15,Copy)(list,dst2,24,dst,8,8);
+    METHOD(list,15,Copy)(list,readback,48,dst2,24,8);
     CHECK(METHOD(list,9,NoArg)(list)==S_OK);
     for(unsigned i=0;i<128;i++)CHECK(memory[i]==0xa7);
     METHOD(queue,10,Execute)(queue,1,&list);
     UINT64 a,b,c,d;memcpy(&a,memory+8,8);memcpy(&b,memory+16,8);memcpy(&c,memory+32,8);memcpy(&d,memory+72,8);
     CHECK(a==b&&a==d&&a!=UINT64_C(0xa7a7a7a7a7a7a7a7)&&c!=UINT64_C(0xa7a7a7a7a7a7a7a7));
-    for(unsigned i=0;i<128;i++)if(i<8||(i>=24&&i<32)||(i>=40&&i<72)||i>=80)CHECK(memory[i]==0xa7);
+    UINT64 dependent;memcpy(&dependent,memory+88,8);CHECK(dependent==a);
+    for(unsigned i=0;i<128;i++)if(i<8||(i>=24&&i<32)||(i>=40&&i<72)||(i>=80&&i<88)||i>=96)CHECK(memory[i]==0xa7);
     mapped=NULL;CHECK(METHOD(readback,8,Map)(readback,0,&full,&mapped)==S_OK&&mapped);
-    for(unsigned i=0;i<64;i++)CHECK(((unsigned char *)mapped)[i]==(unsigned char)(i^0x5a));
+    for(unsigned i=0;i<64;i++)if(i<48||i>=56)CHECK(((unsigned char *)mapped)[i]==(unsigned char)(i^0x5a));
+    UINT64 copied;memcpy(&copied,(unsigned char *)mapped+48,8);CHECK(copied==a);
     METHOD(readback,9,Unmap)(readback,0,&empty);
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(heap,2,Release)(heap));
@@ -160,7 +166,7 @@ static int external_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(!METHOD(readback,2,Release)(readback));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     CHECK(VirtualFree(memory,0,MEM_RELEASE));
-    printf("V07 GUEST_EXTERNAL_TIMESTAMP PASS type=%u queries=4 destinations=2 guards=1 native_copies=2\n",(unsigned)type);
+    printf("V07 GUEST_EXTERNAL_TIMESTAMP PASS type=%u queries=4 destinations=2 guards=1 native_copies=2 dependent_copies=2\n",(unsigned)type);
     return 0;
 }
 int main(void){

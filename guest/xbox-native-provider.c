@@ -2703,12 +2703,97 @@ static void preflight_timestamp_backings(UINT count,List *const *lists){
     wh_timestamp_projection_clear(&plan);
     if(!valid)fatal("aliased timestamp backing ranges unsupported");
 }
+/* A dependent external copy must see the latest CPU-visible backing,
+ * including timestamp results from another mirror. Preflight every copy
+ * projection before any work. The scheduler serializes guest queue calls;
+ * CPU access/remapping still requires external synchronization. */
+static void preflight_timestamp_copies(UINT count,List *const *lists){
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
+        Copy *c=&lists[i]->copies[j];
+        if(!c->src->backing&&!c->dst->backing)continue;
+        if(!backing_live(c->src)||!backing_live(c->dst)||
+           c->n>(WH_MAX_RUNS-1)*WH_PAGE)fatal("invalid timestamp copy backing");
+        WhBacking src_lease={0},dst_lease={0};
+        WhBackingRun src[WH_MAX_RUNS],dst[WH_MAX_RUNS];
+        uint32_t ns=WH_MAX_RUNS,nd=WH_MAX_RUNS;
+        HRESULT hr=S_OK;
+        if(c->src->backing)hr=project_virtual(c->src,c->so,c->n,&src_lease,src,&ns);
+        if(SUCCEEDED(hr)&&c->dst->backing)hr=writable_projection(c->dst,c->doff,c->n,&dst_lease,dst,&nd);
+        if(SUCCEEDED(hr)&&c->src->backing&&c->dst->backing)
+            for(uint32_t a=0;a<ns;a++)for(uint32_t b=0;b<nd;b++)
+                if(src[a].address<dst[b].address+dst[b].bytes&&dst[b].address<src[a].address+src[a].bytes)
+                    hr=E_INVALIDARG;
+        wh_backing_release(&src_lease);wh_backing_release(&dst_lease);
+        if(FAILED(hr))fatal("invalid or overlapping external timestamp copy projection");
+    }
+}
+static void flush_timestamp_rows(Device *d,uint8_t *packet,size_t *rows){
+    if(*rows&&wh_rpc_call(&d->rpc,40,packet,*rows*56,NULL,0))fatal("native timestamp segment failed");
+    *rows=0;
+}
+/* Split only at CPU-visible dependency boundaries. Native-only rows
+ * remain batched, including writes preceding a resolve. Each segment
+ * is host-preflighted; an error is fatal, not an atomic rollback of
+ * earlier completed segments. */
+static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const *lists,size_t capacity){
+    Device *d=queue->obj.parent;
+    if(!capacity||capacity>6464)fatal("invalid timestamp segment capacity");
+    uint8_t *packet=calloc(capacity,56);
+    if(!packet)fatal("timestamp segment allocation");
+    size_t rows=0;unsigned writes=0,external_copies=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+        List *l=lists[i];unsigned op=l->ordered[j];
+        uint8_t *p=packet+rows*56;
+        memset(p,0,56);
+        if(op>=ORDER_TIMESTAMP_FIRST){
+            unsigned index=op-ORDER_TIMESTAMP_FIRST;
+            if(index>=l->timestamp_count)fatal("invalid timestamp segment index");
+            TimestampOp *c=&l->timestamps[index];
+            wh_put64(p,c->dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE);
+            wh_put64(p+8,c->heap->id);wh_put64(p+16,c->first);
+            if(c->dst){
+                wh_put64(p+24,c->count);wh_put64(p+32,c->dst->id);wh_put64(p+40,c->offset);
+            }
+            rows++;
+            if(c->dst&&c->dst->backing){
+                flush_timestamp_rows(d,packet,&rows);
+                if(FAILED(download_virtual(c->dst,c->offset,(uint64_t)c->count*8)))
+                    fatal("dependent timestamp writeback failed");
+                writes+=c->count;
+            }
+        }else if(op==ORDER_GLOBAL_BARRIER){
+            wh_put64(p,WIRE_GLOBAL_BARRIER);rows++;
+        }else if(op<64&&op<l->count){
+            Copy *c=&l->copies[op];
+            int external=c->src->backing||c->dst->backing;
+            if(external){
+                flush_timestamp_rows(d,packet,&rows);
+                if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))
+                    fatal("dependent timestamp source upload failed");
+                p=packet;memset(p,0,56);
+            }
+            wh_put64(p,16);wh_put64(p+8,c->src->id);wh_put64(p+16,c->so);
+            wh_put64(p+24,c->dst->id);wh_put64(p+32,c->doff);wh_put64(p+40,c->n);
+            rows++;
+            if(external){
+                flush_timestamp_rows(d,packet,&rows);
+                if(c->dst->backing&&FAILED(download_virtual(c->dst,c->doff,c->n)))
+                    fatal("dependent timestamp copy writeback failed");
+                if(!backing_live(c->src)||!backing_live(c->dst))fatal("dependent timestamp backing retired");
+                external_copies++;
+            }
+        }else fatal("unsupported timestamp segment operation");
+    }
+    flush_timestamp_rows(d,packet,&rows);free(packet);
+    queue->ticket=0;
+    printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
+}
 static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,total_timestamps=0;
-    int timestamp_backing=0;
+    int timestamp_backing=0,external_copy=0;
     size_t resolved_queries=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
@@ -2727,7 +2812,15 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
-        for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
+        for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)external_copy=1;
+    }
+    if(external_copy){
+        if(!timestamp_backing||total_dispatch||total_image||!d->xmem_writeback)
+            fatal("XMem mixed copy unsupported");
+        preflight_timestamp_backings(count,lists);
+        preflight_timestamp_copies(count,lists);
+        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers);
+        return;
     }
     // Native-only copy/compute may share the ordered packet with external
     // timestamp resolves: their operands cannot observe or overwrite the
