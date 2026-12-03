@@ -26,6 +26,7 @@ struct wh_vm_hold
 struct wh_vm_state
 {
     uint64_t serial;
+    unsigned active_views;
     struct wh_vm_view views[WH_VM_VIEWS];
     struct wh_vm_hold holds[WH_VM_HOLDS];
 };
@@ -33,7 +34,7 @@ struct wh_vm_state
 static inline struct wh_vm_view *wh_vm_by_identity(struct wh_vm_state *s, const void *identity)
 {
     unsigned i;
-    if (!identity) return NULL;
+    if (!identity || !s->active_views) return NULL;
     for (i = 0; i < WH_VM_VIEWS; ++i)
         if (s->views[i].identity == identity) return &s->views[i];
     return NULL;
@@ -42,6 +43,7 @@ static inline struct wh_vm_view *wh_vm_by_identity(struct wh_vm_state *s, const 
 static inline struct wh_vm_view *wh_vm_overlap(struct wh_vm_state *s, uintptr_t base, size_t size)
 {
     unsigned i;
+    if (!s->active_views) return NULL;
     if (!size) size = 1;
     for (i = 0; i < WH_VM_VIEWS; ++i)
     {
@@ -66,6 +68,7 @@ static inline enum wh_vm_result wh_vm_register(struct wh_vm_state *s, const void
     for (i = 0; i < WH_VM_VIEWS && s->views[i].identity; ++i) {}
     if (i == WH_VM_VIEWS || s->serial == UINT64_MAX) return WH_LIMIT;
     s->views[i] = (struct wh_vm_view){identity, base, ++s->serial, 0};
+    ++s->active_views;
     return WH_OK;
 }
 
@@ -128,6 +131,7 @@ static inline unsigned wh_vm_revoke(struct wh_vm_state *s, const void *identity)
     if (!v) return 0;
     active = v->holds;
     *v = (struct wh_vm_view){0};
+    --s->active_views;
     return active;
 }
 #endif
