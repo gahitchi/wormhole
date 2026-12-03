@@ -69,6 +69,45 @@ int main(void){
     wh_put64(b,cb.id);CHECK(wh_rpc_call(&d.rpc,28,b,8,NULL,0)==-1);
     InterlockedDecrement(&clone->allocator->deferred);release(&clone->obj);
     CHECK(images[0].obj.refs==1&&images[1].obj.refs==1&&cb.obj.refs==1);
+    /* Real addressed CBV: the inaccessible neighboring page must never
+     * be copied. Record before the CPU writes the final constant values. */
+    CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC=1"));
+    BYTE *memory=VirtualAlloc(NULL,8192,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory);
+    DWORD old;CHECK(VirtualProtect(memory+4096,4096,PAGE_NOACCESS,&old));
+    D3D12_RESOURCE_DESC shape={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=8192,.Height=1,
+        .DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    Resource *addressed=NULL;
+    CHECK(SUCCEEDED(retail_address_buffer(&d,(uintptr_t)memory,&shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&addressed)));
+    CHECK(addressed&&addressed->typed_registered);
+    retail_srv(&d,&images[0],NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+64});
+    retail_uav(&d,&images[1],NULL,NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base});
+    desc.BufferLocation=(uintptr_t)memory+256;
+    retail_cbv(&d,&desc,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+96});
+    List addressed_list={0};addressed_list.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};
+    addressed_list.phase=OPEN;addressed_list.allocator=&alloc;
+    bind_compute_root(&addressed_list,root);bind_pipeline(&addressed_list,&pipeline);
+    bind_descriptor_heaps(&addressed_list,1,heaps);
+    bind_compute_table(&addressed_list,0,(D3D12_GPU_DESCRIPTOR_HANDLE){.ptr=heap.base});
+    /* Reject even a partial overlap with a second registered owner. */
+    Resource *overlap=NULL;shape.Width=32;
+    CHECK(SUCCEEDED(retail_address_buffer(&d,(uintptr_t)memory+272,&shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&overlap)));
+    TypedSnapshot *invalid=NULL;CHECK(FAILED(capture_typed_guest(&addressed_list,&invalid))&&!invalid);
+    release(&overlap->obj);
+    dispatch_compute(&addressed_list,8,2,1);CHECK(SUCCEEDED(addressed_list.error)&&addressed_list.dispatch_count==1);
+    addressed_list.phase=CLOSED;
+    List *addressed_submitted[]={&addressed_list};
+    for(unsigned pass=0;pass<2;pass++){
+        float mul=pass?4.0f:3.0f,add=pass?-2.0f:7.0f;
+        float live[8]={mul,mul,mul,mul,add,add,add,add};memcpy(memory+256,live,sizeof(live));
+        execute_ordered(&q,1,addressed_submitted);
+        for(unsigned j=0;j<6;j++)wh_put64(b+8*j,row[j]);CALL(21,b,48,NULL,0);
+        wh_put64(b,staging);wh_put64(b+8,256);wh_put32(b+16,sizeof(output));CALL(12,b,20,output,sizeof(output));
+        for(unsigned i=0;i<64;i++)CHECK(output[i]==pixels[i]*mul+add);
+    }
+    clear_list(&addressed_list);free(addressed_list.dispatches);
+    CHECK(addressed->obj.refs==1);release(&addressed->obj);
+    CHECK(VirtualFree(memory,0,MEM_RELEASE));
+    puts("V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1");
     for(unsigned i=0;i<2;i++){typed_unregister(&images[i]);wh_put64(b,images[i].id);CALL(22,b,8,NULL,0);}
     typed_unregister(&cb);wh_put64(b,cb.id);CALL(28,b,8,NULL,0);
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
