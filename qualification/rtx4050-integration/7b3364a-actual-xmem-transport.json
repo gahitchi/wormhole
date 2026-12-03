@@ -1,0 +1,37 @@
+{
+  "scope": "isolated_actual_xmem_transport_resolution",
+  "revision": "7b3364aaf96f59a3466cb577656b645deef2e06b",
+  "original_sha256": "f261071a6334e593c4c8aad26c191c67b89bb7dc8475a963aea9a6b99afe2f17",
+  "wine": "11.23",
+  "original_exports": 53,
+  "bridge_exports": 60,
+  "first_failed": {
+    "name": "XMemSetWinHttpHooks",
+    "ordinal": 33,
+    "original_name_resolved": false,
+    "original_ordinal_resolved": false,
+    "error": 127
+  },
+  "forwarder": {
+    "bridge_name_resolved": false,
+    "bridge_ordinal_resolved": false,
+    "exit": 1
+  },
+  "import_thunks": {
+    "bridge_name_resolved": true,
+    "bridge_ordinal_resolved": true,
+    "exit": 1,
+    "underlying_target_verified": false
+  },
+  "static_build_passed": true,
+  "runtime_passed": false,
+  "gpu_execution_attempted": false,
+  "production_authorized": false,
+  "sha256": {
+    "forwarder-build.log": "66e1c2813dd7918943c4d308bd430b46b9e7c942692f4888b5e1b42f2dacad43",
+    "forwarder-probe.log": "c5b57564a8e65fb461b570944bed62d4305764ab252b5246be8539066f229598",
+    "import-thunks-build.log": "66e1c2813dd7918943c4d308bd430b46b9e7c942692f4888b5e1b42f2dacad43",
+    "import-thunks-probe.log": "ca1498cf5a6212315ad9d2c13bdf0128a268eda3f76519f8b1ae7217fd909e32"
+  },
+  "evidence": "User-reported local terminal output; no raw binary/log published."
+}

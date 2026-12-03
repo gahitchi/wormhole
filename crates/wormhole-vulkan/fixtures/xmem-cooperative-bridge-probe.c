@@ -36,7 +36,7 @@ static int thunk_matches(HMODULE bridge,FARPROC entry,FARPROC expected){
 int main(void){
     HMODULE actual=LoadLibraryW(L"wh_actual_xmem.dll"),bridge=LoadLibraryW(L"xmem.dll");
     CHECK(bridge&&actual&&bridge!=actual);
-    unsigned forwarded=0;
+    unsigned forwarded=0,unresolved=0,mismatched=0;
     for(unsigned i=0;i<sizeof(original_exports)/sizeof(original_exports[0]);i++){
         const char *n=original_exports[i].name;
         WORD o=(WORD)original_exports[i].ordinal;
@@ -47,16 +47,26 @@ int main(void){
         if(!p||!q||p!=po||q!=qo){
             fprintf(stderr,"V07 XMEM RESOLUTION FAIL name=%s ordinal=%u bridge_name=%u bridge_ord=%u actual_name=%u actual_ord=%u errors=%lu,%lu,%lu,%lu\n",
                     n,(unsigned)o,p!=NULL,po!=NULL,q!=NULL,qo!=NULL,(unsigned long)ep,(unsigned long)epo,(unsigned long)eq,(unsigned long)eqo);
-            return 1;
+            unresolved++;continue;
         }
+        int equivalent=0;
         if(strcmp(n,"XMemVirtualAlloc")){
 #ifdef WH_IMPORT_THUNKS
-            CHECK(thunk_matches(bridge,p,q));
+            equivalent=thunk_matches(bridge,p,q);
 #else
-            CHECK(p==q);
+            equivalent=p==q;
 #endif
-            forwarded++;
-        }else CHECK(p!=q);
+            if(equivalent)forwarded++;
+        }else equivalent=p!=q;
+        if(!equivalent){
+            fprintf(stderr,"V07 XMEM TARGET MISMATCH name=%s ordinal=%u\n",n,(unsigned)o);
+            mismatched++;
+        }
+    }
+    if(unresolved||mismatched){
+        fprintf(stderr,"V07 XMEM RESOLUTION SUMMARY original=%u forwarded=%u unresolved=%u mismatched=%u\n",
+            (unsigned)(sizeof(original_exports)/sizeof(original_exports[0])),forwarded,unresolved,mismatched);
+        return 1;
     }
     XAlloc alloc=GET(bridge,"XMemVirtualAlloc",XAlloc);
     Enable enable=GET(bridge,"WormholeEnableCooperativeVirtualMemoryV1",Enable);
