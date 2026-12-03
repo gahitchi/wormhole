@@ -16,7 +16,7 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster"): raise ValueError("unknown fixture mode")
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present"): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -72,7 +72,7 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"), WORMHOLE_REQUIRE_CPU="1")
     env.pop("WORMHOLE_NATIVE_ARENA",None)
     env["WH_PUBLIC_TEXTURE_MODE"]=mode
-    if mode=="mixed-raster":
+    if mode in ("mixed-raster","mixed-present"):
         # Public synthetic raster pair using the exact supported root ABI.
         # Neither the title's root hash nor its bytecode is embedded.
         rts_raster=words(2,1,24,0,48,0,3,0,36,0,3,0)
@@ -99,6 +99,9 @@ void main(){out_color=color;}
         (work/"public-raster.whpso").write_bytes(b"WHPSO1\0\0"+words(*(len(p) for p in parts))+b"".join(parts))
         (work/"raster-request.bin").write_bytes(words(28,0,*(len(p) for p in parts[:3]))+b"".join(parts[:3]))
         env["WORMHOLE_NATIVE_RETAIL_PSO"]=str(work/"public-raster.whpso")
+    if mode=="mixed-present":
+        env["WORMHOLE_NATIVE_PRESENT"]="1"
+        env["WORMHOLE_NATIVE_DYNAMIC_PRESENT"]="1"
     ready = work/"ready"
     with (work/"host.log").open("wb") as log:
         proc = subprocess.Popen([str(host),str(ready),str(work)],env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -144,12 +147,19 @@ void main(){out_color=color;}
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=6 barriers=1")==2
                     assert guest_text.count("V07 TYPED_MIXED_BUFFER_SYNC uploads=2 writebacks=2")==2
                     print("V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1")
-                if mode=="mixed-raster":
+                if mode in ("mixed-raster","mixed-present"):
                     assert "V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1" in guest_text
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=10 barriers=1")==2
                     assert guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2
                     assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2
                     print("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
+                if mode=="mixed-present":
+                    assert "V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2" in guest_text
+                    assert guest_text.count("V07 TYPED_PRESENT_COMPLETED token=")==4
+                    assert host_text.count("V07 RETAIL_DRAW_PRESENTED image=")==2
+                    for frame,token in enumerate(range(100,104),1):
+                        assert f"V06S PRESENT PASS frame={frame} token={token}" in host_text
+                    print("V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128")
             else:
                 assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
                 assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
