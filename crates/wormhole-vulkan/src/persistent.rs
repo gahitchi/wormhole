@@ -798,8 +798,7 @@ impl Store{
             self.drain()?;
             let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
-            arena.ranges.retire(slot.id,done).map_err(|_|Error::Backend)?;
-            arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
+            arena.ranges.release_completed(slot.id,done).map_err(|_|Error::Backend)?;
             self.table_snapshots.remove(&id);
             self.logical-=slot.size;
             return Ok(());
@@ -1902,8 +1901,7 @@ impl Store{
             self.drain()?;
             let done=self.completed_timeline()?;
             let arena=self.arena.as_mut().ok_or(Error::Backend)?;
-            arena.ranges.retire(slot,done).map_err(|_|Error::Backend)?;
-            arena.ranges.collect(done,|_|{}).map_err(|_|Error::Backend)?;
+            arena.ranges.release_completed(slot,done).map_err(|_|Error::Backend)?;
         }
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
         self.residency_refs.remove(&id);
