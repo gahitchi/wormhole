@@ -21,6 +21,8 @@ typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_QUERY_HEAP_DESC *,const 
 typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateList)(void *,const UINT *,void *,void *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_HEAP_FLAGS,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,UINT64,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *NoArg)(void *);
 typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
 typedef void (WINAPI *QueryCmd)(void *,void *,D3D12_QUERY_TYPE,UINT);
@@ -70,13 +72,15 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     return 0;
 }
 static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
-    void *alloc=NULL,*list=NULL,*source=NULL,*dst=NULL;
+    void *alloc=NULL,*list=NULL,*source=NULL,*dst=NULL,*memory=NULL;
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR,.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
     UINT ld[4]={type,0,1,0};
     CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
-    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&source)==S_OK);
+    D3D12_HEAP_DESC memory_desc={.SizeInBytes=65536,.Properties=hp,.Flags=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS};
+    CHECK(METHOD(dev,28,CreateMemoryHeap)(dev,&memory_desc,&IID_ID3D12Heap,&memory)==S_OK);
+    CHECK(METHOD(dev,29,CreatePlaced)(dev,memory,0,&rd,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&source)==S_OK);
     UINT64 va=METHOD(source,11,Address)(source);CHECK(va&&va%8==0);
     hp.Type=D3D12_HEAP_TYPE_READBACK;rd.Flags=D3D12_RESOURCE_FLAG_NONE;
     CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
@@ -106,6 +110,7 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(!METHOD(memory,2,Release)(memory));
     printf("V07 GUEST_TIMESTAMP_ADDRESS PASS type=%u passes=2 invalid=3\n",(unsigned)type);
     return 0;
 }
@@ -156,5 +161,6 @@ int main(void){
     }
     CHECK(!METHOD(dev,2,Release)(dev));
     printf("V07 RETAIL_TIMESTAMP_FREQUENCY PASS queues=6 hz=%llu\n",(unsigned long long)expected);
+    puts("V07 RETAIL TIMESTAMP CONTROL PASS");
     return 0;
 }

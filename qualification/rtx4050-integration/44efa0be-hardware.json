@@ -1,0 +1,30 @@
+{
+  "scope": "physical_consolidated_launch_qualification",
+  "revision": "44efa0be286da341b086d6d9704b613f9660611e",
+  "passed": true,
+  "software": false,
+  "device": "10de:28e1",
+  "cargo_profile": "native-tuned",
+  "capacity_profile": {
+    "WORMHOLE_NATIVE_MVP_CAPACITY": "1",
+    "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB": "256",
+    "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB": "192",
+    "WORMHOLE_NATIVE_GPU_ARENA_MIB": "96",
+    "WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB": "512"
+  },
+  "dynamic_present": true,
+  "title_execution_verified": false,
+  "title_execution_authorized": false,
+  "actual_xmem_loaded": true,
+  "actual_xmem_transfer_verified": false,
+  "synthetic_xmem_transfer_verified": true,
+  "portable_tests_passed": 132,
+  "receipt_sha256": "1440b1041e11bdea63e64c65f8caa55ed615c9f4615e4a8e0e0d3f43dbff190b",
+  "supervision_sha256": "89bb8f3515e7a8aa433634daa4d08efbe51868c82c22ab4699ac8b71eec8d9b1",
+  "production_probe_sha256": "4dd1d373290902ed569dfe1e25e533f84c8bd15b41c4ddc61a59cd36c0c1b8e8",
+  "summary_sha256": "e3d58278350b244f6a74d59ccf5f59ebf6e478bf02b31b7c963a06a5baf28df4",
+  "bundle_manifest_sha256": "521e3a7fc50255b488c61f41029c5c963e9ccea863226946661062b25e9dd678",
+  "provider_imports_passed": true,
+  "retail_timestamp_control_verified": false,
+  "evidence": "user-reported local terminal output; raw receipts retained locally"
+}
