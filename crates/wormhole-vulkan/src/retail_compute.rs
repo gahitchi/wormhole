@@ -211,12 +211,15 @@ impl Library{
         (Self{entries:vec![entry],pipelines:BTreeMap::new()},request)
     }
     pub(crate) fn load(path:&Path)->Result<Self,String>{
+        let metadata=std::env::var_os("WORMHOLE_NATIVE_RETAIL_BINDINGS");
+        Self::load_with_manifest(path,metadata.as_deref().map(Path::new))
+    }
+    fn load_with_manifest(path:&Path,manifest:Option<&Path>)->Result<Self,String>{
         if !path.is_absolute()||!fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid compute package path".into());}
         let mut bytes=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
         if bytes.len()>MAX_PACKAGE{return Err("compute package budget".into());}
         let mut entries=read_entries(&bytes)?;
-        if let Some(path)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_BINDINGS"){
-            let path=Path::new(&path);
+        if let Some(path)=manifest{
             if !path.is_absolute()||!fs::symlink_metadata(path).is_ok_and(|m|m.is_file()){return Err("invalid binding manifest file".into());}
             let mut metadata=Vec::new();
             fs::File::open(path).map_err(|_|"open binding manifest")?.take(1024*1024+1).read_to_end(&mut metadata).map_err(|_|"read binding manifest")?;
@@ -224,6 +227,37 @@ impl Library{
             attach_plans(&mut entries,&metadata)?;
         }
         Ok(Self{entries,pipelines:BTreeMap::new()})
+    }
+    fn audit(&self)->Value{
+        // Use the real parser and sampler admission logic, but a permissive
+        // artificial bias limit: no hardware capability is inferred here.
+        let limits=vk::PhysicalDeviceLimits{max_sampler_lod_bias:f32::MAX,..Default::default()};
+        let mut rows=Vec::new();let mut ready=0;let mut physical=0;
+        for (index,e) in self.entries.iter().enumerate(){
+            let mut reasons=Vec::new();let mut required_bias=0.0f32;
+            let mut counts=[0u32;4];for b in &e.bindings{counts[b.kind as usize]+=1;}
+            if e.plan.is_none(){reasons.push("no_physical_plan");}
+            else{
+                physical+=1;
+                if !Self::float_images(&e.words){reasons.push("non_float_or_no_images");}
+                if let Some(plan)=&e.plan{
+                    for req in plan.requirements(){
+                        if let rd::Source::StaticSampler{space,register}=req.source{
+                            match self.static_sampler(index,space,register,&limits){
+                                Some(info)=>required_bias=required_bias.max(info.mip_lod_bias.abs()),
+                                None=>{if !reasons.contains(&"unsupported_static_sampler"){reasons.push("unsupported_static_sampler");}}
+                            }
+                        }
+                    }
+                }
+            }
+            if reasons.is_empty(){ready+=1;}
+            rows.push(serde_json::json!({"index":index,"physical_plan":e.plan.is_some(),
+                "sampled_images":counts[0],"storage_images":counts[1],"uniform_buffers":counts[2],"samplers":counts[3],
+                "minimum_device_lod_bias_limit":required_bias,"static_profile_candidate":reasons.is_empty(),"blockers":reasons}));
+        }
+        serde_json::json!({"schema":1,"scope":"static_admission_only","identities":self.entries.len(),
+            "physical_plans":physical,"static_profile_candidates":ready,"gpu_execution_verified":false,"entries":rows})
     }
     pub(crate) fn plan(&self,index:usize)->Option<&rd::Plan>{self.entries.get(index)?.plan.as_ref()}
     pub(crate) fn pipeline(&self,index:usize)->Option<vk::Pipeline>{Some(self.pipelines.get(&index)?.pipeline)}
@@ -296,6 +330,10 @@ impl Library{
         Ok(index)
     }
 }
+/// Read-only audit using the exact runtime package/manifest parser.
+pub fn audit_compute_inventory(package:&Path,manifest:&Path)->Result<Value,String>{
+    Ok(Library::load_with_manifest(package,Some(manifest))?.audit())
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -320,6 +358,19 @@ mod tests{
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
         }
+    }
+    #[test]
+    fn audit_inventory_reports_missing_plan_and_never_claims_execution(){
+        let entry=Entry{root:b"r".to_vec(),shader:b"compute".to_vec(),words:vec![0x07230203],
+            bindings:vec![Binding{set:0,binding:0,kind:0}],plan:None};
+        let lib=Library{entries:vec![entry],pipelines:BTreeMap::new()};
+        let report=lib.audit();
+        assert_eq!(report["identities"],1);
+        assert_eq!(report["physical_plans"],0);
+        assert_eq!(report["static_profile_candidates"],0);
+        assert_eq!(report["gpu_execution_verified"],false);
+        assert_eq!(report["entries"][0]["blockers"][0],"no_physical_plan");
+        assert_eq!(report["entries"][0]["sampled_images"],1);
     }
     #[test]
     fn static_sampler_mapping_is_exact_and_fail_closed(){
