@@ -2102,6 +2102,13 @@ fn retail_module(words:&[u32],model:u32)->Result<()> {
     Ok(())
 }
 
+/// Static admission shared by the GPU constructor and offline raster inventory.
+/// This is not a full SPIR-V validator or a physical device capability check.
+pub(crate) fn validate_retail_raster(root:&[u8],vs:&[u32],ps:&[u32])->Result<()> {
+    retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
+    Ok(())
+}
+
 // Ownership is separate from PersistentGraphics, whose record_images path
 // emits a fixture-only draw. All six variants share a compatible layout.
 pub(crate) struct RetailRaster{
@@ -2110,7 +2117,7 @@ pub(crate) struct RetailRaster{
 }
 impl RetailRaster{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
-        retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
+        validate_retail_raster(root,vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
         if props.limits.max_bound_descriptor_sets<4 || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
