@@ -3596,9 +3596,31 @@ typedef struct { uint64_t token; uint32_t resource_count,padding; Resource *cons
 static HRESULT present_now(Queue *q,UINT count,const PresentPlane *planes,const void *params){
     if(q->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||count!=1||!planes||params||planes->resource_count!=1||!planes->resources)return E_NOTIMPL;
     Resource *r=planes->resources[0];
-    if(!child(r?&r->obj:NULL,q->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||r->desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||r->state!=D3D12_RESOURCE_STATE_COPY_SOURCE)return E_INVALIDARG;
+    if(!child(r?&r->obj:NULL,q->obj.parent,RES)||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
+       r->desc.Format!=DXGI_FORMAT_R8G8B8A8_UNORM||r->state!=D3D12_RESOURCE_STATE_COPY_SOURCE||
+       r->desc.DepthOrArraySize!=1||r->desc.MipLevels!=1||r->desc.SampleDesc.Count!=1||
+       r->mapped||!resource_resident(r)||r->reserved||r->attachment_addressed||r->backing)return E_INVALIDARG;
+    Device *d=q->obj.parent;
+    if(r->xg_addressed){
+        // Native presentation is not a coherent CPU alias. An external
+        // image must be imported at the point of presentation, not reuse
+        // an old native shadow. Only the reviewed linear plane is admitted.
+        if(!typed_mixed_enabled()||!typed_texture_profile(r)||!retail_linear_desc(&r->desc))return E_NOTIMPL;
+        TypedSnapshot projected={0};projected.device=d;projected.owners[0]=r;projected.masks[0]=1;
+        HRESULT hr=typed_texture_preflight(&projected);if(FAILED(hr))return hr;
+    }
+    if(q->ticket){
+        uint8_t ticket[8];wh_put64(ticket,q->ticket);
+        HRESULT hr=status(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0));if(FAILED(hr))return hr;
+        q->ticket=0;
+    }
+    if(r->xg_addressed){
+        HRESULT hr=sync_xg_texture(r,0);if(FAILED(hr))return hr;
+    }
     uint8_t b[16];wh_put64(b,r->id);wh_put64(b+8,planes->token);
-    return status(wh_rpc_call(&q->obj.parent->rpc,34,b,16,NULL,0));
+    HRESULT hr=status(wh_rpc_call(&d->rpc,34,b,16,NULL,0));
+    if(hr==S_OK&&typed_mixed_enabled())fprintf(stderr,"V07 TYPED_PRESENT_COMPLETED token=%llu external=%d\n",(unsigned long long)planes->token,r->xg_addressed!=0);
+    return hr;
 }
 static HRESULT WINAPI present_x(Queue *q,UINT count,const PresentPlane *planes,const void *params){
     AcquireSRWLockExclusive(&scheduler_lock);
