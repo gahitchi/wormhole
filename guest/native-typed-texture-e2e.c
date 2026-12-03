@@ -95,13 +95,14 @@ int main(void){
         memcpy(records+16,raw_words,32);
         CHECK(images[0]->obj.refs==1);
     }
-    Resource staging[2]={0};
+    Resource staging[3]={0};
     D3D12_TEXTURE_COPY_LOCATION footprint={0},sub={0};
     if(mixed){
-        for(unsigned i=0;i<2;i++){
-            wh_put64(b,1024);CALL(10,b,8,reply,8);
+        for(unsigned i=0;i<3;i++){
+            wh_put64(b,1024);CALL(i==1?29:10,b,8,reply,8);
             staging[i].obj=(Obj){.refs=1,.kind=RES,.parent=&d};staging[i].id=wh_get64(reply);
-            staging[i].desc=shape;staging[i].heap.Type=i?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_UPLOAD;
+            staging[i].desc=shape;staging[i].placed=i==1;
+            staging[i].heap.Type=i==1?D3D12_HEAP_TYPE_DEFAULT:i==2?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_UPLOAD;
         }
         // Native staging -> partial external texture upload -> typed
         // dispatch -> external texture download -> native buffer copy.
@@ -132,10 +133,7 @@ int main(void){
         copy_texture(&list,&footprint,0,0,0,&sub,NULL);
         tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         transition(&list,1,&tr);
-        // Upload buffer has a direct native ID. Use the already supported
-        // native placed flag to allow this destination in the copy ABI.
-        staging[0].placed=1;staging[1].placed=1;
-        copy_buffer(&list,&staging[0],512,&staging[1],0,128);
+        copy_buffer(&list,&staging[2],512,&staging[1],0,128);
         CHECK(SUCCEEDED(list.error)&&list.image_count==6&&list.count==1&&list.barrier_count==1);
     }
     if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
@@ -164,7 +162,7 @@ int main(void){
             wh_put64(b,staging[0].id);wh_put64(b+8,0);memcpy(b+16,input,sizeof(input));CALL(11,b,16+sizeof(input),NULL,0);
         }else memcpy(memory[0],input,sizeof(input));
         memcpy(memory[1],initial,sizeof(initial));memcpy(memory[2]+256,params,sizeof(params));
-        execute_ordered(&q,1,submitted);
+        if(mixed)execute_now(&q,1,submitted);else execute_ordered(&q,1,submitted);
         memcpy(output,memory[1],sizeof(output));
         for(unsigned j=0;j<32;j++){
             float v=tiled?100.0f*(float)pass+20.0f*(float)(array?1+(j/4)%2:0)+(float)(j%4):input[j];
@@ -180,7 +178,7 @@ int main(void){
             if(mixed){
                 float source[32],copied[32];memcpy(source,memory[0],sizeof(source));
                 for(unsigned j=0;j<32;j++)CHECK(source[j]==input[j]+(j<16?0:1000));
-                wh_put64(b,staging[0].id);wh_put64(b+8,512);wh_put32(b+16,sizeof(copied));CALL(12,b,20,copied,sizeof(copied));
+                wh_put64(b,staging[2].id);wh_put64(b+8,512);wh_put32(b+16,sizeof(copied));CALL(12,b,20,copied,sizeof(copied));
                 CHECK(!memcmp(copied,output,sizeof(copied)));
             }else CHECK(!memcmp(memory[0],input,sizeof(input)));
             for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
@@ -188,7 +186,7 @@ int main(void){
         for(uint64_t j=128;j<extent[1];j++)CHECK(memory[1][j]==0x5a);
     }
     clear_list(&list);free(list.dispatches);
-    if(mixed)for(unsigned i=0;i<2;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(15,b,8,NULL,0);}
+    if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
     release(&images[0]->obj);release(&images[1]->obj);release(&cb->obj);
     for(unsigned i=0;i<3;i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
