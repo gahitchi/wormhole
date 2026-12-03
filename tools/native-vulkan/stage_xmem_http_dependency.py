@@ -14,6 +14,7 @@ from production_overlay import xmem_exports
 from reconcile_mvp_dependencies import ACCEPTED_XMEM
 
 TARGET="tuxbox_xhttp.XbSetWinHttpHooks"
+COOPERATIVE_HTTP_SHA256="e4cde1599338c305ff25979212603e91365fb780896db78b9e2aa090e70ed51d"
 def inspect(xmem, http):
     xmem_exports(xmem)
     original=xmem.read_bytes()
@@ -42,8 +43,11 @@ def main():
     p.add_argument("--xmem",type=pathlib.Path,required=True)
     p.add_argument("--http",type=pathlib.Path,required=True)
     p.add_argument("--bridge",type=pathlib.Path,required=True)
+    p.add_argument("--require-qualified-http",action="store_true",help="Require the HTTP binary used in the isolated successful RTX control")
     a=p.parse_args()
     receipt=inspect(a.xmem,a.http)
+    if a.require_qualified_http and receipt["http_sha256"]!=COOPERATIVE_HTTP_SHA256:
+        raise ValueError("HTTP dependency differs from the cooperative hardware receipt")
     if not a.bridge.is_dir() or a.bridge.is_symlink():
         raise ValueError("invalid bridge directory")
     actual=a.bridge/"wh_actual_xmem.dll"

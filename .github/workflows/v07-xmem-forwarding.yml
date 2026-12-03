@@ -9,6 +9,8 @@ on:
       - 'tools/native-vulkan/check_mvp_exports.py'
       - 'tools/native-vulkan/audit_mvp_imports.py'
       - 'tools/native-vulkan/qualify_synthetic_xmem_bridge.py'
+      - 'tools/native-vulkan/stage_xmem_http_dependency.py'
+      - 'tools/native-vulkan/*full_xmem_receipt.py'
       - 'crates/wormhole-vulkan/fixtures/xmem-cooperative-*.c'
       - 'crates/wormhole-vulkan/fixtures/xmem-synthetic-forwarding-call.c'
       - '.github/workflows/v07-xmem-forwarding.yml'
@@ -49,6 +51,7 @@ jobs:
           wine --version
       - name: Build full synthetic original and bridge
         run: |
+          python3 -B -m unittest discover -s tools/native-vulkan -p test_verify_full_xmem_receipt.py -v
           python3 -B tools/native-vulkan/qualify_synthetic_xmem_bridge.py \
             --mode "${{ matrix.mode }}" --internal-name "${{ matrix.internal }}" \
             --out "$RUNNER_TEMP/bridge"
