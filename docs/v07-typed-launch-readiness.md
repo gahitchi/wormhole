@@ -83,3 +83,29 @@ Synthetic tests opt in to the following supported paths. Do not automatically en
 5. Begin V08 performance work using frame times, memory usage and stability; do not infer FPS from CPU Vulkan fixtures.
 
 The existing D3D12 path stays available as a separate fallback. No Xbox emulation or gameplay completion is claimed.
+
+## 2026-12-03 follow-up: depth comparisons and title inventory
+
+Revision `37d821a81800b5fce7ce6e5150543cbba8ad5fdf` passed both jobs of [run 47134260070](https://github.com/gahitchi/wormhole/actions/runs/47134260070). All six supported depth comparison/write modes are software-qualified. This supersedes the earlier static-sampler branch software baseline for the tested source, not physical title acceptance.
+
+The original published handoff (`qualification/v07-linear-typed/README.md` and `shareable-summary.json`) records 42 created compute PSOs, 32 known physical plans, one image-only plan, 10,241 slot 57 serialized-graphics refusals, zero completed title dispatches/draws/presents. The other 31 mapped plans require samplers; actual live resource shape, sampler state, and execution coverage remain unmeasured.
+
+### Offline inventory tool
+
+Build from the checkout with the pinned Rust compiler:
+
+```sh
+cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked --bin retail-compute-audit
+crates/wormhole-vulkan/target/release/retail-compute-audit "$ABSOLUTE_PACKAGE" "$ABSOLUTE_BINDING_MANIFEST" > compute-admission.json
+```
+
+If CARGO_TARGET_DIR is set, use its release directory instead. The command consumes the existing local exact WHCSO1 package and matching manifest, without creating a Vulkan device or changing inputs. It reuses the runtime parser and classifies missing physical plans, non-float or absent images, and unsupported static samplers. It reports per-entry descriptor counts and required sampler LOD-bias limit. The report is static admission evidence only; it cannot establish Vulkan capabilities, mapping correctness, resource ownership or title execution. CI exercises a public fixture and rejects a mutated identity. The actual private inventory is not available here and has not been audited by this new tool. Keep private packages local; review even metadata before publication.
+
+### Reconciliation boundaries
+
+- `mvp/consolidated-launch` at `c49e1a11d5f6ca932eb9b8d6bbe31e0b909404a3` documents the separately qualified launcher orchestration and local compiler dependency.
+- `mvp/production-launcher` at `fcd146e02eaaea32c3ccc9002b8da1fd00ab4cf1` documents isolated production-name overlay and actual-XMem acceptance boundaries.
+- `experimental/v07-live-descriptors` at `f134adfa942b1058bd7f43cacf3c3d0703fd30fb` records a distinct hardware descriptor fixture. Do not equate this with title execution.
+- These branches have been reviewed by their documented scope; no merge was performed. Exact combined source reconciliation still requires review of overlapping provider/host implementations and the local source export. Reuse existing launch supervision rather than introducing a competing launcher.
+
+Slot 57 is still explicitly unsupported. Its bounded header fingerprint and caller RVA are insufficient to reconstruct the serialized graphics ABI. No fabricated PSO or false success is permitted. Prioritize a verified contract and evidence of the fallback, not arbitrary descriptor guesses. The next title launch needs to distinguish serialized PSO refusal from subsequent direct/stream PSO creation and the actual first fatal failure.
