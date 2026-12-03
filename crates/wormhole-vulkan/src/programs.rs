@@ -140,6 +140,10 @@ impl ComputeLibrary{
     }
     fn insert_keyed(&mut self,key:u64,package:ComputePackage)->Result<usize,String>{
         if self.find(key,&package.root,&package.code).is_some(){return Err("duplicate compute pipeline identity".into());}
+        // All published entries are validated and immutable. This invariant
+        // allows exact hits to avoid allocating and sorting DXBC part lists.
+        containers::validate_if_container(&package.root)?;
+        containers::validate_if_container(&package.code)?;
         let size=package.root.len().checked_add(package.code.len()).and_then(|n|n.checked_add(package.words.len().checked_mul(4)?)).ok_or("compute package overflow")?;
         let bytes=self.admit_bytes(size)?;
         // Never create a hash bucket for a rejected package. Repeated distinct
@@ -185,6 +189,7 @@ impl ComputeLibrary{
         }
         Ok(result)
     }
+    #[cfg(test)]
     fn validated_request(data:&[u8])->Result<[&[u8];2],String>{
         let p=split::<2>(data,MAX_BLOB)?;
         containers::validate_if_container(p[0])?;containers::validate_if_container(p[1])?;
@@ -194,11 +199,15 @@ impl ComputeLibrary{
         self.entries.get(&key)?.iter().position(|e|e.root==root&&e.code==code)
     }
     pub(crate) fn resolve(&mut self,data:&[u8],software:bool)->Result<Option<(ComputeIdentity,&ComputePackage)>,String>{
-        let [root,code]=Self::validated_request(data)?;
+        let [root,code]=split::<2>(data,MAX_BLOB)?;
         let key=self.key(root,code);
         let index=match self.find(key,root,code){
             Some(index)=>index,
             None=>{
+                // Misses still validate both containers before invoking the
+                // compiler or returning an unsupported shader result.
+                containers::validate_if_container(root)?;
+                containers::validate_if_container(code)?;
                 if std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").is_none(){return Ok(None);}
                 // The compiled module needs at least a five-word SPIR-V
                 // header in addition to the exact root and guest code.
@@ -311,6 +320,27 @@ mod compute_library_tests{
         l.bytes=0;l.count=1024;
         for key in 100..10000{assert!(l.insert_keyed(key,make(key as u32)).is_err());}
         assert_eq!(l.entries.len(),1);
+    }
+    #[test]fn exact_compute_hit_requires_validated_immutable_entry(){
+        let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};
+        let malformed=b"DXBC";
+        assert!(l.insert(ComputePackage{root:malformed.to_vec(),code:vec![2],words:vec![1],inline:None}).is_err());
+        assert!(l.insert(ComputePackage{root:vec![1],code:malformed.to_vec(),words:vec![1],inline:None}).is_err());
+        assert_eq!(l.count,0);
+        assert!(l.resolve(&packet(malformed,&[2]),false).is_err());
+        assert!(l.resolve(&packet(&[1],malformed),false).is_err());
+        // Valid bounded DXBC with one opaque 4-byte part.
+        let dxbc:Vec<u8>=[0x43425844u32,0,0,0,0,1,48,1,36,0x41414141,4,7]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        l.insert(ComputePackage{root:dxbc.clone(),code:dxbc.clone(),words:vec![1],inline:None}).unwrap();
+        let data=packet(&dxbc,&dxbc);
+        for _ in 0..4096{
+            let (_,p)=l.resolve(&data,false).unwrap().unwrap();
+            assert_eq!(p.words,[1]);
+        }
+        let mut trailing=data.clone();trailing.push(0);
+        assert!(l.resolve(&trailing,false).is_err());
+        assert_eq!(l.count,1);
     }
     #[test]fn indexed_exact_identity(){
         let mut l=ComputeLibrary{hasher:RandomState::new(),entries:HashMap::new(),count:0,bytes:0};
