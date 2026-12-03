@@ -67,7 +67,7 @@ typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT form
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
-typedef struct { LONG refs; Device *device; uint64_t id; Resource *owners[32]; uint32_t masks[3]; } TypedSnapshot;
+typedef struct { LONG refs; Device *device; uint64_t id; Resource *owners[32]; uint64_t offsets[32],ranges[32]; uint32_t masks[3]; } TypedSnapshot;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; TypedSnapshot *typed; UINT groups[3]; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
  * Empty bounds route commands through the vtable. Keep guest writes away
@@ -249,8 +249,10 @@ static ULONG WINAPI release(Obj *o);
  * table. The registry is weak; CAS retention under its lock prevents
  * resurrection while a last Release is unregistering the owner. */
 static int typed_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_GUEST");return v&&strcmp(v,"1")==0;}
+static int typed_address_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
 static void typed_register(Resource *r){
-    if(!typed_enabled()||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed||r->reserved||!r->id)return;
+    if(!typed_enabled()||r->xg_addressed||r->attachment_addressed||r->reserved||!r->id||
+       (r->retail_addressed?!typed_address_enabled():r->backing!=NULL))return;
     Device *d=r->obj.parent;
     AcquireSRWLockExclusive(&d->typed_lock);
     if(!r->typed_registered){r->typed_next=d->typed_resources;d->typed_resources=r;r->typed_registered=1;}
@@ -270,10 +272,17 @@ static Resource *typed_retain(Device *d,uint64_t id,uint64_t address,uint64_t by
     Resource *found=NULL;
     AcquireSRWLockShared(&d->typed_lock);
     for(Resource *r=d->typed_resources;r;r=r->typed_next){
-        int match=id?(r->id==id&&image_dimension(r->desc.Dimension)):
-            (r->va&&r->placed&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&address>=r->va&&
-             address-r->va<=r->desc.Width&&bytes&&bytes<=r->desc.Width-(address-r->va));
-        if(!match)continue;
+        uint64_t base=r->retail_addressed?r->guest_va:r->va;
+        int buffer=r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&base&&
+            (r->retail_addressed?typed_address_enabled():r->placed);
+        if(id){
+            if(r->id!=id||!image_dimension(r->desc.Dimension))continue;
+        }else{
+            if(!buffer||!bytes||bytes>UINT64_MAX-address||r->desc.Width>UINT64_MAX-base||
+               address>=base+r->desc.Width||base>=address+bytes)continue;
+            // A partial overlap with a second owner is ambiguous too.
+            if(address<base||bytes>r->desc.Width-(address-base)){found=NULL;break;}
+        }
         if(found){found=NULL;break;}
         found=r;
     }
@@ -281,7 +290,7 @@ static Resource *typed_retain(Device *d,uint64_t id,uint64_t address,uint64_t by
         LONG refs=InterlockedCompareExchange(&found->obj.refs,0,0);
         while(refs>0&&refs<LONG_MAX){LONG old=InterlockedCompareExchange(&found->obj.refs,refs+1,refs);if(old==refs)break;refs=old;}
         if(refs<=0||refs==LONG_MAX)found=NULL;
-        else if(offset)*offset=id?0:address-found->va;
+        else if(offset)*offset=id?0:address-(found->retail_addressed?found->guest_va:found->va);
     }
     ReleaseSRWLockShared(&d->typed_lock);return found;
 }
@@ -2367,7 +2376,8 @@ static int reserve_dispatch(List *l){
 /* Copy guest-writable table bytes once, while the registered heap is held.
  * Native image records must match a live host-registered view; CBVs must
  * decode the exact float4-row profile and resolve to a native logical VA.
- * Raw XMem aliases are deliberately not admitted by this gate. */
+ * Addressed CBVs optionally use explicit read-only synchronization at
+ * execution; other external descriptors remain unsupported. */
 static HRESULT capture_typed_guest(List *l,TypedSnapshot **out){
     Device *d=l->obj.parent;Heap *h=l->bound_heaps[0];uint64_t handle=l->args.table_handle;
     uint8_t input[8+32*32]={0},masks[12],reply[8];
@@ -2393,7 +2403,7 @@ static HRESULT capture_typed_guest(List *l,TypedSnapshot **out){
             if((hi>>16)!=16||!rows||rows>4096||(address&15)||wh_get32(record+12)!=(0xfacu|(77u<<12)|(1u<<24)|(1u<<28))||
                wh_get64(record+16)||wh_get64(record+24)){hr=E_INVALIDARG;break;}
             r=typed_retain(d,0,address,bytes,&offset);
-            if(r){wh_put64(record,r->id);wh_put64(record+8,offset);wh_put64(record+16,bytes);wh_put32(record+24,0x57484342);wh_put32(record+28,0);}
+            if(r){snapshot->offsets[i]=offset;snapshot->ranges[i]=bytes;wh_put64(record,r->id);wh_put64(record+8,offset);wh_put64(record+16,bytes);wh_put32(record+24,0x57484342);wh_put32(record+28,0);}
         }else{
             uint32_t id=wh_get32(record);
             if(id)r=typed_retain(d,id,0,0,NULL);
@@ -2625,8 +2635,16 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 size_t k=0;while(k<used&&resources[k]!=r)k++;
                 if(k==used){if(used==256)fatal("too many typed resources");resources[used]=r;states[used++]=r->state;}
                 uint32_t bit=UINT32_C(1)<<slot;
-                if(r->mapped||!resource_resident(r)||r->backing||r->xg_addressed||r->retail_addressed||r->attachment_addressed)
+                int addressed_cbv=r->retail_addressed&&typed_address_enabled()&&(t->masks[2]&bit);
+                if(r->mapped||!resource_resident(r)||r->xg_addressed||r->attachment_addressed||
+                   ((r->backing||r->retail_addressed)&&!addressed_cbv))
                     fatal("typed resource ownership or mapping mismatch");
+                if(addressed_cbv){
+                    WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t nr=WH_MAX_RUNS;
+                    if(FAILED(project_virtual(r,t->offsets[slot],t->ranges[slot],&lease,runs,&nr)))
+                        fatal("typed addressed CBV preflight failed");
+                    wh_backing_release(&lease);
+                }
                 if(t->masks[1]&bit){if(states[k]!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS)fatal("typed UAV state mismatch");}
                 else if(t->masks[0]&bit){if(!(states[k]&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))fatal("typed SRV state mismatch");}
                 else if(states[k]!=D3D12_RESOURCE_STATE_COMMON&&!(states[k]&D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER))
@@ -2705,16 +2723,46 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,typed_count=0;
+    int addressed_cbv=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
-            if(c->typed)typed_count++;
+            if(c->typed){typed_count++;for(unsigned k=0;k<32;k++)if(c->typed->owners[k]&&c->typed->owners[k]->retail_addressed)addressed_cbv=1;}
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
+    }
+    // Synchronize only the selected constant-buffer interval immediately
+    // before each dispatch. This is a synchronous, externally synchronized
+    // read-only projection, not a persistent alias. Reject mixed work until
+    // general external resource ordering/writeback is implemented.
+    if(addressed_cbv){
+        if(total_copy||total_image||typed_count!=total_dispatch)fatal("addressed CBV mixed submission unsupported");
+        if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
+        unsigned synchronized=0;
+        for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+            List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
+            if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
+            else{
+                if(op<64||op>=128)fatal("addressed CBV dispatch order");
+                ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
+                if(!t)fatal("missing typed snapshot");
+                for(unsigned k=0;k<32;k++){
+                    Resource *r=t->owners[k];if(!r||!r->retail_addressed)continue;
+                    if(!(t->masks[2]&(UINT32_C(1)<<k))||FAILED(upload_virtual(r,t->offsets[k],t->ranges[k])))
+                        fatal("typed addressed CBV upload failed");
+                    synchronized++;
+                }
+                wh_put64(wire,79);wh_put64(wire+8,t->id);
+                for(unsigned k=0;k<3;k++)wh_put64(wire+16+8*k,c->groups[k]);
+            }
+            if(wh_rpc_call(&d->rpc,40,wire,sizeof(wire),NULL,0))fatal("typed addressed CBV dispatch failed");
+        }
+        for(size_t k=0;k<used;k++)resources[k]->state=states[k];
+        queue->ticket=0;fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);return;
     }
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
@@ -3383,6 +3431,7 @@ static HRESULT retail_address_buffer(Device *d,uint64_t address,const D3D12_RESO
     r->heap=(D3D12_HEAP_PROPERTIES){.Type=D3D12_HEAP_TYPE_CUSTOM,.CPUPageProperty=D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
         .MemoryPoolPreference=D3D12_MEMORY_POOL_L0,.CreationNodeMask=1,.VisibleNodeMask=1};
     r->addressed_next=d->addressed_buffers;d->addressed_buffers=r;ReleaseSRWLockExclusive(&d->addressed_lock);
+    typed_register(r);
     *out=r;
     return retail_placement_result("mapped",address,bytes,end,S_OK);
 }
