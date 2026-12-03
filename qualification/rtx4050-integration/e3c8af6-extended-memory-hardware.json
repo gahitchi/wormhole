@@ -1,0 +1,33 @@
+{
+  "scope": "isolated_extended_memory_route_qualification",
+  "revision": "e3c8af62eb24976f95725c4b995340e7678ceb20",
+  "wine": "11.23",
+  "prior_full_xmem_receipt_reverified_artifacts": 13,
+  "portable": {
+    "passed": true,
+    "busy": 5,
+    "process": 3,
+    "delegated": 3,
+    "mapped": 1,
+    "guards": 1,
+    "retired": 1
+  },
+  "actual": {
+    "passed": true,
+    "alloc2": 1,
+    "map3": 1,
+    "unmap2": 1,
+    "alias": 1,
+    "busy": 3,
+    "guards": 1
+  },
+  "production_mutation_coverage_verified": false,
+  "production_authorized": false,
+  "title_started": false,
+  "sha256": {
+    "control.exe": "c50137c0654c6b6fb6381076ffb4536e4daf4f1752cbdfc4da37080a69d41032",
+    "actual.log": "1f4025714ccad6440e43520c7d02bb9843ef8af64e5712f18d7b2a6daa6f406e",
+    "portable.log": "c8a79da5970ac79a9739a1c49f2d077b7dbce69efa7a76261e6abefe36c57b4e"
+  },
+  "evidence": "User-reported local terminal output. Actual OS calls were invoked through the cooperative control, not by the title."
+}
