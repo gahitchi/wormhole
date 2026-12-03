@@ -62,6 +62,7 @@ jobs:
           python3 -B -m unittest discover -s tools/native-vulkan -p test_observe_v07_timestamp.py
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-typed-compute-guest.c" -luuid -o "$RUNNER_TEMP/xbox-typed-compute-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/cpu-clzero-test.c" -o "$RUNNER_TEMP/cpu-clzero-test.exe"
       - name: Execute production DLL through base Xbox ABI under Wine
         run: |
           sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1
@@ -74,6 +75,8 @@ jobs:
           export WORMHOLE_TEST_TIMESTAMP_BASE=1
           mkdir "$RUNNER_TEMP/timestamp-shaders"
           timeout 90s wineboot -u
+          timeout 30s wine "$RUNNER_TEMP/cpu-clzero-test.exe" 2>&1 | tee "$RUNNER_TEMP/cpu-clzero.log"
+          grep -Eq 'V07 CPU_CLZERO PASS native=[01] aligned_line=64 guards=1 flags=1 rejected=3' "$RUNNER_TEMP/cpu-clzero.log"
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-base" --marker "V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED"
           timeout 45s wineserver -w
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared crates/wormhole-vulkan/fixtures/xmem-backing-fake.c -o "$RUNNER_TEMP/xmem.dll"
@@ -136,6 +139,7 @@ jobs:
             ${{ runner.temp }}/timestamp-execution.log
             ${{ runner.temp }}/ordered-timestamp.log
             ${{ runner.temp }}/calibration.log
+            ${{ runner.temp }}/cpu-clzero.log
             ${{ runner.temp }}/timestamp-base/*.log
             ${{ runner.temp }}/timestamp-xmem/*.log
             ${{ runner.temp }}/typed-compute-*.log
