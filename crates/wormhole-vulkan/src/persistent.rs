@@ -52,7 +52,7 @@ impl Buffer{
         d.free_memory(self.memory,None);
     }
 }
-struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
+struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena,reservation:crate::recycle::Allocation}
 #[derive(Clone,Copy)]
 enum SparsePage{Owned(vk::DeviceMemory),Tile{pool:u64,index:u64}}
 // True means a new binding is needed; false is an exact, consistent no-op.
@@ -494,7 +494,7 @@ impl Store{
     // Never relocate or evict live resources: the 32-bit console aperture
     // and GPU addresses must remain stable. Only release an empty arena.
     fn trim_idle_arena(&mut self)->Result<bool>{
-        if self.arena.is_none()||self.live.values().any(|b|b.arena_slot.is_some()){return Ok(false);}
+        if !self.arena.as_ref().is_some_and(|a|a.ranges.idle_except(a.reservation)){return Ok(false);}
         self.drain()?;
         let a=self.arena.as_ref().ok_or(Error::Backend)?;
         let allocated=self.allocated.checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
@@ -647,11 +647,11 @@ impl Store{
         let mut ranges=crate::recycle::Arena::new(capacity).map_err(|_|Error::Invalid)?;
         // Offset zero remains reserved for null; keep all exposed root
         // addresses within the 32-bit console aperture.
-        ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
+        let reservation=ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
         let backing=self.allocate_backing(capacity,true,false)?;
         self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
         println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
-        self.arena=Some(DeviceArena{backing,ranges});Ok(())
+        self.arena=Some(DeviceArena{backing,ranges,reservation});Ok(())
     }
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
