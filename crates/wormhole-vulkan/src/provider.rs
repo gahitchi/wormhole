@@ -167,11 +167,23 @@ pub unsafe extern "C" fn wh_native_buffer_write_v2(id:u64,buffer:u64,offset:u64,
     if data.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
     status(||buffer_call(id,|s|s.write(buffer,offset,unsafe{slice::from_raw_parts(data,n)})))
 }
+// Rust-only owned readback for the authenticated native host. Keep the
+// private snapshot until the drain, accounting and validation checks pass.
+// The C ABI still publishes to caller memory only on successful return.
+pub fn native_buffer_read_owned(id:u64,buffer:u64,offset:u64,n:usize)->std::result::Result<Vec<u8>,i32>{
+    if n==0||n>crate::persistent::MAX_BYTES as usize{return Err(INVALID);}
+    match catch_unwind(AssertUnwindSafe(||buffer_call(id,|s|s.read(buffer,offset,n)))){
+        Ok(result)=>result,
+        Err(_)=>Err(PANIC),
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_read_v2(id:u64,buffer:u64,offset:u64,out:*mut u8,n:usize)->i32{
-    if out.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
-    status(||{let data=buffer_call(id,|s|s.read(buffer,offset,n))?;
-        unsafe{slice::from_raw_parts_mut(out,n)}.copy_from_slice(&data);Ok(())})
+    if out.is_null(){return INVALID;}
+    status(||{
+        let data=native_buffer_read_owned(id,buffer,offset,n)?;
+        unsafe{slice::from_raw_parts_mut(out,n)}.copy_from_slice(&data);Ok(())
+    })
 }
 #[no_mangle]
 pub extern "C" fn wh_native_buffer_fill_v2(id:u64,buffer:u64,offset:u64,size:u64,value:u32)->i32{
