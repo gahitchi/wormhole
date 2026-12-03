@@ -297,11 +297,18 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
     DwordAt dw=METHOD(list,71,DwordAt);
     dw(list,0x10004,0x11111111,0,0);
-    dw(list,0x10004,0x12345678,0,0);
-    dw(list,0x10008,0x87654321,0,0);
     CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    void *second_alloc=NULL,*second_list=NULL;
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&second_alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,second_alloc,NULL,&IID_ID3D12GraphicsCommandList,&second_list)==S_OK);
+    dw(second_list,0x10004,0x12345678,0,0);
+    dw(second_list,0x10008,0x87654321,0,0);
+    CHECK(METHOD(second_list,9,NoArg)(second_list)==S_OK);
     for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
-    METHOD(queue,10,Execute)(queue,1,&list);
+    void *recordings[2]={list,second_list};
+    METHOD(queue,10,Execute)(queue,2,recordings);
+    CHECK(!METHOD(second_list,2,Release)(second_list));
+    CHECK(!METHOD(second_alloc,2,Release)(second_alloc));
     UINT got[2];memcpy(got,mem+4,8);CHECK(got[0]==0x12345678&&got[1]==0x87654321);
     for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
     CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
@@ -317,8 +324,19 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
     memcpy(got,mem+4,8);CHECK(got[0]==0x12345678&&got[1]==0x87654321);
     CHECK(acquired()==released()&&notes()==old_notes+3&&note_bytes()==old_bytes+12&&invalid()==0);
+    /* Once the invalidated recording has been released, a fresh
+     * acquisition must get a new live watch and independent mirror. */
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    dw(list,0x10004,0xabcdef01,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    memcpy(got,mem+4,8);CHECK(got[0]==0xabcdef01&&got[1]==0x87654321);
+    CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(acquired()==released()&&notes()==old_notes+4&&note_bytes()==old_bytes+16&&invalid()==0);
     free_pages();FreeLibrary(xm);
     puts("V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced repeated=1 unknown=1 retired=1");
+    puts("V07 DWORD SHARED MIRROR PASS lists=2 overlap=1 reacquired=1");
     return 0;
 }
 static int base_control(Factory create){

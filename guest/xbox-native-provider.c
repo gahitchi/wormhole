@@ -37,15 +37,19 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
+struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; WhAllocatorCallback command_memory; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
 /* Serializes scheduler entry points. Native RPC already serializes the
  * host session; no lock is held while waiting for an unknown future signal. */
 static SRWLOCK scheduler_lock=SRWLOCK_INIT;
+/* Weak arena index: only command recordings own references. Serialize
+ * creation with lookup; final Release unlinks before destroying backing. */
+static SRWLOCK dword_mirror_lock=SRWLOCK_INIT;
+#define WH_DWORD_MIRROR_LIMIT 128u
 enum { VIEW_EMPTY, VIEW_CBV, VIEW_SRV, VIEW_UAV, VIEW_SAMPLER, VIEW_RTV, VIEW_DSV, VIEW_NATIVE_SRV, VIEW_NATIVE_UAV };
 typedef struct {
     Resource *resource; unsigned kind;
@@ -373,8 +377,17 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(d->va_index.count||d->addressed_buffers||d->addressed_attachments||d->native_views)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
-    case RES:{Resource *r=(Resource *)o;if(r->view_registered){
+    case DEV:{Device *d=(Device *)o;if(d->va_index.count||d->addressed_buffers||d->addressed_attachments||d->native_views||d->dword_mirrors||d->dword_mirror_count)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
+    case RES:{Resource *r=(Resource *)o;
+    if(r->dword_arena){
+        AcquireSRWLockExclusive(&dword_mirror_lock);
+        Resource **link=&parent->dword_mirrors;
+        while(*link&&*link!=r)link=&(*link)->dword_next;
+        if(*link!=r||!parent->dword_mirror_count)fatal("DWORD mirror owner missing");
+        *link=r->dword_next;parent->dword_mirror_count--;
+        ReleaseSRWLockExclusive(&dword_mirror_lock);
+    }
+    if(r->view_registered){
         AcquireSRWLockExclusive(&parent->addressed_lock);Resource **link=&parent->native_views;
         while(*link&&*link!=r)link=&(*link)->view_next;
         if(*link!=r)fatal("native view owner missing");*link=r->view_next;
@@ -2512,7 +2525,7 @@ static int dword_destination(List *l,Resource *dst,uint64_t offset){
 /* For a raw XMem address, create a private page mirror only after an
  * authoritative dense access lease succeeds. No VirtualQuery-only fallback.
  * Hold the mapping watch until the last list/snapshot reference retires. */
-static HRESULT dword_arena_mirror(Device *d,uint64_t base,Resource **out){
+static HRESULT dword_arena_create_locked(Device *d,uint64_t base,Resource **out){
     *out=NULL;
     if(!d->xmem_access||!d->xmem_writeback||!base||base%WH_PAGE||base>UINT64_MAX-WH_PAGE)return E_NOTIMPL;
     HRESULT setup=ensure_xmem_subscription(d);if(FAILED(setup))return setup;
@@ -2537,7 +2550,28 @@ static HRESULT dword_arena_mirror(Device *d,uint64_t base,Resource **out){
         PagePool *pool=&d->pools[i];
         if(pool->token&&base>=pool->base&&pool->bytes>=WH_PAGE&&base-pool->base<=pool->bytes-WH_PAGE){r->pool=pool->token;break;}
     }
+    r->dword_next=d->dword_mirrors;d->dword_mirrors=r;d->dword_mirror_count++;
     *out=r;return S_OK;
+}
+static HRESULT dword_arena_mirror(Device *d,uint64_t base,Resource **out){
+    *out=NULL;HRESULT hr=E_FAIL;
+    AcquireSRWLockExclusive(&dword_mirror_lock);
+    for(Resource *r=d->dword_mirrors;r;r=r->dword_next){
+        if(r->guest_va!=base)continue;
+        /* Never resurrect zero-reference objects. A retiring mapping
+         * cannot be replaced until its last recorded owner releases it. */
+        if(!backing_live(r))goto done;
+        LONG refs=InterlockedCompareExchange(&r->obj.refs,0,0);
+        while(refs>0&&refs<LONG_MAX){
+            LONG old=InterlockedCompareExchange(&r->obj.refs,refs+1,refs);
+            if(old==refs){*out=r;hr=S_OK;goto done;}
+            refs=old;
+        }
+        goto done;
+    }
+    hr=d->dword_mirror_count>=WH_DWORD_MIRROR_LIMIT?E_OUTOFMEMORY:dword_arena_create_locked(d,base,out);
+done:
+    ReleaseSRWLockExclusive(&dword_mirror_lock);return hr;
 }
 static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT mode){
     if(!timestamp_recording(l))return;
@@ -2554,11 +2588,7 @@ static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT 
     else if(external){dst=external;domain="addressed";}
     else{
         uint64_t base=address&~(WH_PAGE-1);
-        for(unsigned i=0;i<l->timestamp_count;i++){
-            Resource *r=l->timestamps[i].dst;
-            if(r&&r->dword_arena&&r->guest_va==base){dst=r;addref(&dst->obj);break;}
-        }
-        HRESULT hr=dst?S_OK:dword_arena_mirror(d,base,&dst);
+        HRESULT hr=dword_arena_mirror(d,base,&dst);
         if(FAILED(hr)){fprintf(stderr,"V07 DWORD_WRITE_REJECT domain=unknown hr=%08lx\n",(unsigned long)hr);
             l->error=hr;return;}
         offset=address-base;domain="xmem-arena";
