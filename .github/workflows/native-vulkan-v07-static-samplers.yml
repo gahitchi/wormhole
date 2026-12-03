@@ -70,7 +70,7 @@ jobs:
           set -euo pipefail
           x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-guest-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-guest-e2e.exe"
           x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-texture-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-texture-e2e.exe"
-          CARGO_TARGET_DIR="$RUNNER_TEMP/e2e-target" cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked --bin native-host
+          CARGO_TARGET_DIR="$RUNNER_TEMP/e2e-target" cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked --bin native-host --bin retail-compute-audit
       - name: Real guest to native Vulkan execution
         shell: bash
         run: |
@@ -84,6 +84,27 @@ jobs:
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-e2e" | tee "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1' "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
+          audit="$RUNNER_TEMP/e2e-target/release/retail-compute-audit"
+          "$audit" "$RUNNER_TEMP/typed-e2e/public.pkg" "$RUNNER_TEMP/typed-e2e/public.json" > "$RUNNER_TEMP/compute-audit.json"
+          python3 - "$RUNNER_TEMP/compute-audit.json" <<'PY'
+          import json,sys
+          r=json.load(open(sys.argv[1]))
+          assert (r["identities"],r["physical_plans"],r["static_profile_candidates"],r["gpu_execution_verified"])==(1,1,1,False)
+          row=r["entries"][0]
+          assert [row[k] for k in ("sampled_images","storage_images","uniform_buffers","samplers")]==[1,1,1,1]
+          assert row["blockers"]==[]
+          print("V07 OFFLINE_COMPUTE_AUDIT PASS identities=1 candidates=1")
+          PY
+          python3 - "$RUNNER_TEMP/typed-e2e/public.json" "$RUNNER_TEMP/invalid-compute-manifest.json" <<'PY'
+          import json,sys
+          rows=json.load(open(sys.argv[1]))
+          rows[0]["shader_sha256"]="0"*64
+          with open(sys.argv[2],"w") as f: json.dump(rows,f)
+          PY
+          if "$audit" "$RUNNER_TEMP/typed-e2e/public.pkg" "$RUNNER_TEMP/invalid-compute-manifest.json" > "$RUNNER_TEMP/rejected-compute-audit.json"; then
+            echo "mutated inventory was accepted" >&2; exit 1
+          fi
+          test ! -s "$RUNNER_TEMP/rejected-compute-audit.json"
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1' "$RUNNER_TEMP/typed-texture-e2e.log"
           for mode in raw-line raw-plane tiled-plane tiled-array mixed mixed-buffer mixed-depth mixed-msaa mixed-raster mixed-depth-draw mixed-depth-lequal mixed-depth-greater mixed-depth-gequal mixed-depth-less-read mixed-depth-greater-read; do
@@ -113,7 +134,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/v07-launch-candidate"
           mkdir -p "$out"
-          cp "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/d3d12_xs.dll" "$RUNNER_TEMP/typed-guest-control.exe" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e.exe" guest/run-typed-guest-e2e.py "$out/"
+          cp "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/e2e-target/release/retail-compute-audit" "$RUNNER_TEMP/d3d12_xs.dll" "$RUNNER_TEMP/typed-guest-control.exe" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e.exe" guest/run-typed-guest-e2e.py "$out/"
           git rev-parse HEAD > "$out/REVISION"
           test "$(cat "$out/REVISION")" = "$GITHUB_SHA"
           {
@@ -122,7 +143,7 @@ jobs:
             x86_64-w64-mingw32-gcc --version | head -n 1
             glslc --version
           } > "$out/BUILD-INFO"
-          (cd "$out"; sha256sum native-host d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
+          (cd "$out"; sha256sum native-host retail-compute-audit d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
       - name: Retain software-qualified guest execution candidate
         if: success()
         uses: actions/upload-artifact@v4
@@ -137,6 +158,7 @@ jobs:
         with:
           name: v07-typed-guest-log
           path: |
+            ${{ runner.temp }}/compute-audit.json
             ${{ runner.temp }}/typed-guest.log
             ${{ runner.temp }}/typed-e2e.log
             ${{ runner.temp }}/typed-e2e/host.log
