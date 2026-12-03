@@ -321,6 +321,36 @@ mod copy_batch_tests{
     }
 }
 type NativeDispatch=(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,[u8;128]);
+// Only consecutive dispatches with identical pipeline and layout can
+// reuse push state here. A new recording group always starts unbound.
+fn same_compute_push(previous:Option<&NativeDispatch>,next:&NativeDispatch)->bool{
+    previous.is_some_and(|p|p.0==next.0&&p.1==next.1&&p.4==next.4)
+}
+#[cfg(test)]
+mod compute_record_state_tests{
+    use super::*;
+    use ash::vk::Handle;
+    #[test]fn push_reuse_requires_exact_pipeline_layout_and_bytes(){
+        let a=(vk::Pipeline::from_raw(1),vk::PipelineLayout::from_raw(2),vk::DescriptorSet::from_raw(3),0,[0;128]);
+        let mut b=a;b.3=256;
+        assert!(!same_compute_push(None,&a));
+        assert!(same_compute_push(Some(&a),&b));
+        b.4[127]=1;
+        assert!(!same_compute_push(Some(&a),&b));
+        b=a;b.1=vk::PipelineLayout::from_raw(4);
+        assert!(!same_compute_push(Some(&a),&b));
+        b=a;b.0=vk::Pipeline::from_raw(5);
+        assert!(!same_compute_push(Some(&a),&b));
+        let mut previous=None;
+        let batch=[a,a,a,b,b,a];
+        let mut writes=0;
+        for next in &batch{
+            if !same_compute_push(previous,next){writes+=1;}
+            previous=Some(next);
+        }
+        assert_eq!(writes,3);
+    }
+}
 type RootData=(u64,[u8;128]);
 enum OrderedGroup{
     Copy(Vec<NativeCopy>),Compute(Vec<NativeDispatch>),Image(Vec<ImageCommand>),
@@ -1532,7 +1562,8 @@ impl Store{
     fn record_compute(d:&Device,cb:vk::CommandBuffer,commands:&[NativeDispatch]){
         unsafe{
             let mut previous=vk::Pipeline::null();
-            for (i,&(pipe,layout,set,dynamic,push)) in commands.iter().enumerate(){
+            for (i,command) in commands.iter().enumerate(){
+                let &(pipe,layout,set,dynamic,ref push)=command;
                 if i!=0{
                     let barriers=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                         .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
@@ -1544,7 +1575,9 @@ impl Store{
                     d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipe);
                     previous=pipe;
                 }
-                d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,&push);
+                if !same_compute_push(i.checked_sub(1).map(|p|&commands[p]),command){
+                    d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::COMPUTE,0,push);
+                }
                 d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,1,&[set],&[dynamic]);
                 d.cmd_dispatch(cb,1,1,1);
             }
