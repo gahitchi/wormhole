@@ -42,6 +42,8 @@ jobs:
           "$RUNNER_TEMP/calibration-test"
           cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined,address crates/wormhole-vulkan/fixtures/timestamp-writeback-test.c -o "$RUNNER_TEMP/timestamp-writeback-test"
           "$RUNNER_TEMP/timestamp-writeback-test"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined,address crates/wormhole-vulkan/fixtures/virtual-lease-registry-test.c -o "$RUNNER_TEMP/virtual-lease-registry-test"
+          "$RUNNER_TEMP/virtual-lease-registry-test"
       - name: Software Vulkan typed compute and graphics view controls
         run: |
           set -euo pipefail
