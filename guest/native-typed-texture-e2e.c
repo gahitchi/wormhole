@@ -8,6 +8,9 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_GUEST=1"));
     Device d={0};d.obj.refs=1;d.compute_enabled=1;d.inline_roots=1;
     CHECK(wh_rpc_connect(&d.rpc));uint8_t b[544]={0},reply[8];
+    const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
+    const int raster=test_mode&&!strcmp(test_mode,"mixed-raster");
+    if(raster)wh_put32(b,34); // graphics + buffer device address
     CALL(1,b,4,NULL,0);
     FILE *f=fopen("request.bin","rb");CHECK(f);
     size_t n=fread(b,1,sizeof(b),f);CHECK(!ferror(f)&&feof(f));fclose(f);
@@ -22,7 +25,7 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
-    const int external_buffer=mode&&!strcmp(mode,"mixed-buffer");
+    const int external_buffer=raster||(mode&&!strcmp(mode,"mixed-buffer"));
     const int mixed=external_buffer||(mode&&!strcmp(mode,"mixed"));
     if(mixed)CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1"));
     const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
@@ -84,7 +87,7 @@ int main(void){
     D3D12_CONSTANT_BUFFER_VIEW_DESC desc={.BufferLocation=(uintptr_t)memory[2]+256,.SizeInBytes=32};
     retail_cbv(&d,&desc,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+96});
     CHECK((raw||images[0]->typed_registered)&&images[1]->typed_registered&&cb->typed_registered);
-    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=raster?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
     List list={0};list.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};list.phase=OPEN;list.allocator=&alloc;
     bind_compute_root(&list,root);bind_pipeline(&list,&pipeline);
     Heap *heaps[]={&heap};bind_descriptor_heaps(&list,1,heaps);
@@ -111,7 +114,25 @@ int main(void){
         memcpy(records+16,raw_words,32);
         CHECK(images[0]->obj.refs==1);
     }
+    Root *raster_root=NULL;Pipeline raster_pipeline={0};Resource target={0};
     Resource staging[3]={0};
+    if(raster){
+        f=fopen("raster-request.bin","rb");CHECK(f);
+        n=fread(b,1,sizeof(b),f);CHECK(!ferror(f)&&feof(f));fclose(f);
+        CHECK(n>20&&n==20+(size_t)wh_get32(b+8)+wh_get32(b+12)+wh_get32(b+16));
+        raster_root=calloc(1,sizeof(*raster_root)+wh_get32(b+8));CHECK(raster_root);
+        raster_root->obj=(Obj){.refs=1,.kind=ROOT,.parent=&d};raster_root->len=wh_get32(b+8);
+        memcpy(raster_root->bytes,b+20,raster_root->len);
+        CALL(67,b,n,reply,8);
+        raster_pipeline.obj=(Obj){.refs=1,.kind=PIPELINE,.parent=&d};
+        raster_pipeline.id=wh_get64(reply);raster_pipeline.root=raster_root;
+        raster_pipeline.retail_raster=1;raster_pipeline.format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        wh_put32(b,4);wh_put32(b+4,2);wh_put32(b+8,28);wh_put32(b+12,1);CALL(20,b,16,reply,8);
+        target.obj=(Obj){.refs=1,.kind=RES,.parent=&d};target.id=wh_get64(reply);
+        target.desc=(D3D12_RESOURCE_DESC){.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
+            .Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        target.state=D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
     D3D12_TEXTURE_COPY_LOCATION footprint={0},sub={0};
     if(mixed){
         for(unsigned i=0;i<3;i++){
@@ -156,6 +177,30 @@ int main(void){
         }else copy_buffer(&list,&staging[2],512,&staging[1],0,128);
         CHECK(SUCCEEDED(list.error)&&list.image_count==6&&list.count==(external_buffer?3u:1u)&&list.barrier_count==1);
     }
+    if(raster){
+        bind_pipeline(&list,&raster_pipeline);bind_root(&list,raster_root);
+        // Synthetic package has a public root hash, not the retail title's
+        // hard-coded root identity. Install the already retained root SRV
+        // exactly as the production bind method would; do not weaken that
+        // method's title hash gate just for this execution control.
+        list.graphics_srv=cb;addref(&cb->obj);list.graphics_srv_offset=256;
+        list.target=&target;addref(&target.obj);list.topology=4;list.has_viewport=1;list.has_scissor=1;
+        list.viewport=(D3D12_VIEWPORT){0,0,4,2,0,1};list.scissor=(RECT){0,0,4,2};
+        draw(&list,3,1,0,0);CHECK(SUCCEEDED(list.error)&&list.image_count==7);
+        ImageOp *draw_op=&list.images[6];CHECK(SUCCEEDED(mixed_image_preflight(&d,draw_op)));
+        uint64_t saved=draw_op->words[4];draw_op->words[4]=1024;
+        CHECK(FAILED(mixed_image_preflight(&d,draw_op)));draw_op->words[4]=saved;
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=(ID3D12Resource *)&target;tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        transition(&list,1,&tr);
+        sub.pResource=(ID3D12Resource *)&target;footprint.pResource=(ID3D12Resource *)&staging[2];
+        footprint.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,4,2,1,256};
+        copy_texture(&list,&footprint,0,0,0,&sub,NULL);
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
+        transition(&list,1,&tr);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==10);
+    }
     if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
     list.phase=CLOSED;
     TypedSnapshot *t=list.dispatches[0].typed;
@@ -163,7 +208,7 @@ int main(void){
     TypedSnapshot duplicate=*t;duplicate.owners[2]=duplicate.owners[0];CHECK(FAILED(typed_texture_preflight(&duplicate)));
     DWORD old;CHECK(VirtualProtect(memory[1],4096,PAGE_NOACCESS,&old));
     CHECK(FAILED(typed_texture_preflight(t)));CHECK(VirtualProtect(memory[1],4096,old,&old));
-    Queue q={0};q.obj.parent=&d;q.type=D3D12_COMMAND_LIST_TYPE_COMPUTE;List *submitted[]={&list};
+    Queue q={0};q.obj.parent=&d;q.type=alloc.type;List *submitted[]={&list};
     for(unsigned pass=0;pass<2;pass++){
         float input[32],initial[32],output[32],params[8];float mul=pass?3.0f:2.0f,add=pass?7.0f:1.0f;
         for(unsigned j=0;j<32;j++){input[j]=(float)j+(float)pass*100;initial[j]=(float)j-200-(float)pass*100;}
@@ -215,9 +260,20 @@ int main(void){
             for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
         }
         for(uint64_t j=128;j<extent[1];j++)CHECK(memory[1][j]==0x5a);
+        if(raster){
+            uint8_t rgba[16];for(unsigned y=0;y<2;y++){
+                wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
+                for(unsigned x=0;x<4;x++)CHECK(rgba[4*x]==(pass?0:255)&&rgba[4*x+1]==(pass?255:0)&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
+            }
+        }
     }
     clear_list(&list);free(list.dispatches);
     if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
+    if(raster){
+        CHECK(target.obj.refs==1&&raster_pipeline.obj.refs==1&&raster_root->obj.refs==1);
+        wh_put64(b,target.id);CALL(22,b,8,NULL,0);
+        wh_put64(b,raster_pipeline.id);CALL(24,b,8,NULL,0);free(raster_root);
+    }
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
     release(&images[0]->obj);release(&images[1]->obj);release(&cb->obj);
     if(external_buffer){CHECK(external->obj.refs==1);release(&external->obj);}
@@ -225,7 +281,8 @@ int main(void){
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
-    if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
+    if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
+    else if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
     else if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
     if(tiled)printf("V07 RAW_TILED_SRV_E2E PASS shape=%s bytes=256 alias_rejected=1 layer_range=%s\n",array?"array":"plane",array?"1:2":"0:1");
     else if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
