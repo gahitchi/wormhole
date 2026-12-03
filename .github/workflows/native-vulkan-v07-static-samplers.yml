@@ -86,11 +86,13 @@ jobs:
           grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1' "$RUNNER_TEMP/typed-texture-e2e.log"
-          for mode in raw-line raw-plane; do
+          for mode in raw-line raw-plane tiled-plane tiled-array; do
             python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-$mode" "$mode" | tee "$RUNNER_TEMP/typed-$mode.log"
           done
           grep -F 'V07 RAW_LINEAR_SRV_VULKAN PASS dimension=1D bytes=256' "$RUNNER_TEMP/typed-raw-line.log"
           grep -F 'V07 RAW_LINEAR_SRV_VULKAN PASS dimension=2D bytes=256' "$RUNNER_TEMP/typed-raw-plane.log"
+          grep -F 'V07 RAW_TILED_SRV_VULKAN PASS shape=plane bytes=256 layer_range=0:1' "$RUNNER_TEMP/typed-tiled-plane.log"
+          grep -F 'V07 RAW_TILED_SRV_VULKAN PASS shape=array bytes=256 layer_range=1:2' "$RUNNER_TEMP/typed-tiled-array.log"
       - name: Retain guest ABI control evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -110,4 +112,10 @@ jobs:
             ${{ runner.temp }}/typed-raw-line/guest.log
             ${{ runner.temp }}/typed-raw-plane/host.log
             ${{ runner.temp }}/typed-raw-plane/guest.log
+            ${{ runner.temp }}/typed-tiled-plane.log
+            ${{ runner.temp }}/typed-tiled-array.log
+            ${{ runner.temp }}/typed-tiled-plane/host.log
+            ${{ runner.temp }}/typed-tiled-plane/guest.log
+            ${{ runner.temp }}/typed-tiled-array/host.log
+            ${{ runner.temp }}/typed-tiled-array/guest.log
           if-no-files-found: warn
