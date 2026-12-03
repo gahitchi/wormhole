@@ -1,12 +1,12 @@
 name: Native Vulkan resource indexing
 on:
   push:
-    branches: [perf/native-vulkan-resource-index]
+    branches: [perf/native-vulkan-resource-index, perf/native-vulkan-descriptor-index]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-resource-index.yml'
   pull_request:
-    branches: [perf/native-vulkan-system, perf/native-vulkan-software-audit]
+    branches: [perf/native-vulkan-system, perf/native-vulkan-software-audit, perf/native-vulkan-rpc-readback]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-resource-index.yml'
@@ -72,7 +72,7 @@ jobs:
           timeout 120s wineboot --init
           timeout 60s wineserver -w
           WORMHOLE_NATIVE_TEST_VA_INDEX=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-compute-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/va-bindings" --marker "V06 VA INDEX PASS live=24 stale=25 padding=1 retained=1" --guest-marker "V06Q XBOX COMPUTE PASS dispatches=2 words=128 invalid_va_rejected=1" --host-marker "V06 COMPUTE_UBO_MAP"
-          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/va-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --host-marker "V06E HOST PASS"
+          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_TEST_DESCRIPTOR_INDEX=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/release/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/va-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --guest-marker "V06 DESCRIPTOR INDEX PASS heaps=48 retired=48 stack=32 heap=33 refs=exact" --host-marker "V06E HOST PASS"
           grep -Fxq 'V06 DESCRIPTOR RTV COPY PASS pixels=6' "$RUNNER_TEMP/va-descriptors/guest.log"
           for case in va-bindings va-descriptors; do
             grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/$case/host.log"
