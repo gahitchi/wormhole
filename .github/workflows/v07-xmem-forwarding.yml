@@ -4,6 +4,8 @@ on:
     branches: [audit/native-vulkan-v07]
     paths:
       - 'guest/xmem-cooperative-bridge.c'
+      - 'guest/xmem-wine-vm-bridge.c'
+      - 'crates/wormhole-vulkan/fixtures/wine-vm-native-control.c'
       - 'guest/virtual-*.h'
       - 'tools/native-vulkan/*xmem_bridge.py'
       - 'tools/native-vulkan/check_mvp_exports.py'
@@ -81,6 +83,22 @@ jobs:
           assert (p/"bridge-probe.log").read_text().splitlines().count("V07 COOPERATIVE XMEM PROBE PASS original=53 forwarded=52 passive=1 active=1 guards=1 released=1")==1
           assert (p/"synthetic-call.log").read_text().splitlines().count("V07 FULL SYNTHETIC XMEM CALL PASS symbols=52 args=6")==1
           PY
+      - name: Compile custom-runtime bridge and verify stock Wine refusal
+        if: matrix.mode == 'forwarder' && matrix.internal == 'wh_actual_xmem'
+        env:
+          WINEARCH: win64
+          WINEDEBUG: '-all'
+          WINEDLLOVERRIDES: 'xmem=n;wh_actual_xmem=n;tuxbox_xhttp=n;mscoree=d;mshtml=d'
+        run: |
+          mkdir "$RUNNER_TEMP/runtime-bridge"
+          cp "$RUNNER_TEMP/bridge/wh_actual_xmem.dll" "$RUNNER_TEMP/bridge/tuxbox_xhttp.dll" "$RUNNER_TEMP/runtime-bridge/"
+          PYTHONPATH=tools/native-vulkan python3 -B -c 'import pathlib,sys; from build_cooperative_xmem_bridge import compile_bridge; from qualify_synthetic_xmem_bridge import MAPPING; compile_bridge(pathlib.Path(sys.argv[1]),MAPPING,"x86_64-w64-mingw32-gcc",runtime_vm=True)' "$RUNNER_TEMP/runtime-bridge"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/wine-vm-native-control.c -o "$RUNNER_TEMP/runtime-bridge/native-control.exe"
+          export WINEPREFIX="$RUNNER_TEMP/runtime-stock-prefix"
+          timeout 90s wineboot -u
+          (cd "$RUNNER_TEMP/runtime-bridge"; timeout 60s wine native-control.exe --stock) 2>&1 | tee "$RUNNER_TEMP/runtime-stock.log"
+          timeout 45s "$WH_WINESERVER" -w
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 WINE VM STOCK REFUSAL PASS")==1' "$RUNNER_TEMP/runtime-stock.log"
       - name: Retain isolated loader evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -89,6 +107,7 @@ jobs:
           path: |
             ${{ runner.temp }}/bridge-probe.log
             ${{ runner.temp }}/synthetic-call.log
+            ${{ runner.temp }}/runtime-stock.log
             ${{ runner.temp }}/bridge/bridge.def
             ${{ runner.temp }}/bridge/bridge-import.def
           if-no-files-found: warn

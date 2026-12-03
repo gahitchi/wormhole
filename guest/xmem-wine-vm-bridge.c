@@ -87,5 +87,13 @@ HRESULT WINAPI WormholePublishVirtualDwordV1(uint64_t cookie,uint64_t offset,uin
     return status_hr(vm(4,cookie,(ULONG)offset,value,NULL));
 }
 BOOL WINAPI WormholeVirtualFreeV1(void *address,SIZE_T bytes,DWORD type){return VirtualFree(address,bytes,type);}
-BOOL WINAPI WormholeVirtualProtectV1(void *address,SIZE_T bytes,DWORD protect,DWORD *old){return VirtualProtect(address,bytes,protect,old);}
+BOOL WINAPI WormholeVirtualProtectV1(void *address,SIZE_T bytes,DWORD protect,DWORD *old){
+    /* Preserve the cooperative API's failure-output contract even if the
+     * underlying Win32 implementation updates its output on failure. */
+    if(!old)return VirtualProtect(address,bytes,protect,NULL);
+    DWORD previous=0;
+    BOOL ok=VirtualProtect(address,bytes,protect,&previous);
+    if(ok)*old=previous;
+    return ok;
+}
 void * WINAPI WormholeVirtualAllocV1(void *address,SIZE_T bytes,DWORD type,DWORD protect){return VirtualAlloc(address,bytes,type,protect);}
