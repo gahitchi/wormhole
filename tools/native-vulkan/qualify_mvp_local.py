@@ -7,14 +7,29 @@ import argparse
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
 import time
 
-from mvp_runtime import ROOT, BUILD_PROFILES, compiler_identity, check_revision, capacity_profile
+from mvp_runtime import ROOT, BUILD_PROFILES, compiler_identity, check_revision, capacity_profile, verify_bundle
 from launch_supervisor import atomic_json, digest
 from production_launch import verify_plan
+
+def reuse_bundle(source, destination, revision, software, profile, expected):
+    if not re.fullmatch(r"[a-f0-9]{64}", expected) or digest(source/"manifest.json") != expected:
+        raise ValueError("reviewed manifest identity mismatch")
+    manifest = verify_bundle(source, revision, software)
+    if manifest.get("cargo_profile") != profile:
+        raise ValueError("reviewed build profile mismatch")
+    if source == destination or source in destination.parents:
+        raise ValueError("qualification output overlaps reviewed bundle")
+    shutil.copytree(source, destination, symlinks=True)
+    if digest(destination/"manifest.json") != expected:
+        raise ValueError("copied manifest identity mismatch")
+    verify_bundle(destination, revision, software)
+
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
@@ -25,6 +40,8 @@ def main():
     p.add_argument("--wine", default="wine")
     p.add_argument("--cargo-profile", choices=BUILD_PROFILES, default="release")
     p.add_argument("--cargo-target", type=pathlib.Path, help="Reuse a trusted local Cargo target directory across qualification attempts")
+    p.add_argument("--prebuilt-bundle", type=pathlib.Path, help="Reuse an explicitly verified exact-revision build")
+    p.add_argument("--manifest-sha256", help="Independently reviewed digest required for --prebuilt-bundle")
     p.add_argument("--keep-prefix", action="store_true")
     p.add_argument("--production-xmem", type=pathlib.Path, help="Previously accepted actual XMem binary, local only")
     p.add_argument("--module", type=pathlib.Path, action="append", default=[], help="Private module, metadata only; never executed")
@@ -36,6 +53,10 @@ def main():
     g.add_argument("--device")
     g.add_argument("--software", action="store_true")
     a = p.parse_args()
+    if bool(a.prebuilt_bundle) != bool(a.manifest_sha256):
+        p.error("--prebuilt-bundle and --manifest-sha256 must be supplied together")
+    if a.prebuilt_bundle and (a.cargo_target or a.graphics):
+        p.error("build-only inputs cannot be used with a prebuilt bundle")
     requested=(a.logical_mib,a.physical_mib,a.arena_mib,a.reserve_mib)
     capacity=capacity_profile(*requested,a.software) if any(n is not None for n in requested) else None
     if bool(a.production_xmem)!=bool(a.module):
@@ -92,13 +113,18 @@ def main():
                 raise RuntimeError(f"{name} failed ({rc}); see local log")
         print(f"MVP_STAGE {name} PASS seconds={time.monotonic()-started:.1f}", flush=True)
     python = [sys.executable, "-E", "-B"]
-    if not a.graphics:
-        stage("graphics", python + [tools / "qualify_leonida_graphics.py", "--source", source,
-                                    "--out", graphics] + mode)
-    cargo_target = ["--cargo-target", a.cargo_target.resolve()] if a.cargo_target else []
-    stage("build", python + [tools / "mvp_runtime.py", "build", "--revision", a.revision,
-                             "--source", source, "--graphics", graphics,
-                             "--out", out / "bundle", "--cargo-profile", a.cargo_profile] + cargo_target + mode)
+    if a.prebuilt_bundle:
+        reuse_bundle(a.prebuilt_bundle.resolve(strict=True), out/"bundle", a.revision,
+                     a.software, a.cargo_profile, a.manifest_sha256)
+        print("MVP_STAGE reused reviewed bundle", flush=True)
+    else:
+        if not a.graphics:
+            stage("graphics", python + [tools / "qualify_leonida_graphics.py", "--source", source,
+                                        "--out", graphics] + mode)
+        cargo_target = ["--cargo-target", a.cargo_target.resolve()] if a.cargo_target else []
+        stage("build", python + [tools / "mvp_runtime.py", "build", "--revision", a.revision,
+                                 "--source", source, "--graphics", graphics,
+                                 "--out", out / "bundle", "--cargo-profile", a.cargo_profile] + cargo_target + mode)
     stage("launch", python + [tools / "mvp_runtime.py", "launch", "--revision", a.revision,
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)
