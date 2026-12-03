@@ -400,6 +400,36 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
     CHECK(free_owned()==S_OK);
     MEMORY_BASIC_INFORMATION m={0};
     CHECK(VirtualQuery(mem,&m,sizeof(m))==sizeof(m)&&m.State==MEM_FREE);
+    if(type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
+        /* Deferred snapshot must retain the mirror and allocator even
+         * after the caller releases the original command list. */
+        CHECK(allocate(&base)==S_OK&&base);
+        mem=(unsigned char *)(uintptr_t)base;memset(mem,0xa7,16);
+        alloc=NULL;list=NULL;void *fence=NULL,*signaler=NULL;
+        D3D12_COMMAND_QUEUE_DESC qd={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
+        CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+        CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+        CHECK(METHOD(dev,36,CreateFence)(dev,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,&fence)==S_OK);
+        CHECK(METHOD(dev,8,CreateQueue)(dev,&qd,&IID_ID3D12CommandQueue,&signaler)==S_OK);
+        dw(list,base+4,0x11223344,0,0);
+        dw(list,base+4,0x55667788,0,0);
+        dw(list,base+8,0xabcdef01,0,0);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+        CHECK(METHOD(queue,15,QueueFence)(queue,fence,1)==S_OK);
+        METHOD(queue,10,Execute)(queue,1,&list);
+        CHECK(METHOD(alloc,8,NoArg)(alloc)==E_FAIL);
+        CHECK(!METHOD(list,2,Release)(list));
+        CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+        for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
+        CHECK(METHOD(signaler,14,QueueFence)(signaler,fence,1)==S_OK);
+        memcpy(values,mem+4,8);CHECK(values[0]==0x55667788&&values[1]==0xabcdef01);
+        for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
+        CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
+        CHECK(!METHOD(alloc,2,Release)(alloc));
+        CHECK(!METHOD(signaler,2,Release)(signaler));CHECK(!METHOD(fence,2,Release)(fence));
+        CHECK(free_owned()==S_OK);
+        puts("V07 VIRTUAL DWORD DEFERRED PASS list_released=1 busy=1 ordered=3 guards=1 released=1");
+    }
     FreeLibrary(xm);
     printf("V07 VIRTUAL DWORD GPU PASS type=%u writes=4 lists=2 busy=2 guards=1 unknown=1 released=1\n",(unsigned)type);
     return 0;

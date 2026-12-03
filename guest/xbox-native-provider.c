@@ -3756,6 +3756,26 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
         DeferredOp *op=calloc(1,sizeof(*op)+(size_t)count*sizeof(List *));
         if(!op)fatal("deferred submission allocation");
         op->kind=DEFER_EXECUTE;
+        int virtual_writes=0,dispatch_or_image=0;
+        /* Validate the batch before retaining any snapshots. A cooperative
+         * virtual lease pins allocation identity across a deferred wait.
+         * This does not extend the physical mapping contract. */
+        for(UINT i=0;i<count;i++){
+            List *l=lists[i];
+            if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
+                l->generation!=l->allocator->generation||l->allocator->type!=q->type)
+                fatal("invalid deferred command list");
+            dispatch_or_image|=l->dispatch_count!=0||l->image_count!=0;
+            for(unsigned j=0;j<l->timestamp_count;j++){
+                TimestampOp *t=&l->timestamps[j];
+                if(t->dst&&t->dst->virtual_dword.module){
+                    if(t->heap||!dword_destination(l,t->dst,t->offset))
+                        fatal("invalid deferred virtual DWORD lease");
+                    virtual_writes=1;
+                }
+            }
+        }
+        if(virtual_writes&&dispatch_or_image)fatal("deferred mixed virtual DWORD graphics/compute unsupported");
         for(UINT i=0;i<count;i++){
             List *l=lists[i];
             if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
@@ -3763,10 +3783,12 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
                 fatal("invalid deferred command list");
             if(!wh_allocator_native_storage(&l->allocator->command_memory,l->write_cursor,l->packet_end))
                 fatal("guest command packet storage unsupported");
-            /* XMem backing can be invalidated independently of COM refs.
-             * A deferred resolve cannot pin mapping identity across a wait. */
+            /* Physical XMem mappings can be invalidated independently of
+             * COM refs. Only the private virtual DWORD mirror owns a lease
+             * that excludes allocator retirement throughout this wait. */
             for(unsigned j=0;j<l->timestamp_count;j++)
-                if(l->timestamps[j].dst&&l->timestamps[j].dst->backing)
+                if(l->timestamps[j].dst&&l->timestamps[j].dst->backing&&
+                    !l->timestamps[j].dst->virtual_dword.module)
                     fatal("deferred external ordered write unsupported");
             for(unsigned j=0;j<l->count;j++)
                 if(l->copies[j].src->backing||l->copies[j].dst->backing)

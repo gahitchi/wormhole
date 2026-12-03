@@ -1,0 +1,25 @@
+{
+  "scope": "isolated_virtual_dword_and_retail_frame_gpu_controls",
+  "guest_revision": "eb5a67cd2f8915f1cc66f7cda2ed77d452209107",
+  "native_host_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "qualification_revision": "efb02e6e432eea97a98aef0d757f6d1db125cb7a",
+  "device": "10de:28e1",
+  "synthetic_virtual_dword_direct": true,
+  "synthetic_virtual_dword_compute": true,
+  "retail_frame_submission_direct": true,
+  "retail_frame_submission_compute": true,
+  "actual_virtual_allocator_verified": false,
+  "title_started": false,
+  "gameplay_verified": false,
+  "passed": true,
+  "sha256": {
+    "synthetic/d3d12_xs.dll": "f32f835351ac8d34649a9ed555b7455657fea18cb57cb69735b4c4b19c44c7d1",
+    "synthetic/xmem.dll": "5882aabdd06da8a081fcee272e9ef05afc2aca42105e0472aa2b8f2e286216da",
+    "synthetic/control.exe": "81c3b5bf1b49a8adb226199547f677fa25251b83e01468853c7eea3e056b2ce8",
+    "synthetic-result/guest.log": "a032dd12f05e5dd8962438c4df0e7a26c206a605f3847114151a6e7a57056652",
+    "synthetic-result/host.log": "1a4351e52bddb401c80e4d66841a094b12b0f154e7a899f67356825cfda2eb19",
+    "retail-result/guest.log": "df7c6b8c981e3e3d9ec86dde914e1e22bea3e084b1479679a3eb1d0cce3c1bd3",
+    "retail-result/host.log": "121bfdd89e8d25a981b48c4885cf44a21b401c14aa5590157650aa3ff0353c39"
+  },
+  "evidence": "User-reported local terminal output; raw logs and binaries remain local."
+}

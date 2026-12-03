@@ -95,6 +95,7 @@ jobs:
           grep -Fq 'V07 PRODUCTION XMEM DWORD PASS exact=2 guards=2 leases=balanced repeated=1 unknown=1 retired=1' "$RUNNER_TEMP/timestamp-xmem/guest.log"
           grep -Fxq 'V07 DWORD SHARED MIRROR PASS lists=2 overlap=1 reacquired=1' "$RUNNER_TEMP/timestamp-xmem/guest.log"
           for type in 0 2; do grep -Fxq "V07 VIRTUAL DWORD GPU PASS type=$type writes=4 lists=2 busy=2 guards=1 unknown=1 released=1" "$RUNNER_TEMP/timestamp-xmem/guest.log"; done
+          grep -Fxq 'V07 VIRTUAL DWORD DEFERRED PASS list_released=1 busy=1 ordered=3 guards=1 released=1' "$RUNNER_TEMP/timestamp-xmem/guest.log"
           for type in 0 2; do grep -Fq "V07 GUEST DWORD NATIVE PASS type=$type exact=2 invalid=2" "$RUNNER_TEMP/timestamp-base/guest.log"; done
           grep -Fq "V07 GUEST DWORD DEFERRED PASS list_released=1 source_retained=1" "$RUNNER_TEMP/timestamp-base/guest.log"
           timeout 45s wineserver -w
