@@ -1,7 +1,7 @@
 name: V07 native queue timestamp frequency
 on:
   push:
-    branches: [v07/rtx4050-queue-timestamp-frequency]
+    branches: [v07/rtx4050-queue-timestamp-frequency, v07/timestamp-external-writeback]
   workflow_dispatch:
 permissions:
   contents: read

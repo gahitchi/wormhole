@@ -2193,10 +2193,16 @@ static void WINAPI end_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind
     timestamp_append(l,heap,NULL,index,1,0);
 }
 static int timestamp_destination(List *l,Resource *dst,uint64_t offset,UINT count,int direct_address){
-    return child(dst?&dst->obj:NULL,l->obj.parent,RES)&&dst->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
-        (dst->state==D3D12_RESOURCE_STATE_COPY_DEST||(direct_address&&dst->va&&dst->state==D3D12_RESOURCE_STATE_COMMON))&&
-        !dst->backing&&!dst->retail_addressed&&!dst->reserved&&
-        !dst->mapped&&resource_resident(dst)&&offset%8==0&&range(dst,offset,(uint64_t)count*8);
+    if(!child(dst?&dst->obj:NULL,l->obj.parent,RES)||dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+       !count||dst->reserved||dst->mapped||!resource_resident(dst)||offset%8||!range(dst,offset,(uint64_t)count*8))return 0;
+    if(dst->state!=D3D12_RESOURCE_STATE_COPY_DEST&&
+       !(direct_address&&(dst->va||dst->retail_addressed)&&dst->state==D3D12_RESOURCE_STATE_COMMON))return 0;
+    if(!dst->backing)return !dst->retail_addressed;
+    /* Only the reviewed staged-writeback profile. Retire on the native
+     * queue before publishing an exact range into acquired guest backing. */
+    return l->obj.parent->xmem_writeback&&backing_live(dst)&&
+        (!dst->retail_addressed||((dst->guest_va+offset)%8==0&&
+                                  (uint64_t)count*8<=(WH_MAX_RUNS-1)*WH_PAGE));
 }
 static void WINAPI resolve_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT first,UINT count,Resource *dst,uint64_t offset){
     if(!timestamp_recording(l)||!timestamp_heap_range(l,heap,kind,first,count))return;
@@ -2321,7 +2327,8 @@ static Resource *retain_addressed_buffer(Device *d,uint64_t address,uint64_t *of
 }
 /* Xbox slot 72: exact timestamp packet (arg=flags=0, mode=1).
  * Native addresses are borrowed under the same external serialization
- * contract as compute_view. Reject ambiguous or external mappings.
+ * contract as compute_view. Retain external mappings under the index
+ * lock and reject ambiguous ownership. External writes are staged.
  * One lazily allocated pool per recording; each packet is an ordered
  * EndQuery/Resolve pair. The list and deferred snapshots own the pool. */
 static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UINT mode){
@@ -2334,22 +2341,32 @@ static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UIN
     Resource *dst=wh_va_find(&d->va_index,address,8);
     uint64_t external_offset=0;int ambiguous=0;
     Resource *external=retain_addressed_buffer(d,address,&external_offset,&ambiguous);
-    if(external)release(&external->obj);
-    if(ambiguous||external||!dst){l->error=E_NOTIMPL;return;}
-    uint64_t offset=address-dst->va;
-    if(!timestamp_destination(l,dst,offset,1,1)){l->error=E_INVALIDARG;return;}
+    if(ambiguous||(external&&dst)||(!external&&!dst)){
+        if(external)release(&external->obj);
+        l->error=E_NOTIMPL;return;
+    }
+    uint64_t offset=external?external_offset:address-dst->va;
+    if(external)dst=external;
+    if(!timestamp_destination(l,dst,offset,1,1)){
+        if(external)release(&external->obj);
+        l->error=E_INVALIDARG;return;
+    }
     if(!l->timestamp_page){
         D3D12_QUERY_HEAP_DESC desc={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=WH_TIMESTAMP_OPS/2};
         void *page=NULL;
         HRESULT hr=native_create_query_heap(d,&desc,&IID_ID3D12QueryHeap,&page);
-        if(FAILED(hr)){l->error=hr;return;}
+        if(FAILED(hr)){if(external)release(&external->obj);l->error=hr;return;}
         l->timestamp_page=page;
     }
-    if(l->timestamp_next>=l->timestamp_page->desc.Count){l->error=E_INVALIDARG;return;}
+    if(l->timestamp_next>=l->timestamp_page->desc.Count){
+        if(external)release(&external->obj);
+        l->error=E_INVALIDARG;return;
+    }
     UINT index=l->timestamp_next++;
     timestamp_append(l,l->timestamp_page,NULL,index,1,0);
     timestamp_append(l,l->timestamp_page,dst,index,1,offset);
     l->timestamps[l->timestamp_count-1].direct_address=1;
+    if(external)release(&external->obj);
 }
 static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){
     if(!graphics_recording(l))return;
@@ -2657,6 +2674,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,total_timestamps=0;
+    Resource *timestamp_backing=NULL;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
@@ -2664,6 +2682,14 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->timestamp_count;j++){
             TimestampOp *op=&l->timestamps[j];
             if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count,op->direct_address))fatal("timestamp resolve destination changed");
+            if(op->dst&&op->dst->backing){
+                if(timestamp_backing&&timestamp_backing!=op->dst)fatal("multiple external timestamp destinations unsupported");
+                timestamp_backing=op->dst;
+                WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
+                if(FAILED(writable_projection(op->dst,op->offset,(uint64_t)op->count*8,&lease,runs,&n)))
+                    fatal("invalid timestamp backing projection");
+                wh_backing_release(&lease);
+            }
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
@@ -2671,6 +2697,11 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
     }
+    // A single external timestamp mirror may be published after the
+    // synchronous ordered batch retires. Do not allow arbitrary consumers
+    // or other external aliases until point-of-use synchronization exists.
+    if(timestamp_backing&&(total_dispatch||total_copy||total_image))
+        fatal("mixed external timestamp submission unsupported");
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
     int external=0;
@@ -2758,6 +2789,17 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         int32_t rc=n?wh_rpc_call(&d->rpc,asynchronous?59:40,packet,n*56,asynchronous?reply:NULL,asynchronous?sizeof(reply):0):0;
         if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
+        if(timestamp_backing){
+            unsigned written=0;
+            for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
+                TimestampOp *op=&lists[i]->timestamps[j];
+                if(op->dst!=timestamp_backing)continue;
+                if(FAILED(download_virtual(op->dst,op->offset,(uint64_t)op->count*8)))
+                    fatal("external timestamp writeback failed");
+                written+=op->count;
+            }
+            printf("V07 EXTERNAL_TIMESTAMP_WRITEBACK PASS queries=%u\n",written);
+        }
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);

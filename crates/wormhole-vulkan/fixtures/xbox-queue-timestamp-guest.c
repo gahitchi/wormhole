@@ -21,6 +21,7 @@ typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_QUERY_HEAP_DESC *,const 
 typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateList)(void *,const UINT *,void *,void *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_HEAP_FLAGS,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateAddressed)(void *,UINT64,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,UINT64,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *NoArg)(void *);
@@ -114,6 +115,36 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     printf("V07 GUEST_TIMESTAMP_ADDRESS PASS type=%u passes=2 invalid=3\n",(unsigned)type);
     return 0;
 }
+static int external_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    void *alloc=NULL,*list=NULL,*dst=NULL,*heap=NULL;
+    unsigned char *memory=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(memory);
+    memset(memory,0xa7,64);
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    D3D12_QUERY_HEAP_DESC hd={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=1};
+    UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,44,CreateAddressed)(dev,(UINT64)(uintptr_t)memory,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,1,dst,8);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,1,dst,16);
+    METHOD(list,72,TimestampAt)(list,(UINT64)(uintptr_t)(memory+32),0,0,1);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    for(unsigned i=0;i<64;i++)CHECK(memory[i]==0xa7);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    UINT64 a,b,c;memcpy(&a,memory+8,8);memcpy(&b,memory+16,8);memcpy(&c,memory+32,8);
+    CHECK(a==b&&a!=UINT64_C(0xa7a7a7a7a7a7a7a7)&&c!=UINT64_C(0xa7a7a7a7a7a7a7a7));
+    for(unsigned i=0;i<64;i++)if(i<8||(i>=24&&i<32)||i>=40)CHECK(memory[i]==0xa7);
+    CHECK(!METHOD(list,2,Release)(list));
+    CHECK(!METHOD(heap,2,Release)(heap));
+    CHECK(!METHOD(dst,2,Release)(dst));
+    CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(VirtualFree(memory,0,MEM_RELEASE));
+    printf("V07 GUEST_EXTERNAL_TIMESTAMP PASS type=%u queries=3 guards=1\n",(unsigned)type);
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
@@ -156,6 +187,7 @@ int main(void){
         if(i==0||i==2){
             D3D12_COMMAND_LIST_TYPE type=i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
             CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+            if(getenv("WORMHOLE_TEST_EXTERNAL_TIMESTAMP"))CHECK(!external_control(dev,q,type));
         }
         CHECK(!METHOD(q,2,Release)(q));
     }
