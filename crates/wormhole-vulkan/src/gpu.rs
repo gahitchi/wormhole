@@ -1427,12 +1427,36 @@ fn draw_persistent(r:&mut Resources<'_>,cb:vk::CommandBuffer,image:vk::Image,sub
 }
 fn draw_color_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,rgba:u32,clip:DrawRect){
-    let color:Vec<u8>=rgba.to_le_bytes().iter().flat_map(|x|(*x as f32/255.0).to_ne_bytes()).collect();
+    let mut color=[0u8;16];
+    for (i,x) in rgba.to_le_bytes().into_iter().enumerate(){
+        color[i*4..i*4+4].copy_from_slice(&(x as f32/255.0).to_ne_bytes());
+    }
     draw_push_view(d,cb,view,pipeline,layout,width,height,clip,vk::ShaderStageFlags::FRAGMENT,&color,None,None);
 }
 pub(crate) fn draw_push_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],vertex:Option<(vk::Buffer,u64)>,mesh:Option<&ash::ext::mesh_shader::Device>){
     draw_push_depth_view(d,cb,view,pipeline,layout,width,height,clip,stages,push,vertex,mesh,None);
+}
+// Only the persistent recorder may reuse state across adjacent draws in
+// one command buffer. Rendering scopes and synchronization stay independent.
+pub(crate) fn draw_persistent_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
+    layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,push:&[u8],
+    reuse_pipeline:bool,reuse_viewport:bool,reuse_scissor:bool,reuse_push:bool){
+    let area=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let scissor=vk::Rect2D{offset:vk::Offset2D{x:clip.x as i32,y:clip.y as i32},
+        extent:vk::Extent2D{width:clip.width,height:clip.height}};
+    let viewport=[vk::Viewport{x:0.,y:0.,width:width as f32,height:height as f32,min_depth:0.,max_depth:1.}];
+    let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE)];
+    unsafe{
+        d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(area).layer_count(1).color_attachments(&attachments));
+        if !reuse_pipeline{d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);}
+        if !reuse_viewport{d.cmd_set_viewport(cb,0,&viewport);}
+        if !reuse_scissor{d.cmd_set_scissor(cb,0,&[scissor]);}
+        if !reuse_push{d.cmd_push_constants(cb,layout,vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,0,push);}
+        d.cmd_draw(cb,3,1,0,0);
+        d.cmd_end_rendering(cb);
+    }
 }
 fn draw_push_depth_view(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,pipeline:vk::Pipeline,
     layout:vk::PipelineLayout,width:u32,height:u32,clip:DrawRect,stages:vk::ShaderStageFlags,push:&[u8],
