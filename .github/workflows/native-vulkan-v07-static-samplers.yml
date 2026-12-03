@@ -39,3 +39,35 @@ jobs:
           name: v07-static-sampler-software-log
           path: ${{ runner.temp }}/v07-tests.log
           if-no-files-found: warn
+
+  retail-guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW and Wine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64 wine wine64
+      - name: Build actual retail guest provider and ABI control
+        run: |
+          set -euo pipefail
+          cc=x86_64-w64-mingw32-gcc
+          "$cc" -std=c11 -O2 -Wall -Wextra -Wno-misleading-indentation -shared guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Wno-misleading-indentation guest/native-typed-guest-control.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-guest-control.exe"
+      - name: Execute guest capture, deferred lifetime and ordered packet control
+        shell: bash
+        run: |
+          set -euo pipefail
+          export WINEPREFIX="$RUNNER_TEMP/wine-typed" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='mscoree=d;mshtml=d'
+          timeout 120s wineboot --init
+          timeout 90s wine "$RUNNER_TEMP/typed-guest-control.exe" 2>&1 | tee "$RUNNER_TEMP/typed-guest.log"
+          grep -F 'V07 TYPED_GUEST_CONTROL PASS snapshots=1 deferred=1 dispatches=1 rejected=5' "$RUNNER_TEMP/typed-guest.log"
+          timeout 60s wineserver -w
+      - name: Retain guest ABI control evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v07-typed-guest-log
+          path: ${{ runner.temp }}/typed-guest.log
+          if-no-files-found: warn
