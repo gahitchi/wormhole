@@ -539,9 +539,35 @@ mod color_capability_tests{
         assert_eq!(calls,6);
     }
 }
+// Configuration is fixed for the lifetime of a device/session, matching
+// the guest provider's feature snapshot. Never consult or allocate an
+// environment string during a resource or shader-table operation.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+struct SessionPolicy{residency:bool,buffer_tables:bool,inline_roots:bool}
+impl SessionPolicy{
+    fn read(mut enabled:impl FnMut(&str)->bool)->Self{
+        Self{residency:enabled("WORMHOLE_NATIVE_RESIDENCY"),
+            buffer_tables:enabled("WORMHOLE_NATIVE_BUFFER_TABLES"),
+            inline_roots:enabled("WORMHOLE_NATIVE_INLINE_ROOTS")}
+    }
+}
+#[cfg(test)]
+mod session_policy_tests{
+    use super::*;
+    #[test]fn flags_are_independent_and_read_once(){
+        let mut calls=0;
+        let policy=SessionPolicy::read(|key|{calls+=1;key!="WORMHOLE_NATIVE_RESIDENCY"});
+        assert_eq!(calls,3);
+        for _ in 0..4096{
+            assert!(policy.buffer_tables&&policy.inline_roots&&!policy.residency);
+        }
+        assert_eq!(calls,3);
+        assert_eq!(SessionPolicy::read(|_|false),SessionPolicy{residency:false,buffer_tables:false,inline_roots:false});
+    }
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,max_buffer_size:u64,cpu_device:bool,color_mask:u8,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,max_buffer_size:u64,software:bool,color_mask:u8,policy:SessionPolicy,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
@@ -557,10 +583,11 @@ impl Store{
             unsafe{instance.get_physical_device_properties2(physical,&mut out);}
         }
         let max_buffer_size=v13.max_buffer_size;
-        let max_image_dimension=physical_limits.max_image_dimension2_d;
-        let cpu_device=physical_props.device_type==vk::PhysicalDeviceType::CPU;
+        let software=physical_props.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
         let color_mask=color_capabilities(|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features);
         let runtime=runtime_budget()?;
+        let max_image_dimension=physical_limits.max_image_dimension2_d.min(if runtime.is_some(){16384}else{2048});
+        let policy=SessionPolicy::read(|name|std::env::var(name).as_deref()==Ok("1"));
         let copy_policy=CopyPolicy::configured()?;
         println!("V06 COPY_POLICY {}",copy_policy.label());
         let reuse=std::env::var("WORMHOLE_NATIVE_PIPELINE_IDLE_CACHE").as_deref()==Ok("1");
@@ -606,7 +633,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,max_buffer_size,cpu_device,color_mask,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,max_buffer_size,software,color_mask,policy,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -703,7 +730,7 @@ impl Store{
     }
     pub(crate) fn buffer_residency(&mut self,ids:&[u64],make:bool)->Result<()>{
         if ids.is_empty(){return Ok(());}
-        if self.bda||std::env::var("WORMHOLE_NATIVE_RESIDENCY").as_deref()!=Ok("1")||ids.len()>64{return Err(Error::Invalid);}
+        if self.bda||!self.policy.residency||ids.len()>64{return Err(Error::Invalid);}
         self.drain()?;
         let mut unique=std::collections::BTreeSet::new();
         let mut transitions=Vec::new();
@@ -950,8 +977,8 @@ impl Store{
     /// materialize them after whole-batch preflight, in the consuming command
     /// buffer. This is a trusted-input profile, not a sandbox.
     pub(crate) fn table_snapshot(&mut self,backing:u64,offset:u64,size:u64)->Result<u64>{
-        if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()!=Ok("1")||
-            std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")||
+        if self.arena_capacity.is_none()||!self.policy.buffer_tables||
+            !self.policy.inline_roots||
             self.table_snapshots.contains_key(&backing){return Err(Error::Invalid);}
         if self.table_snapshots.len()>=256{return Err(Error::Limit);}
         let va=self.arena_offset(backing,offset,size)?;
@@ -1427,8 +1454,7 @@ impl Store{
         supported_color_format(self.color_mask,dxgi)
     }
     fn image_spec(&self,width:u32,height:u32,dxgi:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
-        let limit=self.max_image_dimension
-            .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
+        let limit=self.max_image_dimension;
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
         let (format,texel)=self.color_format(dxgi)?;
         let info=vk::ImageCreateInfo::default().image_type(vk::ImageType::TYPE_2D).format(format)
@@ -1545,12 +1571,12 @@ impl Store{
         if !self.translated||!self.bda{return Err(Error::Invalid);}
         if self.compute_handles.len()>=128{return Err(Error::Limit);}
         if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
-        let software=self.cpu_device&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+        let software=self.software;
         let resolve_start=pipeline_timing(self.pipeline_timings);
         let (identity,package)=self.compute_library.as_mut().ok_or(Error::Backend)?.resolve(data,software).map_err(|e|{eprintln!("V06 compute resolution: {e}");Error::Invalid})?.ok_or(Error::Invalid)?;
         report_pipeline_timing(resolve_start,"compute","resolve");
-        if package.inline.is_some()&&(self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1")){return Err(Error::Invalid);}
-        if package.inline.is_none()&&std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()==Ok("1"){return Err(Error::Invalid);}
+        if package.inline.is_some()&&(self.arena_capacity.is_none()||!self.policy.inline_roots){return Err(Error::Invalid);}
+        if package.inline.is_none()&&self.policy.inline_roots{return Err(Error::Invalid);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         // The identity is a keyed bucket plus an exact-match ordinal, never a hash alone.
         // Each guest handle is unique and independently retired. Only the live Vulkan
@@ -1841,9 +1867,9 @@ impl Store{
     /// Validate resource ranges and image initialization across the whole
     /// stream before writing root data or recording any Vulkan command.
     pub(crate) fn inline_layout(&self,data:&[u8])->Result<[u32;32]>{
-        if self.arena_capacity.is_none()||std::env::var("WORMHOLE_NATIVE_INLINE_ROOTS").as_deref()!=Ok("1"){return Err(Error::Invalid);}
+        if self.arena_capacity.is_none()||!self.policy.inline_roots{return Err(Error::Invalid);}
         let signature=crate::containers::root_signature(data).map_err(|_|Error::Invalid)?;
-        let layout=crate::rootsig::inline_compute_layout_profile(&signature,std::env::var("WORMHOLE_NATIVE_BUFFER_TABLES").as_deref()==Ok("1")).map_err(|_|Error::Invalid)?;
+        let layout=crate::rootsig::inline_compute_layout_profile(&signature,self.policy.buffer_tables).map_err(|_|Error::Invalid)?;
         let mut result=[0u32;32];result[0]=layout.parameters.len() as u32;result[1]=layout.user_sgprs;
         for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
         Ok(result)
