@@ -25,6 +25,23 @@ mod budget_tests{
         assert_eq!(live_headroom(u64::MAX,u64::MAX-1,0,1),0);
     }
 }
+// The existing admission policy counts both resource records and backing
+// arena slots. First use of an arena must reserve both slots atomically.
+fn slots_fit(used:usize,additional:usize,limit:usize)->bool{
+    used.checked_add(additional).is_some_and(|total|total<=limit)
+}
+#[cfg(test)]
+mod slot_budget_tests{
+    use super::*;
+    #[test]fn first_arena_requires_two_slots(){
+        assert!(slots_fit(62,2,64));
+        assert!(!slots_fit(63,2,64));
+        assert!(slots_fit(63,1,64));
+        assert!(!slots_fit(64,1,64));
+        assert!(!slots_fit(usize::MAX,1,usize::MAX));
+        assert!(!slots_fit(0,1,0));
+    }
+}
 fn runtime_budget()->Result<Option<u64>>{
     match std::env::var("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB"){
         Ok(s)=>s.parse::<u64>().ok().filter(|n|(64..=8192).contains(n)).map(|n|Some(n*MIB)).ok_or(Error::Invalid),
@@ -52,7 +69,7 @@ impl Buffer{
         d.free_memory(self.memory,None);
     }
 }
-struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena}
+struct DeviceArena{backing:Buffer,ranges:crate::recycle::Arena,reservation:crate::recycle::Allocation}
 #[derive(Clone,Copy)]
 enum SparsePage{Owned(vk::DeviceMemory),Tile{pool:u64,index:u64}}
 // True means a new binding is needed; false is an exact, consistent no-op.
@@ -415,7 +432,7 @@ pub(crate) struct Store{
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
@@ -467,10 +484,55 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+    }
+    // Independent inventory oracle, enabled only in qualification runs.
+    // Count physical backing once, not once per placed view or tile alias.
+    pub(crate) fn audit_memory_accounting(&self)->Result<()>{
+        if !self.audit_memory{return Ok(());}
+        let mut logical=0u64;let mut heaps=[0u64;16];let mut pages=0usize;
+        let mut charge=|heap:usize,bytes:u64|->Result<()>{
+            let value=heaps.get_mut(heap).ok_or(Error::Backend)?;
+            *value=value.checked_add(bytes).ok_or(Error::Backend)?;Ok(())
+        };
+        let mut add_logical=|bytes:u64|->Result<()>{
+            logical=logical.checked_add(bytes).ok_or(Error::Backend)?;Ok(())
+        };
+        if let Some(arena)=&self.arena{charge(arena.backing.heap,arena.backing.allocated)?;}
+        for b in self.live.values(){add_logical(b.size)?;charge(b.heap,b.allocated)?;}
+        for &(_,_,_,slot) in self.table_snapshots.values(){add_logical(slot.size)?;}
+        let mut evicted=0u64;
+        for bytes in self.evicted.values(){
+            let size=bytes.len() as u64;
+            add_logical(size)?;evicted=evicted.checked_add(size).ok_or(Error::Backend)?;
+        }
+        for b in self.sparse.values(){
+            add_logical(b.size)?;
+            for page in b.pages.values(){
+                if matches!(page,SparsePage::Owned(_)){
+                    pages=pages.checked_add(1).ok_or(Error::Backend)?;
+                    charge(b.heap,PLACEMENT_ALIGN)?;
+                }
+            }
+        }
+        for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
+        for p in self.image_heaps.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
+        for img in self.images.values(){
+            if img.placement.is_none(){
+                add_logical(u64::from(img.width)*u64::from(img.height)*img.texel)?;
+                charge(img.heap,img.allocated)?;
+            }
+        }
+        let physical=heaps.iter().try_fold(0u64,|sum,&n|sum.checked_add(n).ok_or(Error::Backend))?;
+        if logical!=self.logical||physical!=self.allocated||heaps!=self.heap_usage||
+            evicted!=self.evicted_bytes||pages!=self.sparse_pages||self.allocation_slots()>self.max_count{
+            eprintln!("V02 MEMORY ACCOUNTING MISMATCH logical={logical}/{} physical={physical}/{} pages={pages}/{}",self.logical,self.allocated,self.sparse_pages);
+            return Err(Error::Backend);
+        }
+        Ok(())
     }
     fn check_allocation(&self,size:u64,ty:u32)->Result<usize>{
         let heap=self.props.memory_types[ty as usize].heap_index as usize;
@@ -494,7 +556,7 @@ impl Store{
     // Never relocate or evict live resources: the 32-bit console aperture
     // and GPU addresses must remain stable. Only release an empty arena.
     fn trim_idle_arena(&mut self)->Result<bool>{
-        if self.arena.is_none()||self.live.values().any(|b|b.arena_slot.is_some()){return Ok(false);}
+        if !self.arena.as_ref().is_some_and(|a|a.ranges.idle_except(a.reservation)){return Ok(false);}
         self.drain()?;
         let a=self.arena.as_ref().ok_or(Error::Backend)?;
         let allocated=self.allocated.checked_sub(a.backing.allocated).ok_or(Error::Backend)?;
@@ -647,15 +709,24 @@ impl Store{
         let mut ranges=crate::recycle::Arena::new(capacity).map_err(|_|Error::Invalid)?;
         // Offset zero remains reserved for null; keep all exposed root
         // addresses within the 32-bit console aperture.
-        ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
+        let reservation=ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
         let backing=self.allocate_backing(capacity,true,false)?;
+        // Validate the full address aperture before publishing the backing.
+        // Subsequent suballocation cannot overflow after changing the range index.
+        if backing.address.checked_add(capacity-1).is_none(){
+            unsafe{backing.free_owned(&self.device);}
+            return Err(Error::Backend);
+        }
         self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
         println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
-        self.arena=Some(DeviceArena{backing,ranges});Ok(())
+        self.arena=Some(DeviceArena{backing,ranges,reservation});Ok(())
     }
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
-        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
+        let first_arena=local&&self.arena_capacity.is_some()&&self.arena.is_none();
+        let slots=1+usize::from(first_arena);
+        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||
+            !slots_fit(self.allocation_slots(),slots,self.max_count){return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let buffer=if local&&self.arena_capacity.is_some(){
             // Reject a request that cannot fit before reserving the arena.

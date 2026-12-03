@@ -40,6 +40,12 @@ impl Arena {
         self.live.insert(a.id,a);
         Ok(a)
     }
+    // Reclamation is legal only when the permanent null-address reservation
+    // is the sole live range and no retired GPU ranges await collection.
+    pub(crate) fn idle_except(&self,reservation:Allocation)->bool{
+        self.pending.is_empty()&&self.live.len()==1&&
+            self.live.get(&reservation.id)==Some(&reservation)
+    }
     pub fn resolve(&self,id:u64)->Result<Allocation>{
         self.live.get(&id).copied().ok_or_else(||"stale or retired allocation".into())
     }
@@ -87,6 +93,25 @@ impl Arena {
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn idle_requires_exact_reservation_and_completed_retirement(){
+        let mut a=Arena::new(1024).unwrap();
+        let reserved=a.allocate(64,64).unwrap();
+        assert!(a.idle_except(reserved));
+        let descriptor=a.allocate(32,32).unwrap();
+        assert!(!a.idle_except(reserved));
+        a.retire(descriptor.id,7).unwrap();
+        assert!(!a.idle_except(reserved));
+        assert_eq!(a.collect(6,|_|panic!("premature collection")).unwrap(),0);
+        assert!(!a.idle_except(reserved));
+        assert_eq!(a.collect(7,|r|assert_eq!(r,descriptor)).unwrap(),1);
+        assert!(a.idle_except(reserved));
+        assert!(!a.idle_except(Allocation{size:32,..reserved}));
+        assert!(!a.idle_except(descriptor));
+        let new=a.allocate(32,32).unwrap();
+        assert_eq!(new.offset,descriptor.offset);
+        assert_ne!(new.id,descriptor.id);
+        assert!(!a.idle_except(reserved));
+    }
     #[test]fn best_fit_preserves_large_extent(){
         let mut a=Arena::new(1024).unwrap();
         let large=a.allocate(256,1).unwrap();
