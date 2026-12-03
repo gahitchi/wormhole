@@ -6,6 +6,7 @@
 #include "rpc-client.h"
 #include "va-index.h"
 #include "xmem-backing.h"
+#include "virtual-dword-lease.h"
 #include "fence-state.h"
 #include "frame-clock.h"
 #include "clock-calibration.h"
@@ -39,7 +40,7 @@ typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
 struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; WhVirtualDwordLease virtual_dword; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; WhAllocatorCallback command_memory; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
@@ -396,7 +397,7 @@ static ULONG WINAPI release(Obj *o){
         AcquireSRWLockExclusive(&parent->addressed_lock);Resource **link=(r->attachment_addressed||r->xg_addressed)?&parent->addressed_attachments:&parent->addressed_buffers;
         while(*link&&*link!=r)link=&(*link)->addressed_next;
         if(*link!=r)fatal("addressed buffer missing");*link=r->addressed_next;ReleaseSRWLockExclusive(&parent->addressed_lock);
-    }if(r->va&&!wh_va_remove(&parent->va_index,r->va,r))fatal("VA resource missing");if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:image_dimension(r->desc.Dimension)?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);if(r->display_memory){trace_display_memory(r,"release");r->display_free(r->display_memory,WH_DISPLAY_ATTRIBUTES);FreeLibrary(r->display_module);}break;}
+    }if(r->va&&!wh_va_remove(&parent->va_index,r->va,r))fatal("VA resource missing");if(r->mapped)fatal("release of mapped resource");uint8_t b[8];wh_put64(b,r->id);if(wh_rpc_call(&parent->rpc,r->reserved?47:r->placed?28:image_dimension(r->desc.Dimension)?22:15,b,8,NULL,0))fatal("resource destruction failed");if(r->backing){wh_mapping_detach(&r->mapping);wh_backing_release(r->backing);free(r->backing);}if(FAILED(wh_virtual_dword_release(&r->virtual_dword)))fatal("virtual DWORD lease release failed");if(r->reserved){for(uint64_t i=0;i<r->desc.Width/WH_PAGE;i++)if(r->tile_refs[i])release(&r->tile_refs[i]->obj);free(r->tile_refs);}if(r->placed_pool)release(&r->placed_pool->obj);if(r->display_memory){trace_display_memory(r,"release");r->display_free(r->display_memory,WH_DISPLAY_ATTRIBUTES);FreeLibrary(r->display_module);}break;}
     case HEAP:{
         Heap *h=(Heap *)o;
         AcquireSRWLockExclusive(&parent->heap_lock);
@@ -1485,7 +1486,7 @@ static void retail_address_unmap(Resource *r,UINT sub,const D3D12_RANGE *written
 // The caller owns a local lease only in the short-access profile. The
 // legacy path borrows its resource-lifetime backing, never releases it here.
 static HRESULT project_virtual(Resource *r,uint64_t offset,uint64_t bytes,WhBacking *lease,WhBackingRun *runs,uint32_t *count){
-    if(!r->backing||!range(r,offset,bytes)||!backing_live(r))return E_INVALIDARG;
+    if(!r->backing||!range(r,offset,bytes)||!backing_live(r)||r->virtual_dword.module)return E_INVALIDARG;
     if(r->retail_addressed)return project_retail(r,offset,bytes,lease,runs,count);
     const WhBacking *b=r->backing;
     if(r->obj.parent->xmem_access){
@@ -1560,6 +1561,12 @@ static HRESULT download_virtual_into(Resource *r,uint64_t offset,uint64_t bytes,
     uint8_t packet[20];wh_put64(packet,r->id);wh_put64(packet+8,offset);wh_put32(packet+16,(uint32_t)bytes);
     HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,12,packet,sizeof(packet),data,(size_t)bytes));
     if(FAILED(hr)||!backing_live(r))return FAILED(hr)?hr:E_FAIL;
+    if(r->virtual_dword.module){
+        if(bytes!=4||offset%4)return E_INVALIDARG;
+        /* Publish the actual retired GPU result, not the recorded input.
+         * The allocator retains ownership and serializes the byte write. */
+        return wh_virtual_dword_publish(&r->virtual_dword,offset,wh_get32(data));
+    }
     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
     hr=writable_projection(r,offset,bytes,&lease,runs,&count);if(FAILED(hr))return hr;
     NoteWrite note=lease.module?(NoteWrite)(Slot)GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite"):NULL;
@@ -2533,20 +2540,27 @@ static HRESULT dword_arena_create_locked(Device *d,uint64_t base,Resource **out)
     r->backing=calloc(1,sizeof(*r->backing));if(!r->backing){free(r);return E_OUTOFMEMORY;}
     HRESULT hr=wh_mapping_attach(&r->mapping,base,WH_PAGE);
     WhBacking lease={0};
-    if(SUCCEEDED(hr))hr=wh_access_acquire(base,WH_PAGE,&lease);
-    if(SUCCEEDED(hr)&&(!wh_mapping_live(&r->mapping)||!GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite")||
-        lease.count!=1||!writable_run(lease.runs[0].address,WH_PAGE)))hr=E_ACCESSDENIED;
+    if(SUCCEEDED(hr)){
+        hr=wh_access_acquire(base,WH_PAGE,&lease);
+        if(hr==HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+            hr=wh_virtual_dword_acquire(base,WH_PAGE,&r->virtual_dword);
+    }
+    if(SUCCEEDED(hr)&&(!wh_mapping_live(&r->mapping)||
+       (!r->virtual_dword.module&&(!lease.module||!GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite")||
+        lease.count!=1||!writable_run(lease.runs[0].address,WH_PAGE)))))hr=E_ACCESSDENIED;
     wh_backing_release(&lease);
     uint8_t b[8],result[8];wh_put64(b,WH_PAGE);
     if(SUCCEEDED(hr))hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));
-    if(FAILED(hr)){wh_mapping_detach(&r->mapping);free(r->backing);free(r);return hr;}
+    if(FAILED(hr)){wh_mapping_detach(&r->mapping);
+        if(FAILED(wh_virtual_dword_release(&r->virtual_dword)))fatal("virtual DWORD acquisition rollback failed");
+        free(r->backing);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);
     r->desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;r->desc.Width=WH_PAGE;
     r->desc.Height=1;r->desc.DepthOrArraySize=1;r->desc.MipLevels=1;
     r->desc.SampleDesc.Count=1;r->desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     r->heap.Type=D3D12_HEAP_TYPE_READBACK;r->state=D3D12_RESOURCE_STATE_COPY_DEST;
     r->dword_arena=1;r->guest_va=base;r->backing->base=base;r->backing->bytes=WH_PAGE;
-    for(unsigned i=0;i<64;i++){
+    if(!r->virtual_dword.module)for(unsigned i=0;i<64;i++){
         PagePool *pool=&d->pools[i];
         if(pool->token&&base>=pool->base&&pool->bytes>=WH_PAGE&&base-pool->base<=pool->bytes-WH_PAGE){r->pool=pool->token;break;}
     }
@@ -2591,7 +2605,7 @@ static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT 
         HRESULT hr=dword_arena_mirror(d,base,&dst);
         if(FAILED(hr)){fprintf(stderr,"V07 DWORD_WRITE_REJECT domain=unknown hr=%08lx\n",(unsigned long)hr);
             l->error=hr;return;}
-        offset=address-base;domain="xmem-arena";
+        offset=address-base;domain=dst->virtual_dword.module?"xmem-virtual":"xmem-arena";
     }
     if(!dword_destination(l,dst,offset)){
         release(&dst->obj);l->error=E_INVALIDARG;return;
@@ -3041,7 +3055,15 @@ static void preflight_timestamp_backings(UINT count,List *const *lists){
         if(!op->dst||!op->dst->backing)continue;
         WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t n=WH_MAX_RUNS;
         uint64_t bytes=ordered_write_bytes(op);
-        if(FAILED(writable_projection(op->dst,op->offset,bytes,&lease,runs,&n))){
+        if(op->dst->virtual_dword.module){
+            /* The lease owns this private CPU interval until mirror
+             * destruction. Project only identity for alias validation;
+             * never pass it to the physical read/write paths. */
+            if(op->heap||bytes!=4||!backing_live(op->dst)||!range(op->dst,op->offset,bytes)||op->offset%4){
+                wh_timestamp_projection_clear(&plan);fatal("invalid virtual DWORD projection");
+            }
+            n=1;runs[0]=(WhBackingRun){op->dst->virtual_dword.base+op->offset,bytes};
+        }else if(FAILED(writable_projection(op->dst,op->offset,bytes,&lease,runs,&n))){
             wh_timestamp_projection_clear(&plan);fatal("invalid timestamp backing projection");
         }
         uint64_t pos=0;int valid=n>0&&n<=WH_MAX_RUNS;
@@ -3175,7 +3197,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
-    int timestamp_backing=0,dword_backing=0,external_copy=0;
+    int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0;
     size_t resolved_queries=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
@@ -3187,7 +3209,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(op->dst){
                 if(op->count>65536-resolved_queries)fatal("timestamp resolve exceeds native limit");
                 resolved_queries+=op->count;
-                if(op->dst->backing){timestamp_backing=1;if(!op->heap)dword_backing=1;}
+                if(op->dst->backing){timestamp_backing=1;if(!op->heap)dword_backing=1;if(op->dst->virtual_dword.module)virtual_dword_backing=1;}
             }
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
@@ -3199,6 +3221,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     }
     /* A transfer-only external DWORD stream publishes each write after
      * its segment retires, including repeated writes to the same address. */
+    if(virtual_dword_backing&&(total_dispatch||total_image))fatal("mixed virtual DWORD graphics/compute unsupported");
     if(external_copy||(dword_backing&&!total_dispatch&&!total_image)){
         if(!timestamp_backing||total_dispatch||total_image||!d->xmem_writeback)
             fatal("XMem mixed copy unsupported");

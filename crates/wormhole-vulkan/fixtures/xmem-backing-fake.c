@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 /* Independent synthetic XMem export fixture. Never install with a title. */
 #include "xmem-backing.h"
+#include "../../../guest/virtual-dword-provider.h"
 static unsigned mode,acquired,released,attempts,access_attempts,notes,note_bytes,note_invalid;
 static uint8_t *real_pages;
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
@@ -59,4 +60,28 @@ __declspec(dllexport) BOOL WINAPI TuxBoxAcquirePhysicalAccess(uint64_t address,u
 __declspec(dllexport) void WINAPI TuxBoxReleasePhysicalBacking(uint64_t cookie){
     if(cookie==live_cookie&&cookie){released++;live_cookie=0;return;}
     for(unsigned i=0;i<8;i++)if(cookie&&extra_cookies[i]==cookie){released++;extra_cookies[i]=0;return;}
+}
+
+/* Owned virtual allocations are deliberately not physical mappings. */
+static WhVmService virtual_service;
+static WhVmOwned virtual_owned;
+__declspec(dllexport) HRESULT WINAPI fixture_virtual_allocate(uint64_t *base){
+    if(!base||virtual_owned.generation)return E_INVALIDARG;
+    HRESULT hr=wh_vm_owned_allocate(&virtual_service,WH_VM_PAGE,&virtual_owned);
+    if(hr==S_OK)*base=virtual_owned.base;
+    return hr;
+}
+__declspec(dllexport) HRESULT WINAPI fixture_virtual_free(void){
+    HRESULT hr=wh_vm_owned_free(&virtual_service,virtual_owned);
+    if(hr==S_OK)virtual_owned=(WhVmOwned){0};
+    return hr;
+}
+__declspec(dllexport) HRESULT WINAPI WormholeAcquireVirtualDwordLeaseV1(uint64_t base,uint64_t bytes,uint64_t *cookie){
+    return wh_vm_provider_acquire(&virtual_service,base,bytes,cookie);
+}
+__declspec(dllexport) HRESULT WINAPI WormholeReleaseVirtualDwordLeaseV1(uint64_t cookie){
+    return wh_vm_provider_release(&virtual_service,cookie);
+}
+__declspec(dllexport) HRESULT WINAPI WormholePublishVirtualDwordV1(uint64_t cookie,uint64_t offset,uint32_t value){
+    return wh_vm_provider_publish(&virtual_service,cookie,offset,value);
 }

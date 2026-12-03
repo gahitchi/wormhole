@@ -357,6 +357,53 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
     puts("V07 DWORD SHARED MIRROR PASS lists=2 overlap=1 reacquired=1");
     return 0;
 }
+typedef HRESULT (WINAPI *FixtureVirtualAllocate)(uint64_t *);
+typedef HRESULT (WINAPI *FixtureVirtualFree)(void);
+static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    FixtureConfigure configure=(FixtureConfigure)(Slot)GetProcAddress(xm,"fixture_configure");
+    FixtureVirtualAllocate allocate=(FixtureVirtualAllocate)(Slot)GetProcAddress(xm,"fixture_virtual_allocate");
+    FixtureVirtualFree free_owned=(FixtureVirtualFree)(Slot)GetProcAddress(xm,"fixture_virtual_free");
+    CHECK(configure&&allocate&&free_owned);configure(9);
+    uint64_t base=0;CHECK(allocate(&base)==S_OK&&base);
+    unsigned char *mem=(unsigned char *)(uintptr_t)base;memset(mem,0xa7,65536);
+    void *unowned=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(unowned);
+    void *alloc=NULL,*list=NULL,*second_alloc=NULL,*second_list=NULL;
+    UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    DwordAt dw=METHOD(list,71,DwordAt);
+    dw(list,(uintptr_t)unowned,1,0,0);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    CHECK(VirtualFree(unowned,0,MEM_RELEASE));
+    dw(list,base+4,0x11111111,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&second_alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,second_alloc,NULL,&IID_ID3D12GraphicsCommandList,&second_list)==S_OK);
+    dw(second_list,base+4,0x12345678,0,0);
+    dw(second_list,base+8,0x87654321,0,0);
+    dw(second_list,base+65532,0,0,0);
+    CHECK(METHOD(second_list,9,NoArg)(second_list)==S_OK);
+    CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+    for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
+    CHECK(mem[65532]==0xa7);
+    void *recordings[2]={list,second_list};
+    METHOD(queue,10,Execute)(queue,2,recordings);
+    UINT values[2],last=1;memcpy(values,mem+4,8);memcpy(&last,mem+65532,4);
+    CHECK(values[0]==0x12345678&&values[1]==0x87654321&&!last&&mem[65531]==0xa7);
+    for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
+    CHECK(!METHOD(second_list,2,Release)(second_list));
+    CHECK(!METHOD(second_alloc,2,Release)(second_alloc));
+    CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+    CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(free_owned()==S_OK);
+    MEMORY_BASIC_INFORMATION m={0};
+    CHECK(VirtualQuery(mem,&m,sizeof(m))==sizeof(m)&&m.State==MEM_FREE);
+    FreeLibrary(xm);
+    printf("V07 VIRTUAL DWORD GPU PASS type=%u writes=4 lists=2 busy=2 guards=1 unknown=1 released=1\n",(unsigned)type);
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -381,6 +428,7 @@ static int base_control(Factory create){
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
         CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type,0));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
+        if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!virtual_dword_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
