@@ -121,6 +121,30 @@ fn request(mut input:&[u8])->Result<(&[u8],&[u8]),String>{
     let root=blob(&mut input,n)?;let shader=blob(&mut input,m)?;
     if !input.is_empty(){return Err("trailing compute request bytes".into());}Ok((root,shader))
 }
+// D3D12_STATIC_SAMPLER_DESC (RTS0 1.0/1.1).
+// Only ordinary point/linear filtering and float borders are admitted.
+// Comparison, reduction, anisotropic and mirror-once profiles require
+// independently qualified feature/format/translation support.
+fn static_sampler_info(s:&[u32;13],limits:&vk::PhysicalDeviceLimits)->Option<vk::SamplerCreateInfo<'static>>{
+    if s[0]&!0x15!=0||s[12]!=0{return None;}
+    let address=|n|match n{
+        1=>Some(vk::SamplerAddressMode::REPEAT),2=>Some(vk::SamplerAddressMode::MIRRORED_REPEAT),
+        3=>Some(vk::SamplerAddressMode::CLAMP_TO_EDGE),4=>Some(vk::SamplerAddressMode::CLAMP_TO_BORDER),_=>None,
+    };
+    let filter=|bit|if s[0]&bit!=0{vk::Filter::LINEAR}else{vk::Filter::NEAREST};
+    let border=match s[7]{
+        0=>vk::BorderColor::FLOAT_TRANSPARENT_BLACK,1=>vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2=>vk::BorderColor::FLOAT_OPAQUE_WHITE,_=>return None,
+    };
+    let (bias,min,max)=(f32::from_bits(s[4]),f32::from_bits(s[8]),f32::from_bits(s[9]));
+    if !bias.is_finite()||!min.is_finite()||!max.is_finite()
+        ||bias.abs()>limits.max_sampler_lod_bias||min<0.0||max<min{return None;}
+    Some(vk::SamplerCreateInfo::default().min_filter(filter(0x10)).mag_filter(filter(0x4))
+        .mipmap_mode(if s[0]&1!=0{vk::SamplerMipmapMode::LINEAR}else{vk::SamplerMipmapMode::NEAREST})
+        .address_mode_u(address(s[1])?).address_mode_v(address(s[2])?).address_mode_w(address(s[3])?)
+        .mip_lod_bias(bias).min_lod(min).max_lod(max).border_color(border))
+}
+
 struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline}
 impl Drop for Pipeline{fn drop(&mut self){unsafe{
     if self.pipeline!=vk::Pipeline::null(){self.device.destroy_pipeline(self.pipeline,None);}
@@ -130,8 +154,8 @@ impl Drop for Pipeline{fn drop(&mut self){unsafe{
 impl Pipeline{
     fn new(device:&Device,cache:Option<vk::PipelineCache>,entry:&Entry)->Result<Self,vk::Result>{
         let mut result=Self{device:device.clone(),sets:Vec::new(),layout:vk::PipelineLayout::null(),pipeline:vk::Pipeline::null()};
-        let max_set=entry.bindings.iter().map(|b|b.set).max().unwrap_or(0);
-        for set in 0..=max_set{
+        // Match the materializer's two-set layout even for shaders using only set zero.
+        for set in 0..2{
             let bindings:Vec<_>=entry.bindings.iter().filter(|b|b.set==set).map(|b|vk::DescriptorSetLayoutBinding::default()
                 .binding(b.binding).descriptor_type(b.descriptor_type()).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
             result.sets.push(unsafe{device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)}?);
@@ -190,6 +214,25 @@ impl Library{
         images!=0
     }
 
+    // The wire image table supplies only image views. Static samplers are
+    // resolved from the exact root signature, never from that guest table.
+    pub(crate) fn image_sampler_plan(&self,index:usize)->Option<&rd::Plan>{
+        let entry=self.entries.get(index)?;
+        let plan=self.plan(index)?;
+        (plan.requirements().iter().all(|r|matches!(r.shape,rd::Shape::Image{..}|rd::Shape::Sampler))
+            &&plan.requirements().iter().any(|r|matches!(r.shape,rd::Shape::Image{..}))
+            &&Self::float_images(&entry.words)).then_some(plan)
+    }
+    pub(crate) fn static_sampler(&self,index:usize,space:u32,register:u32,
+        limits:&vk::PhysicalDeviceLimits)->Option<vk::SamplerCreateInfo<'static>>{
+        let entry=self.entries.get(index)?;
+        let sig=crate::containers::root_signature(&entry.root).ok()?;
+        let mut matches=sig.static_samplers.iter().filter(|s|(s[10],s[11],s[12])==(register,space,0));
+        let words=matches.next()?;
+        if matches.next().is_some(){return None;}
+        static_sampler_info(words,limits)
+    }
+    #[cfg(test)]
     pub(crate) fn image_plan(&self,index:usize)->Option<&rd::Plan>{
         let entry=self.entries.get(index)?;
         let plan=self.plan(index)?;
@@ -236,6 +279,25 @@ mod tests{
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
         }
+    }
+    #[test]
+    fn static_sampler_mapping_is_exact_and_fail_closed(){
+        let limits=vk::PhysicalDeviceLimits{max_sampler_lod_bias:2.0,..Default::default()};
+        let mut s=[0x11,1,2,4,0.5f32.to_bits(),1,8,2,0,4.0f32.to_bits(),3,1,0];
+        let info=static_sampler_info(&s,&limits).unwrap();
+        assert_eq!(info.min_filter,vk::Filter::LINEAR);
+        assert_eq!(info.mag_filter,vk::Filter::NEAREST);
+        assert_eq!(info.mipmap_mode,vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(info.address_mode_u,vk::SamplerAddressMode::REPEAT);
+        assert_eq!(info.address_mode_v,vk::SamplerAddressMode::MIRRORED_REPEAT);
+        assert_eq!(info.address_mode_w,vk::SamplerAddressMode::CLAMP_TO_BORDER);
+        assert_eq!(info.border_color,vk::BorderColor::FLOAT_OPAQUE_WHITE);
+        assert_eq!((info.mip_lod_bias,info.min_lod,info.max_lod),(0.5,0.0,4.0));
+        for (index,value) in [(0,0x55),(0,0x80),(0,0x100),(0,2),(1,5),(7,3),
+            (4,3.0f32.to_bits()),(4,f32::NAN.to_bits()),(8,5.0f32.to_bits()),(12,1)]{
+            let mut bad=s;bad[index]=value;assert!(static_sampler_info(&bad,&limits).is_none());
+        }
+        s[0]=0;assert_eq!(static_sampler_info(&s,&limits).unwrap().min_filter,vk::Filter::NEAREST);
     }
     #[test]fn retail_compute_request_bounds(){
         let mut b=vec![];b.extend(1u32.to_le_bytes());b.extend(2u32.to_le_bytes());b.extend([1,2,3]);
