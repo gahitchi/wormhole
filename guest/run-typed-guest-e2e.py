@@ -10,6 +10,10 @@ import subprocess
 import sys
 import time
 
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
 def words(*v):
     return struct.pack("<" + "I" * len(v), *v)
 
@@ -122,6 +126,7 @@ void main(){out_color=color;}
                 if proc.poll() is not None or time.monotonic()>deadline:
                     raise RuntimeError("native host failed readiness")
                 time.sleep(.05)
+            require(ready.stat().st_mode & 0o077 == 0, "unsafe readiness permissions")
             port,token = ready.read_text().split()
             env.update(WORMHOLE_NATIVE_PORT=port,WORMHOLE_NATIVE_TOKEN=token)
             with (work/"guest.log").open("wb") as guest_log:
@@ -130,76 +135,83 @@ void main(){out_color=color;}
                 raise RuntimeError("native host failed")
             guest_text=(work/"guest.log").read_text(errors="replace")
             host_text=(work/"host.log").read_text(errors="replace")
-            assert "Vulkan validation ERROR" not in host_text
+            require("Vulkan validation ERROR" not in host_text, "native Vulkan validation error")
+            require("V06E HOST PASS" in host_text, "native host completion missing")
+            identities=[line for line in host_text.splitlines() if line.startswith("selected_identity ")]
+            require(len(identities)==1 and "type=CPU " in identities[0], "expected exactly one CPU Vulkan device")
+            layers=[line for line in host_text.splitlines() if line.startswith("validation_layer spec=")]
+            require(len(layers)==1, "expected exactly one validation layer identity")
+            receipts=[]
             if texture:
-                assert "V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2" in guest_text
-                assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 2
-                assert guest_text.count("V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=2 writebacks=1 dispatches=1") == 2
-                assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
-                print("V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1")
+                require("V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2" in guest_text, "qualification check 2 failed")
+                require(host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 2, "qualification check 3 failed")
+                require(guest_text.count("V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=2 writebacks=1 dispatches=1") == 2, "qualification check 4 failed")
+                require(guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2, "qualification check 5 failed")
+                receipts.append("V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1")
                 if raw:
                     dim="2D" if mode=="raw-plane" else "1D"
                     marker=f"V07 RAW_LINEAR_SRV_E2E PASS dimension={dim} bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1"
-                    assert marker in guest_text
-                    print(f"V07 RAW_LINEAR_SRV_VULKAN PASS dimension={dim} bytes=256")
+                    require(marker in guest_text, "qualification check 6 failed")
+                    receipts.append(f"V07 RAW_LINEAR_SRV_VULKAN PASS dimension={dim} bytes=256")
                 if tiled:
                     shape="array" if mode=="tiled-array" else "plane"
                     layer_range="1:2" if shape=="array" else "0:1"
                     marker=f"V07 RAW_TILED_SRV_E2E PASS shape={shape} bytes=256 alias_rejected=1 layer_range={layer_range}"
-                    assert marker in guest_text
-                    assert host_text.count("V07 RETAIL_XG_UPLOAD bytes=")==2
-                    print(f"V07 RAW_TILED_SRV_VULKAN PASS shape={shape} bytes=256 layer_range={layer_range}")
+                    require(marker in guest_text, "qualification check 7 failed")
+                    require(host_text.count("V07 RETAIL_XG_UPLOAD bytes=")==2, "qualification check 8 failed")
+                    receipts.append(f"V07 RAW_TILED_SRV_VULKAN PASS shape={shape} bytes=256 layer_range={layer_range}")
                 if mode=="mixed":
-                    assert "V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=6 barriers=1")==2
-                    print("V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2")
+                    require("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1" in guest_text, "qualification check 9 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=6 barriers=1")==2, "qualification check 10 failed")
+                    receipts.append("V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2")
                 if mode=="mixed-buffer":
-                    assert "V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=6 barriers=1")==2
-                    assert guest_text.count("V07 TYPED_MIXED_BUFFER_SYNC uploads=2 writebacks=2")==2
-                    print("V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1")
+                    require("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1" in guest_text, "qualification check 11 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=6 barriers=1")==2, "qualification check 12 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_BUFFER_SYNC uploads=2 writebacks=2")==2, "qualification check 13 failed")
+                    receipts.append("V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1")
                 if mode in ("mixed-raster","mixed-present"):
-                    assert "V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=10 barriers=1")==2
-                    assert guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2
-                    assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2
-                    print("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
+                    require("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1" in guest_text, "qualification check 14 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=10 barriers=1")==2, "qualification check 15 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2, "qualification check 16 failed")
+                    require(host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2, "qualification check 17 failed")
+                    receipts.append("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
                 if depth_profile:
                     if depth_profile==1:
-                        assert "V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1" in guest_text
+                        require("V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1" in guest_text, "qualification check 18 failed")
                     else:
-                        assert f"V07 MIXED_DEPTH_PROFILE_E2E PASS profile={depth_profile} bytes=64 draws=4 submissions=2" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=13 barriers=1")==2
-                    assert guest_text.count("V07 TYPED_MIXED_RASTER draws=2")==2
-                    assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==4
-                    if depth_profile==1: print("V07 MIXED_DEPTH_DRAW_VULKAN PASS bytes=64 draws=4 depth_write=1 less_rejection=1")
-                    else: print(f"V07 MIXED_DEPTH_PROFILE_VULKAN PASS profile={depth_profile} bytes=64 draws=4")
+                        require(f"V07 MIXED_DEPTH_PROFILE_E2E PASS profile={depth_profile} bytes=64 draws=4 submissions=2" in guest_text, "qualification check 19 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=13 barriers=1")==2, "qualification check 20 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_RASTER draws=2")==2, "qualification check 21 failed")
+                    require(host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==4, "qualification check 22 failed")
+                    if depth_profile==1: receipts.append("V07 MIXED_DEPTH_DRAW_VULKAN PASS bytes=64 draws=4 depth_write=1 less_rejection=1")
+                    else: receipts.append(f"V07 MIXED_DEPTH_PROFILE_VULKAN PASS profile={depth_profile} bytes=64 draws=4")
                 if mode=="mixed-depth":
-                    assert "V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=9 barriers=1")==2
-                    assert guest_text.count("V07 TYPED_MIXED_DEPTH clears=1")==2
-                    assert host_text.count("V07 DEPTH_CLEAR_COMPLETED count=1")==2
-                    print("V07 MIXED_DEPTH_VULKAN PASS clears=2 aspects=depth,stencil")
+                    require("V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil" in guest_text, "qualification check 23 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=9 barriers=1")==2, "qualification check 24 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_DEPTH clears=1")==2, "qualification check 25 failed")
+                    require(host_text.count("V07 DEPTH_CLEAR_COMPLETED count=1")==2, "qualification check 26 failed")
+                    receipts.append("V07 MIXED_DEPTH_VULKAN PASS clears=2 aspects=depth,stencil")
                 if mode=="mixed-msaa":
-                    assert "V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3" in guest_text
-                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=13 barriers=1")==2
-                    assert guest_text.count("V07 TYPED_MIXED_ATTACHMENTS clears=1 resolves=1")==2
-                    assert host_text.count("V07 MSAA_RESOLVE_COMPLETED count=1")==2
-                    print("V07 MIXED_MSAA_VULKAN PASS samples=4 bytes=64 resolves=2")
+                    require("V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3" in guest_text, "qualification check 27 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=13 barriers=1")==2, "qualification check 28 failed")
+                    require(guest_text.count("V07 TYPED_MIXED_ATTACHMENTS clears=1 resolves=1")==2, "qualification check 29 failed")
+                    require(host_text.count("V07 MSAA_RESOLVE_COMPLETED count=1")==2, "qualification check 30 failed")
+                    receipts.append("V07 MIXED_MSAA_VULKAN PASS samples=4 bytes=64 resolves=2")
                 if mode=="mixed-present":
-                    assert "V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2" in guest_text
-                    assert guest_text.count("V07 TYPED_PRESENT_COMPLETED token=")==4
-                    assert host_text.count("V07 RETAIL_DRAW_PRESENTED image=")==2
+                    require("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2" in guest_text, "qualification check 31 failed")
+                    require(guest_text.count("V07 TYPED_PRESENT_COMPLETED token=")==4, "qualification check 32 failed")
+                    require(host_text.count("V07 RETAIL_DRAW_PRESENTED image=")==2, "qualification check 33 failed")
                     for frame,token in enumerate(range(100,104),1):
-                        assert f"V06S PRESENT PASS frame={frame} token={token}" in host_text
-                    print("V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128")
+                        require(f"V06S PRESENT PASS frame={frame} token={token}" in host_text, "qualification check 34 failed")
+                    receipts.append("V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128")
             else:
-                assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
-                assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
-                assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3
-                assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
-                print("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
-                print("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
+                require("V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text, "qualification check 35 failed")
+                require("V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text, "qualification check 36 failed")
+                require(host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3, "qualification check 37 failed")
+                require(guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2, "qualification check 38 failed")
+                receipts.append("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
+                receipts.append("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
+            for receipt in receipts: print(receipt)
         finally:
             if proc.poll() is None:
                 proc.terminate()
