@@ -248,6 +248,18 @@ static uint64_t runtime_resource_limit(void){
     if(*end||mib<64||mib>8192)return 16u*1024u*1024u;
     return (uint64_t)(mib<1024?mib:1024)*1024*1024;
 }
+/* Explicit buffer heaps may contain multiple individually bounded resources.
+ * Keep image heaps, sparse tile pools and non-arena profiles unchanged. */
+static uint64_t runtime_buffer_heap_limit(void){
+    uint64_t resource=runtime_resource_limit();
+    if(resource<UINT64_C(64)*1024*1024)return resource;
+    const char *s=getenv("WORMHOLE_NATIVE_GPU_ARENA_MIB");
+    if(!s||!*s)return resource;
+    char *end=NULL;unsigned long mib=strtoul(s,&end,10);
+    if(*end||mib<16||mib>4095)return resource;
+    uint64_t extent=(uint64_t)mib*1024*1024-65536;
+    return extent>resource?extent:resource;
+}
 static int default_buffer_desc(const D3D12_RESOURCE_DESC *desc){
     return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&(!desc->Alignment||desc->Alignment==65536)&&
         desc->Width&&desc->Width%4==0&&desc->Width<=runtime_resource_limit()&&desc->Height==1&&desc->DepthOrArraySize==1&&
@@ -432,8 +444,9 @@ static HRESULT WINAPI create_memory_heap(Device *d,const D3D12_HEAP_DESC *desc,c
     HRESULT hr=check_output(iid,&IID_ID3D12Heap,out);if(FAILED(hr))return hr;
     if(!desc)return E_INVALIDARG;
     const D3D12_HEAP_PROPERTIES *p=&desc->Properties;
-    if(!desc->SizeInBytes||desc->SizeInBytes%65536||desc->SizeInBytes>runtime_resource_limit())return E_INVALIDARG;
     int image_heap=d->texture_heaps&&(desc->Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES||desc->Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES);
+    uint64_t limit=(!image_heap&&!d->sparse_guest&&desc->Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)?runtime_buffer_heap_limit():runtime_resource_limit();
+    if(!desc->SizeInBytes||desc->SizeInBytes%65536||desc->SizeInBytes>limit)return E_INVALIDARG;
     if((desc->Alignment&&desc->Alignment!=65536)||(!image_heap&&desc->Flags!=D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS)||
        p->Type!=D3D12_HEAP_TYPE_DEFAULT||p->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
        p->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||p->CreationNodeMask>1||p->VisibleNodeMask>1)return E_NOTIMPL;
