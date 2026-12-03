@@ -1,12 +1,12 @@
 name: Native Vulkan memory quality
 on:
   push:
-    branches: [perf/native-vulkan-memory-quality]
+    branches: [perf/native-vulkan-memory-quality, perf/native-vulkan-arena-retirement]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-memory-quality.yml'
   pull_request:
-    branches: [perf/native-vulkan-scheduling]
+    branches: [perf/native-vulkan-scheduling, v07/runtime-candidate-integration]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-memory-quality.yml'
