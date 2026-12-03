@@ -15,6 +15,6 @@ jobs:
       - name: Install pinned Rust
         run: rustup toolchain install 1.85.1 --profile minimal
       - name: Native descriptor unit tests
-        run: cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib retail_descriptor
+        run: cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib retail_
       - name: Native host typecheck
         run: cargo +1.85.1 check --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host
