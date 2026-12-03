@@ -82,15 +82,17 @@ fn payload(binding:Binding, view:View, native:NativeView, limits:Limits)->Result
 
 /// Owns the two set layouts and compute pipeline layout. Empty set zero/one
 /// is intentional: it preserves the shader's reflected register spaces.
-pub struct Layout<'d> {
-    device:&'d Device, plan:Plan, sets:[vk::DescriptorSetLayout;2],
+pub struct Layout {
+    device:Device, plan:Plan, sets:[vk::DescriptorSetLayout;2],
     pipeline:vk::PipelineLayout, counts:Counts, limits:Limits,
 }
-impl<'d> Layout<'d> {
-    /// Safety: device must remain valid until this object and all borrowed
-    /// batches are dropped. limits must describe that device's physical adapter.
+impl Layout {
+    /// Safety: device must remain valid until this object and all retained
+    /// batches are dropped. The cloned ash handle does not own the logical device.
+    /// The session must drain and release all batches before destroying the device.
+    /// limits must describe that device's physical adapter.
     /// This profile supports no push constants or descriptor arrays.
-    pub unsafe fn new(device:&'d Device,plan:Plan,l:&vk::PhysicalDeviceLimits)->Result<Self> {
+    pub unsafe fn new(device:&Device,plan:Plan,l:&vk::PhysicalDeviceLimits)->Result<Arc<Self>> {
         let counts=Counts::new(&plan,l)?;
         let limits=Limits{uniform_alignment:l.min_uniform_buffer_offset_alignment.max(1),
             max_uniform_range:u64::from(l.max_uniform_buffer_range)};
@@ -118,7 +120,7 @@ impl<'d> Layout<'d> {
                 return Err(e.into());
             }
         };
-        Ok(Self{device,plan,sets,pipeline,counts,limits})
+        Ok(Arc::new(Self{device:device.clone(),plan,sets,pipeline,counts,limits}))
     }
     pub fn pipeline_layout(&self)->vk::PipelineLayout { self.pipeline }
 
@@ -127,8 +129,8 @@ impl<'d> Layout<'d> {
     /// this device with compatible usages and valid views. The Arc must retain
     /// their real lifetime, including underlying memory. Caller is responsible
     /// for image GENERAL transitions and synchronization before access.
-    pub unsafe fn allocate<'a,T>(&'a self,epoch:u64,
-        mut resolve:impl FnMut(Source)->Option<Resolved<T>>)->Result<Batch<'a,'d,T>> {
+    pub unsafe fn allocate<T>(self:&Arc<Self>,epoch:u64,
+        mut resolve:impl FnMut(Source)->Option<Resolved<T>>)->Result<Batch<T>> {
         let mut resolved=Vec::with_capacity(self.plan.requirements().len());
         let snapshot=self.plan.snapshot(epoch,self.limits,|source|{
             let r=resolve(source)?;
@@ -165,11 +167,11 @@ impl<'d> Layout<'d> {
                 }
             }).collect();
         unsafe { self.device.update_descriptor_sets(&writes,&[]) };
-        Ok(Batch{layout:self,pool,sets:[sets[0],sets[1]],snapshot,
+        Ok(Batch{layout:Arc::clone(self),pool,sets:[sets[0],sets[1]],snapshot,
             _pins:resolved.into_iter().map(|r|r.pin).collect()})
     }
 }
-impl Drop for Layout<'_> {
+impl Drop for Layout {
     fn drop(&mut self) {
         unsafe {
             self.device.destroy_pipeline_layout(self.pipeline,None);
@@ -180,11 +182,11 @@ impl Drop for Layout<'_> {
 
 /// One immutable descriptor batch, retained with its resources until GPU
 /// completion. No pool recycling until the batch is actually retired.
-pub struct Batch<'a,'d,T> {
-    layout:&'a Layout<'d>, pool:vk::DescriptorPool, sets:[vk::DescriptorSet;2],
+pub struct Batch<T> {
+    layout:Arc<Layout>, pool:vk::DescriptorPool, sets:[vk::DescriptorSet;2],
     snapshot:rd::Snapshot, _pins:Vec<Arc<T>>,
 }
-impl<T> Batch<'_,'_,T> {
+impl<T> Batch<T> {
     pub fn snapshot(&self)->&rd::Snapshot { &self.snapshot }
     /// Safety: cb must be recording on this device with a compatible bound
     /// compute pipeline. Caller must retain batch until all GPU uses complete.
@@ -193,7 +195,7 @@ impl<T> Batch<'_,'_,T> {
             self.layout.pipeline,0,&self.sets,&[]) };
     }
 }
-impl<T> Drop for Batch<'_,'_,T> {
+impl<T> Drop for Batch<T> {
     fn drop(&mut self) {
         unsafe { self.layout.device.destroy_descriptor_pool(self.pool,None) };
     }
