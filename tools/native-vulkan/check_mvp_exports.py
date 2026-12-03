@@ -96,19 +96,23 @@ def exports(data, *, reference=False):
         fail("unexpected ordinal-only export")
     return result
 
-def verify(path):
+def verify(path, *, bvh_extension=False):
     if path.stat().st_size > 64*1024*1024:
         raise ValueError("provider exceeds size limit")
     found = exports(path.read_bytes())
-    if found != EXPECTED:
+    expected = dict(EXPECTED)
+    if bvh_extension:
+        expected["WhNativeBvhPrebuild"] = 4096
+    if found != expected:
         raise ValueError("native export contract mismatch: " + json.dumps(found, sort_keys=True))
     return found
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("provider", type=pathlib.Path)
+    p.add_argument("--bvh-extension", action="store_true", help="Require the exact seven-export V07 provider ABI")
     a = p.parse_args()
-    print("MVP ABI EXPORT PASS " + json.dumps(verify(a.provider), sort_keys=True))
+    print("MVP ABI EXPORT PASS " + json.dumps(verify(a.provider, bvh_extension=a.bvh_extension), sort_keys=True))
 
 if __name__ == "__main__":
     main()
