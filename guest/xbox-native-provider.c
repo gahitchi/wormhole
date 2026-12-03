@@ -2670,10 +2670,13 @@ static HRESULT sync_xg_texture(Resource *r,int download){
     if(SUCCEEDED(hr)&&!download)hr=status(wh_rpc_call(&r->obj.parent->rpc,line?77:69,packet,bytes+8,NULL,0));
     free(packet);return hr;
 }
-/* A timestamp-only batch can publish final mirror bytes after retirement
+/* A timestamp batch with no external consumers can publish final mirror bytes after retirement
  * only when every overlapping physical interval refers to the same
  * logical mirror bytes. Otherwise replaying final mirrors would reorder
  * physical aliases. Guest CPU access/remapping is externally serialized. */
+static int timestamp_native_operand(const Resource *r){
+    return !r||(!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed);
+}
 static void preflight_timestamp_backings(UINT count,List *const *lists){
     WhTimestampProjection plan={0};
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
@@ -2726,11 +2729,29 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
     }
-    // External timestamp mirrors may be published after retirement only
-    // if their physical projections cannot reorder aliased writes.
+    // Native-only copy/compute may share the ordered packet with external
+    // timestamp resolves: their operands cannot observe or overwrite the
+    // separate external mirrors. Keep all commands in one host-preflighted
+    // synchronous submission. External consumers and images are not yet
+    // admitted; they require point-of-use synchronization instead.
     if(timestamp_backing){
-        if(total_dispatch||total_copy||total_image)
-            fatal("mixed external timestamp submission unsupported");
+        if(total_image)fatal("external timestamp image submission unsupported");
+        for(UINT i=0;i<count;i++){
+            List *l=lists[i];
+            for(unsigned j=0;j<l->count;j++){
+                Copy *c=&l->copies[j];
+                if(!timestamp_native_operand(c->src)||!timestamp_native_operand(c->dst))
+                    fatal("external timestamp copy operand unsupported");
+            }
+            for(unsigned j=0;j<l->dispatch_count;j++){
+                ComputeDispatch *c=&l->dispatches[j];
+                if(!timestamp_native_operand(c->uav)||!timestamp_native_operand(c->args.table_backing))
+                    fatal("external timestamp compute operand unsupported");
+                for(unsigned k=0;k<32;k++)
+                    if(!timestamp_native_operand(c->args.views[k]))
+                        fatal("external timestamp descriptor operand unsupported");
+            }
+        }
         preflight_timestamp_backings(count,lists);
     }
     // External memory cannot be treated as a coherent native alias. In the
