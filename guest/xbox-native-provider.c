@@ -2023,6 +2023,30 @@ static HRESULT WINAPI reset_list(List *l,Allocator *a,void *initial){
     addref(&a->obj);clear_list(l);release(&l->allocator->obj);
     l->allocator=a;l->generation=a->generation;l->phase=OPEN;l->error=S_OK;a->recording=1;return S_OK;
 }
+/* Candidate retail pool reset: the observed call passes a list, a candidate
+ * allocator and two zero arguments, then checks the signed status. Admit
+ * only the native-owned closed pool-list subset. Unknown ABI variants fail. */
+static HRESULT WINAPI retail_pool_reset_139(List *l,Allocator *a,uintptr_t arg3,uintptr_t arg4){
+    if(!l||l->obj.vt!=list_vt||l->obj.kind!=LIST||!l->obj.parent||
+       l->obj.parent->obj.vt!=retail_device_vt||!l->pool_list||arg3||arg4){
+        report_missing_caller("GraphicsCommandList",139,__builtin_return_address(0));
+        return E_NOTIMPL;
+    }
+    Obj candidate={0};SIZE_T got=0;
+    if(!a||!ReadProcessMemory(GetCurrentProcess(),a,&candidate,sizeof(candidate),&got)||
+       got!=sizeof(candidate)||candidate.vt!=alloc_vt||candidate.kind!=ALLOC||
+       candidate.parent!=l->obj.parent||candidate.refs<=0)return E_INVALIDARG;
+    if(l->phase!=CLOSED||a->recording||a->type!=l->allocator->type)return E_INVALIDARG;
+    if(!a->command_memory.callback||InterlockedCompareExchange(&a->deferred,0,0)||
+       l->write_cursor||l->packet_end)return E_NOTIMPL;
+    HRESULT hr=reset_list(l,a,NULL);
+    if(SUCCEEDED(hr)){
+        static volatile LONG reports;
+        if(InterlockedIncrement(&reports)<=32)
+            fprintf(stderr,"V07 RETAIL_POOL_RESET_139 type=%u storage=native\n",(unsigned)a->type);
+    }
+    return hr;
+}
 static HRESULT WINAPI close_list(List *l){
     if(l->phase==CLOSED)return E_FAIL;
     if(l->phase==OPEN)l->allocator->recording=0;
@@ -4659,7 +4683,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
-    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,139,retail_pool_reset_139);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));

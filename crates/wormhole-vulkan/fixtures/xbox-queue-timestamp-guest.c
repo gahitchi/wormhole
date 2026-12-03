@@ -29,6 +29,7 @@ typedef void (WINAPI *RegisterAlloc)(void *,uintptr_t,uintptr_t);
 static volatile LONG callback_invocations;
 static void WINAPI unexpected_alloc_callback(void){InterlockedIncrement(&callback_invocations);}
 typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
+typedef HRESULT (WINAPI *PoolReset)(void *,void *,uintptr_t,uintptr_t);
 typedef void (WINAPI *QueryCmd)(void *,void *,D3D12_QUERY_TYPE,UINT);
 typedef void (WINAPI *ResolveCmd)(void *,void *,D3D12_QUERY_TYPE,UINT,UINT,void *,UINT64);
 typedef void (WINAPI *Execute)(void *,UINT,void *const *);
@@ -44,7 +45,7 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int 
     D3D12_QUERY_HEAP_DESC hd={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=2};
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_READBACK,.CreationNodeMask=1,.VisibleNodeMask=1};
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
-    UINT ld[4]={type,0,1,0};
+    UINT ld[4]={type,retail_callbacks?6:0,1,0};
     CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
     CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
     unsigned callback_context=0x1234;
@@ -55,15 +56,31 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int 
     }
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
     CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    if(retail_callbacks){
+        PoolReset reset=METHOD(list,139,PoolReset);
+        CHECK(reset(list,alloc,0,0)==E_INVALIDARG);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+        CHECK(reset(list,NULL,0,0)==E_INVALIDARG);
+        CHECK(reset(list,dst,0,0)==E_INVALIDARG);
+        CHECK(reset(list,alloc,1,0)==E_NOTIMPL);
+        CHECK(reset(list,alloc,0,1)==E_NOTIMPL);
+        CHECK(reset(list,alloc,0,0)==S_OK);
+        CHECK(reset(list,alloc,0,0)==E_INVALIDARG);
+    }else{
+        CHECK(METHOD(list,139,PoolReset)(list,alloc,0,0)==E_NOTIMPL);
+    }
     METHOD(list,28,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
     CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
-    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    if(retail_callbacks)CHECK(METHOD(list,139,PoolReset)(list,alloc,0,0)==S_OK);
+    else CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,2);
     CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
-    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    if(retail_callbacks)CHECK(METHOD(list,139,PoolReset)(list,alloc,0,0)==S_OK);
+    else CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,dst,1);
     CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
-    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    if(retail_callbacks)CHECK(METHOD(list,139,PoolReset)(list,alloc,0,0)==S_OK);
+    else CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
     METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
     METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,dst,0);
@@ -81,7 +98,10 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int 
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     CHECK(callback_invocations==0&&callback_context==0x1234);
-    if(retail_callbacks)printf("V07 ALLOCATOR CALLBACK NATIVE PASS type=%u invoked=0\n",(unsigned)type);
+    if(retail_callbacks){
+        printf("V07 ALLOCATOR CALLBACK NATIVE PASS type=%u invoked=0\n",(unsigned)type);
+        printf("V07 RETAIL POOL RESET CONTROL PASS type=%u invalid=4 unsupported=2 resets=4\n",(unsigned)type);
+    }
     printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
     return 0;
 }
