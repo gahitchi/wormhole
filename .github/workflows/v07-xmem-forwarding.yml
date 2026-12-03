@@ -30,15 +30,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends wine wine64 gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
-          # Distribution Wine packages may expose wineserver only under /usr/lib/wine.
-          if command -v wineserver >/dev/null; then
-            server="$(command -v wineserver)"
-          elif [[ -x /usr/lib/wine/wineserver64 ]]; then
-            server=/usr/lib/wine/wineserver64
-          elif [[ -x /usr/lib/wine/wineserver ]]; then
-            server=/usr/lib/wine/wineserver
-          else
-            echo "Wine server executable not installed" >&2
+          # Discover the packaged native server rather than guessing its multiarch path.
+          server="$(command -v wineserver || true)"
+          if [[ -z "$server" ]]; then
+            while IFS= read -r candidate; do
+              if [[ -f "$candidate" && -x "$candidate" ]]; then
+                server="$candidate"
+                break
+              fi
+            done < <(dpkg-query -L wine wine64 libwine:amd64 2>/dev/null | grep -E '/wineserver(64)?$' | sort -u)
+          fi
+          if [[ -z "$server" || ! -x "$server" ]]; then
+            echo "Wine server executable not installed; inspect package inventory" >&2
+            dpkg-query -L wine wine64 libwine:amd64 | grep -i server || true
             exit 1
           fi
           printf 'WH_WINESERVER=%s\n' "$server" >> "$GITHUB_ENV"
