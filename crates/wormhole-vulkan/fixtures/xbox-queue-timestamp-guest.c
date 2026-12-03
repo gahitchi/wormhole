@@ -364,7 +364,9 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
     FixtureConfigure configure=(FixtureConfigure)(Slot)GetProcAddress(xm,"fixture_configure");
     FixtureVirtualAllocate allocate=(FixtureVirtualAllocate)(Slot)GetProcAddress(xm,"fixture_virtual_allocate");
     FixtureVirtualFree free_owned=(FixtureVirtualFree)(Slot)GetProcAddress(xm,"fixture_virtual_free");
-    CHECK(configure&&allocate&&free_owned);configure(9);
+    CHECK(allocate&&free_owned);
+    if(getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!configure);
+    else{CHECK(configure);configure(9);}
     uint64_t base=0;CHECK(allocate(&base)==S_OK&&base);
     unsigned char *mem=(unsigned char *)(uintptr_t)base;memset(mem,0xa7,65536);
     void *unowned=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(unowned);
@@ -458,7 +460,7 @@ static int base_control(Factory create){
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
         CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type,0));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
-        if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!virtual_dword_control(dev,q,type));
+        if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));

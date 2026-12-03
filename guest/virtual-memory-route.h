@@ -30,6 +30,47 @@ static inline WhVmAllocation *wh_vm_route_overlap(WhVmService *s,uint64_t base,u
     }
     return NULL;
 }
+/* A cooperating wrapper can preserve the actual allocator's behavior
+ * instead of replacing its successful allocation with a new one. Only
+ * the reviewed null-address, one-page profile is eligible. The delegate
+ * must return fresh, exclusively owned memory; its implementation and
+ * the caller's mutation routes must be reviewed separately. */
+typedef void *(WINAPI *WhVmXmemAllocate)(void *,SIZE_T,DWORD,uint64_t,DWORD);
+static inline HRESULT wh_vm_route_delegate(WhVmService *s,WhVmXmemAllocate alloc,
+    void *requested,SIZE_T bytes,DWORD type,uint64_t profile,DWORD protect,void **out){
+    if(!s||!alloc||!out)return E_INVALIDARG;
+    if(requested||bytes!=WH_VM_PAGE||type!=0x20401000u||
+       profile!=UINT64_C(0x283)||protect!=0x42404u)return S_FALSE;
+    DWORD incoming=GetLastError();
+    AcquireSRWLockExclusive(&s->lock);
+    SetLastError(incoming);
+    void *base=alloc(NULL,bytes,type,profile,protect);
+    DWORD error=GetLastError();
+    HRESULT hr=E_FAIL;
+    if(!base)hr=error?HRESULT_FROM_WIN32(error):E_OUTOFMEMORY;
+    else{
+        uint64_t address=(uintptr_t)base;
+        MEMORY_BASIC_INFORMATION m={0},next={0};
+        /* Never release an unknown or overlapping returned allocation.
+         * A malformed allocator result is a contract failure, not a
+         * reason to guess ownership of a different range. */
+        if(wh_vm_range(address,bytes)&&!wh_vm_route_overlap(s,address,bytes)&&
+           VirtualQuery(base,&m,sizeof(m))==sizeof(m)&&m.BaseAddress==base&&
+           m.AllocationBase==base&&m.RegionSize==bytes&&m.State==MEM_COMMIT&&
+           m.Type==MEM_PRIVATE&&m.Protect==PAGE_READWRITE&&
+           VirtualQuery((void *)(uintptr_t)(address+bytes),&next,sizeof(next))==sizeof(next)&&
+           next.AllocationBase!=base){
+            uint64_t generation=0;
+            WhVmResult r=wh_vm_register(&s->registry,address,bytes,&generation);
+            hr=wh_vm_status(r);
+            if(hr==S_OK)*out=base;
+            else if(!VirtualFree(base,0,MEM_RELEASE))hr=E_FAIL;
+        }else hr=E_ACCESSDENIED;
+    }
+    ReleaseSRWLockExclusive(&s->lock);
+    SetLastError(error);
+    return hr;
+}
 static inline DWORD wh_vm_route_mutation_error(const WhVmAllocation *a){
     return a->holds||a->retiring?ERROR_BUSY:ERROR_NOT_SUPPORTED;
 }
