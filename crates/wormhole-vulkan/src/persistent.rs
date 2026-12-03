@@ -3053,6 +3053,67 @@ mod retail_dispatch_control {
     use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
     #[test]
     #[ignore="requires Vulkan 1.3, the validation layer and glslc"]
+    fn retail_static_sampler_ordered_dispatch_vulkan(){
+        use std::{io::Write,process::{Command,Stdio}};
+        let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        compiler.stdin.take().unwrap().write_all(br#"#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=0) uniform texture1D src;
+layout(set=0,binding=3072) uniform sampler sample_state;
+layout(set=1,binding=1024,rgba32f) uniform writeonly image1D dst;
+void main(){
+    int x=int(gl_GlobalInvocationID.x);
+    vec4 v=textureLod(sampler1D(src,sample_state),(float(x)-0.5)/8.0,0.0);
+    imageStore(dst,x,v*2.0+vec4(3.0));
+}
+"#).unwrap();
+        let out=compiler.wait_with_output().unwrap();assert!(out.status.success());
+        let words=ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap();
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let (lib,request)=crate::retail_compute::Library::synthetic_static_sampler(words.clone(),0);
+            s.retail_compute=Some(lib);
+            let pipeline=s.retail_compute_create(&request)?;
+            assert_eq!(s.image_binding_masks(pipeline)?,[1,2]);
+            let src=s.line_create(8,1,1,1,2,0,0,None)?;
+            let dst=s.line_create(8,1,1,1,2,4,0,None)?;
+            let staging=s.create(512)?;
+            let input=(0..32).map(|i|(i+7) as f32).collect::<Vec<_>>();
+            let bytes=input.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+            s.write(staging,0,&bytes)?;
+            s.write(staging,128,&[0;128])?;
+            s.image_batch(&[[9,src,staging,0,8,0],[9,dst,staging,128,8,0]])?;
+            let read=s.retail_native_view(src,1,2,5768,8,None,(0,1))?;
+            let write=s.retail_native_view(dst,2,2,5768,8,None,(0,1))?;
+            assert!(s.capture_image_table(pipeline,&[read]).is_err());
+            let batch=s.capture_image_table(pipeline,&[read,write])?;
+            assert_eq!(s.image_batches[&batch].batch.snapshot().writes().len(),3);
+            assert!(s.image_destroy(src).is_err());
+            assert!(s.compute_destroy(pipeline).is_err());
+            assert!(s.ordered_batch(&[[79,batch,0,1,1,0,0]]).is_err());
+            s.ordered_batch(&[[79,batch,8,1,1,0,0]])?;
+            s.image_batch(&[[8,dst,staging,256,8,0]])?;
+            let expected=[1.0f32;4].into_iter().chain(input.into_iter().take(28))
+                .flat_map(|x|(x*2.0+3.0).to_le_bytes()).collect::<Vec<_>>();
+            assert_eq!(s.read(staging,256,128)?,expected);
+            s.release_image_table(batch)?;
+            assert!(s.ordered_batch(&[[79,batch,8,1,1,0,0]]).is_err());
+            s.compute_destroy(pipeline)?;
+            // An unsupported comparison sampler must not be silently substituted.
+            let (lib,request)=crate::retail_compute::Library::synthetic_static_sampler(words,0x80);
+            s.retail_compute=Some(lib);
+            let pipeline=s.retail_compute_create(&request)?;
+            assert!(s.capture_image_table(pipeline,&[read,write]).is_err());
+            s.compute_destroy(pipeline)?;
+            s.image_destroy(src)?;s.image_destroy(dst)?;s.destroy(staging)?;
+            println!("V07 STATIC_SAMPLER_ORDERED PASS bytes=128 border=opaque_white invalid=4");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3, the validation layer and glslc"]
     fn retail_native_line_dispatch_vulkan() {
         use std::{io::Write,process::{Command,Stdio}};
         // Public synthetic shader and explicit physical table slots for this control.
