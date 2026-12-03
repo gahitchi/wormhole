@@ -52,10 +52,15 @@ int main(void){
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
     static const uint32_t root_bytes[]={0x43425844,0,0,0,0,1,128,1,36,0x30535452,84,
         1,1,24,0,0,0,0,0,36,2,44,0,1,3,1,2,1,1,5,1,0};
+    static const uint32_t sampler_root[]={0x43425844,0,0,0,0,1,180,1,36,0x30535452,136,
+        1,1,24,1,84,0,0,0,36,2,44,0,1,3,1,2,1,1,5,1,0,
+        0x15,3,3,3,0,1,8,0,0,0x3f800000,7,1,0};
+    int sampler=getenv("WORMHOLE_TEST_TYPED_SAMPLER")!=NULL;
     static const char shader[]="public synthetic float image table";
     void *root=NULL,*pipe=NULL,*heap=NULL,*queue=NULL,*alloc=NULL,*list=NULL;
     CHECK(sizeof(root_bytes)==128);
-    CHECK(AT(dev,16,CreateRoot)(dev,0,root_bytes,sizeof(root_bytes),&IID_ID3D12RootSignature,&root)==S_OK);
+    CHECK(sizeof(sampler_root)==180);
+    CHECK(AT(dev,16,CreateRoot)(dev,0,sampler?sampler_root:root_bytes,sampler?sizeof(sampler_root):sizeof(root_bytes),&IID_ID3D12RootSignature,&root)==S_OK);
     D3D12_COMPUTE_PIPELINE_STATE_DESC p={.pRootSignature=root,.CS={shader,sizeof(shader)-1}};
     CHECK(AT(dev,62,CreatePipeline)(dev,&p,0,NULL,&IID_ID3D12PipelineState,&pipe)==S_OK);
     D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=4,.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -128,12 +133,16 @@ int main(void){
     full.End=1024;mapped=NULL;CHECK(AT(down,8,Map)(down,0,&full,&mapped)==S_OK&&mapped);
     for(unsigned i=0;i<2;i++)for(unsigned y=0;y<2;y++)for(unsigned k=0;k<32;k++){
         float f;memcpy(&f,(unsigned char *)mapped+512*i+256*y+4*k,4);
-        CHECK(f==((float)(i*128+y*32+k)-30.0f)*2.0f+1.0f);
+        float expected=((float)(i*128+y*32+k)-30.0f)*2.0f+1.0f;
+        /* Halfway between texel centers, clamp at the last column. */
+        if(sampler&&k/4<7)expected+=4.0f;
+        CHECK(f==expected);
     }
     AT(down,9,Unmap)(down,0,&empty);
     if(list)CHECK(!AT(list,2,Release)(list));
     for(unsigned i=0;i<4;i++)CHECK(!AT(images[i],2,Release)(images[i]));
     CHECK(!AT(up,2,Release)(up));CHECK(!AT(down,2,Release)(down));CHECK(!AT(alloc,2,Release)(alloc));CHECK(!AT(queue,2,Release)(queue));CHECK(!AT(dev,2,Release)(dev));
+    if(sampler)puts("V07 STATIC SAMPLER PASS linear_midpoints=112 clamp_edges=16");
     printf("V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=%u invalid=2\n",(unsigned)type);
     return 0;
 }

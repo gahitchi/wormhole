@@ -19,7 +19,7 @@ impl Binding{
         2=>vk::DescriptorType::UNIFORM_BUFFER,3=>vk::DescriptorType::SAMPLER,_=>unreachable!(),
     }}
 }
-struct Entry{root:Vec<u8>,shader:Vec<u8>,words:Vec<u32>,bindings:Vec<Binding>,plan:Option<rd::Plan>}
+struct Entry{root:Vec<u8>,shader:Vec<u8>,words:Vec<u32>,bindings:Vec<Binding>,plan:Option<rd::Plan>,samplers:BTreeMap<(u32,u32),[u32;13]>}
 fn take<'a>(input:&mut &'a [u8],n:usize)->Result<&'a [u8],String>{
     if n>input.len(){return Err("truncated compute package".into());}
     let (a,b)=input.split_at(n);*input=b;Ok(a)
@@ -71,7 +71,7 @@ fn read_entries(mut input:&[u8])->Result<Vec<Entry>,String>{
             bindings.push(Binding{set,binding,kind});
         }
         if entries.iter().any(|e|e.root==root&&e.shader==shader){return Err("duplicate compute identity".into());}
-        entries.push(Entry{root:root.to_vec(),shader:shader.to_vec(),words,bindings,plan:None});
+        entries.push(Entry{root:root.to_vec(),shader:shader.to_vec(),words,bindings,plan:None,samplers:BTreeMap::new()});
     }
     if !input.is_empty(){return Err("trailing compute package bytes".into());}Ok(entries)
 }
@@ -135,7 +135,10 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
                 _=>return Err("shader binding class mismatch".into()),
             };
             let source=if kind==rd::Kind::Sampler{
-                if sig.static_samplers.iter().filter(|s|s[10]==register&&s[11]==b.set&&s[12]==0).count()!=1{return Err("static sampler mismatch".into());}
+                let mut matching=sig.static_samplers.iter().filter(|s|s[10]==register&&s[11]==b.set&&s[12]==0);
+                let sampler=*matching.next().ok_or("static sampler mismatch")?;
+                if matching.next().is_some(){return Err("duplicate static sampler".into());}
+                entry.samplers.insert((b.set,register),sampler);
                 rd::Source::StaticSampler{space:b.set,register}
             }else{
                 let byte_offset=offsets.remove(&(b.set,register,b.kind)).ok_or("missing physical source")?;
@@ -153,7 +156,28 @@ fn request(mut input:&[u8])->Result<(&[u8],&[u8]),String>{
     let root=blob(&mut input,n)?;let shader=blob(&mut input,m)?;
     if !input.is_empty(){return Err("trailing compute request bytes".into());}Ok((root,shader))
 }
-struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline,shared_layout:Option<Arc<vd::Layout>>}
+// D3D12 basic min/mag/mip filter bitfields. Only ordinary float sampling;
+// anisotropy, comparison, reduction and mirror-once require separate feature
+// and semantic qualification. No substitution for unsupported samplers.
+fn sampler_info(s:[u32;13],limits:&vk::PhysicalDeviceLimits)->Option<vk::SamplerCreateInfo<'static>>{
+    if s[0]&!0x15!=0||s[5]>16||!(1..=8).contains(&s[6])||s[12]!=0{return None;}
+    let address=|n|match n{
+        1=>Some(vk::SamplerAddressMode::REPEAT),2=>Some(vk::SamplerAddressMode::MIRRORED_REPEAT),
+        3=>Some(vk::SamplerAddressMode::CLAMP_TO_EDGE),4=>Some(vk::SamplerAddressMode::CLAMP_TO_BORDER),_=>None,
+    };
+    let border=match s[7]{0=>vk::BorderColor::FLOAT_TRANSPARENT_BLACK,1=>vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        2=>vk::BorderColor::FLOAT_OPAQUE_WHITE,_=>return None};
+    let (bias,lo,hi)=(f32::from_bits(s[4]),f32::from_bits(s[8]),f32::from_bits(s[9]));
+    if !bias.is_finite()||bias.abs()>limits.max_sampler_lod_bias||!lo.is_finite()||!hi.is_finite()||lo<0.0||hi<lo{return None;}
+    let filter=|bit|if s[0]&bit!=0{vk::Filter::LINEAR}else{vk::Filter::NEAREST};
+    Some(vk::SamplerCreateInfo::default().min_filter(filter(0x10)).mag_filter(filter(4))
+        .mipmap_mode(if s[0]&1!=0{vk::SamplerMipmapMode::LINEAR}else{vk::SamplerMipmapMode::NEAREST})
+        .address_mode_u(address(s[1])?).address_mode_v(address(s[2])?).address_mode_w(address(s[3])?)
+        .mip_lod_bias(bias).min_lod(lo).max_lod(hi).border_color(border))
+}
+pub(crate) struct NativeSampler{device:Device,pub(crate) handle:vk::Sampler,pub(crate) linear:bool}
+impl Drop for NativeSampler{fn drop(&mut self){unsafe{self.device.destroy_sampler(self.handle,None);}}}
+struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline,shared_layout:Option<Arc<vd::Layout>>,samplers:BTreeMap<(u32,u32),Arc<NativeSampler>>}
 impl Drop for Pipeline{fn drop(&mut self){unsafe{
     if self.pipeline!=vk::Pipeline::null(){self.device.destroy_pipeline(self.pipeline,None);}
     if self.shared_layout.is_none()&&self.layout!=vk::PipelineLayout::null(){self.device.destroy_pipeline_layout(self.layout,None);}
@@ -161,7 +185,7 @@ impl Drop for Pipeline{fn drop(&mut self){unsafe{
 }}}
 impl Pipeline{
     fn new(device:&Device,cache:Option<vk::PipelineCache>,entry:&Entry,limits:&vk::PhysicalDeviceLimits)->Result<Self,vk::Result>{
-        let mut result=Self{device:device.clone(),sets:Vec::new(),layout:vk::PipelineLayout::null(),pipeline:vk::Pipeline::null(),shared_layout:None};
+        let mut result=Self{device:device.clone(),sets:Vec::new(),layout:vk::PipelineLayout::null(),pipeline:vk::Pipeline::null(),shared_layout:None,samplers:BTreeMap::new()};
         let mut counts=[0u32;4];for b in &entry.bindings{counts[b.kind as usize]+=1;}
         let stage=[limits.max_per_stage_descriptor_sampled_images,limits.max_per_stage_descriptor_storage_images,
             limits.max_per_stage_descriptor_uniform_buffers,limits.max_per_stage_descriptor_samplers];
@@ -174,6 +198,12 @@ impl Pipeline{
                 vd::Error::Vulkan(v)=>v,_=>vk::Result::ERROR_INITIALIZATION_FAILED})?;
             result.layout=shared.pipeline_layout();
             result.shared_layout=Some(shared);
+            for (&key,&s) in &entry.samplers{
+                if let Some(info)=sampler_info(s,limits){
+                    let handle=unsafe{device.create_sampler(&info,None)}?;
+                    result.samplers.insert(key,Arc::new(NativeSampler{device:device.clone(),handle,linear:s[0]&0x15!=0}));
+                }
+            }
         }else{
             // Always retain spaces 0 and 1, including empty trailing set 1.
             // Creation-only entries never acquire a fabricated descriptor plan.
@@ -238,6 +268,25 @@ impl Library{
         images!=0
     }
 
+    pub(crate) fn sampler(&self,index:usize,space:u32,register:u32)->Option<Arc<NativeSampler>>{
+        self.pipelines.get(&index)?.samplers.get(&(space,register)).cloned()
+    }
+    pub(crate) fn dispatch_plan(&self,index:usize)->Option<&rd::Plan>{
+        let entry=self.entries.get(index)?;
+        let plan=self.plan(index)?;
+        let mut table=false;
+        for r in plan.requirements(){
+            match (r.shape,r.source){
+                (rd::Shape::Image{..},rd::Source::Table{..})=>table=true,
+                (rd::Shape::Sampler,rd::Source::StaticSampler{space,register})=>{
+                    self.pipelines.get(&index)?.samplers.get(&(space,register))?;
+                },
+                _=>return None,
+            }
+        }
+        (table&&Self::float_images(&entry.words)).then_some(plan)
+    }
+    #[cfg(test)]
     pub(crate) fn image_plan(&self,index:usize)->Option<&rd::Plan>{
         let entry=self.entries.get(index)?;
         let plan=self.plan(index)?;
@@ -266,7 +315,7 @@ mod tests{
     #[test]
     fn manifest_identity_precedes_descriptor_use(){
         let mut entry=Entry{root:b"r".to_vec(),shader:b"compute".to_vec(),words:vec![0x07230203],
-            bindings:Vec::new(),plan:None};
+            bindings:Vec::new(),plan:None,samplers:BTreeMap::new()};
         let digest=|data:&[u8]|Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
         let row=serde_json::json!({"index":0,"root_sha256":digest(&entry.root),"shader_sha256":digest(&entry.shader),
             "normalized_spirv_sha256":digest(&entry.words[0].to_le_bytes()),"physical_resources":null});
@@ -283,6 +332,23 @@ mod tests{
             assert_eq!(library.entries.iter().filter(|e|e.plan.is_some()).count(),32);
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
+        }
+    }
+    #[test]fn static_sampler_profile_preserves_fields(){
+        let l=vk::PhysicalDeviceLimits{max_sampler_lod_bias:2.0,..Default::default()};
+        let base=[0x15,1,2,3,0,1,8,0,0,1.0f32.to_bits(),7,1,0];
+        let linear=sampler_info(base,&l).unwrap();
+        assert_eq!(linear.min_filter,vk::Filter::LINEAR);assert_eq!(linear.mag_filter,vk::Filter::LINEAR);
+        assert_eq!(linear.mipmap_mode,vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(linear.address_mode_u,vk::SamplerAddressMode::REPEAT);
+        assert_eq!(linear.address_mode_v,vk::SamplerAddressMode::MIRRORED_REPEAT);
+        assert_eq!(linear.address_mode_w,vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        let mut point=base;point[0]=0;point[1]=4;point[7]=2;point[4]=(-1.0f32).to_bits();
+        let info=sampler_info(point,&l).unwrap();
+        assert_eq!(info.min_filter,vk::Filter::NEAREST);assert_eq!(info.border_color,vk::BorderColor::FLOAT_OPAQUE_WHITE);assert_eq!(info.mip_lod_bias,-1.0);
+        for (i,v) in [(0,0x55),(0,0x80),(0,0x100),(1,5),(4,f32::NAN.to_bits()),(4,3.0f32.to_bits()),
+            (6,9),(7,3),(8,2.0f32.to_bits()),(9,f32::INFINITY.to_bits()),(12,5)]{
+            let mut bad=base;bad[i]=v;assert!(sampler_info(bad,&l).is_none());
         }
     }
     #[test]fn compute_spirv_structural_bounds(){

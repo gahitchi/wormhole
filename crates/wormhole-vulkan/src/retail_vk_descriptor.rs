@@ -51,7 +51,7 @@ pub enum NativeView {
     Uniform { buffer:vk::Buffer, base:u64, buffer_bytes:u64 },
     Sampler(vk::Sampler),
 }
-pub struct Resolved<T> { pub view:View, pub native:NativeView, pub pin:Arc<T> }
+pub struct Resolved<T:?Sized> { pub view:View, pub native:NativeView, pub pin:Arc<T> }
 
 #[derive(Clone,Copy,Debug)]
 enum Payload {
@@ -131,7 +131,7 @@ impl Layout {
     /// this device with compatible usages and valid views. The Arc must retain
     /// their real lifetime, including underlying memory. Caller is responsible
     /// for image GENERAL transitions and synchronization before access.
-    pub unsafe fn allocate<T>(self:&Arc<Self>,epoch:u64,
+    pub unsafe fn allocate<T:?Sized>(self:&Arc<Self>,epoch:u64,
         mut resolve:impl FnMut(Source)->Option<Resolved<T>>)->Result<Batch<T>> {
         let mut resolved=Vec::with_capacity(self.plan.requirements().len());
         let snapshot=self.plan.snapshot(epoch,self.limits,|source|{
@@ -188,11 +188,11 @@ impl Drop for Layout {
 
 /// One immutable descriptor batch, retained with its resources until GPU
 /// completion. No pool recycling until the batch is actually retired.
-pub struct Batch<T> {
+pub struct Batch<T:?Sized> {
     layout:Arc<Layout>, pool:vk::DescriptorPool, sets:[vk::DescriptorSet;2],
     snapshot:rd::Snapshot, _pins:Vec<Arc<T>>,
 }
-impl<T> Batch<T> {
+impl<T:?Sized> Batch<T> {
     pub fn snapshot(&self)->&rd::Snapshot { &self.snapshot }
     /// Record a compute dispatch with this immutable descriptor snapshot.
     /// # Safety
@@ -217,7 +217,7 @@ impl<T> Batch<T> {
             self.layout.pipeline,0,&self.sets,&[]) };
     }
 }
-impl<T> Drop for Batch<T> {
+impl<T:?Sized> Drop for Batch<T> {
     fn drop(&mut self) {
         unsafe { self.layout.device.destroy_descriptor_pool(self.pool,None) };
     }

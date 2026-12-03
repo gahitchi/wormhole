@@ -457,7 +457,7 @@ mod compute_record_state_tests{
 }
 type RootData=(u64,[u8;128]);
 struct ImageBatch {
-    batch:crate::retail_vk_descriptor::Batch<RegisteredView>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
+    batch:crate::retail_vk_descriptor::Batch<dyn Send+Sync>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
 }
 // Ordered query records operate on native clock ticks. Query availability
 // is published only after the synchronous batch has retired successfully.
@@ -1994,9 +1994,10 @@ impl Store{
     }
     pub(crate) fn image_binding_masks(&self,pipeline:u64)->Result<[u32;2]>{
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
-        let plan=self.retail_compute.as_ref().and_then(|lib|lib.image_plan(index)).ok_or(Error::Invalid)?;
+        let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
         let mut masks=[0;2];
         for r in plan.requirements(){
+            if matches!(r.source,crate::retail_descriptor::Source::StaticSampler{..}){continue;}
             let crate::retail_descriptor::Source::Table{root_parameter:0,byte_offset}=r.source else{return Err(Error::Invalid)};
             let access=usize::from(r.binding.kind==crate::retail_descriptor::Kind::StorageImage);
             masks[access]|=1u32.checked_shl(byte_offset/32).ok_or(Error::Limit)?;
@@ -2009,7 +2010,7 @@ impl Store{
         if self.image_batches.len()>=256{return Err(Error::Limit);}
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
-        lib.image_plan(index).ok_or(Error::Invalid)?;
+        let plan=lib.dispatch_plan(index).ok_or(Error::Invalid)?;
         let native=lib.pipeline(index).ok_or(Error::Invalid)?;
         let masks=self.image_binding_masks(pipeline)?;
         if table.len()!=(32-(masks[0]|masks[1]).leading_zeros()) as usize{return Err(Error::Invalid);}
@@ -2017,8 +2018,18 @@ impl Store{
         let error=|e|match e{vd::Error::Vulkan(v)=>Error::from(v),_=>Error::Invalid};
         let layout=lib.layout(index).ok_or(Error::Invalid)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let linear=plan.requirements().iter().any(|r|match r.source{
+            rd::Source::StaticSampler{space,register}=>lib.sampler(index,space,register).is_some_and(|s|s.linear),
+            _=>false,
+        });
         let mut owners=BTreeMap::new();
-        let batch=unsafe{layout.allocate(id,|source|{
+        let batch=unsafe{layout.allocate::<dyn Send+Sync>(id,|source|{
+            if let rd::Source::StaticSampler{space,register}=source{
+                let pin=lib.sampler(index,space,register)?;
+                // Pipeline identity + register namespace, never a guest address.
+                let resource=rd::Resource{id:pipeline,generation:1+u64::from(space)*1024+u64::from(register)};
+                return Some(vd::Resolved{view:rd::View::Sampler{resource},native:vd::NativeView::Sampler(pin.handle),pin});
+            }
             let rd::Source::Table{byte_offset,..}=source else{return None};
             let slot=byte_offset/32;
             let write=(masks[1]>>slot)&1!=0;
@@ -2029,7 +2040,12 @@ impl Store{
             // No sampling through an integer view or an unverified alias.
             if !matches!(image.format,vk::Format::R32_SFLOAT|vk::Format::R32G32B32A32_SFLOAT|vk::Format::R8G8B8A8_UNORM|vk::Format::R8G8B8A8_SRGB)
                 ||owners.insert(resource,write).is_some_and(|prior|prior||write){return None;}
-            Some(view)
+            if !write&&linear{
+                let rd::View::Image{format,..}=view.view else{return None};
+                let features=self.instance.get_physical_device_format_properties(self.physical,vk::Format::from_raw(format as i32));
+                if !features.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){return None;}
+            }
+            Some(vd::Resolved{view:view.view,native:view.native,pin:view.pin})
         })}.map_err(error)?;
         self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count}));
         self.next=next;Ok(id)
@@ -2663,6 +2679,7 @@ impl Store{
                             if groups[i]==0||groups[i]>batch.group_limit[i]{return Err(Error::Invalid);}
                         }
                         for w in batch.batch.snapshot().writes(){
+                            if matches!(w.view,crate::retail_descriptor::View::Sampler{..}){continue;}
                             let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
                             let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
                             if image.dimension.is_line(){
