@@ -42,6 +42,28 @@ class ShaderCacheHotpath(unittest.TestCase):
             run.assert_called_once_with(["spirv-val", "--target-env", "vulkan1.3",
                                          self.root / "shader.spv"], self.root / "cache-validate.log")
 
+    def test_warm_module_snapshot_and_size_limit(self):
+        with patch.object(package, "run") as run, \
+             patch.object(package, "read_bounded", wraps=package.read_bounded) as read:
+            receipt, module = package.validate_cached_package(self.root, self.key, module_limit=1024)
+            self.assertEqual(receipt, self.receipt)
+            self.assertEqual(module, self.module)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args_list[1].args, (self.root / "shader.spv", 1024))
+            run.assert_called_once()
+        with patch.object(package, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "size limit"):
+                package.validate_cached_package(self.root, self.key, module_limit=19)
+            run.assert_not_called()
+        bad = b"bad"
+        (self.root / "shader.spv").write_bytes(bad)
+        self.receipt["module_sha256"] = hashlib.sha256(bad).hexdigest()
+        (self.root / "receipt.json").write_text(json.dumps(self.receipt))
+        with patch.object(package, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "SPIR-V size"):
+                package.validate_cached_package(self.root, self.key, module_limit=1024)
+            run.assert_not_called()
+
     def test_reject_modified_module_and_key_before_validator(self):
         with patch.object(package, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
@@ -225,6 +247,31 @@ class ReusableCompilerSource(unittest.TestCase):
         self.assertTrue((target / "tools/executable.sh").stat().st_mode & 0o100)
         self.assertFalse((target / "tools/marked.cmd").stat().st_mode & 0o111)
         pinned.verify_source_export(target, pinned.source_inventory(self.repo, None), None)
+
+    def test_cold_export_reuses_one_exact_inventory(self):
+        with patch.object(pinned, "source_inventory", wraps=pinned.source_inventory) as inventory:
+            target, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertFalse(reused)
+            self.assertEqual(inventory.call_count, 1)
+            second, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertTrue(reused)
+            self.assertEqual(second, target)
+            self.assertEqual(inventory.call_count, 2)
+
+    def test_multichunk_verification_preserves_git_blob_identity(self):
+        target = self.root / "large-export"
+        target.mkdir()
+        data = bytes(range(256)) * 8193
+        file = target / "LICENSE"
+        file.write_bytes(data)
+        oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        self.assertEqual(pinned.sha(file), hashlib.sha256(data).hexdigest())
+        pinned.verify_source_export(target, {"LICENSE": oid}, None)
+        with file.open("r+b") as stream:
+            stream.seek(1024*1024+1)
+            stream.write(b"X")
+        with self.assertRaisesRegex(RuntimeError, "blob mismatch"):
+            pinned.verify_source_export(target, {"LICENSE": oid}, None)
 
     def test_exact_pinned_source_reused_without_reexport(self):
         with patch.object(pinned, "export", wraps=pinned.export) as export:

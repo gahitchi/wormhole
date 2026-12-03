@@ -1,12 +1,12 @@
 name: Native Vulkan compiler quality
 on:
   push:
-    branches: [perf/native-vulkan-compiler-quality, fix/native-vulkan-exact-compiler-export]
+    branches: [perf/native-vulkan-compiler-quality, fix/native-vulkan-exact-compiler-export, perf/native-vulkan-compiler-bounded-cache]
     paths:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-compiler-quality.yml'
   pull_request:
-    branches: [perf/native-vulkan-command-storage, perf/native-vulkan-memory-quality]
+    branches: [perf/native-vulkan-command-storage, perf/native-vulkan-memory-quality, perf/native-vulkan-compute-cache-lookup]
     paths:
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-compiler-quality.yml'

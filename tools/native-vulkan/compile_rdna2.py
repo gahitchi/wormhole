@@ -34,17 +34,31 @@ def remaining(deadline, ceiling):
     require(seconds > 0, "shader compilation deadline exceeded")
     return seconds
 
-def validate_cached_package(out, key, *, deadline=None):
-    """Same exact identity and SPIR-V validation on CLI and bridge hits."""
-    r=json.loads((out/"receipt.json").read_text())
-    require(r["key"]==key and r["identity"]==package_identity(key) and
-            r["module_sha256"]==sha(out/"shader.spv"),"existing package identity mismatch")
+def read_bounded(path, limit):
+    with path.open("rb") as stream:
+        data=stream.read(limit+1)
+    require(len(data)<=limit,"compiler package file exceeds size limit")
+    return data
+
+def validate_cached_package(out, key, *, deadline=None, module_limit=None):
+    """Validate exact identity; optionally return the already hashed module.
+
+    Runtime callers hold the private package lock for validation and use.
+    The CLI retains its receipt-only interface and larger module allowance.
+    """
+    r=json.loads(read_bounded(out/"receipt.json",16*1024*1024))
+    require(r["key"]==key and r["identity"]==package_identity(key),
+            "existing package identity mismatch")
+    module=read_bounded(out/"shader.spv",module_limit if module_limit is not None else 16*1024*1024)
+    require(r["module_sha256"]==hashlib.sha256(module).hexdigest(),
+            "existing package identity mismatch")
+    require(20<=len(module) and len(module)%4==0,"invalid cached SPIR-V size")
     args = ["spirv-val","--target-env","vulkan1.3",out/"shader.spv"]
     if deadline is None:
         run(args,out/"cache-validate.log")
     else:
         run(args,out/"cache-validate.log",timeout=remaining(deadline,180))
-    return r
+    return (r,module) if module_limit is not None else r
 
 def compile_package(source, raw, out, *, wave, threads, user_sgprs, abi,
                     software_integer=False, validator=None, deadline=None, source_cache=None):

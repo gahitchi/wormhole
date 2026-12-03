@@ -200,7 +200,7 @@ def main():
                 key = package_key(hashlib.sha256(raw).hexdigest(), 64, [64, 1, 1],
                                   a.user_sgprs, "tail", a.software_integer, validator)
                 with contextlib.redirect_stdout(sys.stderr):
-                    receipt = validate_cached_package(out, key, deadline=deadline)
+                    receipt, module = validate_cached_package(out, key, deadline=deadline, module_limit=MAX)
             else:
                 # The bridge is already an isolated Python process. Invoke
                 # the trusted package builder directly rather than spawning
@@ -214,10 +214,15 @@ def main():
                                               source_cache=out.parent if validator is not None else None)
             timing("package_hit" if hit else "package_cold", begin)
             begin = time.monotonic()
-            module = (out / "shader.spv").read_bytes()
             meta, key = receipt["metadata"], receipt["key"]
             require(key["pin"] == PIN and key["tree"] == TREE and key["code_sha256"] == hashlib.sha256(raw).hexdigest(), "compiler identity mismatch")
-            require(20 <= len(module) <= MAX and receipt["module_sha256"] == hashlib.sha256(module).hexdigest(), "module identity mismatch")
+            if not hit:
+                from compile_rdna2 import read_bounded
+                module = read_bounded(out / "shader.spv", MAX)
+                require(20 <= len(module) <= MAX and len(module) % 4 == 0 and
+                        receipt["module_sha256"] == hashlib.sha256(module).hexdigest(), "module identity mismatch")
+            # Warm modules are the same bounded byte snapshot whose digest
+            # was checked before the independent SPIR-V validator ran.
             require(meta["wave64"] and meta["local_size"] == [64, 1, 1] and meta["user_sgprs"] == a.user_sgprs and
                     meta["pc_tail"] == {"set": 1, "binding": 0, "bytes": 16} and meta["bindings"] == [], "unsupported runtime binding ABI")
             require(key["profile"] == ("software-integer-compute-gfx1030" if a.software_integer else "strict-compute-gfx1030"), "float profile mismatch")
