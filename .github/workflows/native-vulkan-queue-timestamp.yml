@@ -123,6 +123,11 @@ jobs:
           PYTHONPATH=tools/native-vulkan python3 -B -c 'import pathlib,sys; from build_cooperative_xmem_bridge import compile_bridge; compile_bridge(pathlib.Path(sys.argv[1]),{"XMemVirtualAlloc":35,"WhSyntheticOther":1},"x86_64-w64-mingw32-gcc")' "$RUNNER_TEMP/full-xmem-probe"
           (cd "$RUNNER_TEMP/full-xmem-probe"; WINEDLLOVERRIDES='xmem=n;wh_actual_xmem=n;mscoree=d;mshtml=d' timeout 30s wine bridge-probe.exe) 2>&1 | tee "$RUNNER_TEMP/full-xmem-probe.log"
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 COOPERATIVE XMEM PROBE PASS original=2 forwarded=1 passive=1 active=1 guards=1 released=1")==1' "$RUNNER_TEMP/full-xmem-probe.log"
+          mkdir "$RUNNER_TEMP/import-xmem-probe"
+          cp "$RUNNER_TEMP/full-xmem-probe/wh_actual_xmem.dll" "$RUNNER_TEMP/import-xmem-probe/"
+          PYTHONPATH=tools/native-vulkan python3 -B -c 'import pathlib,sys; from build_cooperative_xmem_bridge import compile_bridge; compile_bridge(pathlib.Path(sys.argv[1]),{"XMemVirtualAlloc":35,"WhSyntheticOther":1},"x86_64-w64-mingw32-gcc",mode="import-thunks")' "$RUNNER_TEMP/import-xmem-probe"
+          (cd "$RUNNER_TEMP/import-xmem-probe"; WINEDLLOVERRIDES='xmem=n;wh_actual_xmem=n;mscoree=d;mshtml=d' timeout 30s wine bridge-probe.exe) 2>&1 | tee "$RUNNER_TEMP/import-xmem-probe.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 COOPERATIVE XMEM PROBE PASS original=2 forwarded=1 passive=1 active=1 guards=1 released=1")==1' "$RUNNER_TEMP/import-xmem-probe.log"
           timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |
@@ -188,6 +193,7 @@ jobs:
             ${{ runner.temp }}/virtual-memory-route.log
             ${{ runner.temp }}/virtual-memory-delegate.log
             ${{ runner.temp }}/full-xmem-probe.log
+            ${{ runner.temp }}/import-xmem-probe.log
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
             ${{ runner.temp }}/typed-guest/*.log

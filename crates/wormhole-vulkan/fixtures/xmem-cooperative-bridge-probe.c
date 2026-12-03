@@ -15,17 +15,48 @@ typedef BOOL (WINAPI *Protect)(void *,SIZE_T,DWORD,DWORD *);
 typedef void *(WINAPI *Alloc)(void *,SIZE_T,DWORD,DWORD);
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"cooperative bridge probe failed line=%d error=%lu\n",__LINE__,(unsigned long)GetLastError());return 1;}}while(0)
 #define GET(m,n,t) ((t)(Slot)GetProcAddress(m,n))
+#ifdef WH_IMPORT_THUNKS
+/* Inspect only the candidate's own known six-byte AMD64 RIP-relative
+ * import jump; never call an export of unknown signature. */
+static int thunk_matches(HMODULE bridge,FARPROC entry,FARPROC expected){
+    unsigned char code[6];
+    SIZE_T got=0;
+    MEMORY_BASIC_INFORMATION m={0};
+    if(VirtualQuery((const void *)(uintptr_t)entry,&m,sizeof(m))!=sizeof(m)||m.AllocationBase!=bridge||
+       !ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)entry,code,sizeof(code),&got)||
+       got!=sizeof(code)||code[0]!=0xff||code[1]!=0x25)return 0;
+    int32_t disp;memcpy(&disp,code+2,4);
+    uintptr_t slot=(uintptr_t)entry+6+(intptr_t)disp;
+    if(VirtualQuery((void *)slot,&m,sizeof(m))!=sizeof(m)||m.AllocationBase!=bridge)return 0;
+    FARPROC target=NULL;
+    return ReadProcessMemory(GetCurrentProcess(),(void *)slot,&target,sizeof(target),&got)&&
+           got==sizeof(target)&&target==expected;
+}
+#endif
 int main(void){
-    HMODULE bridge=LoadLibraryW(L"xmem.dll"),actual=LoadLibraryW(L"wh_actual_xmem.dll");
+    HMODULE actual=LoadLibraryW(L"wh_actual_xmem.dll"),bridge=LoadLibraryW(L"xmem.dll");
     CHECK(bridge&&actual&&bridge!=actual);
     unsigned forwarded=0;
     for(unsigned i=0;i<sizeof(original_exports)/sizeof(original_exports[0]);i++){
         const char *n=original_exports[i].name;
         WORD o=(WORD)original_exports[i].ordinal;
-        FARPROC p=GetProcAddress(bridge,n),q=GetProcAddress(actual,n);
-        CHECK(p&&q&&p==GetProcAddress(bridge,MAKEINTRESOURCEA(o))&&q==GetProcAddress(actual,MAKEINTRESOURCEA(o)));
-        if(strcmp(n,"XMemVirtualAlloc")){CHECK(p==q);forwarded++;}
-        else CHECK(p!=q);
+        SetLastError(0);FARPROC p=GetProcAddress(bridge,n);DWORD ep=GetLastError();
+        SetLastError(0);FARPROC q=GetProcAddress(actual,n);DWORD eq=GetLastError();
+        SetLastError(0);FARPROC po=GetProcAddress(bridge,MAKEINTRESOURCEA(o));DWORD epo=GetLastError();
+        SetLastError(0);FARPROC qo=GetProcAddress(actual,MAKEINTRESOURCEA(o));DWORD eqo=GetLastError();
+        if(!p||!q||p!=po||q!=qo){
+            fprintf(stderr,"V07 XMEM RESOLUTION FAIL name=%s ordinal=%u bridge_name=%u bridge_ord=%u actual_name=%u actual_ord=%u errors=%lu,%lu,%lu,%lu\n",
+                    n,(unsigned)o,p!=NULL,po!=NULL,q!=NULL,qo!=NULL,(unsigned long)ep,(unsigned long)epo,(unsigned long)eq,(unsigned long)eqo);
+            return 1;
+        }
+        if(strcmp(n,"XMemVirtualAlloc")){
+#ifdef WH_IMPORT_THUNKS
+            CHECK(thunk_matches(bridge,p,q));
+#else
+            CHECK(p==q);
+#endif
+            forwarded++;
+        }else CHECK(p!=q);
     }
     XAlloc alloc=GET(bridge,"XMemVirtualAlloc",XAlloc);
     Enable enable=GET(bridge,"WormholeEnableCooperativeVirtualMemoryV1",Enable);

@@ -20,7 +20,7 @@ LEGACY_ABI = "mvp"
 RETAIL_ABI = "v07-bvh"
 CONTRACTS = {LEGACY_ABI: EXPECTED, RETAIL_ABI: {**EXPECTED, "WhNativeBvhPrebuild": 4096}}
 
-def exports(data, *, reference=False):
+def exports(data, *, reference=False, forwarders=None):
     def fail(msg):
         raise ValueError(msg)
     def unpack(fmt, off):
@@ -92,8 +92,11 @@ def exports(data, *, reference=False):
         if exp_rva <= target < exp_rva+exp_size:
             if not reference:
                 fail("forwarded export: " + name)
-            if "." not in string(target):
+            destination = string(target)
+            if "." not in destination:
                 fail("invalid reference forwarder")
+            if forwarders is not None:
+                forwarders[name] = destination
         else:
             rva(target, 1)
         result[name] = base+idx
