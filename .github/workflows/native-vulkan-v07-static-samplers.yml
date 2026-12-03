@@ -86,7 +86,7 @@ jobs:
           grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1' "$RUNNER_TEMP/typed-texture-e2e.log"
-          for mode in raw-line raw-plane tiled-plane tiled-array mixed mixed-buffer mixed-raster; do
+          for mode in raw-line raw-plane tiled-plane tiled-array mixed mixed-buffer mixed-raster mixed-msaa; do
             python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-$mode" "$mode" | tee "$RUNNER_TEMP/typed-$mode.log"
           done
           grep -F 'V07 RAW_LINEAR_SRV_VULKAN PASS dimension=1D bytes=256' "$RUNNER_TEMP/typed-raw-line.log"
@@ -96,6 +96,7 @@ jobs:
           grep -F 'V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2' "$RUNNER_TEMP/typed-mixed.log"
           grep -F 'V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1' "$RUNNER_TEMP/typed-mixed-buffer.log"
           grep -F 'V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2' "$RUNNER_TEMP/typed-mixed-raster.log"
+          grep -F 'V07 MIXED_MSAA_VULKAN PASS samples=4 bytes=64 resolves=2' "$RUNNER_TEMP/typed-mixed-msaa.log"
           xvfb-run -a -s '-screen 0 640x480x24' python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-present" mixed-present | tee "$RUNNER_TEMP/typed-mixed-present.log"
           grep -F 'V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128' "$RUNNER_TEMP/typed-mixed-present.log"
       - name: Retain guest ABI control evidence
@@ -132,6 +133,9 @@ jobs:
             ${{ runner.temp }}/typed-mixed-raster.log
             ${{ runner.temp }}/typed-mixed-raster/host.log
             ${{ runner.temp }}/typed-mixed-raster/guest.log
+            ${{ runner.temp }}/typed-mixed-msaa.log
+            ${{ runner.temp }}/typed-mixed-msaa/host.log
+            ${{ runner.temp }}/typed-mixed-msaa/guest.log
             ${{ runner.temp }}/typed-mixed-present.log
             ${{ runner.temp }}/typed-mixed-present/host.log
             ${{ runner.temp }}/typed-mixed-present/guest.log
