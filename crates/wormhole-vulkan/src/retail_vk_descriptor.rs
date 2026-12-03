@@ -87,7 +87,8 @@ pub struct Layout {
     pipeline:vk::PipelineLayout, counts:Counts, limits:Limits, group_limit:[u32;3],
 }
 impl Layout {
-    /// Safety: device must remain valid until this object and all retained
+    /// # Safety
+    /// device must remain valid until this object and all retained
     /// batches are dropped. The cloned ash handle does not own the logical device.
     /// The session must drain and release all batches before destroying the device.
     /// limits must describe that device's physical adapter.
@@ -125,7 +126,8 @@ impl Layout {
     pub fn pipeline_layout(&self)->vk::PipelineLayout { self.pipeline }
 
     /// All resources must be resolved from one session-locked heap snapshot.
-    /// Safety: native handles must refer to the exact described resources on
+    /// # Safety
+    /// native handles must refer to the exact described resources on
     /// this device with compatible usages and valid views. The Arc must retain
     /// their real lifetime, including underlying memory. Caller is responsible
     /// for image GENERAL transitions and synchronization before access.
@@ -151,7 +153,11 @@ impl Layout {
             &vk::DescriptorPoolCreateInfo::default().max_sets(2).pool_sizes(&sizes),None) }?;
         let sets=match unsafe { self.device.allocate_descriptor_sets(
             &vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&self.sets)) } {
-            Ok(s)=>s,
+            Ok(s) if s.len()==2=>s,
+            Ok(_)=>{
+                unsafe { self.device.destroy_descriptor_pool(pool,None) };
+                return Err(Error::NativeView);
+            },
             Err(e)=>{
                 unsafe { self.device.destroy_descriptor_pool(pool,None) };
                 return Err(e.into());
@@ -189,7 +195,8 @@ pub struct Batch<T> {
 impl<T> Batch<T> {
     pub fn snapshot(&self)->&rd::Snapshot { &self.snapshot }
     /// Record a compute dispatch with this immutable descriptor snapshot.
-    /// Safety: the caller owns the recording command buffer, has transitioned
+    /// # Safety
+    /// the caller owns the recording command buffer, has transitioned
     /// the images, and retains the compatible pipeline and batch to completion.
     pub unsafe fn dispatch(&self,cb:vk::CommandBuffer,pipeline:vk::Pipeline,groups:[u32;3])->Result<()> {
         if pipeline==vk::Pipeline::null() || groups.iter().zip(self.layout.group_limit).any(|(&n,max)|n==0||n>max) {
@@ -202,7 +209,8 @@ impl<T> Batch<T> {
         }
         Ok(())
     }
-    /// Safety: cb must be recording on this device with a compatible bound
+    /// # Safety
+    /// cb must be recording on this device with a compatible bound
     /// compute pipeline. Caller must retain batch until all GPU uses complete.
     pub unsafe fn bind(&self,cb:vk::CommandBuffer) {
         unsafe { self.layout.device.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,

@@ -542,7 +542,7 @@ pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const 
 }
 
 /// # Safety
-/// input points to len initialized immutable bytes; out points to a disjoint, exclusively writable 256-byte layout buffer.
+/// input points to len initialized immutable bytes; out points to a disjoint, exclusively writable 128-byte layout buffer.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:usize,out:*mut u8)->i32{
     if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}

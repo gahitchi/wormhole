@@ -1987,7 +1987,8 @@ impl Store{
             self.retail_compute=Some(crate::retail_compute::Library::load(std::path::Path::new(&path)).map_err(|e|{eprintln!("V07 RETAIL_COMPUTE_PACKAGE_ERROR {e}");Error::Invalid})?);
         }
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
-        let index=self.retail_compute.as_mut().ok_or(Error::Invalid)?.create(&self.device,self.cache,data)?;
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let index=self.retail_compute.as_mut().ok_or(Error::Invalid)?.create(&self.device,self.cache,data,&limits)?;
         self.retail_compute_handles.insert(id,index);self.next=next;
         println!("V07 RETAIL_COMPUTE_PSO index={index} id={id}");Ok(id)
     }
@@ -2008,13 +2009,13 @@ impl Store{
         if self.image_batches.len()>=256{return Err(Error::Limit);}
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
-        let plan=lib.image_plan(index).ok_or(Error::Invalid)?;
+        lib.image_plan(index).ok_or(Error::Invalid)?;
         let native=lib.pipeline(index).ok_or(Error::Invalid)?;
         let masks=self.image_binding_masks(pipeline)?;
         if table.len()!=(32-(masks[0]|masks[1]).leading_zeros()) as usize{return Err(Error::Invalid);}
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
         let error=|e|match e{vd::Error::Vulkan(v)=>Error::from(v),_=>Error::Invalid};
-        let layout=unsafe{vd::Layout::new(&self.device,plan.clone(),&limits)}.map_err(error)?;
+        let layout=lib.layout(index).ok_or(Error::Invalid)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let mut owners=BTreeMap::new();
         let batch=unsafe{layout.allocate(id,|source|{

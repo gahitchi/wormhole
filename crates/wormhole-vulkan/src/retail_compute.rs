@@ -3,7 +3,8 @@
 //! produced by validated SPIR-V reflection. Creation is separate from dispatch:
 //! these handles must never enter the legacy fixture/root-data dispatch path.
 use ash::{vk,Device};
-use crate::retail_descriptor as rd;
+use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
+use std::sync::Arc;
 use sha2::{Digest,Sha256};
 use serde_json::Value;
 use std::{collections::{BTreeMap,BTreeSet},fs,io::{Read,Cursor},path::Path};
@@ -27,6 +28,29 @@ fn word(input:&mut &[u8])->Result<u32,String>{Ok(u32::from_le_bytes(take(input,4
 fn blob<'a>(input:&mut &'a [u8],size:usize)->Result<&'a [u8],String>{
     if size==0||size>MAX_BLOB{return Err("compute blob limit".into());}take(input,size)
 }
+/* Bounded structural preflight before calling a driver. The trusted
+ * package preparation must still run spirv-val; this is not a full validator. */
+fn validate_compute_spirv(words:&[u32])->Result<(),String>{
+    if words.len()<5||words[0]!=0x07230203||words[1]<0x00010000||words[1]>0x00010600||
+       words[1]&0xff0000ff!=0||words[3]==0||words[4]!=0{return Err("invalid SPIR-V header".into());}
+    let mut body=&words[5..];let mut models=0;let mut mains=0;
+    while let Some(&head)=body.first(){
+        let n=(head>>16) as usize;
+        if n==0||n>body.len(){return Err("invalid SPIR-V instruction extent".into());}
+        let op=&body[..n];
+        match head&65535{
+            14=>{if n!=3{return Err("invalid SPIR-V memory model".into());}models+=1;},
+            15=>{
+                if n<4||op[2]==0||op[2]>=words[3]{return Err("invalid SPIR-V entry point".into());}
+                if op[1]==5&&n>=5&&op[3]==u32::from_le_bytes(*b"main")&&op[4]==0{mains+=1;}
+            },
+            _=>{}
+        }
+        body=&body[n..];
+    }
+    if models!=1||mains!=1{return Err("compute main or memory model absent/ambiguous".into());}
+    Ok(())
+}
 fn read_entries(mut input:&[u8])->Result<Vec<Entry>,String>{
     if take(&mut input,8)?!=b"WHCSO1\0\0"{return Err("compute package magic".into());}
     let count=word(&mut input)? as usize;if !(1..=MAX_ENTRIES).contains(&count){return Err("compute package count".into());}
@@ -39,6 +63,7 @@ fn read_entries(mut input:&[u8])->Result<Vec<Entry>,String>{
         crate::containers::validate_if_container(root)?;crate::containers::validate_if_container(shader)?;
         let bytes=blob(&mut input,spv_len)?;
         let words=ash::util::read_spv(&mut Cursor::new(bytes)).map_err(|e|e.to_string())?;
+        validate_compute_spirv(&words)?;
         let mut bindings=Vec::with_capacity(n);let mut unique=BTreeSet::new();
         for _ in 0..n{
             let set=word(&mut input)?;let binding=word(&mut input)?;let kind=word(&mut input)?;
@@ -73,11 +98,18 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
         // The corroborated compute mappings are relative to the single table at s4.
         if sig.parameters.len()!=1||sig.parameters[0].visibility!=0||
            !matches!(sig.parameters[0].binding,crate::rootsig::Binding::Table(_)){continue;}
+        let crate::rootsig::Binding::Table(ranges)=&sig.parameters[0].binding else{unreachable!()};
+        // Physical byte positions are compiler-correlated, NOT the logical
+        // root range offsets. Independently require the register/class/space
+        // to be declared in exactly one root range.
+        crate::rootsig::retained_root_cost(&sig)?;
         let mut offsets=BTreeMap::new();
         for p in physical{
             let set=number(p,"set")?;let register=number(p,"register")?;let kind=number(p,"kind")?;
             let offset=number(p,"byte_offset")?;
-            if kind>2||register>=1024||offset%32!=0||offset/32>=32||
+            if kind>2||set>1||register>=1024||offset%32!=0||offset/32>=32||
+               ranges.iter().filter(|r|r.kind==kind&&r.space==set&&register>=r.register&&
+                   (r.count==u32::MAX||register-r.register<r.count)).count()!=1||
                number(p,"normalized_binding")?!=register+1024*kind||
                offsets.insert((set,register,kind),offset).is_some(){return Err("invalid physical binding".into());}
         }
@@ -121,22 +153,37 @@ fn request(mut input:&[u8])->Result<(&[u8],&[u8]),String>{
     let root=blob(&mut input,n)?;let shader=blob(&mut input,m)?;
     if !input.is_empty(){return Err("trailing compute request bytes".into());}Ok((root,shader))
 }
-struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline}
+struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline,shared_layout:Option<Arc<vd::Layout>>}
 impl Drop for Pipeline{fn drop(&mut self){unsafe{
     if self.pipeline!=vk::Pipeline::null(){self.device.destroy_pipeline(self.pipeline,None);}
-    if self.layout!=vk::PipelineLayout::null(){self.device.destroy_pipeline_layout(self.layout,None);}
+    if self.shared_layout.is_none()&&self.layout!=vk::PipelineLayout::null(){self.device.destroy_pipeline_layout(self.layout,None);}
     for set in self.sets.drain(..){self.device.destroy_descriptor_set_layout(set,None);}
 }}}
 impl Pipeline{
-    fn new(device:&Device,cache:Option<vk::PipelineCache>,entry:&Entry)->Result<Self,vk::Result>{
-        let mut result=Self{device:device.clone(),sets:Vec::new(),layout:vk::PipelineLayout::null(),pipeline:vk::Pipeline::null()};
-        let max_set=entry.bindings.iter().map(|b|b.set).max().unwrap_or(0);
-        for set in 0..=max_set{
-            let bindings:Vec<_>=entry.bindings.iter().filter(|b|b.set==set).map(|b|vk::DescriptorSetLayoutBinding::default()
-                .binding(b.binding).descriptor_type(b.descriptor_type()).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
-            result.sets.push(unsafe{device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)}?);
+    fn new(device:&Device,cache:Option<vk::PipelineCache>,entry:&Entry,limits:&vk::PhysicalDeviceLimits)->Result<Self,vk::Result>{
+        let mut result=Self{device:device.clone(),sets:Vec::new(),layout:vk::PipelineLayout::null(),pipeline:vk::Pipeline::null(),shared_layout:None};
+        let mut counts=[0u32;4];for b in &entry.bindings{counts[b.kind as usize]+=1;}
+        let stage=[limits.max_per_stage_descriptor_sampled_images,limits.max_per_stage_descriptor_storage_images,
+            limits.max_per_stage_descriptor_uniform_buffers,limits.max_per_stage_descriptor_samplers];
+        let layout=[limits.max_descriptor_set_sampled_images,limits.max_descriptor_set_storage_images,
+            limits.max_descriptor_set_uniform_buffers,limits.max_descriptor_set_samplers];
+        if limits.max_bound_descriptor_sets<2||counts.iter().sum::<u32>()>limits.max_per_stage_resources||
+            (0..4).any(|i|counts[i]>stage[i]||counts[i]>layout[i]){return Err(vk::Result::ERROR_INITIALIZATION_FAILED);}
+        if let Some(plan)=&entry.plan{
+            let shared=unsafe{vd::Layout::new(device,plan.clone(),limits)}.map_err(|e|match e{
+                vd::Error::Vulkan(v)=>v,_=>vk::Result::ERROR_INITIALIZATION_FAILED})?;
+            result.layout=shared.pipeline_layout();
+            result.shared_layout=Some(shared);
+        }else{
+            // Always retain spaces 0 and 1, including empty trailing set 1.
+            // Creation-only entries never acquire a fabricated descriptor plan.
+            for set in 0..2{
+                let bindings:Vec<_>=entry.bindings.iter().filter(|b|b.set==set).map(|b|vk::DescriptorSetLayoutBinding::default()
+                    .binding(b.binding).descriptor_type(b.descriptor_type()).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)).collect();
+                result.sets.push(unsafe{device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)}?);
+            }
+            result.layout=unsafe{device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&result.sets),None)}?;
         }
-        result.layout=unsafe{device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&result.sets),None)}?;
         let module=unsafe{device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&entry.words),None)}?;
         let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let infos=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(result.layout)];
@@ -168,6 +215,7 @@ impl Library{
     }
     pub(crate) fn plan(&self,index:usize)->Option<&rd::Plan>{self.entries.get(index)?.plan.as_ref()}
     pub(crate) fn pipeline(&self,index:usize)->Option<vk::Pipeline>{Some(self.pipelines.get(&index)?.pipeline)}
+    pub(crate) fn layout(&self,index:usize)->Option<Arc<vd::Layout>>{self.pipelines.get(&index)?.shared_layout.clone()}
 
     // Restrict live sampling to 32-bit floating-point images. Check the
     // scalar type in every OpTypeImage, including those with Unknown format.
@@ -195,14 +243,14 @@ impl Library{
         let plan=self.plan(index)?;
         (plan.requirements().iter().all(|r|matches!(r.shape,rd::Shape::Image{..}))&&Self::float_images(&entry.words)).then_some(plan)
     }
-    pub(crate) fn create(&mut self,device:&Device,cache:Option<vk::PipelineCache>,data:&[u8])->Result<usize,crate::persistent::Error>{
+    pub(crate) fn create(&mut self,device:&Device,cache:Option<vk::PipelineCache>,data:&[u8],limits:&vk::PhysicalDeviceLimits)->Result<usize,crate::persistent::Error>{
         use crate::persistent::Error;
         let (root,shader)=request(data).map_err(|_|Error::Invalid)?;
         let Some(index)=self.entries.iter().position(|e|e.root==root&&e.shader==shader)else{
             println!("V07 RETAIL_COMPUTE_UNKNOWN_IDENTITY");return Err(Error::Invalid);
         };
         if !self.pipelines.contains_key(&index){
-            let e=&self.entries[index];let pipeline=Pipeline::new(device,cache,e).map_err(|err|{
+            let e=&self.entries[index];let pipeline=Pipeline::new(device,cache,e,limits).map_err(|err|{
                 eprintln!("V07 RETAIL_COMPUTE_DRIVER_REJECT index={index} result={err:?}");
                 if err==vk::Result::ERROR_DEVICE_LOST{Error::Backend}else{Error::Invalid}
             })?;
@@ -236,6 +284,16 @@ mod tests{
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
         }
+    }
+    #[test]fn compute_spirv_structural_bounds(){
+        let mut words=vec![0x07230203,0x00010600,0,9,0,
+            (3<<16)|14,0,1,(5<<16)|15,5,1,u32::from_le_bytes(*b"main"),0];
+        assert!(validate_compute_spirv(&words).is_ok());
+        for n in 0..words.len(){assert!(validate_compute_spirv(&words[..n]).is_err());}
+        words.push(0);assert!(validate_compute_spirv(&words).is_err());words.pop();
+        words[9]=4;assert!(validate_compute_spirv(&words).is_err());words[9]=5;
+        words[10]=9;assert!(validate_compute_spirv(&words).is_err());words[10]=1;
+        words.extend_from_within(8..13);assert!(validate_compute_spirv(&words).is_err());
     }
     #[test]fn retail_compute_request_bounds(){
         let mut b=vec![];b.extend(1u32.to_le_bytes());b.extend(2u32.to_le_bytes());b.extend([1,2,3]);

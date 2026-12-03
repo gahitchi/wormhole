@@ -427,7 +427,9 @@ mod transport_tests{
         let words=|v:&[u32]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
         let wide=|v:&[u64]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
         let fixture=b"public synthetic float image table";
-        let rts=words(&[1,1,24,0,0,0,0,0,36,2,44,0,1,3,1,2,1,1,5,1,0]);
+        let space=std::env::var("WH_TEST_IMAGE_SPACE").ok().map(|s|s.parse::<u32>().unwrap()).unwrap_or(1);
+        assert!(space<=1);
+        let rts=words(&[1,1,24,0,0,0,0,0,36,2,44,0,1,3,space,2,1,1,5,space,0]);
         let mut root=b"DXBC".to_vec();root.resize(20,0);
         root.extend(words(&[1,44+rts.len() as u32,1,36]));root.extend(b"RTS0");
         root.extend(words(&[rts.len() as u32]));root.extend(rts);
@@ -437,30 +439,31 @@ mod transport_tests{
             fs::create_dir(&dir).unwrap();
             let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
                 .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
-            compiler.stdin.take().unwrap().write_all(br#"#version 450
+            let source=r#"#version 450
 #extension GL_EXT_samplerless_texture_functions : require
 layout(local_size_x=1) in;
 layout(set=1,binding=3) uniform texture2D src;
 layout(set=1,binding=1029,rgba32f) uniform writeonly image2D dst;
 void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,x,texelFetch(src,x,0)*2.0+1.0);}
-"#).unwrap();
+"#.replace("set=1",&format!("set={space}"));
+            compiler.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
             let compiled=compiler.wait_with_output().unwrap();assert!(compiled.status.success());
             let spv=compiled.stdout;
             let mut pkg=b"WHCSO1\0\0".to_vec();
             pkg.extend(words(&[1,root.len() as u32,fixture.len() as u32,spv.len() as u32,2]));
-            pkg.extend(&root);pkg.extend(fixture);pkg.extend(&spv);pkg.extend(words(&[1,3,0,1,1029,1]));
+            pkg.extend(&root);pkg.extend(fixture);pkg.extend(&spv);pkg.extend(words(&[space,3,0,space,1029,1]));
             let hash=|bytes:&[u8]|Sha256::digest(bytes).iter().map(|b|format!("{b:02x}")).collect::<String>();
             let meta=serde_json::json!([{"index":0,"root_sha256":hash(&root),"shader_sha256":hash(fixture),
                 "normalized_spirv_sha256":hash(&spv),"physical_resources":[
-                {"set":1,"register":3,"kind":0,"normalized_binding":3,"byte_offset":64},
-                {"set":1,"register":5,"kind":1,"normalized_binding":1029,"byte_offset":0}],"bindings":[
-                {"set":1,"binding":3,"kind":"sampled_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Unknown"},
-                {"set":1,"binding":1029,"kind":"storage_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Rgba32f"}]}]);
+                {"set":space,"register":3,"kind":0,"normalized_binding":3,"byte_offset":64},
+                {"set":space,"register":5,"kind":1,"normalized_binding":1029,"byte_offset":0}],"bindings":[
+                {"set":space,"binding":3,"kind":"sampled_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Unknown"},
+                {"set":space,"binding":1029,"kind":"storage_image","count":1,"dimension":"2D","arrayed":0,"multisampled":0,"format":"Rgba32f"}]}]);
             fs::write(dir.join("public.pkg"),&pkg).unwrap();
             fs::write(dir.join("public.json"),meta.to_string()).unwrap();
             let child=Command::new(std::env::current_exe().unwrap())
                 .args(["--exact","transport_tests::immutable_image_tables_wire_vulkan","--ignored","--nocapture"])
-                .env("WH_TEST_IMAGE_CHILD","1").env("WORMHOLE_NATIVE_RETAIL_COMPUTE",dir.join("public.pkg"))
+                .env("WH_TEST_IMAGE_CHILD","1").env("WH_TEST_IMAGE_SPACE",space.to_string()).env("WORMHOLE_NATIVE_RETAIL_COMPUTE",dir.join("public.pkg"))
                 .env("WORMHOLE_NATIVE_RETAIL_BINDINGS",dir.join("public.json")).status().unwrap();
             fs::remove_dir_all(&dir).unwrap();assert!(child.success());return;
         }
@@ -505,6 +508,7 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,x,texelFetch(
         for id in images{call(22,&wide(&[id])).unwrap();}
         table[72..104].copy_from_slice(&keys[2]);assert!(call(80,&table).is_err());
         call(37,&pipeline).unwrap();call(15,&wide(&[buffer])).unwrap();call(2,&[]).unwrap();
+        println!("V07 IMMUTABLE_IMAGE_TABLES PASS space={space} snapshots=2 dispatches=2 exact_readback=1 stale_rejected=1");
     }
     #[test]fn scratch_retention_bound(){
         let mut buffer=vec![7;4096];let cap=buffer.capacity();
