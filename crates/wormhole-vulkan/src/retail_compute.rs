@@ -175,6 +175,41 @@ impl Pipeline{
 }
 pub(crate) struct Library{entries:Vec<Entry>,pipelines:BTreeMap<usize,Pipeline>}
 impl Library{
+    // Public, synthetic qualification input. Exercises exact manifest joins
+    // and root signature parsing without exporting any title packages.
+    #[cfg(test)]
+    pub(crate) fn synthetic_static_sampler(words:Vec<u32>,filter:u32)->(Self,Vec<u8>){
+        let mut payload=vec![1u32,1,24,1,84,0, 0,0,36, 2,44,
+            0,1,0,0,0, 1,1,0,1,1];
+        payload.extend([filter,4,3,3,0,1,8,2,0,0,0,0,0]);
+        let payload:Vec<u8>=payload.iter().flat_map(|w|w.to_le_bytes()).collect();
+        let mut root:Vec<u8>=[0x43425844u32,0,0,0,0,1,(44+payload.len()) as u32,1,36,
+            0x30535452,payload.len() as u32].iter().flat_map(|w|w.to_le_bytes()).collect();
+        root.extend(payload);
+        let shader=b"public-static-sampler-control".to_vec();
+        let bindings=vec![Binding{set:0,binding:0,kind:0},Binding{set:1,binding:1024,kind:1},
+            Binding{set:0,binding:3072,kind:3}];
+        let mut entry=Entry{root,shader,words,bindings,plan:None};
+        let digest=|data:&[u8]|Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let spirv:Vec<u8>=entry.words.iter().flat_map(|w|w.to_le_bytes()).collect();
+        let manifest=serde_json::json!([{
+            "index":0,"root_sha256":digest(&entry.root),"shader_sha256":digest(&entry.shader),
+            "normalized_spirv_sha256":digest(&spirv),
+            "physical_resources":[
+                {"set":0,"register":0,"kind":0,"byte_offset":0,"normalized_binding":0},
+                {"set":1,"register":0,"kind":1,"byte_offset":32,"normalized_binding":1024}],
+            "bindings":[
+                {"set":0,"binding":0,"kind":"sampled_image","count":1,"dimension":"1D","arrayed":0,"multisampled":0,"format":"Unknown"},
+                {"set":1,"binding":1024,"kind":"storage_image","count":1,"dimension":"1D","arrayed":0,"multisampled":0,"format":"Rgba32f"},
+                {"set":0,"binding":3072,"kind":"sampler","count":1}]
+        }]);
+        attach_plans(std::slice::from_mut(&mut entry),manifest.to_string().as_bytes()).unwrap();
+        let mut request=Vec::new();
+        request.extend((entry.root.len() as u32).to_le_bytes());
+        request.extend((entry.shader.len() as u32).to_le_bytes());
+        request.extend(&entry.root);request.extend(&entry.shader);
+        (Self{entries:vec![entry],pipelines:BTreeMap::new()},request)
+    }
     pub(crate) fn load(path:&Path)->Result<Self,String>{
         if !path.is_absolute()||!fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid compute package path".into());}
         let mut bytes=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
