@@ -250,8 +250,14 @@ static ULONG WINAPI release(Obj *o);
  * resurrection while a last Release is unregistering the owner. */
 static int typed_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_GUEST");return v&&strcmp(v,"1")==0;}
 static int typed_address_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
+static int typed_texture_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
+static int typed_texture_profile(const Resource *r){
+    return typed_texture_enabled()&&r->xg_addressed&&r->guest_va&&r->xg_bytes&&r->xg_bytes<=2u*1024u*1024u&&
+        r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&(UINT)r->desc.Layout==256&&
+        r->desc.DepthOrArraySize==1&&r->desc.MipLevels==1&&r->desc.SampleDesc.Count==1&&!r->desc.SampleDesc.Quality;
+}
 static void typed_register(Resource *r){
-    if(!typed_enabled()||r->xg_addressed||r->attachment_addressed||r->reserved||!r->id||
+    if(!typed_enabled()||(r->xg_addressed&&!typed_texture_profile(r))||r->attachment_addressed||r->reserved||!r->id||
        (r->retail_addressed?!typed_address_enabled():r->backing!=NULL))return;
     Device *d=r->obj.parent;
     AcquireSRWLockExclusive(&d->typed_lock);
@@ -276,7 +282,7 @@ static Resource *typed_retain(Device *d,uint64_t id,uint64_t address,uint64_t by
         int buffer=r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&base&&
             (r->retail_addressed?typed_address_enabled():r->placed);
         if(id){
-            if(r->id!=id||!image_dimension(r->desc.Dimension))continue;
+            if(r->id!=id||!image_dimension(r->desc.Dimension)||(r->xg_addressed&&!typed_texture_profile(r)))continue;
         }else{
             if(!buffer||!bytes||bytes>UINT64_MAX-address||r->desc.Width>UINT64_MAX-base||
                address>=base+r->desc.Width||base>=address+bytes)continue;
@@ -2624,19 +2630,54 @@ static void WINAPI resolve_subresource(List *l,Resource *dst,UINT dst_sub,Resour
     uint64_t words[6]={7,dst->id,src->id,0,0,0};
     image_record(l,dst,src,words,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_RESOLVE_DEST);
 }
+/* Compare projected physical pieces for the external resources in one
+ * dispatch. The caller must externally synchronize CPU writes and remaps.
+ * Holds protect the backing during this preflight, not across submissions.
+ * Never invent a coherent alias between independent native VkImages. */
+typedef struct { WhBacking lease; WhBackingRun runs[WH_MAX_RUNS]; uint32_t count; Resource *resource; } TypedProjection;
+static HRESULT typed_texture_preflight(TypedSnapshot *t){
+    int has_texture=0;for(unsigned i=0;i<32;i++)if(t->owners[i]&&t->owners[i]->xg_addressed)has_texture=1;
+    if(!has_texture)return S_OK;
+    TypedProjection *p=calloc(32,sizeof(*p));if(!p)return E_OUTOFMEMORY;
+    HRESULT hr=S_OK;unsigned used=0;
+    for(unsigned i=0;i<32&&SUCCEEDED(hr);i++){
+        Resource *r=t->owners[i];if(!r||(!r->xg_addressed&&!r->retail_addressed))continue;
+        uint32_t bit=UINT32_C(1)<<i;
+        if(r->xg_addressed){
+            if(!typed_texture_profile(r)||(!(t->masks[0]&bit)&&!(t->masks[1]&bit))){hr=E_INVALIDARG;break;}
+            for(unsigned k=0;k<i;k++)if(t->owners[k]==r){hr=E_INVALIDARG;break;}
+            if(FAILED(hr))break;
+        }
+        TypedProjection *q=&p[used++];q->resource=r;q->count=WH_MAX_RUNS;
+        hr=project_retail(r,r->xg_addressed?0:t->offsets[i],r->xg_addressed?r->xg_bytes:t->ranges[i],&q->lease,q->runs,&q->count);
+        if(FAILED(hr))break;
+        if(r->xg_addressed&&(t->masks[1]&bit)&&q->lease.module&&!GetProcAddress(q->lease.module,"TuxBoxNotePhysicalWrite")){hr=E_NOTIMPL;break;}
+        for(uint32_t a=0;a<q->count&&SUCCEEDED(hr);a++){
+            WhBackingRun x=q->runs[a];if(!writable_run(x.address,x.bytes)){hr=E_ACCESSDENIED;break;}
+            for(unsigned j=0;j+1<used&&SUCCEEDED(hr);j++)for(uint32_t b=0;b<p[j].count;b++){
+                WhBackingRun y=p[j].runs[b];
+                if(x.address<y.address+y.bytes&&y.address<x.address+x.bytes){hr=E_INVALIDARG;break;}
+            }
+        }
+    }
+    for(unsigned i=0;i<used;i++)wh_backing_release(&p[i].lease);
+    free(p);return hr;
+}
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
         List *l=lists[i];unsigned order=l->ordered[j];
         if(order>=64&&order<128){
             TypedSnapshot *t=l->dispatches[order-64].typed;
+            if(t&&FAILED(typed_texture_preflight(t)))fatal("typed external texture projection rejected");
             if(t)for(unsigned slot=0;slot<32;slot++){
                 Resource *r=t->owners[slot];if(!r)continue;
                 size_t k=0;while(k<used&&resources[k]!=r)k++;
                 if(k==used){if(used==256)fatal("too many typed resources");resources[used]=r;states[used++]=r->state;}
                 uint32_t bit=UINT32_C(1)<<slot;
                 int addressed_cbv=r->retail_addressed&&typed_address_enabled()&&(t->masks[2]&bit);
-                if(r->mapped||!resource_resident(r)||r->xg_addressed||r->attachment_addressed||
+                int addressed_texture=typed_texture_profile(r)&&((t->masks[0]|t->masks[1])&bit);
+                if(r->mapped||!resource_resident(r)||(r->xg_addressed&&!addressed_texture)||r->attachment_addressed||
                    ((r->backing||r->retail_addressed)&&!addressed_cbv))
                     fatal("typed resource ownership or mapping mismatch");
                 if(addressed_cbv){
@@ -2730,26 +2771,25 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,typed_count=0;
-    int addressed_cbv=0;
+    int addressed_cbv=0,addressed_texture=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
-            if(c->typed){typed_count++;for(unsigned k=0;k<32;k++)if(c->typed->owners[k]&&c->typed->owners[k]->retail_addressed)addressed_cbv=1;}
+            if(c->typed){typed_count++;for(unsigned k=0;k<32;k++){Resource *r=c->typed->owners[k];if(r&&r->retail_addressed)addressed_cbv=1;if(r&&r->xg_addressed)addressed_texture=1;}}
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
     }
-    // Synchronize only the selected constant-buffer interval immediately
-    // before each dispatch. This is a synchronous, externally synchronized
-    // read-only projection, not a persistent alias. Reject mixed work until
-    // general external resource ordering/writeback is implemented.
-    if(addressed_cbv){
+    // Import selected CBV intervals and supported complete textures at
+    // point of use; publish UAV texels before the next ordered dispatch.
+    // The operation is synchronous, not a persistent alias.
+    if(addressed_cbv||addressed_texture){
         if(total_copy||total_image||typed_count!=total_dispatch)fatal("addressed CBV mixed submission unsupported");
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
-        unsigned synchronized=0;
+        unsigned synchronized=0,texture_uploads=0,texture_writes=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
             if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
@@ -2758,18 +2798,36 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
                 if(!t)fatal("missing typed snapshot");
                 for(unsigned k=0;k<32;k++){
-                    Resource *r=t->owners[k];if(!r||!r->retail_addressed)continue;
-                    if(!(t->masks[2]&(UINT32_C(1)<<k))||FAILED(upload_virtual(r,t->offsets[k],t->ranges[k])))
-                        fatal("typed addressed CBV upload failed");
-                    synchronized++;
+                    Resource *r=t->owners[k];if(!r)continue;
+                    if(r->retail_addressed){
+                        if(!(t->masks[2]&(UINT32_C(1)<<k))||FAILED(upload_virtual(r,t->offsets[k],t->ranges[k])))
+                            fatal("typed addressed CBV upload failed");
+                        synchronized++;
+                    }else if(r->xg_addressed){
+                        // Import UAV contents as well: a shader may only
+                        // write a subset of its texels or read old values.
+                        if(FAILED(sync_xg_texture(r,0)))fatal("typed addressed texture upload failed");
+                        texture_uploads++;
+                    }
                 }
                 wh_put64(wire,79);wh_put64(wire+8,t->id);
                 for(unsigned k=0;k<3;k++)wh_put64(wire+16+8*k,c->groups[k]);
             }
-            if(wh_rpc_call(&d->rpc,40,wire,sizeof(wire),NULL,0))fatal("typed addressed CBV dispatch failed");
+            if(wh_rpc_call(&d->rpc,40,wire,sizeof(wire),NULL,0))fatal("typed addressed dispatch failed");
+            if(op!=ORDER_GLOBAL_BARRIER){
+                TypedSnapshot *t=l->dispatches[op-64].typed;
+                for(unsigned k=0;k<32;k++){
+                    Resource *r=t->owners[k];if(!r||!r->xg_addressed||!(t->masks[1]&(UINT32_C(1)<<k)))continue;
+                    if(FAILED(sync_xg_texture(r,1)))fatal("typed addressed UAV writeback failed");
+                    texture_writes++;
+                }
+            }
         }
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
-        queue->ticket=0;fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);return;
+        queue->ticket=0;
+        if(addressed_cbv)fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);
+        if(addressed_texture)fprintf(stderr,"V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=%u writebacks=%u dispatches=%llu\n",texture_uploads,texture_writes,(unsigned long long)total_dispatch);
+        return;
     }
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
