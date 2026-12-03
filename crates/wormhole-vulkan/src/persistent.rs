@@ -156,6 +156,7 @@ enum ImageCommand{
     Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,u32,u32,bool),
     Resolve(vk::Image,vk::Image,u32,u32,bool),
+    DepthClear{image:vk::Image,view:vk::ImageView,width:u32,height:u32,aspects:vk::ImageAspectFlags,depth:f32,stencil:u32,old:bool},
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
     RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,bool)}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
@@ -2098,8 +2099,20 @@ impl Store{
                 }
                 continue;
             }
-            // No depth operation is routed through the color transfer/render path.
-            if img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
+            // A depth image has a distinct aspect/layout contract. Initially
+            // admit only full-subresource clears of every aspect; no implicit
+            // preservation of an undefined stencil or depth plane.
+            if img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){
+                let aspects=Self::depth_aspects(img.format);
+                let expected=if aspects.contains(vk::ImageAspectFlags::STENCIL){3}else{1};
+                let depth=f32::from_bits(u32::try_from(b).map_err(|_|Error::Invalid)?);
+                if op!=11||a!=expected||c>255||e!=0||!(0.0..=1.0).contains(&depth)||
+                    (expected==1&&c!=0)||img.dimension!=Plane||img.depth!=1||img.view==vk::ImageView::null(){return Err(Error::Invalid);}
+                native.push(ImageCommand::DepthClear{image:img.handle,view:img.view,width:img.width,height:img.height,
+                    aspects,depth,stencil:c as u32,old:img.initialized||initialized.whole.contains(&id)});
+                initialized.whole.insert(id);
+                continue;
+            }
             if img.samples!=1&&!matches!(op,1|5){return Err(Error::Invalid);}
             if img.dimension!=Volume&&img.depth>1&&!matches!(op,2|4|5){return Err(Error::Invalid);}
             let (depth,layers)=if img.dimension==Volume{(img.depth,1)}else{(1,img.depth)};
@@ -2221,6 +2234,31 @@ impl Store{
                             .extent(vk::Extent3D{width,height:1,depth:1})];
                         d.cmd_copy_image(cb,src.image,vk::ImageLayout::GENERAL,dst.image,vk::ImageLayout::GENERAL,&region);
                     }
+                    ImageCommand::DepthClear{image,view,width,height,aspects,depth,stencil,old}=>{
+                        let layout=vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                        let range=vk::ImageSubresourceRange::default().aspect_mask(aspects).level_count(1).layer_count(1);
+                        let all=vk::PipelineStageFlags2::ALL_COMMANDS;
+                        let mem=vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE;
+                        let stages=vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS|vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
+                        let access=vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ|vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                        let enter=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(range)
+                            .old_layout(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED}).new_layout(layout)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .src_stage_mask(if old{all}else{vk::PipelineStageFlags2::NONE})
+                            .src_access_mask(if old{mem}else{vk::AccessFlags2::NONE}).dst_stage_mask(stages).dst_access_mask(access)];
+                        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&enter));
+                        let attachment=vk::RenderingAttachmentInfo::default().image_view(view).image_layout(layout)
+                            .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
+                            .clear_value(vk::ClearValue{depth_stencil:vk::ClearDepthStencilValue{depth,stencil}});
+                        let mut rendering=vk::RenderingInfo::default().render_area(vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}})
+                            .layer_count(1).depth_attachment(&attachment);
+                        if aspects.contains(vk::ImageAspectFlags::STENCIL){rendering=rendering.stencil_attachment(&attachment);}
+                        d.cmd_begin_rendering(cb,&rendering);d.cmd_end_rendering(cb);
+                        let leave=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(range).old_layout(layout).new_layout(vk::ImageLayout::GENERAL)
+                            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                            .src_stage_mask(stages).src_access_mask(access).dst_stage_mask(all).dst_access_mask(mem)];
+                        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&leave));
+                    },
                     ImageCommand::Clear(view,width,height,rgba,old,image)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                         let attachment=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2295,7 +2333,7 @@ impl Store{
                 let f=crate::retail_format::by_vk(image.format).ok_or(Error::Backend)?;
                 println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
             }
-            let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6=>true,_=>continue};
+            let flag=match op{1|3|4|9|10|11=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6=>true,_=>continue};
             self.images.get_mut(&id).ok_or(Error::Backend)?.retail_drawn=flag;
         }Ok(())
     }
@@ -2314,6 +2352,7 @@ impl Store{
         self.update_retail_provenance(items.iter().copied())?;
         let resolves=items.iter().filter(|r|r[0]==7).count();if resolves!=0{println!("V07 MSAA_RESOLVE_COMPLETED count={resolves}");}
         if draws!=0{println!("V07 RETAIL_DRAW_COMPLETED count={draws}");}
+        let depth_clears=items.iter().filter(|r|r[0]==11).count();if depth_clears!=0{println!("V07 DEPTH_CLEAR_COMPLETED count={depth_clears}");}
         println!("V06G IMAGE_BATCH count={} submissions=1",native.len());
         Ok(())
     }
