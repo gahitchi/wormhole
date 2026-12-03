@@ -279,7 +279,9 @@ static int heap_capacity_control(void){
         D3D12_RESOURCE_DESC large=shape;large.Width=UINT64_C(1024)*1024*1024+65536;
         CHECK(FAILED(AT(d,29,CreatePlaced)(d,h,0,&large,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&bad))&&!bad);
     }
-    CHECK(AT(h,2,Release)(h)==1);
+    /* The guest heap object is released immediately; native backing stays
+       retained by the placed view until its final release. */
+    CHECK(AT(h,2,Release)(h)==0);
     D3D12_HEAP_DESC small=hd;small.SizeInBytes=65536;
     CHECK(AT(d,28,CreateMemoryHeap)(d,&small,&IID_ID3D12Heap,&bad)==E_OUTOFMEMORY&&!bad);
     CHECK(AT(resource,2,Release)(resource)==0);
