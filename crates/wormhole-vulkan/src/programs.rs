@@ -48,9 +48,9 @@ pub fn audit_raster_inventory(path:&Path)->Result<serde_json::Value,String>{
     use sha2::{Digest,Sha256};
     let data=retail_bytes(path)?;
     let package=parse(&data)?;
-    crate::gpu::validate_retail_raster(&package.root,&package.vs,&package.ps)?;
+    crate::gpu::validate_retail_raster(&package.root,&package.vs,&package.ps).map_err(|e|e.to_string())?;
     let parts=split::<5>(&data[8..],MAX_BLOB)?;
-    let digest=|b:&[u8]|format!("{:x}",Sha256::digest(b));
+    let digest=|b:&[u8]|Sha256::digest(b).iter().map(|x|format!("{x:02x}")).collect::<String>();
     let root_fingerprint=package.root.iter().fold(14695981039346656037u64,
         |h,b|(h^u64::from(*b)).wrapping_mul(1099511628211));
     // The guest prefilter is only a bounded root fingerprint, never proof
