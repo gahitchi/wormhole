@@ -22,7 +22,8 @@ fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     if at!=data.len(){return Err("unexpected trailing bytes".into());}
     Ok(parts)
 }
-pub(crate) fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
+#[cfg(test)]
+fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
 fn parse(data:&[u8])->Result<Package,String>{
     if !data.starts_with(b"WHPSO1\0\0"){return Err("invalid package magic".into());}
     let p=split::<5>(&data[8..],MAX_BLOB)?;
@@ -54,6 +55,7 @@ impl Library{
             return Err("duplicate guest pipeline identity".into());
         }
         if self.packages.len()>=128{return Err("invalid shader library entry/count".into());}
+        for blob in [&package.root,&package.vs_code,&package.ps_code]{containers::validate_if_container(blob)?;}
         let index=self.packages.len();
         self.packages.push(package);
         self.index.entry(key).or_default().push(index);
@@ -77,8 +79,17 @@ impl Library{
     }
     // The immutable library index is a session-local exact identity.
     // Hash-only matches cannot select a native graphics pipeline.
-    pub(crate) fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
+    #[cfg(test)]
+    fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
         self.find(self.key(root,vs,ps),root,vs,ps)
+    }
+    pub(crate) fn resolve(&self,data:&[u8])->Result<Option<(usize,&Package)>,String>{
+        let [root,vs,ps]=split::<3>(data,MAX_BLOB)?;
+        let hit=self.find(self.key(root,vs,ps),root,vs,ps);
+        // Only exact immutable validated entries skip structural parsing.
+        // Malformed misses still report invalid input rather than absence.
+        if hit.is_none(){for blob in [root,vs,ps]{containers::validate_if_container(blob)?;}}
+        Ok(hit)
     }
 }
 #[cfg(test)]
@@ -105,6 +116,29 @@ mod tests{
         assert!(lib.insert_keyed(42,make(4)).is_err());
         assert!(lib.insert_keyed(42,make(255)).is_err());
         assert_eq!(lib.packages.len(),128);
+    }
+    #[test]fn graphics_resolution_validates_entries_and_misses(){
+        let mut lib=Library::new();
+        let dxbc:Vec<u8>=[0x43425844u32,0,0,0,0,1,48,1,36,0x41414141,4,7]
+            .into_iter().flat_map(u32::to_le_bytes).collect();
+        let make=|r:&[u8],v:&[u8],p:&[u8]|Package{root:r.to_vec(),vs_code:v.to_vec(),ps_code:p.to_vec(),vs:vec![],ps:vec![]};
+        let packet=|parts:[&[u8];3]|{
+            let mut data=Vec::new();
+            for p in parts{data.extend((p.len() as u32).to_le_bytes());}
+            for p in parts{data.extend(p);}
+            data
+        };
+        for parts in [[&b"DXBC"[..],&[2],&[3]],[&[1],&b"DXBC"[..],&[3]],[&[1],&[2],&b"DXBC"[..]]]{
+            assert!(lib.insert(make(parts[0],parts[1],parts[2])).is_err());
+            assert!(lib.resolve(&packet(parts)).is_err());
+        }
+        assert!(lib.packages.is_empty());
+        lib.insert(make(&dxbc,&dxbc,&dxbc)).unwrap();
+        let data=packet([&dxbc,&dxbc,&dxbc]);
+        for _ in 0..4096{assert_eq!(lib.resolve(&data).unwrap().unwrap().0,0);}
+        assert!(lib.resolve(&packet([&dxbc,&dxbc,&[1]])).unwrap().is_none());
+        let mut trailing=data;trailing.push(0);
+        assert!(lib.resolve(&trailing).is_err());
     }
     #[test]fn exact_request_boundaries(){
         let mut packet=Vec::new();
