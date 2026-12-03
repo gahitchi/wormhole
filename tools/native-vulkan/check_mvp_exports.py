@@ -71,7 +71,10 @@ def exports(data, *, reference=False):
             fail("non-ASCII export name")
     off, _ = rva(exp_rva, 40)
     _, _, _, _, _, base, nf, nn, funcs, names, ords = unpack("<IIHHIIIIIII", off)
-    if not 1 <= nf <= 4096 or not 1 <= nn <= nf or base+nf > 65536:
+    # Forwarding bridges preserve low original ordinals and reserve sparse
+    # optional entries above 4096. Keep the strict native bound unchanged.
+    limit = 8192 if reference else 4096
+    if not 1 <= nf <= limit or not 1 <= nn <= nf or base+nf > 65536:
         fail("export count/ordinal range")
     fp, _ = rva(funcs, nf*4)
     np, _ = rva(names, nn*4)

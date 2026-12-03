@@ -50,6 +50,28 @@ class Exports(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             verify(provider, abi=RETAIL_ABI)
 
+    def test_sparse_reference_control_ordinals(self):
+        b = fixture()
+        b.extend(bytes(0x5000-len(b)))
+        section=0x98+240
+        struct.pack_into("<IIII",b,section+8,0x4e00,0x1000,0x4e00,0x200)
+        # EAT at RVA 0x1400; move the final named export to ordinal 4102.
+        struct.pack_into("<I",b,0x200+20,4102)
+        struct.pack_into("<I",b,0x200+28,0x1400)
+        b[0x600:0x600+60]=b[0x240:0x240+60]
+        last=list(EXPECTED)[-1]
+        old=EXPECTED[last]-2
+        value,=struct.unpack_from("<I",b,0x600+4*old)
+        struct.pack_into("<I",b,0x600+4*old,0)
+        struct.pack_into("<I",b,0x600+4*4100,value)
+        struct.pack_into("<H",b,0x2a0+2*5,4100)
+        self.assertEqual(exports(b,reference=True),{**EXPECTED,last:4102})
+        with self.assertRaisesRegex(ValueError,"export count"):
+            exports(b)
+        struct.pack_into("<I",b,0x200+20,8193)
+        with self.assertRaisesRegex(ValueError,"export count"):
+            exports(b,reference=True)
+
     def test_exact(self):
         self.assertEqual(exports(fixture()), EXPECTED)
 
