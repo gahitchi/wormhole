@@ -19,7 +19,7 @@ jobs:
       - name: Conversion and wire regression
         run: |
           cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib timestamp_frequency_conversion
-          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host transport_tests -- --skip retail_line_wire_vulkan --skip queue_timestamp_frequency_wire_vulkan
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host transport_tests -- --skip retail_line_wire_vulkan --skip queue_timestamp_frequency_wire_vulkan --skip ordered_dword_write_wire_vulkan
           mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
           test "${#icds[@]}" -eq 1
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
@@ -31,6 +31,9 @@ jobs:
           ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/timestamp-execution.log"
           cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host ordered_timestamp_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/ordered-timestamp.log"
           grep -q 'V07 ORDERED_TIMESTAMP_WIRE PASS' "$RUNNER_TEMP/ordered-timestamp.log"
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host ordered_dword_write_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/ordered-dword.log"
+          grep -q 'V07 ORDERED DWORD WRITE PASS' "$RUNNER_TEMP/ordered-dword.log"
+          ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/ordered-dword.log"
           ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/ordered-timestamp.log"
           cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host queue_clock_calibration_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/calibration.log"
           grep -Eq 'V07 CLOCK_CALIBRATION_WIRE (PASS|UNSUPPORTED)' "$RUNNER_TEMP/calibration.log"
@@ -141,6 +144,7 @@ jobs:
             ${{ runner.temp }}/timestamp-wire.log
             ${{ runner.temp }}/timestamp-execution.log
             ${{ runner.temp }}/ordered-timestamp.log
+            ${{ runner.temp }}/ordered-dword.log
             ${{ runner.temp }}/calibration.log
             ${{ runner.temp }}/cpu-clzero.log
             ${{ runner.temp }}/allocator-callback.log

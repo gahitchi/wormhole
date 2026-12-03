@@ -391,6 +391,46 @@ mod transport_tests{
     }
     #[test]
     #[ignore="requires Vulkan 1.3 and the validation layer"]
+    fn ordered_dword_write_wire_vulkan(){
+        let mut session=Session{id:None};
+        let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
+        let mut call=|op,b:&[u8]|dispatch(&mut session,b"/",&arena,op,b,&mut scratch);
+        let wire=|rows:&[[u64;7]]|rows.iter().flatten().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let write=|id:u64,off:u64,value:u64|[87,id,off,value,0,0,0];
+        let read=|id:u64|{let mut b=id.to_le_bytes().to_vec();b.extend(0u64.to_le_bytes());b.extend(64u32.to_le_bytes());b};
+        call(1,&0u32.to_le_bytes()).unwrap();
+        let dst=u64_at(&call(10,&64u64.to_le_bytes()).unwrap(),0);
+        let src=u64_at(&call(10,&64u64.to_le_bytes()).unwrap(),0);
+        for id in [dst,src]{
+            let mut upload=id.to_le_bytes().to_vec();upload.extend(0u64.to_le_bytes());upload.extend([0xa7;64]);
+            call(11,&upload).unwrap();
+        }
+        let before=call(4,&[]).unwrap();
+        let seq=[write(src,4,0x11223344),[16,src,4,dst,8,4,0],write(src,4,0x55667788),[16,src,4,dst,12,4,0],write(dst,60,0)];
+        assert_eq!(call(86,&wire(&seq)),Ok(vec![]));
+        assert_eq!(call(4,&[]).unwrap(),before);
+        assert_eq!(call(12,&read(dst)).unwrap(),vec![0xa7;64]);
+        for bad in [write(dst,1,1),write(dst,64,1),write(dst,u64::MAX-3,1),write(dst,0,1u64<<32),write(0,0,1),[87,dst,0,1,1,0,0]]{
+            let invalid=[write(dst,0,1),bad];
+            assert_eq!(call(86,&wire(&invalid)),Err(INVALID));
+            assert_eq!(call(40,&wire(&invalid)),Err(INVALID));
+        }
+        assert_eq!(call(59,&wire(&seq)),Err(INVALID));
+        assert_eq!(call(4,&[]).unwrap(),before);
+        assert_eq!(call(12,&read(dst)).unwrap(),vec![0xa7;64]);
+        call(40,&wire(&seq)).unwrap();
+        let mut expected=vec![0xa7;64];
+        expected[8..12].copy_from_slice(&0x11223344u32.to_le_bytes());
+        expected[12..16].copy_from_slice(&0x55667788u32.to_le_bytes());
+        expected[60..64].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(call(12,&read(dst)).unwrap(),expected);
+        call(15,&src.to_le_bytes()).unwrap();call(15,&dst.to_le_bytes()).unwrap();
+        assert_eq!(call(40,&wire(&[write(dst,0,1)])),Err(INVALID));
+        call(2,&[]).unwrap();
+        println!("V07 ORDERED DWORD WRITE PASS exact=3 invalid=6 guards=1 ordering=1 preflight=1 stale=1");
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3 and the validation layer"]
     fn retail_line_wire_vulkan(){
         let mut session=Session{id:None};
         let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();

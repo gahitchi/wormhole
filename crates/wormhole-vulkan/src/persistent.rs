@@ -473,6 +473,7 @@ enum TimestampCommand {
     Resolve{pool:vk::QueryPool,first:u32,count:u32,buffer:vk::Buffer,offset:u64},
 }
 enum OrderedGroup{
+    WriteDword(vk::Buffer,u64,u32),
     Timestamp(TimestampCommand),
     Typed(std::sync::Arc<ImageBatch>,[u32;3]),
     GlobalBarrier,
@@ -2633,6 +2634,16 @@ impl Store{
             _=>Err(Error::Invalid)
         }
     }
+    // Ordered single-DWORD transfer to a registered native buffer. Wire
+    // row 87 = [tag, resource, offset, value, 0, 0, 0].
+    // This is a native primitive, not an Xbox ABI or CPU pointer.
+    fn plan_dword_write(&self,row:&[u64;7])->Result<(vk::Buffer,u64,u32)>{
+        if row[0]!=87||row[2]%4!=0||row[4..]!=[0;3]{return Err(Error::Invalid);}
+        let value=u32::try_from(row[3]).map_err(|_|Error::Invalid)?;
+        let (buffer,offset)=self.transfer_range(row[1],row[2],4)?;
+        if offset%4!=0{return Err(Error::Invalid);}
+        Ok((buffer,offset,value))
+    }
     /// Read-only admission for the complete timestamp/copy sequence before
     /// any segment publishes backing bytes. No GPU work, timeline advance,
     /// or query-written state is produced. Caller serializes later execution.
@@ -2643,6 +2654,7 @@ impl Store{
         for row in items{
             match row[0]{
                 83|84=>{self.plan_timestamp(row,&mut writes,&mut resolved)?;},
+                87=>{self.plan_dword_write(row)?;},
                 60 if row[1..]==[0;6]=>{},
                 16 if row[6]==0=>{
                     copies+=1;if copies>4096{return Err(Error::Limit);}
@@ -2669,6 +2681,7 @@ impl Store{
         enum Plan{
             Typed(std::sync::Arc<ImageBatch>,[u32;3]),
             Timestamp(TimestampCommand),
+            WriteDword(vk::Buffer,u64,u32),
             GlobalBarrier,
             Copy(Vec<NativeCopy>),
             Compute(Vec<[u64;3]>,Vec<RootData>,usize),
@@ -2723,6 +2736,13 @@ impl Store{
                     }
                     computes+=group.len();
                 },
+                87=>{
+                    if asynchronous{return Err(Error::Invalid);}
+                    for row in group{
+                        let (buffer,offset,value)=self.plan_dword_write(row)?;
+                        plans.push(Plan::WriteDword(buffer,offset,value));
+                    }
+                },
                 83|84=>{
                     if asynchronous{return Err(Error::Invalid);}
                     for row in group{
@@ -2762,6 +2782,7 @@ impl Store{
             Plan::Typed(batch,groups)=>Ok(OrderedGroup::Typed(batch,groups)),
             Plan::GlobalBarrier=>Ok(OrderedGroup::GlobalBarrier),
             Plan::Timestamp(cmd)=>Ok(OrderedGroup::Timestamp(cmd)),
+            Plan::WriteDword(buffer,offset,value)=>Ok(OrderedGroup::WriteDword(buffer,offset,value)),
             Plan::Copy(p)=>Ok(OrderedGroup::Copy(p)),
             Plan::Image(p)=>Ok(OrderedGroup::Image(p)),
             Plan::Compute(p,a,base)=>Ok(OrderedGroup::Compute(self.prepare_compute(&p,a,bank+base)?)),
@@ -2792,6 +2813,7 @@ impl Store{
                 match group{
                     OrderedGroup::Typed(b,g)=>unsafe{b.batch.dispatch(cb,b.native,*g).expect("preflighted pipeline and group dimensions");},
                     OrderedGroup::GlobalBarrier=>{},
+                    OrderedGroup::WriteDword(buffer,offset,value)=>unsafe{d.cmd_fill_buffer(cb,*buffer,*offset,4,*value);},
                     OrderedGroup::Timestamp(TimestampCommand::Write{pool,index})=>unsafe{
                         d.cmd_reset_query_pool(cb,*pool,*index,1);
                         d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::ALL_COMMANDS,*pool,*index);
