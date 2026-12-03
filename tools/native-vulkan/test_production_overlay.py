@@ -84,6 +84,23 @@ class Overlay(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError,"not the previously accepted binary"):
                 self.prepare()
 
+    def test_typed_candidate_overlay_preserves_provenance(self):
+        provider=self.bundle/"d3d12_xs.dll"
+        provider.write_bytes(b"typed provider")
+        typed={"files":{"d3d12_xs.dll":mvp.sha(provider)},"checksums_sha256":"b"*64}
+        with patch("production_overlay.typed_candidate.verify_bundle",return_value=typed) as checked:
+            receipt=overlay.prepare(self.bundle,self.rev,True,self.memory,[self.module],self.out,typed_run="123")
+            self.assertEqual(receipt["typed_candidate_run_id"],"123")
+            self.assertEqual(receipt["typed_candidate_checksums_sha256"],"b"*64)
+            self.assertFalse(receipt["title_execution_verified"])
+            self.assertEqual((self.out/"d3d12_xs.dll").read_bytes(),b"typed provider")
+            self.assertEqual(overlay.verify_overlay(self.out,self.bundle,self.rev,True,typed_run="123"),receipt)
+            checked.assert_called_with(self.bundle,self.rev,"123")
+            with self.assertRaisesRegex(RuntimeError,"software-only"):
+                overlay.verify_overlay(self.out,self.bundle,self.rev,False,typed_run="123")
+            with self.assertRaisesRegex(RuntimeError,"identity mismatch"):
+                overlay.verify_overlay(self.out,self.bundle,self.rev,True,typed_run="124")
+
     def test_existing_destination_rejected(self):
         self.out.mkdir()
         with self.assertRaisesRegex(RuntimeError,"new independent directory"):
