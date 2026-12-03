@@ -38,6 +38,25 @@ class ProfileTests(unittest.TestCase):
                                 pathlib.Path("/compiler"), False, device)
 
 
+class BuildProfileTests(unittest.TestCase):
+    def test_exact_profiles_and_native_target(self):
+        for profile in mvp.BUILD_PROFILES:
+            self.assertEqual(mvp.native_build_command(profile),
+                ["cargo","+1.85.1","build","--locked","--profile",profile,"--bin","native-host"])
+        for profile in ("debug","dev","--release","../release",None):
+            with self.assertRaises(RuntimeError):
+                mvp.native_build_command(profile)
+
+    def test_ambient_overrides_removed(self):
+        base={"PATH":"/bin","HOME":"/home/fixture",
+              "RUSTFLAGS":"bad","CARGO_PROFILE_NATIVE_TUNED_LTO":"off",
+              "CARGO_PROFILE_RELEASE_CODEGEN_UNITS":"999",
+              "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS":"bad",
+              "CARGO_BUILD_RUSTFLAGS":"bad","CARGO_BUILD_RUSTC_WRAPPER":"bad",
+              "CARGO_BUILD_TARGET":"other","CARGO_TARGET_DIR":"/old"}
+        self.assertEqual(mvp.native_build_environment(base,pathlib.Path("/new")),
+                         {"PATH":"/bin","HOME":"/home/fixture","CARGO_TARGET_DIR":"/new"})
+
 class CapacityTests(unittest.TestCase):
     def test_explicit_software_capacity(self):
         p=mvp.capacity_profile(256,192,96,None,True)
@@ -89,6 +108,22 @@ class BundleTests(unittest.TestCase):
             mvp.verify_bundle(self.bundle, "b" * 40, True)
         with self.assertRaises(RuntimeError):
             mvp.verify_bundle(self.bundle, self.revision, False)
+
+    def test_explicit_cargo_profile_identity(self):
+        inventory=self.bundle/"build-inventory.json"
+        inventory.write_text(json.dumps({"cargo_profile":"native-tuned"}))
+        self.manifest["files"]["build-inventory.json"]=mvp.sha(inventory)
+        self.manifest["cargo_profile"]="native-tuned"
+        self.write_manifest()
+        self.assertEqual(self.verify()["cargo_profile"],"native-tuned")
+        self.manifest["cargo_profile"]="release"
+        self.write_manifest()
+        with self.assertRaisesRegex(RuntimeError,"Cargo build profile mismatch"):
+            self.verify()
+        self.manifest["cargo_profile"]="debug"
+        self.write_manifest()
+        with self.assertRaisesRegex(RuntimeError,"unsupported Cargo"):
+            self.verify()
 
     def test_mutation(self):
         (self.bundle / "d3d12_xs_native.dll").write_bytes(b"modified")
