@@ -3347,7 +3347,11 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
             if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
                 l->generation!=l->allocator->generation||l->allocator->type!=q->type)
                 fatal("invalid deferred command list");
-            /* XMem backing can be invalidated independently of COM refs. */
+            /* XMem backing can be invalidated independently of COM refs.
+             * A deferred resolve cannot pin mapping identity across a wait. */
+            for(unsigned j=0;j<l->timestamp_count;j++)
+                if(l->timestamps[j].dst&&l->timestamps[j].dst->backing)
+                    fatal("deferred external timestamp unsupported");
             for(unsigned j=0;j<l->count;j++)
                 if(l->copies[j].src->backing||l->copies[j].dst->backing)
                     fatal("deferred XMem copy unsupported");
@@ -3448,10 +3452,10 @@ static HRESULT WINAPI retail_queue_wait(RetailQueue *q,Fence *f,uint64_t value){
 }
 /* The guest queues share the native session's selected Vulkan queue family.
  * Query the native clock domain, not the CPU performance counter. */
-static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *frequency){
+static HRESULT WINAPI queue_timestamp_frequency(Queue *q,UINT64 *frequency){
     if(!frequency)return E_POINTER;
     uint8_t result[8];
-    HRESULT hr=status(wh_rpc_call(&q->core->obj.parent->rpc,82,NULL,0,result,sizeof(result)));
+    HRESULT hr=status(wh_rpc_call(&q->obj.parent->rpc,82,NULL,0,result,sizeof(result)));
     if(FAILED(hr))return hr;
     uint64_t value=wh_get64(result);
     if(!value)return E_FAIL;
@@ -3460,7 +3464,7 @@ static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *fr
 }
 /* Xbox slot 19 returns GPU ticks and guest QPC ticks. The sample is
  * bracketed in the guest so Linux and Wine clock epochs need not agree. */
-static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,UINT64 *cpu){
+static HRESULT WINAPI queue_clock_calibration(Queue *q,UINT64 *gpu,UINT64 *cpu){
     if(!gpu||!cpu||gpu==cpu)return E_INVALIDARG;
     LARGE_INTEGER frequency;
     if(!QueryPerformanceFrequency(&frequency)||frequency.QuadPart<=0)return E_FAIL;
@@ -3468,7 +3472,7 @@ static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,
     for(unsigned i=0;i<3;i++){
         LARGE_INTEGER before,after;uint8_t sample[24];
         if(!QueryPerformanceCounter(&before)||before.QuadPart<0)return E_FAIL;
-        HRESULT hr=status(wh_rpc_call(&q->core->obj.parent->rpc,85,NULL,0,sample,sizeof(sample)));
+        HRESULT hr=status(wh_rpc_call(&q->obj.parent->rpc,85,NULL,0,sample,sizeof(sample)));
         if(FAILED(hr))return hr;
         if(!QueryPerformanceCounter(&after)||after.QuadPart<0)return E_FAIL;
         uint64_t midpoint,bound;
@@ -3483,6 +3487,12 @@ static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,
     if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
         fprintf(stderr,"V07 CLOCK_CALIBRATION bound_ns=%llu\n",(unsigned long long)best_bound);
     return S_OK;
+}
+static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *frequency){
+    return queue_timestamp_frequency(q->core,frequency);
+}
+static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,UINT64 *cpu){
+    return queue_clock_calibration(q->core,gpu,cpu);
 }
 static HRESULT WINAPI retail_queue_signal_x(RetailQueue *q,Fence *f,uint64_t value,UINT flush){
     if (flush!=0 && flush!=0x08000000) return E_NOTIMPL;
@@ -4394,7 +4404,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(dev_vt,26,custom_heap_properties);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
-    SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,30,present_x);
+    SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
     SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);
     /* Bind only verified startup methods. Later interfaces and inline layouts

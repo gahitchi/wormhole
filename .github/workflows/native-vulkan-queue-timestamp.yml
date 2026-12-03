@@ -1,7 +1,7 @@
 name: V07 native queue timestamp frequency
 on:
   push:
-    branches: [v07/rtx4050-queue-timestamp-frequency, v07/timestamp-external-writeback]
+    branches: [v07/rtx4050-queue-timestamp-frequency, v07/timestamp-external-writeback, audit/native-vulkan-v07]
   workflow_dispatch:
 permissions:
   contents: read
@@ -48,6 +48,20 @@ jobs:
           python3 -m unittest discover -s tools/native-vulkan -p test_mvp_imports.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_observe_v07_timestamp.py
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
+      - name: Execute production DLL through base Xbox ABI under Wine
+        run: |
+          sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1
+          cargo +1.85.1 build --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/timestamp-base-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='d3d12_xs=n;mscoree=d;mshtml=d' WORMHOLE_NATIVE_COMPUTE=1
+          export WORMHOLE_TEST_TIMESTAMP_BASE=1
+          mkdir "$RUNNER_TEMP/timestamp-shaders"
+          timeout 90s wineboot -u
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-base" --marker "V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED"
+          timeout 45s wineserver -w
       - name: Retain software evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -58,4 +72,5 @@ jobs:
             ${{ runner.temp }}/timestamp-execution.log
             ${{ runner.temp }}/ordered-timestamp.log
             ${{ runner.temp }}/calibration.log
+            ${{ runner.temp }}/timestamp-base/*.log
           if-no-files-found: warn

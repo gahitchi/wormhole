@@ -64,6 +64,8 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     METHOD(queue,10,Execute)(queue,1,&list);
     void *mapped=NULL;D3D12_RANGE read={0,32},written={0,0};
     CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+    UINT64 ticks[2];memcpy(ticks,mapped,16);
+    CHECK(ticks[0]||ticks[1]);
     CHECK(!memcmp(mapped,(const unsigned char *)mapped+16,16));
     METHOD(dst,9,Unmap)(dst,0,&written);
     CHECK(!METHOD(list,2,Release)(list));
@@ -169,12 +171,42 @@ static int external_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     printf("V07 GUEST_EXTERNAL_TIMESTAMP PASS type=%u queries=4 destinations=2 guards=1 native_copies=2 dependent_copies=2\n",(unsigned)type);
     return 0;
 }
+static int base_control(Factory create){
+    uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
+    void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
+    UINT64 expected=0;
+    for(unsigned i=0;i<2;i++){
+        D3D12_COMMAND_LIST_TYPE type=i?D3D12_COMMAND_LIST_TYPE_COMPUTE:D3D12_COMMAND_LIST_TYPE_DIRECT;
+        D3D12_COMMAND_QUEUE_DESC desc={.Type=type};
+        void *q=NULL;CHECK(METHOD(dev,8,CreateQueue)(dev,&desc,&IID_ID3D12CommandQueue,&q)==S_OK&&q);
+        UINT64 hz=0,repeat=UINT64_MAX,gpu=UINT64_MAX,cpu=UINT64_MAX;
+        Frequency frequency=METHOD(q,16,Frequency);
+        Calibration calibrate=METHOD(q,17,Calibration);
+        CHECK(frequency(q,NULL)==E_POINTER&&frequency(q,&hz)==S_OK&&hz);
+        CHECK(frequency(q,&repeat)==S_OK&&repeat==hz);
+        if(!i)expected=hz;else CHECK(hz==expected);
+        CHECK(calibrate(q,NULL,&cpu)==E_INVALIDARG&&cpu==UINT64_MAX);
+        CHECK(calibrate(q,&gpu,&gpu)==E_INVALIDARG&&gpu==UINT64_MAX);
+        LARGE_INTEGER before,after;
+        CHECK(QueryPerformanceCounter(&before));
+        HRESULT calibrated=calibrate(q,&gpu,&cpu);
+        CHECK(QueryPerformanceCounter(&after));
+        if(calibrated==S_OK)CHECK(cpu>=(UINT64)before.QuadPart&&cpu<=(UINT64)after.QuadPart);
+        else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
+        CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+        CHECK(!METHOD(q,2,Release)(q));
+    }
+    CHECK(!METHOD(dev,2,Release)(dev));
+    puts("V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2");
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
     ConfigureVm configure=(ConfigureVm)(Slot)GetProcAddress(dll,"D3D12ConfigureVirtualMemoryX");
     uint32_t vm[8]={0,1};
     CHECK(create&&configure&&configure(vm)==(HRESULT)0x10000000);
+    if(getenv("WORMHOLE_TEST_TIMESTAMP_BASE"))return base_control(create);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
     void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
     UINT64 expected=0;
