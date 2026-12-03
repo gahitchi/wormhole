@@ -33,12 +33,35 @@ fn parse(data:&[u8])->Result<Package,String>{
 }
 // Single local retail pair. The launcher pins all five byte sequences;
 // the runtime compares the original root and shader bytes, not hash prefixes.
-pub(crate) fn load_retail(path:&Path)->Result<Package,String>{
+fn retail_bytes(path:&Path)->Result<Vec<u8>,String>{
     if !path.is_absolute() || !fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid retail package path".into());}
     let mut data=Vec::new();
     fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
     if data.len()>MAX_PACKAGE{return Err("retail package budget".into());}
-    parse(&data)
+    Ok(data)
+}
+pub(crate) fn load_retail(path:&Path)->Result<Package,String>{
+    parse(&retail_bytes(path)?)
+}
+/// Audit the exact local retail raster package without loading a Vulkan device.
+pub fn audit_raster_inventory(path:&Path)->Result<serde_json::Value,String>{
+    use sha2::{Digest,Sha256};
+    let data=retail_bytes(path)?;
+    let package=parse(&data)?;
+    crate::gpu::validate_retail_raster(&package.root,&package.vs,&package.ps)?;
+    let parts=split::<5>(&data[8..],MAX_BLOB)?;
+    let digest=|b:&[u8]|format!("{:x}",Sha256::digest(b));
+    let root_fingerprint=package.root.iter().fold(14695981039346656037u64,
+        |h,b|(h^u64::from(*b)).wrapping_mul(1099511628211));
+    // The guest prefilter is only a bounded root fingerprint, never proof
+    // of a matching shader pair. Actual PSO requests compare all three blobs.
+    Ok(serde_json::json!({"schema":1,"scope":"static_raster_admission_only",
+        "package_sha256":digest(&data),"root_sha256":digest(parts[0]),
+        "vertex_guest_sha256":digest(parts[1]),"fragment_guest_sha256":digest(parts[2]),
+        "vertex_spirv_sha256":digest(parts[3]),"fragment_spirv_sha256":digest(parts[4]),
+        "root_bytes":package.root.len(),"root_profile_supported":true,
+        "guest_root_prefilter_matches":package.root.len()==92&&root_fingerprint==0x5d19f626ee727316,
+        "gpu_execution_verified":false,"title_identity_verified":false}))
 }
 pub(crate) struct Library{
     packages:Vec<Package>,
