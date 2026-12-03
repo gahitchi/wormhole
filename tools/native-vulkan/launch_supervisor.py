@@ -66,13 +66,40 @@ def atomic_json(path,value):
         json.dump(value,f,indent=2);f.write("\n")
     temp.replace(path)
 
+# Bound qualification memory independently of total log size.
+MAX_LOG_LINE = 1024 * 1024
+
+def log_lines(path):
+    with path.open(encoding="utf-8", errors="replace", newline=None) as f:
+        while True:
+            line=f.readline(MAX_LOG_LINE+1)
+            if not line:
+                return
+            if len(line)>MAX_LOG_LINE:
+                raise LaunchFailure("oversized qualification log record")
+            yield line.removesuffix("\n")
+
+def scan_log(path, *, exact=(), fragments=(), prefixes=()):
+    exact_counts=dict.fromkeys(exact,0)
+    fragment_counts=dict.fromkeys(fragments,0)
+    first_prefix=dict.fromkeys(prefixes)
+    for line in log_lines(path):
+        if line in exact_counts:
+            exact_counts[line]+=1
+        for marker in fragment_counts:
+            fragment_counts[marker]+=line.count(marker)
+        for prefix in first_prefix:
+            if first_prefix[prefix] is None and line.startswith(prefix):
+                first_prefix[prefix]=line
+    return exact_counts,fragment_counts,first_prefix
+
 def first_diagnostic(paths):
     # Extract the first actionable line, not arbitrary title/module data,
     # credentials or command arguments. Keep full logs local.
     for path in paths:
         if not path.is_file():continue
-        with path.open(errors="replace") as f:
-            for line in f:
+        try:
+            for line in log_lines(path):
                 # Report a rejected runtime interface before its downstream
                 # exception when the chronological log establishes that order.
                 rejected=re.search(r"TuxBox xgameruntime: unsupported API class ([0-9a-fA-F-]{36}) \(interface ([0-9a-fA-F-]{36})\)",line)
@@ -85,6 +112,8 @@ def first_diagnostic(paths):
                     "err:module:import_dll","err:module:LdrInitializeThunk",
                     "Unhandled exception","err:mscoree:","err:mshtml:","err:setupapi:")):
                     return {"log":path.name,"line":line.strip()[:512]}
+        except LaunchFailure:
+            return {"log":path.name,"line":"oversized qualification log record"}
     return None
 
 def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=(),
@@ -188,13 +217,15 @@ def run_peer(host,guest,shaders,out,env,wine,wineserver,*,marker,host_markers=()
                     if guest_proc is not None:report["guest_exit"]=guest_proc.returncode
                     if host_proc is not None:report["host_exit"]=host_proc.returncode
         phase("receipt_validation")
-        guest_lines=(out/"guest.log").read_text(errors="replace").splitlines()
-        host_text=(out/"host.log").read_text(errors="replace")
-        if not observe and (guest_lines.count(marker)!=1 or any(guest_lines.count(s)!=1 for s in guest_markers)):
-            raise LaunchFailure("missing guest qualification marker")
-        if "V06E HOST PASS" not in host_text or any(s not in host_text for s in host_markers):
+        if not observe:
+            guest_counts,_,_=scan_log(out/"guest.log",exact=(marker,*guest_markers))
+            if any(count!=1 for count in guest_counts.values()):
+                raise LaunchFailure("missing guest qualification marker or repeated marker")
+        required=("V06E HOST PASS",*host_markers)
+        _,host_counts,_=scan_log(out/"host.log",fragments=(*required,"Vulkan validation ERROR"))
+        if any(host_counts[s]==0 for s in required):
             raise LaunchFailure("missing native host qualification marker")
-        if "Vulkan validation ERROR" in host_text:
+        if host_counts["Vulkan validation ERROR"]:
             raise LaunchFailure("Vulkan validation failure")
         phase("wine_shutdown")
         auxiliary([wineserver,"-w"],out/"wineserver-wait.log",45)

@@ -1,0 +1,103 @@
+name: Wormhole software audit
+on:
+  push:
+    branches: [perf/native-vulkan-software-audit]
+  pull_request:
+    branches: [perf/native-vulkan-arena-fast-recycle]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: software-audit-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        manifest:
+          - crates/wormhole-vulkan/Cargo.toml
+          - crates/wormhole-budget/Cargo.toml
+          - crates/wormhole-vulkan/vendor/tuxbox-xg-layout/Cargo.toml
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85.1 --profile minimal --component clippy
+      - name: Locked release tests
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: cargo +1.85.1 test --locked --release --all-targets --manifest-path "$MANIFEST"
+      - name: Clippy diagnostics
+        env:
+          MANIFEST: ${{ matrix.manifest }}
+        run: cargo +1.85.1 clippy --locked --all-targets --manifest-path "$MANIFEST"
+  python:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Syntax and portable test suites
+        run: |
+          python3 -m compileall -q tools integration
+          python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
+          python3 integration/tuxbox/test_runtime_preflight.py
+          python3 integration/tuxbox/test_pipeline_telemetry_summary.py
+          python3 integration/tuxbox/test_runtime_refusals.py
+  native-sanitizers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: C++ pressure tests with ASan and UBSan
+        env:
+          CXX: clang++
+          SANITIZE: '1'
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: bash ci/test-pressure.sh
+      - name: GPU virtual address index oracle with sanitizers
+        run: |
+          set -euo pipefail
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer crates/wormhole-vulkan/fixtures/va-index-test.c -o "$RUNNER_TEMP/va-index-test"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/va-index-test"
+  dependency-advisories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned RustSec auditor
+        run: cargo +stable install cargo-audit --version 0.22.2 --locked
+      - name: Check every tracked Rust lockfile
+        run: |
+          set -euo pipefail
+          status=0
+          count=0
+          while IFS= read -r -d '' lock; do
+            echo "Auditing $lock"
+            (cd "$RUNNER_TEMP" && cargo audit --file "$GITHUB_WORKSPACE/$lock") || status=1
+            count=$((count+1))
+          done < <(git ls-files -z -- '*Cargo.lock')
+          test "$count" -gt 0
+          exit "$status"
+  scope:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Record tracked scope and explicit omissions
+        run: |
+          git rev-parse HEAD
+          git ls-files
+          echo "xdat-helper compilation requires external pinned upstream source."
+          echo "Clippy warnings require review. Advisory results do not prove source safety."
+          echo "No physical GPU, private title files or actual XMem transfer qualification."

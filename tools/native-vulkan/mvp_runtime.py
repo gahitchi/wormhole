@@ -62,7 +62,7 @@ def require(condition, message):
         raise RuntimeError(message)
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return supervisor.digest(path)
 
 def run(args, **kw):
     subprocess.run([str(x) for x in args], check=True, **kw)
@@ -269,21 +269,35 @@ def launch(a):
     guest_markers=("MVP XMEM DATAFLOW PASS compute_words=16 cross_page_bytes=64 writes=2 guards=2 leases_balanced=1",) if a.xmem_fixture else ()
     supervisor.run_peer(bundle/"native-host",guest,bundle,out/"execution",env,wine,str(server),
                         marker=GUEST_MARKER,host_markers=host_markers,guest_markers=guest_markers,timeout=330)
-    host = (out / "execution/host.log").read_text()
+    required_markers = tuple(
+        "V06 GPU_ARENA_CREATE bytes="+str(a.arena_mib*1024*1024)
+        if capacity and marker.startswith("V06 GPU_ARENA_CREATE bytes=") else marker
+        for marker in HOST_MARKERS)
+    dynamic_marker="MVP WSI GENERATION id=1 extent="
+    xmem_marker="MVP XMEM PROFILE accepted staged_copy_only=1"
+    error_marker="Vulkan validation ERROR"
+    capacity_marker=("V06 RUNTIME_BUDGET bytes="+str(a.physical_mib*1024*1024)+" ") if capacity else None
+    fragments=(*required_markers,dynamic_marker,xmem_marker,error_marker)
+    if capacity_marker:
+        fragments+= (capacity_marker,)
+    _,counts,selected=supervisor.scan_log(out/"execution/host.log",fragments=fragments,
+                                         prefixes=("selected_identity ",))
     if not a.software:
-        require("type=CPU" not in next(s for s in host.splitlines() if s.startswith("selected_identity ")),"CPU substitution rejected")
-    for marker in HOST_MARKERS:
-        if capacity and marker.startswith("V06 GPU_ARENA_CREATE bytes="):
-            marker="V06 GPU_ARENA_CREATE bytes="+str(a.arena_mib*1024*1024)
-        require(host.count(marker) == 1, "missing or repeated native marker: " + marker)
+        identity=selected["selected_identity "]
+        require(identity is not None,"hardware identity not observed")
+        vendor,device=a.device.lower().split(":")
+        require(f"vendor={vendor} device={device} " in identity and "type=CPU" not in identity,
+                "CPU substitution or device mismatch rejected")
+    for marker in required_markers:
+        require(counts[marker]==1,"missing or repeated native marker: "+marker)
     if a.dynamic_present:
-        require(host.count("MVP WSI GENERATION id=1 extent=")==1,"dynamic presentation not observed")
-    if capacity:
-        require("V06 RUNTIME_BUDGET bytes="+str(a.physical_mib*1024*1024)+" " in host,"capacity not observed")
-    require("Vulkan validation ERROR" not in host, "Vulkan validation error")
+        require(counts[dynamic_marker]==1,"dynamic presentation not observed")
+    if capacity_marker:
+        require(counts[capacity_marker]>0,"capacity not observed")
+    require(counts[error_marker]==0,"Vulkan validation error")
     verify_bundle(bundle, a.revision, a.software)
     if a.xmem_fixture:
-        require(host.count("MVP XMEM PROFILE accepted staged_copy_only=1")==1, "combined profile not observed")
+        require(counts[xmem_marker]==1,"combined profile not observed")
         require(sha(fake)==fixture_hash, "fixture DLL changed")
         for name in FILES:
             require(sha(stage / name)==sha(bundle / name), "fixture stage changed: "+name)
