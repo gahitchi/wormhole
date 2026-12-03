@@ -14,7 +14,9 @@ def words(*v):
     return struct.pack("<" + "I" * len(v), *v)
 
 def main():
-    host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:])
+    host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
+    texture = sys.argv[4:] == ['texture']
+    if sys.argv[4:] and not texture: raise ValueError('unknown fixture mode')
     work.mkdir(parents=True, exist_ok=False)
     rts = words(1,1,24,1,104,0,0,0,36,3,44,0,1,3,1,2,1,1,5,1,0,2,1,7,1,1,
                 0,3,3,3,0,1,8,2,0,0,0,1,0)
@@ -28,6 +30,10 @@ layout(set=1,binding=2055,std140) uniform Params { vec4 mul; vec4 add; } params;
 layout(set=1,binding=3072) uniform sampler sample_state;
 void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/vec2(8,2);imageStore(dst,x,textureLod(sampler2D(src,sample_state),uv,0.0)*params.mul+params.add);}
 """
+    if texture:
+        glsl = glsl.replace(b"texture2D",b"texture1D").replace(b"image2D",b"image1D").replace(b"sampler2D",b"sampler1D")
+        glsl = glsl.replace(b"ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/vec2(8,2);",b"int x=int(gl_GlobalInvocationID.x);float uv=(float(x)+0.5)/8.0;")
+        shader = b"public synthetic guest texture e2e"
     spv = subprocess.run(["glslc","-fshader-stage=compute","-o","-","-"],input=glsl,stdout=subprocess.PIPE,check=True).stdout
     pkg = b"WHCSO1\0\0" + words(1,len(root),len(shader),len(spv),4) + root + shader + spv + words(1,3,0,1,1029,1,1,2055,2,1,3072,3)
     digest = lambda b: hashlib.sha256(b).hexdigest()
@@ -37,6 +43,9 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
         dict(set=1,binding=1029,kind="storage_image",count=1,dimension="2D",arrayed=0,multisampled=0,format="Rgba32f"),
         dict(set=1,binding=2055,kind="uniform_buffer",count=1),
         dict(set=1,binding=3072,kind="sampler",count=1)]
+    if texture:
+        for binding in bindings:
+            if "dimension" in binding: binding["dimension"] = "1D"
     (work/"public.pkg").write_bytes(pkg)
     (work/"public.json").write_text(json.dumps([dict(index=0,root_sha256=digest(root),shader_sha256=digest(shader),
         normalized_spirv_sha256=digest(spv),physical_resources=physical,bindings=bindings)]))
@@ -61,13 +70,20 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                 raise RuntimeError("native host failed")
             guest_text=(work/"guest.log").read_text(errors="replace")
             host_text=(work/"host.log").read_text(errors="replace")
-            assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
-            assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
-            assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3
-            assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
             assert "Vulkan validation ERROR" not in host_text
-            print("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
-            print("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
+            if texture:
+                assert "V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2" in guest_text
+                assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 2
+                assert guest_text.count("V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=2 writebacks=1 dispatches=1") == 2
+                assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
+                print("V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1")
+            else:
+                assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
+                assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
+                assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3
+                assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
+                print("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
+                print("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
         finally:
             if proc.poll() is None:
                 proc.terminate()
