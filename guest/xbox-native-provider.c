@@ -3722,33 +3722,65 @@ static void retail_xg_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape,con
         (unsigned)shape->Format,(unsigned long long)shape->Width,shape->Height,(unsigned long long)bytes);
     fflush(stderr);
 }
+/* Each view must cover the whole linear resource. A scalar 1D view has
+ * no layer fields and uses GFX10 SQ_RSRC_IMG_1D (8). */
+static UINT retail_linear_srv_kind(const D3D12_RESOURCE_DESC *shape,const D3D12_SHADER_RESOURCE_VIEW_DESC *view){
+    if(!view)return 0;
+    UINT first,levels,kind;
+    FLOAT lod;
+    switch(view->ViewDimension){
+    case D3D12_SRV_DIMENSION_TEXTURE1D:
+        if(shape->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D||shape->DepthOrArraySize!=1)return 0;
+        first=view->Texture1D.MostDetailedMip;levels=view->Texture1D.MipLevels;
+        lod=view->Texture1D.ResourceMinLODClamp;kind=8;break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+        if(shape->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D||view->Texture1DArray.FirstArraySlice||
+           view->Texture1DArray.ArraySize!=shape->DepthOrArraySize)return 0;
+        first=view->Texture1DArray.MostDetailedMip;levels=view->Texture1DArray.MipLevels;
+        lod=view->Texture1DArray.ResourceMinLODClamp;kind=12;break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+        if(shape->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||view->Texture2DArray.FirstArraySlice||
+           view->Texture2DArray.ArraySize!=1||view->Texture2DArray.PlaneSlice)return 0;
+        first=view->Texture2DArray.MostDetailedMip;levels=view->Texture2DArray.MipLevels;
+        lod=view->Texture2DArray.ResourceMinLODClamp;kind=13;break;
+    default:return 0;
+    }
+    return !first&&lod==0&&(levels==shape->MipLevels||levels==UINT32_MAX)?kind:0;
+}
 static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape,const XboxAddressSrv *desc,
                                       D3D12_CPU_DESCRIPTOR_HANDLE dst){
     if(shape&&(shape->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(shape))){
-        const int line=shape->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        const UINT kind=retail_linear_srv_kind(shape,desc?&desc->view:NULL);
         uint64_t bytes=0,align=0,checked=0;unsigned texel,channels;
-        int full=0;
-        if(desc&&line&&desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE1DARRAY){
-            const D3D12_TEX1D_ARRAY_SRV *v=&desc->view.Texture1DArray;
-            full=!v->FirstArraySlice&&v->ArraySize==shape->DepthOrArraySize&&!v->MostDetailedMip&&
-                v->ResourceMinLODClamp==0&&(v->MipLevels==shape->MipLevels||v->MipLevels==UINT32_MAX);
-        }else if(desc&&!line&&desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2DARRAY){
-            const D3D12_TEX2D_ARRAY_SRV *v=&desc->view.Texture2DArray;
-            full=!v->FirstArraySlice&&v->ArraySize==1&&!v->MostDetailedMip&&!v->PlaneSlice&&
-                v->ResourceMinLODClamp==0&&(v->MipLevels==1||v->MipLevels==UINT32_MAX);
-        }
-        if(!full||!retail_linear_desc(shape)||desc->view.Format!=shape->Format||
+        int invalid=!kind||!retail_linear_desc(shape)||desc->view.Format!=shape->Format||
            desc->view.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING||
            FAILED(retail_xg_requirements(d,shape,&bytes,&align))||!desc->address||desc->address%align||
            desc->address>=(UINT64_C(1)<<48)||bytes>(UINT64_C(1)<<48)-desc->address||
-           retail_mapping_error(desc->address,bytes,&checked)){
+           retail_mapping_error(desc->address,bytes,&checked);
+        if(desc&&desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE1D&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
+            static LONG reported;
+            if(invalid||InterlockedIncrement(&reported)<=16){
+                const void *caller=__builtin_return_address(0);
+                MEMORY_BASIC_INFORMATION region;
+                if(VirtualQuery(caller,&region,sizeof(region))){
+                    char module[MAX_PATH];
+                    DWORD n=GetModuleFileNameA((HMODULE)region.AllocationBase,module,sizeof(module));
+                    const char *name=n&&n<sizeof(module)?strrchr(module,'\\'):NULL;
+                    fprintf(stderr,"V07 LINEAR_SRV_CALL slot=70 caller=%s return_rva=%llx format=%u mapping=%u first_mip=%u levels=%u lod=%g rejected=%d\n",
+                            name?name+1:"unknown",(unsigned long long)((uintptr_t)caller-(uintptr_t)region.AllocationBase),
+                            (UINT)desc->view.Format,desc->view.Shader4ComponentMapping,desc->view.Texture1D.MostDetailedMip,
+                            desc->view.Texture1D.MipLevels,(double)desc->view.Texture1D.ResourceMinLODClamp,invalid);
+                }
+            }
+        }
+        if(invalid){
             reject_retail_view(70,desc?desc->view.ViewDimension:0,shape->Format,desc&&desc->address,0,"unverified-linear-address-view");return;
         }
         UINT format=retail_typed_format(shape->Format,&texel,&channels),select=0;
         for(UINT c=0;c<4;c++)select|=(c<channels?4+c:c==3?1u:0u)<<(3*c);
         UINT w=(UINT)shape->Width-1,last=shape->MipLevels-1;
         uint32_t record[8]={(uint32_t)(desc->address>>8),(uint32_t)(desc->address>>40)|(format<<20)|((w&3)<<30),
-            0x80000000u|((shape->Height-1)<<14)|(w>>2),((line?12u:13u)<<28)|(last<<16)|select,
+            0x80000000u|((shape->Height-1)<<14)|(w>>2),(kind<<28)|(last<<16)|select,
             shape->DepthOrArraySize-1u,0x80400000u|(last<<4),0,0};
         store_retail_view(d,70,desc->view.ViewDimension,shape->Format,1,dst,record);return;
     }

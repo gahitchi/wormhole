@@ -1,0 +1,62 @@
+{
+  "scope": "v07_private_title_initialization",
+  "revision": "c119d595b2781cb10293f6ea2f48979703818595",
+  "device": "10de:28e1",
+  "profile": "native-tuned",
+  "qualification_summary_sha256": "b82e16420c58c624484a17949132c20eca5cbdbcce4c2ceedad960daae4bd259",
+  "observation_sha256": "6512bee0bb15caccb8342fdbdc8717b10d0c976858498ebcce3ddbf86b7cafa6",
+  "retail_control_supervision_sha256": "b4810cbabc44793df44e0577715fa3d1d5e246c69ec5fb79213429152b5e4bca",
+  "title_supervision_sha256": "f37029328b0ec066d12bc164eb2bad75342cda42870ee82181e86f826410993f",
+  "native_rtx_workload_observed": true,
+  "title_started": true,
+  "gameplay_verified": false,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "retail_control_passed": true,
+  "guest_exit": 1,
+  "host_exit_after_supervisor_cleanup": -15,
+  "graphics_pipeline_calls_succeeded": 6,
+  "unique_driver_compute_pipeline_indices": 42,
+  "present_count": 0,
+  "vulkan_validation_errors": 0,
+  "observed_allocation_contract_calls": 48,
+  "rejected_allocation_contract_calls": 0,
+  "allocation_48": {
+    "size_bytes": 4096,
+    "alignment_bytes": 4096,
+    "rejected": false
+  },
+  "terminating_call": {
+    "provider_function": "retail_address_srv",
+    "device_slot": 70,
+    "title_caller_return_rva": null,
+    "reason": "unverified-linear-address-view",
+    "srv_dimension": 2,
+    "dxgi_format": 29
+  },
+  "samples": 3,
+  "sample_window_seconds": 2.0445,
+  "process_samples": {
+    "title": {
+      "peak_sampled_rss_bytes": 648523776,
+      "peak_interval_cpu_pct_one_core_100": 195.2
+    },
+    "native_host": {
+      "peak_sampled_rss_bytes": 665976832,
+      "peak_interval_cpu_pct_one_core_100": 16.7
+    }
+  },
+  "minimum_sampled_device_free_vram_mib": 5702,
+  "peak_sampled_device_utilization_pct": 0,
+  "frame_time_ms": null,
+  "shader_compilation_latency_ms": null,
+  "actual_xmem_transfer_verified": false,
+  "comparison": {
+    "earlier_summary_sha256": "0a94f69c23d34a62ca2202a8ade2ddcc47eaa3a7888b8c86f50e1c29612535dc",
+    "earlier_revision": "98df2738e409f9547ea0551589617d9b5dbf93ba",
+    "earlier_allocation_48_rejected": true,
+    "earlier_graphics_success_count": 6,
+    "earlier_unique_compute_count": 42,
+    "earlier_presents": 0
+  }
+}

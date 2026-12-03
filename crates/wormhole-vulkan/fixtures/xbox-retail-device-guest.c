@@ -1059,6 +1059,17 @@ static int exact_linear_line_control(void *dev,uint64_t limit,UINT64 requested){
     BYTE *source=data+4096,*target=data+12288,expected[1024];
     memset(data,0xa7,65536);
     for(unsigned i=0;i<sizeof(expected);i++)expected[i]=source[i]=(BYTE)((i*37+i/11+requested/256)%251);
+    AddressSrv srv={.view={.Format=d.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1D,
+        .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING},.address=(uintptr_t)source};
+    uint32_t record[8]={(uint32_t)(srv.address>>8),(uint32_t)(srv.address>>40)|(130u<<20)|(3u<<30),
+                        0x8000003fu,0x80000facu,0,0x80400000u,0,0};
+    D3D12_CPU_DESCRIPTOR_HANDLE handle={(SIZE_T)arenas[0]+64*32};
+    for(UINT all=0;all<2;all++){
+        memset((void *)handle.ptr,0xa7,sizeof(record));
+        srv.view.Texture1D.MipLevels=all?UINT32_MAX:1;
+        METHOD(dev,70,WriteAddressSrv)(dev,&d,&srv,handle);
+        CHECK(!memcmp((void *)handle.ptr,record,sizeof(record)));
+    }
     void *from=NULL,*middle=NULL,*to=NULL,*alias=NULL,*q=NULL,*alloc=NULL,*list=NULL;
     D3D12_HEAP_PROPERTIES props={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     CHECK(METHOD(dev,27,SmallCommitted)(dev,&props,0,&d,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&middle)==S_OK&&middle);
@@ -1113,6 +1124,7 @@ static int line_matrix(void *dev,uint64_t limit){
     CHECK(exact==1&&storage>0);
     CHECK(!linear_line_control(dev,limit));
     CHECK(!exact_linear_line_control(dev,limit,0));CHECK(!exact_linear_line_control(dev,limit,4096));
+    puts("V07_LINEAR_1D_ADDRESS_SRV=PASS kind=8 bytes=32 requested=0,4096");
     puts("V07_MVP_LINEAR_1D_CONTROL=PASS requested=0,4096 payload_each=1024");
     printf("V07_MVP_1D_CONTROL=PASS formats=37 array_mips=3 layers=2 storage=%u\n",storage);fflush(stdout);return 0;
 }
