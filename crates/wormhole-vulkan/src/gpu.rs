@@ -2024,6 +2024,19 @@ impl Drop for PersistentCompute{fn drop(&mut self){unsafe{
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(crate) struct RetailRasterKey{pub color:u32,pub depth_stencil:u32}
 impl RetailRasterKey{
+    // Keep existing wire identities stable. The high word describes the
+    // exact comparison/write profile, not a DXGI format extension.
+    pub(crate) fn depth_mode(self)->Option<(vk::CompareOp,bool)>{
+        match self.depth_stencil{
+            0x10014=>Some((vk::CompareOp::LESS,true)),
+            0x20014=>Some((vk::CompareOp::LESS_OR_EQUAL,true)),
+            0x30014=>Some((vk::CompareOp::GREATER,true)),
+            0x40014=>Some((vk::CompareOp::GREATER_OR_EQUAL,true)),
+            0x50014=>Some((vk::CompareOp::LESS,false)),
+            0x60014=>Some((vk::CompareOp::GREATER,false)),
+            _=>None,
+        }
+    }
     pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
         let color=match self.color{
             26=>vk::Format::B10G11R11_UFLOAT_PACK32,
@@ -2033,7 +2046,7 @@ impl RetailRasterKey{
         };
         let depth=match self.depth_stencil{
             0=>vk::Format::UNDEFINED,
-            20|0x10014=>vk::Format::D32_SFLOAT_S8_UINT,
+            20|0x10014|0x20014|0x30014|0x40014|0x50014|0x60014=>vk::Format::D32_SFLOAT_S8_UINT,
             _=>return Err("unsupported retail depth/stencil format".into()),
         };
         Ok((color,depth))
@@ -2127,16 +2140,16 @@ impl RetailRaster{
         let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).sample_mask(&mask);
         // A declared DSV format does not imply enabled depth/stencil tests.
         let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(false).depth_write_enable(false).stencil_test_enable(false);
-        let depth_test=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(true).depth_write_enable(true)
-            .depth_compare_op(vk::CompareOp::LESS).stencil_test_enable(false);
         let attachments=[vk::PipelineColorBlendAttachmentState::default().blend_enable(false).color_write_mask(vk::ColorComponentFlags::from_raw(15))];
         let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
         let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
         let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
         let mut pipelines=BTreeMap::new();
-        for color in [28,29,26]{for depth_stencil in [0,20,0x10014]{
-            if depth_stencil==0x10014&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()!=Ok("1"){continue;}
+        for color in [28,29,26]{for depth_stencil in [0,20,0x10014,0x20014,0x30014,0x40014,0x50014,0x60014]{
             let key=RetailRasterKey{color,depth_stencil};let (color_format,depth_format)=key.formats()?;
+            if key.depth_mode().is_some()&&std::env::var("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST").as_deref()!=Ok("1"){continue;}
+            let test_state=key.depth_mode().map(|(compare,write)|vk::PipelineDepthStencilStateCreateInfo::default()
+                .depth_test_enable(true).depth_write_enable(write).depth_compare_op(compare).stencil_test_enable(false));
             let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
             if !features(color_format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) ||
                 (depth_stencil!=0 && !features(depth_format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)){
@@ -2147,7 +2160,7 @@ impl RetailRaster{
                 .depth_attachment_format(depth_format).stencil_attachment_format(depth_format);
             let info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)
                 .viewport_state(&viewport).rasterization_state(&raster).multisample_state(&samples)
-                .depth_stencil_state(if depth_stencil==0x10014{&depth_test}else{&depth_state})
+                .depth_stencil_state(test_state.as_ref().unwrap_or(&depth_state))
                 .color_blend_state(&blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
             let pipeline=r.save_pipeline(unsafe{d.create_graphics_pipelines(r.cache,&[info],None)})?;
             pipelines.insert(key,pipeline);
@@ -2251,6 +2264,14 @@ mod retail_raster_tests{
         assert_eq!(keys.len(),6);for key in keys{assert!(key.formats().is_ok());}
         assert!(RetailRasterKey{color:61,depth_stencil:0}.formats().is_err());
         assert!(RetailRasterKey{color:28,depth_stencil:40}.formats().is_err());
+        for (profile,compare,write) in [(1,vk::CompareOp::LESS,true),(2,vk::CompareOp::LESS_OR_EQUAL,true),
+            (3,vk::CompareOp::GREATER,true),(4,vk::CompareOp::GREATER_OR_EQUAL,true),
+            (5,vk::CompareOp::LESS,false),(6,vk::CompareOp::GREATER,false)]{
+            let key=RetailRasterKey{color:28,depth_stencil:20|(profile<<16)};
+            assert_eq!(key.depth_mode(),Some((compare,write)));
+            assert_eq!(key.formats().unwrap().1,vk::Format::D32_SFLOAT_S8_UINT);
+        }
+        assert!(RetailRasterKey{color:28,depth_stencil:0x70014}.formats().is_err());
     }
     #[test]fn retail_root_buffer_ranges(){
         assert!(retail_srv_range(256,64,320,256,1024).is_ok());
