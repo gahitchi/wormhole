@@ -16,7 +16,7 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed"): raise ValueError("unknown fixture mode")
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer"): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -112,6 +112,11 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                     assert "V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1" in guest_text
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=6 barriers=1")==2
                     print("V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2")
+                if mode=="mixed-buffer":
+                    assert "V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1" in guest_text
+                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=6 barriers=1")==2
+                    assert guest_text.count("V07 TYPED_MIXED_BUFFER_SYNC uploads=2 writebacks=2")==2
+                    print("V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1")
             else:
                 assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
                 assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
