@@ -1626,6 +1626,22 @@ static int wh_retail_raster_candidate(const Root *r){
     for(size_t i=0;i<r->len;i++)h=(h^r->bytes[i])*UINT64_C(1099511628211);
     return h==UINT64_C(0x5d19f626ee727316);
 }
+static unsigned retail_depth_profile(const D3D12_DEPTH_STENCIL_DESC *ds,DXGI_FORMAT format){
+    if(!ds||format!=DXGI_FORMAT_D32_FLOAT_S8X24_UINT||!ds->DepthEnable||ds->StencilEnable)return 0;
+    if(ds->DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL)switch(ds->DepthFunc){
+        case D3D12_COMPARISON_FUNC_LESS:return 1;
+        case D3D12_COMPARISON_FUNC_LESS_EQUAL:return 2;
+        case D3D12_COMPARISON_FUNC_GREATER:return 3;
+        case D3D12_COMPARISON_FUNC_GREATER_EQUAL:return 4;
+        default:return 0;
+    }
+    if(ds->DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ZERO)switch(ds->DepthFunc){
+        case D3D12_COMPARISON_FUNC_LESS:return 5;
+        case D3D12_COMPARISON_FUNC_GREATER:return 6;
+        default:return 0;
+    }
+    return 0;
+}
 static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
     if(!p||extensions||ext)return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
@@ -1633,10 +1649,8 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p);
     int retail_raster=child(r?&r->obj:NULL,d,ROOT)&&wh_retail_raster_candidate(r);
     const char *depth_env=getenv("WORMHOLE_NATIVE_RETAIL_DEPTH_TEST");
-    int depth_test=retail_raster&&typed_mixed_enabled()&&depth_env&&!strcmp(depth_env,"1")&&
-        p->DSVFormat==DXGI_FORMAT_D32_FLOAT_S8X24_UINT&&p->DepthStencilState.DepthEnable&&
-        p->DepthStencilState.DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL&&p->DepthStencilState.DepthFunc==D3D12_COMPARISON_FUNC_LESS&&
-        !p->DepthStencilState.StencilEnable;
+    unsigned depth_test=retail_raster&&typed_mixed_enabled()&&depth_env&&!strcmp(depth_env,"1")?
+        retail_depth_profile(&p->DepthStencilState,p->DSVFormat):0;
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     if(p->DS.BytecodeLength||p->HS.BytecodeLength||p->GS.BytecodeLength||p->StreamOutput.NumEntries||
@@ -1660,7 +1674,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=retail_raster?20:16,n=header+92+v+f;
     uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
     wh_put32(b,(uint32_t)p->RTVFormats[0]);
-    if(retail_raster)wh_put32(b+4,(uint32_t)p->DSVFormat|(depth_test?0x10000u:0));
+    if(retail_raster)wh_put32(b+4,(uint32_t)p->DSVFormat|(depth_test<<16));
     wh_put32(b+header-12,92);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,92);memcpy(b+header+92,p->VS.pShaderBytecode,v);memcpy(b+header+92+v,p->PS.pShaderBytecode,f);
     hr=status(wh_rpc_call(&d->rpc,retail_raster?67:39,b,n,result,8));free(b);
