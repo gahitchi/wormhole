@@ -1,0 +1,20 @@
+name: V07 Descriptor Contract
+on:
+  push:
+    branches:
+      - experimental/v07-live-descriptors
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  descriptor-contract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install pinned Rust
+        run: rustup toolchain install 1.85.1 --profile minimal
+      - name: Native descriptor unit tests
+        run: cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --lib retail_descriptor
+      - name: Native host typecheck
+        run: cargo +1.85.1 check --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host
