@@ -1,0 +1,57 @@
+{
+  "scope": "v07_title_observation",
+  "engine_revision": "88255520841b63c351ff3525e4c41703b2096636",
+  "observer_revision": "53da1296ee4c4a0c4207c39ddfb93aae2d723a10",
+  "qualified_summary_sha256": "8b5e2ea05600c71118c0a96c0a24e907bed69ba2fe1af9a08a3f6a513546ee73",
+  "title_started": true,
+  "gameplay_verified": false,
+  "namespace_exit": 1,
+  "timestamp-control": {
+    "passed": true,
+    "phase": "complete",
+    "guest_exit": 0,
+    "host_exit": 0,
+    "failure": null,
+    "supervision_sha256": "cd8de800ece26c1091a1db757b7643f6845c8f078e05471821ba2256a2fca950"
+  },
+  "retail-control": {
+    "passed": true,
+    "phase": "complete",
+    "guest_exit": 0,
+    "host_exit": 0,
+    "failure": null,
+    "supervision_sha256": "81c34df2a70d2224afc821ce0c00940735f5c3416bb2adfa2453fe06657144a9"
+  },
+  "execution": {
+    "passed": false,
+    "phase": "guest_execution",
+    "guest_exit": 1,
+    "host_exit": 1,
+    "failure": "native host failed during guest execution",
+    "supervision_sha256": "c59fafed4adb4e5b247b2f3d331fb66f15b2e47bc0dd7dad9342ae8f0eeab754"
+  },
+  "timestamp_result": {
+    "frequency_hz": 1000000000,
+    "valid_bits": 64,
+    "calibration": "PASS",
+    "queues": 6,
+    "native_allocator_registration_verified": true,
+    "callback_invocation_verified": false
+  },
+  "timestamp_result_sha256": "d558954b273cb3138299338ff78f06756bcc0e9e4895d3f5f286359c60e5b2a0",
+  "clzero_install_observed": true,
+  "title_allocator_registration_markers": 1,
+  "unsupported_callers": [
+    {
+      "interface": "GraphicsCommandList",
+      "slot": 139,
+      "return_rva": "0x2474cd4"
+    }
+  ],
+  "native_rtx_workload_observed": true,
+  "successful_presents": 0,
+  "vulkan_validation_errors": 0,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "evidence": "User-reported local terminal output; raw receipts retained locally. No callback invocation or gameplay verification."
+}
