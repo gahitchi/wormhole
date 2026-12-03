@@ -6,7 +6,7 @@ on:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-resource-index.yml'
   pull_request:
-    branches: [perf/native-vulkan-system]
+    branches: [perf/native-vulkan-system, perf/native-vulkan-software-audit]
     paths:
       - 'crates/wormhole-vulkan/**'
       - '.github/workflows/native-vulkan-resource-index.yml'
