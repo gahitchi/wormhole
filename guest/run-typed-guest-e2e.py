@@ -16,7 +16,10 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa","mixed-depth","mixed-depth-draw"): raise ValueError("unknown fixture mode")
+    profiles={"mixed-depth-draw":1,"mixed-depth-lequal":2,"mixed-depth-greater":3,"mixed-depth-gequal":4,
+        "mixed-depth-less-read":5,"mixed-depth-greater-read":6}
+    depth_profile=profiles.get(mode,0)
+    if len(sys.argv)>5 or (mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa","mixed-depth") and not depth_profile): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -72,7 +75,7 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"), WORMHOLE_REQUIRE_CPU="1")
     env.pop("WORMHOLE_NATIVE_ARENA",None)
     env["WH_PUBLIC_TEXTURE_MODE"]=mode
-    if mode in ("mixed-raster","mixed-present","mixed-depth-draw"):
+    if mode in ("mixed-raster","mixed-present") or depth_profile:
         # Public synthetic raster pair using the exact supported root ABI.
         # Neither the title's root hash nor its bytecode is embedded.
         rts_raster=words(2,1,24,0,48,0,3,0,36,0,3,0)
@@ -93,16 +96,19 @@ layout(location=0) flat in vec4 color;
 layout(location=0) out vec4 out_color;
 void main(){out_color=color;}
 """
-        if mode=="mixed-depth-draw":
+        if depth_profile:
             env["WORMHOLE_NATIVE_RETAIL_DEPTH_TEST"]="1"
             vs=vs.replace(b"gl_Position=vec4(p[gl_VertexIndex],0,1);",b"gl_Position=vec4(p[gl_VertexIndex%3],0,1);")
+            depths={1:(0.25,0.75,0.375),2:(0.5,0.75,0.5),3:(0.75,0.25,0.625),
+                4:(0.5,0.25,0.5),5:(0.25,0.75,0.375),6:(0.75,0.25,0.625)}
+            first,other,second=depths[depth_profile]
             vs=vs.replace(b"color=vec4(v==2.0?1.0:0.0,v==3.0?1.0:0.0,0.0,1.0);",
-                b"gl_Position.z=gl_VertexIndex>=3?0.375:(v==2.0?0.25:0.75);color=gl_VertexIndex>=3?vec4(1,1,0,1):vec4(v==2.0?1.0:0.0,v==3.0?1.0:0.0,0,1);")
+                f"gl_Position.z=gl_VertexIndex>=3?{second}:(v==2.0?{first}:{other});color=gl_VertexIndex>=3?vec4(1,1,0,1):vec4(v==2.0?1.0:0.0,v==3.0?1.0:0.0,0,1);".encode())
         def compile_stage(stage,source):
             return subprocess.run(["glslc","--target-env=vulkan1.2","-fshader-stage="+stage,"-o","-","-"],input=source,stdout=subprocess.PIPE,check=True).stdout
         parts=[raster_root,vs_code,ps_code,compile_stage("vertex",vs),compile_stage("fragment",ps)]
         (work/"public-raster.whpso").write_bytes(b"WHPSO1\0\0"+words(*(len(p) for p in parts))+b"".join(parts))
-        (work/"raster-request.bin").write_bytes(words(28,0x10014 if mode=="mixed-depth-draw" else 0,*(len(p) for p in parts[:3]))+b"".join(parts[:3]))
+        (work/"raster-request.bin").write_bytes(words(28,(depth_profile<<16)|20 if depth_profile else 0,*(len(p) for p in parts[:3]))+b"".join(parts[:3]))
         env["WORMHOLE_NATIVE_RETAIL_PSO"]=str(work/"public-raster.whpso")
     if mode=="mixed-present":
         env["WORMHOLE_NATIVE_PRESENT"]="1"
@@ -158,12 +164,16 @@ void main(){out_color=color;}
                     assert guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2
                     assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2
                     print("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
-                if mode=="mixed-depth-draw":
-                    assert "V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1" in guest_text
+                if depth_profile:
+                    if depth_profile==1:
+                        assert "V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1" in guest_text
+                    else:
+                        assert f"V07 MIXED_DEPTH_PROFILE_E2E PASS profile={depth_profile} bytes=64 draws=4 submissions=2" in guest_text
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=13 barriers=1")==2
                     assert guest_text.count("V07 TYPED_MIXED_RASTER draws=2")==2
                     assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==4
-                    print("V07 MIXED_DEPTH_DRAW_VULKAN PASS bytes=64 draws=4 depth_write=1 less_rejection=1")
+                    if depth_profile==1: print("V07 MIXED_DEPTH_DRAW_VULKAN PASS bytes=64 draws=4 depth_write=1 less_rejection=1")
+                    else: print(f"V07 MIXED_DEPTH_PROFILE_VULKAN PASS profile={depth_profile} bytes=64 draws=4")
                 if mode=="mixed-depth":
                     assert "V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil" in guest_text
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=9 barriers=1")==2
