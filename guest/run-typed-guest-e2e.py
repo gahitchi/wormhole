@@ -16,7 +16,7 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer"): raise ValueError("unknown fixture mode")
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster"): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -72,6 +72,33 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"), WORMHOLE_REQUIRE_CPU="1")
     env.pop("WORMHOLE_NATIVE_ARENA",None)
     env["WH_PUBLIC_TEXTURE_MODE"]=mode
+    if mode=="mixed-raster":
+        # Public synthetic raster pair using the exact supported root ABI.
+        # Neither the title's root hash nor its bytecode is embedded.
+        rts_raster=words(2,1,24,0,48,0,3,0,36,0,3,0)
+        raster_root=b"DXBC"+bytes(16)+words(1,44+len(rts_raster),1,36)+b"RTS0"+words(len(rts_raster))+rts_raster
+        vs_code=b"public synthetic vertex";ps_code=b"public synthetic fragment"
+        vs=b"""#version 450
+layout(set=3,binding=0,std430) readonly buffer Source { vec4 data[]; } src;
+layout(location=0) flat out vec4 color;
+void main(){
+    vec2 p[3]=vec2[](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+    gl_Position=vec4(p[gl_VertexIndex],0,1);
+    float v=src.data[0].x;
+    color=vec4(v==2.0?1.0:0.0,v==3.0?1.0:0.0,0.0,1.0);
+}
+"""
+        ps=b"""#version 450
+layout(location=0) flat in vec4 color;
+layout(location=0) out vec4 out_color;
+void main(){out_color=color;}
+"""
+        def compile_stage(stage,source):
+            return subprocess.run(["glslc","--target-env=vulkan1.2","-fshader-stage="+stage,"-o","-","-"],input=source,stdout=subprocess.PIPE,check=True).stdout
+        parts=[raster_root,vs_code,ps_code,compile_stage("vertex",vs),compile_stage("fragment",ps)]
+        (work/"public-raster.whpso").write_bytes(b"WHPSO1\0\0"+words(*(len(p) for p in parts))+b"".join(parts))
+        (work/"raster-request.bin").write_bytes(words(28,0,*(len(p) for p in parts[:3]))+b"".join(parts[:3]))
+        env["WORMHOLE_NATIVE_RETAIL_PSO"]=str(work/"public-raster.whpso")
     ready = work/"ready"
     with (work/"host.log").open("wb") as log:
         proc = subprocess.Popen([str(host),str(ready),str(work)],env=env,stdout=log,stderr=subprocess.STDOUT)
@@ -117,6 +144,12 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=6 barriers=1")==2
                     assert guest_text.count("V07 TYPED_MIXED_BUFFER_SYNC uploads=2 writebacks=2")==2
                     print("V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1")
+                if mode=="mixed-raster":
+                    assert "V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1" in guest_text
+                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=3 images=10 barriers=1")==2
+                    assert guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2
+                    assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2
+                    print("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
             else:
                 assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
                 assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
