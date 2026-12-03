@@ -257,7 +257,8 @@ static uint64_t runtime_buffer_heap_limit(void){
     if(!s||!*s)return resource;
     char *end=NULL;unsigned long mib=strtoul(s,&end,10);
     if(*end||mib<16||mib>4095)return resource;
-    return (uint64_t)mib*1024*1024-65536;
+    uint64_t extent=(uint64_t)mib*1024*1024-65536;
+    return extent>resource?extent:resource;
 }
 static int default_buffer_desc(const D3D12_RESOURCE_DESC *desc){
     return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&(!desc->Alignment||desc->Alignment==65536)&&
