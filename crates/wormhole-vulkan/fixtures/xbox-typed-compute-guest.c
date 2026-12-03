@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 typedef void (WINAPI *Slot)(void);
 #define AT(o,n,T) ((T)((*(Slot **)(o))[n]))
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"typed compute failed line %d\n",__LINE__);return 1;}}while(0)
@@ -30,6 +31,9 @@ typedef void (WINAPI *Dispatch)(void *,UINT,UINT,UINT);
 typedef void (WINAPI *Barrier)(void *,UINT,const D3D12_RESOURCE_BARRIER *);
 typedef void (WINAPI *CopyTex)(void *,const D3D12_TEXTURE_COPY_LOCATION *,UINT,UINT,UINT,const D3D12_TEXTURE_COPY_LOCATION *,const D3D12_BOX *);
 typedef void (WINAPI *Execute)(void *,UINT,void *const *);
+typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
+typedef HRESULT (WINAPI *CreateFence)(void *,UINT64,D3D12_FENCE_FLAGS,const GUID *,void **);
+typedef HRESULT (WINAPI *QueueFence)(void *,void *,UINT64);
 static void transition(void *list,void *image,D3D12_RESOURCE_STATES a,D3D12_RESOURCE_STATES b){
     D3D12_RESOURCE_BARRIER barrier={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
     barrier.Transition.pResource=image;barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -73,11 +77,21 @@ int main(void){
         float f=(float)(i*64+y*32+k)-30.0f;memcpy((unsigned char *)mapped+512*i+256*y+4*k,&f,4);
     }
     AT(up,9,Unmap)(up,0,&full);
-    D3D12_COMMAND_QUEUE_DESC q={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
-    uint32_t ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+    D3D12_COMMAND_LIST_TYPE type=getenv("WORMHOLE_TEST_TYPED_COMPUTE_QUEUE")?D3D12_COMMAND_LIST_TYPE_COMPUTE:D3D12_COMMAND_LIST_TYPE_DIRECT;
+    D3D12_COMMAND_QUEUE_DESC q={.Type=type};
+    uint32_t ld[4]={type,0,1,0};
     CHECK(AT(dev,8,CreateQueue)(dev,&q,&IID_ID3D12CommandQueue,&queue)==S_OK);
     CHECK(AT(dev,9,CreateAlloc)(dev,q.Type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
     CHECK(AT(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    /* Both missing table and heap rebinding invalidate the pending table. */
+    AT(list,25,Bind)(list,pipe);AT(list,33,Bind)(list,root);AT(list,14,Dispatch)(list,8,2,1);
+    CHECK(AT(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(AT(alloc,8,NoArg)(alloc)==S_OK&&AT(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    AT(list,25,Bind)(list,pipe);AT(list,33,Bind)(list,root);AT(list,32,BindHeaps)(list,1,&heap);
+    AT(list,35,BindTable)(list,0,(D3D12_GPU_DESCRIPTOR_HANDLE){gpu});
+    AT(list,32,BindHeaps)(list,0,NULL);AT(list,14,Dispatch)(list,8,2,1);
+    CHECK(AT(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(AT(alloc,8,NoArg)(alloc)==S_OK&&AT(list,10,ResetList)(list,alloc,NULL)==S_OK);
     for(unsigned i=0;i<4;i++){transfer(list,up,512*i,images[i],1);transition(list,images[i],D3D12_RESOURCE_STATE_COPY_DEST,
         (i&1)?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);}
     AT(list,25,Bind)(list,pipe);AT(list,33,Bind)(list,root);AT(list,32,BindHeaps)(list,1,&heap);
@@ -96,16 +110,30 @@ int main(void){
     }
     CHECK(AT(list,9,NoArg)(list)==S_OK);
     AT(heap,2,Release)(heap);AT(pipe,2,Release)(pipe);AT(root,2,Release)(root);
-    AT(queue,10,Execute)(queue,1,&list);
+    if(type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
+        /* Deferred snapshot retains typed batch after original list dies. */
+        void *fence=NULL,*signaler=NULL;
+        CHECK(AT(dev,36,CreateFence)(dev,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,&fence)==S_OK);
+        q.Type=D3D12_COMMAND_LIST_TYPE_DIRECT;
+        CHECK(AT(dev,8,CreateQueue)(dev,&q,&IID_ID3D12CommandQueue,&signaler)==S_OK);
+        CHECK(AT(queue,15,QueueFence)(queue,fence,1)==S_OK);
+        AT(queue,10,Execute)(queue,1,&list);
+        CHECK(AT(alloc,8,NoArg)(alloc)==E_FAIL);
+        CHECK(!AT(list,2,Release)(list));list=NULL;
+        CHECK(AT(signaler,14,QueueFence)(signaler,fence,1)==S_OK);
+        CHECK(AT(alloc,8,NoArg)(alloc)==S_OK);
+        CHECK(!AT(signaler,2,Release)(signaler));CHECK(!AT(fence,2,Release)(fence));
+        puts("V07 PRODUCTION TYPED DEFERRED PASS list_released=1 allocator_retained=1");
+    }else AT(queue,10,Execute)(queue,1,&list);
     full.End=1024;mapped=NULL;CHECK(AT(down,8,Map)(down,0,&full,&mapped)==S_OK&&mapped);
     for(unsigned i=0;i<2;i++)for(unsigned y=0;y<2;y++)for(unsigned k=0;k<32;k++){
         float f;memcpy(&f,(unsigned char *)mapped+512*i+256*y+4*k,4);
         CHECK(f==((float)(i*128+y*32+k)-30.0f)*2.0f+1.0f);
     }
     AT(down,9,Unmap)(down,0,&empty);
-    CHECK(!AT(list,2,Release)(list));
+    if(list)CHECK(!AT(list,2,Release)(list));
     for(unsigned i=0;i<4;i++)CHECK(!AT(images[i],2,Release)(images[i]));
     CHECK(!AT(up,2,Release)(up));CHECK(!AT(down,2,Release)(down));CHECK(!AT(alloc,2,Release)(alloc));CHECK(!AT(queue,2,Release)(queue));CHECK(!AT(dev,2,Release)(dev));
-    puts("V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1");
+    printf("V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=%u invalid=2\n",(unsigned)type);
     return 0;
 }

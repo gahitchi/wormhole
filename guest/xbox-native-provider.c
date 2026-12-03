@@ -2224,7 +2224,17 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
     }
     int direct=l->allocator->type==D3D12_COMMAND_LIST_TYPE_DIRECT;
     int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7;
-    if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
+    /* Compute lists can transfer and transition the same qualified native
+     * float planes. No render, depth, graphics resolve or external backing. */
+    const UINT compute_states=D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    int compute=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&l->obj.parent->compute_enabled&&
+        getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")&&texture_float_plane(&image->desc)&&
+        !image->backing&&!image->xg_addressed&&!image->attachment_addressed&&!image->retail_addressed&&
+        (!buffer||(!buffer->backing&&!buffer->xg_addressed&&!buffer->attachment_addressed&&!buffer->retail_addressed))&&
+        (words[0]==0||words[0]==2||words[0]==4||words[0]==5)&&
+        !((before|after)&~compute_states);
+    if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
     l->ordered[l->ordered_count++]=(uint8_t)(128+l->image_count);
     ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;memcpy(op->words,words,48);op->before=before;op->after=after;
     addref(&image->obj);if(buffer)addref(&buffer->obj);return 1;

@@ -94,7 +94,9 @@ jobs:
           python3 tools/native-vulkan/prepare_public_typed_compute.py "$RUNNER_TEMP/public-typed"
           export WORMHOLE_NATIVE_RETAIL_COMPUTE="$RUNNER_TEMP/public-typed/public.pkg"
           export WORMHOLE_NATIVE_RETAIL_BINDINGS="$RUNNER_TEMP/public-typed/public.json"
-          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-guest" --marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1" --guest-marker "V07 RETAIL_TYPED_DISPATCH_COMPLETED count=2" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-guest" --marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=0 invalid=2" --guest-marker "V07 RETAIL_TYPED_DISPATCH_COMPLETED count=2" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
+          timeout 45s wineserver -w
+          WORMHOLE_TEST_TYPED_COMPUTE_QUEUE=1 python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-deferred" --marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1 queue=2 invalid=2" --guest-marker "V07 PRODUCTION TYPED DEFERRED PASS list_released=1 allocator_retained=1" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
           timeout 45s wineserver -w
       - name: Retain software evidence
         if: always()
@@ -111,4 +113,5 @@ jobs:
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
             ${{ runner.temp }}/typed-guest/*.log
+            ${{ runner.temp }}/typed-deferred/*.log
           if-no-files-found: warn
