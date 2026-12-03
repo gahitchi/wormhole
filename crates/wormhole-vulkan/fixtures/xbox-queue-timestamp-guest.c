@@ -27,6 +27,9 @@ typedef void (WINAPI *ResolveCmd)(void *,void *,D3D12_QUERY_TYPE,UINT,UINT,void 
 typedef void (WINAPI *Execute)(void *,UINT,void *const *);
 typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
 typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
+typedef UINT64 (WINAPI *Address)(void *);
+typedef void (WINAPI *TimestampAt)(void *,UINT64,UINT,UINT,UINT);
+typedef void (WINAPI *Copy)(void *,void *,UINT64,void *,UINT64,UINT64);
 #define METHOD(obj,index,type) ((type)(*(Slot **)(obj))[index])
 #define CHECK(test) do{if(!(test)){fprintf(stderr,"timestamp control failed line %d\n",__LINE__);return 1;}}while(0)
 static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
@@ -65,6 +68,46 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
     return 0;
 }
+static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    void *alloc=NULL,*list=NULL,*source=NULL,*dst=NULL;
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR,.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,&source)==S_OK);
+    UINT64 va=METHOD(source,11,Address)(source);CHECK(va&&va%8==0);
+    hp.Type=D3D12_HEAP_TYPE_READBACK;rd.Flags=D3D12_RESOURCE_FLAG_NONE;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    TimestampAt at=METHOD(list,72,TimestampAt);
+    at(list,va+1,0,0,1);CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    at(list,va,0,1,1);CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    at(list,va+64,0,0,1);CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    for(unsigned pass=0;pass<2;pass++){
+        at(list,va+8,0,0,1);
+        at(list,va+16,0,0,1);
+        METHOD(list,15,Copy)(list,dst,0,source,8,16);
+        METHOD(list,15,Copy)(list,dst,16,source,8,16);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+        METHOD(queue,10,Execute)(queue,1,&list);
+        void *mapped=NULL;D3D12_RANGE read={0,32},written={0,0};
+        CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+        UINT64 ticks[2];memcpy(ticks,mapped,16);
+        CHECK(ticks[0]||ticks[1]);
+        CHECK(!memcmp(mapped,(const unsigned char *)mapped+16,16));
+        METHOD(dst,9,Unmap)(dst,0,&written);
+        if(!pass)CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    }
+    CHECK(METHOD(source,2,Release)(source)==4);
+    CHECK(!METHOD(list,2,Release)(list));
+    CHECK(!METHOD(dst,2,Release)(dst));
+    CHECK(!METHOD(alloc,2,Release)(alloc));
+    printf("V07 GUEST_TIMESTAMP_ADDRESS PASS type=%u passes=2 invalid=3\n",(unsigned)type);
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
@@ -89,7 +132,10 @@ int main(void){
         CHECK(frequency(q,&hz)==S_OK&&hz);
         CHECK(frequency(q,&repeat)==S_OK&&repeat==hz);
         if(i==0)expected=hz;else CHECK(hz==expected);
-        if(i==0||i==2)CHECK(!query_control(dev,q,i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE));
+        if(i==0||i==2){
+            D3D12_COMMAND_LIST_TYPE type=i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
+            CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+        }
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));

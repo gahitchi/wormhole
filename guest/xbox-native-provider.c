@@ -61,7 +61,7 @@ typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute; } Pipeline;
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
-typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; } TimestampOp;
+typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
 #define WH_TIMESTAMP_OPS 63u
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; } ComputeDispatch;
@@ -71,7 +71,7 @@ typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs ar
 typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     uint8_t reserved2[0x540-0x38],pipeline_packets[32];
     unsigned barrier_count; int pool_list;
-    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; } List;
+    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next; } List;
 _Static_assert(offsetof(List,write_cursor)==0x18 && offsetof(List,packet_end)==0x30 &&
                offsetof(List,pipeline_packets)==0x540,"retail command list packet layout");
 enum { ORDER_GLOBAL_BARRIER=192, ORDER_TIMESTAMP_FIRST=193, WIRE_GLOBAL_BARRIER=60, WIRE_TIMESTAMP_WRITE=83, WIRE_TIMESTAMP_RESOLVE=84 };
@@ -258,6 +258,8 @@ static void clear_list(List *l){
         if(op->dst)release(&op->dst->obj);
     }
     l->timestamp_count=0;
+    if(l->timestamp_page)release(&l->timestamp_page->obj);
+    l->timestamp_page=NULL;l->timestamp_next=0;
     l->dispatch_count=0;l->ordered_count=0;l->barrier_count=0;
     if(l->graphics_srv)release(&l->graphics_srv->obj);l->graphics_srv=NULL;l->graphics_srv_offset=0;
     l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
@@ -2178,7 +2180,7 @@ static void timestamp_append(List *l,NativeQueryHeap *heap,Resource *dst,UINT fi
     if(l->timestamp_count>=WH_TIMESTAMP_OPS||l->ordered_count>=sizeof(l->ordered)){l->error=E_INVALIDARG;return;}
     addref(&heap->obj);if(dst)addref(&dst->obj);
     l->ordered[l->ordered_count++]=(uint8_t)(ORDER_TIMESTAMP_FIRST+l->timestamp_count);
-    l->timestamps[l->timestamp_count++]=(TimestampOp){heap,dst,offset,first,count};
+    l->timestamps[l->timestamp_count++]=(TimestampOp){heap,dst,offset,first,count,0};
 }
 static void WINAPI begin_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT index){
     if(!timestamp_recording(l))return;
@@ -2189,14 +2191,15 @@ static void WINAPI end_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind
     if(!timestamp_recording(l)||!timestamp_heap_range(l,heap,kind,index,1))return;
     timestamp_append(l,heap,NULL,index,1,0);
 }
-static int timestamp_destination(List *l,Resource *dst,uint64_t offset,UINT count){
+static int timestamp_destination(List *l,Resource *dst,uint64_t offset,UINT count,int direct_address){
     return child(dst?&dst->obj:NULL,l->obj.parent,RES)&&dst->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
-        dst->state==D3D12_RESOURCE_STATE_COPY_DEST&&!dst->backing&&!dst->retail_addressed&&!dst->reserved&&
+        (dst->state==D3D12_RESOURCE_STATE_COPY_DEST||(direct_address&&dst->va&&dst->state==D3D12_RESOURCE_STATE_COMMON))&&
+        !dst->backing&&!dst->retail_addressed&&!dst->reserved&&
         !dst->mapped&&resource_resident(dst)&&offset%8==0&&range(dst,offset,(uint64_t)count*8);
 }
 static void WINAPI resolve_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT first,UINT count,Resource *dst,uint64_t offset){
     if(!timestamp_recording(l)||!timestamp_heap_range(l,heap,kind,first,count))return;
-    if(!timestamp_destination(l,dst,offset,count)){l->error=E_INVALIDARG;return;}
+    if(!timestamp_destination(l,dst,offset,count,0)){l->error=E_INVALIDARG;return;}
     timestamp_append(l,heap,dst,first,count,offset);
 }
 static void WINAPI retail_cache_barrier(List *l,UINT cache,UINT engines,uint64_t address,uint64_t bytes){
@@ -2314,6 +2317,38 @@ static Resource *retain_addressed_buffer(Device *d,uint64_t address,uint64_t *of
         if(refs<=0||refs==LONG_MAX)found=NULL;else *offset=address-found->guest_va;
     }
     ReleaseSRWLockShared(&d->addressed_lock);return found;
+}
+/* Xbox slot 72: exact timestamp packet (arg=flags=0, mode=1).
+ * Native addresses are borrowed under the same external serialization
+ * contract as compute_view. Reject ambiguous or external mappings.
+ * One lazily allocated pool per recording; each packet is an ordered
+ * EndQuery/Resolve pair. The list and deferred snapshots own the pool. */
+static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UINT mode){
+    if(!timestamp_recording(l))return;
+    if(arg||flags||mode!=1||!address||address%8||
+       l->timestamp_count>WH_TIMESTAMP_OPS-2||l->ordered_count>sizeof(l->ordered)-2){
+        l->error=E_INVALIDARG;return;
+    }
+    Device *d=l->obj.parent;
+    Resource *dst=wh_va_find(&d->va_index,address,8);
+    uint64_t external_offset=0;int ambiguous=0;
+    Resource *external=retain_addressed_buffer(d,address,&external_offset,&ambiguous);
+    if(external)release(&external->obj);
+    if(ambiguous||external||!dst){l->error=E_NOTIMPL;return;}
+    uint64_t offset=address-dst->va;
+    if(!timestamp_destination(l,dst,offset,1,1)){l->error=E_INVALIDARG;return;}
+    if(!l->timestamp_page){
+        D3D12_QUERY_HEAP_DESC desc={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=WH_TIMESTAMP_OPS/2};
+        void *page=NULL;
+        HRESULT hr=native_create_query_heap(d,&desc,&IID_ID3D12QueryHeap,&page);
+        if(FAILED(hr)){l->error=hr;return;}
+        l->timestamp_page=page;
+    }
+    if(l->timestamp_next>=l->timestamp_page->desc.Count){l->error=E_INVALIDARG;return;}
+    UINT index=l->timestamp_next++;
+    timestamp_append(l,l->timestamp_page,NULL,index,1,0);
+    timestamp_append(l,l->timestamp_page,dst,index,1,offset);
+    l->timestamps[l->timestamp_count-1].direct_address=1;
 }
 static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){
     if(!graphics_recording(l))return;
@@ -2627,7 +2662,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->timestamp_count;j++){
             TimestampOp *op=&l->timestamps[j];
-            if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count))fatal("timestamp resolve destination changed");
+            if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count,op->direct_address))fatal("timestamp resolve destination changed");
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
@@ -3004,6 +3039,7 @@ static List *snapshot_list(List *l){
         if(s->images[i].buffer)addref(&s->images[i].buffer->obj);
         if(s->images[i].pipeline)addref(&s->images[i].pipeline->obj);
     }
+    if(s->timestamp_page)addref(&s->timestamp_page->obj);
     for(unsigned i=0;i<s->timestamp_count;i++){
         addref(&s->timestamps[i].heap->obj);
         if(s->timestamps[i].dst)addref(&s->timestamps[i].dst->obj);
@@ -4146,7 +4182,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
-    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
