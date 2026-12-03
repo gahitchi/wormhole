@@ -1,0 +1,25 @@
+name: Native Vulkan Streaming Evidence
+on:
+  push:
+    branches: [mvp/consolidated-streaming-evidence]
+  pull_request:
+    branches: [mvp/consolidated-launch]
+    paths:
+      - 'tools/native-vulkan/launch_supervisor.py'
+      - 'tools/native-vulkan/mvp_runtime.py'
+      - 'tools/native-vulkan/qualify_mvp_local.py'
+      - 'tools/native-vulkan/test_launch_supervisor.py'
+      - '.github/workflows/native-vulkan-streaming-evidence.yml'
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax and supervisor regression controls
+        working-directory: tools/native-vulkan
+        run: |
+          python3 -m py_compile launch_supervisor.py mvp_runtime.py qualify_mvp_local.py test_launch_supervisor.py
+          python3 -m unittest -v test_launch_supervisor

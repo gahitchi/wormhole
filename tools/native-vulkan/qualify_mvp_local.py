@@ -4,7 +4,6 @@
 No dependency installation, title files, or network fetches of Leonida.
 """
 import argparse
-import hashlib
 import json
 import os
 import pathlib
@@ -14,11 +13,8 @@ import sys
 import time
 
 from mvp_runtime import ROOT, compiler_identity, check_revision, capacity_profile
-from launch_supervisor import atomic_json
+from launch_supervisor import atomic_json, digest
 from production_launch import verify_plan
-
-def digest(p):
-    return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)

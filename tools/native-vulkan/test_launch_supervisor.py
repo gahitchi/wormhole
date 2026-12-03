@@ -33,6 +33,8 @@ class Supervisor(unittest.TestCase):
             for _ in range(500):
                 if (pathlib.Path(os.environ["WINEPREFIX"]).parent/"done").exists():
                     print("V06E HOST PASS requests=1",flush=True)
+                    if mode=="validation_error":
+                        print("Vulkan validation ERROR synthetic",flush=True)
                     sys.exit(0)
                 time.sleep(.02)
             sys.exit(9)
@@ -56,6 +58,8 @@ class Supervisor(unittest.TestCase):
                 if mode=="timeout":
                     time.sleep(20)
                 print("GUEST PASS" if mode!="missing_marker" else "unexpected",flush=True)
+                if mode=="duplicate_marker":
+                    print("GUEST PASS",flush=True)
                 (root/"done").touch()
         ''')
         self.server=self.script("wineserver",'''
@@ -121,6 +125,38 @@ class Supervisor(unittest.TestCase):
         with self.assertRaisesRegex(sup.LaunchFailure,"missing guest"):
             self.execute("missing_marker")
         self.assertEqual(self.receipt()["phase"],"receipt_validation")
+
+    def test_duplicate_guest_marker(self):
+        with self.assertRaisesRegex(sup.LaunchFailure,"repeated marker"):
+            self.execute("duplicate_marker")
+        self.assertFalse(self.receipt()["passed"])
+
+    def test_host_validation_error(self):
+        with self.assertRaisesRegex(sup.LaunchFailure,"Vulkan validation failure"):
+            self.execute("validation_error")
+        self.assertFalse(self.receipt()["passed"])
+
+    def test_streaming_counts_and_identity(self):
+        path=self.root/"large.log"
+        with path.open("wb") as f:
+            f.write(b"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU\r\n")
+            for _ in range(4096):
+                f.write(b"x"*2048+b"\n")
+            f.write(b"GUEST PASS\r\nGUEST PASS extra\nNATIVE NATIVE\nGUEST PASS")
+        exact,fragments,prefix=sup.scan_log(
+            path,exact=("GUEST PASS",),fragments=("NATIVE","absent"),
+            prefixes=("selected_identity ","missing"))
+        self.assertEqual(exact,{"GUEST PASS":2})
+        self.assertEqual(fragments,{"NATIVE":2,"absent":0})
+        self.assertIn("device=28e1",prefix["selected_identity "])
+        self.assertIsNone(prefix["missing"])
+
+    def test_oversized_record_rejected(self):
+        path=self.root/"oversized.log"
+        path.write_text("x"*(sup.MAX_LOG_LINE+1))
+        with self.assertRaisesRegex(sup.LaunchFailure,"oversized"):
+            sup.scan_log(path,fragments=("PASS",))
+        self.assertIn("oversized",sup.first_diagnostic([path])["line"])
 
     def test_timeout(self):
         with self.assertRaisesRegex(sup.LaunchFailure,"guest execution timeout"):
