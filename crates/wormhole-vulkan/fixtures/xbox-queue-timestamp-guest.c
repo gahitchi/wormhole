@@ -39,7 +39,7 @@ typedef void (WINAPI *TimestampAt)(void *,UINT64,UINT,UINT,UINT);
 typedef void (WINAPI *Copy)(void *,void *,UINT64,void *,UINT64,UINT64);
 #define METHOD(obj,index,type) ((type)(*(Slot **)(obj))[index])
 #define CHECK(test) do{if(!(test)){fprintf(stderr,"timestamp control failed line %d\n",__LINE__);return 1;}}while(0)
-static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,int retail_callbacks){
     void *heap=NULL,*alloc=NULL,*list=NULL,*dst=NULL;
     D3D12_QUERY_HEAP_DESC hd={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=2};
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_READBACK,.CreationNodeMask=1,.VisibleNodeMask=1};
@@ -48,8 +48,11 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
     CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
     unsigned callback_context=0x1234;
-    METHOD(alloc,9,RegisterAlloc)(alloc,(uintptr_t)&unexpected_alloc_callback,(uintptr_t)&callback_context);
-    CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
+    /* Slot 9 is a retail-only extension; base-device controls must not call it. */
+    if(retail_callbacks){
+        METHOD(alloc,9,RegisterAlloc)(alloc,(uintptr_t)&unexpected_alloc_callback,(uintptr_t)&callback_context);
+        CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
+    }
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
     CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
     METHOD(list,28,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
@@ -78,7 +81,7 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     CHECK(callback_invocations==0&&callback_context==0x1234);
-    printf("V07 ALLOCATOR CALLBACK NATIVE PASS type=%u invoked=0\n",(unsigned)type);
+    if(retail_callbacks)printf("V07 ALLOCATOR CALLBACK NATIVE PASS type=%u invoked=0\n",(unsigned)type);
     printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
     return 0;
 }
@@ -254,7 +257,7 @@ static int base_control(Factory create){
         CHECK(QueryPerformanceCounter(&after));
         if(calibrated==S_OK)CHECK(cpu>=(UINT64)before.QuadPart&&cpu<=(UINT64)after.QuadPart);
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
-        CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+        CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
@@ -304,7 +307,7 @@ int main(void){
         }
         if(i==0||i==2){
             D3D12_COMMAND_LIST_TYPE type=i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
-            CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+            CHECK(!query_control(dev,q,type,1));CHECK(!address_control(dev,q,type));
             if(getenv("WORMHOLE_TEST_EXTERNAL_TIMESTAMP"))CHECK(!external_control(dev,q,type));
         }
         CHECK(!METHOD(q,2,Release)(q));
