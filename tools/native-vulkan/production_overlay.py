@@ -14,6 +14,7 @@ import pathlib
 import tempfile
 
 import mvp_runtime as mvp
+import typed_candidate
 from audit_mvp_imports import imports
 from check_mvp_exports import verify as native_exports, exports
 from reconcile_mvp_dependencies import ACCEPTED_XMEM, XMEM
@@ -63,8 +64,19 @@ def audit_modules(modules, native, memory):
                 "inventory does not include the reviewed main executable imports")
     return records
 
-def verify_overlay(overlay, bundle, revision, software):
-    manifest = mvp.verify_bundle(bundle, revision, software)
+def bundle_source(bundle, revision, software, typed_run=None):
+    if typed_run is None:
+        manifest = mvp.verify_bundle(bundle, revision, software)
+        return bundle/"d3d12_xs_native.dll", manifest["files"]["d3d12_xs_native.dll"], {
+            "bundle_manifest_sha256":mvp.sha(bundle/"manifest.json")}
+    mvp.require(software is True,"typed CI bundle has software-only provenance")
+    manifest = typed_candidate.verify_bundle(bundle,revision,typed_run)
+    return bundle/"d3d12_xs.dll",manifest["files"]["d3d12_xs.dll"],{
+        "typed_candidate_checksums_sha256":manifest["checksums_sha256"],
+        "typed_candidate_run_id":typed_run}
+
+def verify_overlay(overlay, bundle, revision, software, *, typed_run=None):
+    _, provider_hash, provenance = bundle_source(bundle,revision,software,typed_run)
     mvp.require(overlay.is_dir() and not overlay.is_symlink(),"invalid overlay")
     entries = {p.name:p for p in overlay.iterdir()}
     mvp.require(set(entries)==FILES|{"manifest.json"},"overlay inventory mismatch")
@@ -72,20 +84,23 @@ def verify_overlay(overlay, bundle, revision, software):
     receipt = json.loads(entries["manifest.json"].read_text())
     mvp.require(receipt.get("format")==FORMAT and receipt.get("revision")==revision and
                 receipt.get("backend")=="native-vulkan" and receipt.get("software") is software and
-                receipt.get("bundle_manifest_sha256")==mvp.sha(bundle/"manifest.json") and
+                all(receipt.get(k)==v for k,v in provenance.items()) and
                 receipt.get("title_execution_authorized") is False and
                 receipt.get("title_execution_verified") is False and
-                receipt.get("files")=={"d3d12_xs.dll":manifest["files"]["d3d12_xs_native.dll"],
+                receipt.get("files")=={"d3d12_xs.dll":provider_hash,
                                        "xmem.dll":ACCEPTED_XMEM},"overlay identity mismatch")
     for name in FILES:
         mvp.require(mvp.sha(entries[name])==receipt["files"][name],"overlay hash mismatch: "+name)
-    native_exports(entries["d3d12_xs.dll"])
+    if typed_run is None:
+        native_exports(entries["d3d12_xs.dll"])
+    else:
+        native_exports(entries["d3d12_xs.dll"],bvh_extension=True)
     xmem_exports(entries["xmem.dll"])
     return receipt
 
-def prepare(bundle, revision, software, xmem, modules, out):
-    manifest = mvp.verify_bundle(bundle,revision,software)
-    native = native_exports(bundle/"d3d12_xs_native.dll")
+def prepare(bundle, revision, software, xmem, modules, out, *, typed_run=None):
+    provider, provider_hash, provenance = bundle_source(bundle,revision,software,typed_run)
+    native = native_exports(provider) if typed_run is None else native_exports(provider,bvh_extension=True)
     memory = xmem_exports(xmem)
     records = audit_modules(modules,native,memory)
     mvp.require(not out.exists() and out!=bundle and bundle not in out.parents and
@@ -94,17 +109,17 @@ def prepare(bundle, revision, software, xmem, modules, out):
     with tempfile.TemporaryDirectory(prefix=".production-overlay-",dir=out.parent) as tmp:
         stage = pathlib.Path(tmp)/"overlay"
         stage.mkdir(mode=0o700)
-        mvp.copy_file(bundle/"d3d12_xs_native.dll",stage/"d3d12_xs.dll")
+        mvp.copy_file(provider,stage/"d3d12_xs.dll")
         mvp.copy_file(xmem,stage/"xmem.dll")
         receipt = {"format":FORMAT,"revision":revision,"backend":"native-vulkan",
-                   "software":software,"bundle_manifest_sha256":mvp.sha(bundle/"manifest.json"),
-                   "files":{"d3d12_xs.dll":manifest["files"]["d3d12_xs_native.dll"],
+                   "software":software,**provenance,
+                   "files":{"d3d12_xs.dll":provider_hash,
                             "xmem.dll":ACCEPTED_XMEM},
                    "static_imports":records,"dynamic_lookup_verified":False,
                    "com_slots_verified":False,"title_execution_authorized":False,
                    "title_execution_verified":False}
         (stage/"manifest.json").write_text(json.dumps(receipt,indent=2)+"\n")
-        verify_overlay(stage,bundle,revision,software)
+        verify_overlay(stage,bundle,revision,software,typed_run=typed_run)
         mvp.require(not out.exists(),"output appeared during staging")
         stage.rename(out)
     print("MVP PRODUCTION OVERLAY PASS providers=2 title_execution=0")
@@ -118,9 +133,10 @@ def main():
     p.add_argument("--xmem",type=pathlib.Path,required=True)
     p.add_argument("--module",type=pathlib.Path,action="append",required=True)
     p.add_argument("--out",type=pathlib.Path,required=True)
+    p.add_argument("--typed-ci-run",help="Use exact typed candidate artifact from this CI run; requires --software")
     a=p.parse_args()
     mvp.check_revision(a.revision)
-    prepare(a.bundle.resolve(),a.revision,a.software,a.xmem,a.module,a.out.absolute())
+    prepare(a.bundle.absolute(),a.revision,a.software,a.xmem,a.module,a.out.absolute(),typed_run=a.typed_ci_run)
 
 if __name__=="__main__":
     main()
