@@ -16,8 +16,55 @@ typedef HRESULT (WINAPI *CreateQueue)(void *,const D3D12_COMMAND_QUEUE_DESC *,co
 typedef HRESULT (WINAPI *ComputeQueue)(void *,const uint32_t *,const GUID *,void **);
 typedef HRESULT (WINAPI *Frequency)(void *,UINT64 *);
 typedef ULONG (WINAPI *Release)(void *);
+typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_QUERY_HEAP_DESC *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateList)(void *,const UINT *,void *,void *,const GUID *,void **);
+typedef HRESULT (WINAPI *CreateRes)(void *,const D3D12_HEAP_PROPERTIES *,D3D12_HEAP_FLAGS,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef HRESULT (WINAPI *NoArg)(void *);
+typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
+typedef void (WINAPI *QueryCmd)(void *,void *,D3D12_QUERY_TYPE,UINT);
+typedef void (WINAPI *ResolveCmd)(void *,void *,D3D12_QUERY_TYPE,UINT,UINT,void *,UINT64);
+typedef void (WINAPI *Execute)(void *,UINT,void *const *);
+typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
+typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
 #define METHOD(obj,index,type) ((type)(*(Slot **)(obj))[index])
 #define CHECK(test) do{if(!(test)){fprintf(stderr,"timestamp control failed line %d\n",__LINE__);return 1;}}while(0)
+static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    void *heap=NULL,*alloc=NULL,*list=NULL,*dst=NULL;
+    D3D12_QUERY_HEAP_DESC hd={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=2};
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_READBACK,.CreationNodeMask=1,.VisibleNodeMask=1};
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    METHOD(list,28,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
+    CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,2);
+    CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,dst,1);
+    CHECK(METHOD(list,9,NoArg)(list)==E_INVALIDARG);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
+    METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,1);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,dst,0);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,2,dst,16);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(METHOD(heap,2,Release)(heap)==4);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    void *mapped=NULL;D3D12_RANGE read={0,32},written={0,0};
+    CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+    CHECK(!memcmp(mapped,(const unsigned char *)mapped+16,16));
+    METHOD(dst,9,Unmap)(dst,0,&written);
+    CHECK(!METHOD(list,2,Release)(list));
+    CHECK(!METHOD(dst,2,Release)(dst));
+    CHECK(!METHOD(alloc,2,Release)(alloc));
+    printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
@@ -42,6 +89,7 @@ int main(void){
         CHECK(frequency(q,&hz)==S_OK&&hz);
         CHECK(frequency(q,&repeat)==S_OK&&repeat==hz);
         if(i==0)expected=hz;else CHECK(hz==expected);
+        if(i==0||i==2)CHECK(!query_control(dev,q,i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));

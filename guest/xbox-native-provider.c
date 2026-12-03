@@ -61,6 +61,8 @@ typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute; } Pipeline;
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
+typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; } TimestampOp;
+#define WH_TIMESTAMP_OPS 63u
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
@@ -69,10 +71,10 @@ typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs ar
 typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     uint8_t reserved2[0x540-0x38],pipeline_packets[32];
     unsigned barrier_count; int pool_list;
-    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; } List;
+    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; } List;
 _Static_assert(offsetof(List,write_cursor)==0x18 && offsetof(List,packet_end)==0x30 &&
                offsetof(List,pipeline_packets)==0x540,"retail command list packet layout");
-enum { ORDER_GLOBAL_BARRIER=192, WIRE_GLOBAL_BARRIER=60 };
+enum { ORDER_GLOBAL_BARRIER=192, ORDER_TIMESTAMP_FIRST=193, WIRE_GLOBAL_BARRIER=60, WIRE_TIMESTAMP_WRITE=83, WIRE_TIMESTAMP_RESOLVE=84 };
 typedef struct { Obj obj; WhFence backing; } Fence;
 static Slot dev_vt[160],res_vt[32],alloc_vt[16],list_vt[149],queue_vt[64],fence_vt[16],heap_vt[16],root_vt[8],pipeline_vt[14],memory_heap_vt[11];
 /* The Xbox Device11 startup ABI dispatches different queue methods and
@@ -251,6 +253,11 @@ static void clear_list(List *l){
     if(l->uav)release(&l->uav->obj);l->uav=NULL;
     clear_args(&l->args);
     for(unsigned i=0;i<l->dispatch_count;i++){release(&l->dispatches[i].pipeline->obj);if(l->dispatches[i].uav)release(&l->dispatches[i].uav->obj);clear_args(&l->dispatches[i].args);}
+    for(unsigned i=0;i<l->timestamp_count;i++){
+        TimestampOp *op=&l->timestamps[i];release(&op->heap->obj);
+        if(op->dst)release(&op->dst->obj);
+    }
+    l->timestamp_count=0;
     l->dispatch_count=0;l->ordered_count=0;l->barrier_count=0;
     if(l->graphics_srv)release(&l->graphics_srv->obj);l->graphics_srv=NULL;l->graphics_srv_offset=0;
     l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
@@ -2153,6 +2160,45 @@ static int state_recording(List *l,int compute){
     if(l->phase!=OPEN||FAILED(l->error)||(!direct&&(!compute||l->allocator->type!=D3D12_COMMAND_LIST_TYPE_COMPUTE))||(compute&&!l->obj.parent->compute_enabled)){l->error=E_NOTIMPL;return 0;}
     return 1;
 }
+/* Xbox list slots 28/29/30, independently reviewed against the pinned
+ * upstream ABI. Timestamp EndQuery writes a tick; BeginQuery is invalid.
+ * Only direct/compute lists and native, non-external buffers are admitted. */
+static int timestamp_heap_range(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT first,UINT count){
+    if(!child(heap?&heap->obj:NULL,l->obj.parent,QUERYHEAP)||!count||
+       first>=heap->desc.Count||count>heap->desc.Count-first){l->error=E_INVALIDARG;return 0;}
+    if(kind!=D3D12_QUERY_TYPE_TIMESTAMP||heap->desc.Type!=D3D12_QUERY_HEAP_TYPE_TIMESTAMP){
+        l->error=E_NOTIMPL;return 0;
+    }
+    return 1;
+}
+static int timestamp_recording(List *l){
+    return state_recording(l,l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE);
+}
+static void timestamp_append(List *l,NativeQueryHeap *heap,Resource *dst,UINT first,UINT count,uint64_t offset){
+    if(l->timestamp_count>=WH_TIMESTAMP_OPS||l->ordered_count>=sizeof(l->ordered)){l->error=E_INVALIDARG;return;}
+    addref(&heap->obj);if(dst)addref(&dst->obj);
+    l->ordered[l->ordered_count++]=(uint8_t)(ORDER_TIMESTAMP_FIRST+l->timestamp_count);
+    l->timestamps[l->timestamp_count++]=(TimestampOp){heap,dst,offset,first,count};
+}
+static void WINAPI begin_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT index){
+    if(!timestamp_recording(l))return;
+    if(!child(heap?&heap->obj:NULL,l->obj.parent,QUERYHEAP)||index>=heap->desc.Count){l->error=E_INVALIDARG;return;}
+    l->error=kind==D3D12_QUERY_TYPE_TIMESTAMP?E_INVALIDARG:E_NOTIMPL;
+}
+static void WINAPI end_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT index){
+    if(!timestamp_recording(l)||!timestamp_heap_range(l,heap,kind,index,1))return;
+    timestamp_append(l,heap,NULL,index,1,0);
+}
+static int timestamp_destination(List *l,Resource *dst,uint64_t offset,UINT count){
+    return child(dst?&dst->obj:NULL,l->obj.parent,RES)&&dst->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
+        dst->state==D3D12_RESOURCE_STATE_COPY_DEST&&!dst->backing&&!dst->retail_addressed&&!dst->reserved&&
+        !dst->mapped&&resource_resident(dst)&&offset%8==0&&range(dst,offset,(uint64_t)count*8);
+}
+static void WINAPI resolve_query(List *l,NativeQueryHeap *heap,D3D12_QUERY_TYPE kind,UINT first,UINT count,Resource *dst,uint64_t offset){
+    if(!timestamp_recording(l)||!timestamp_heap_range(l,heap,kind,first,count))return;
+    if(!timestamp_destination(l,dst,offset,count)){l->error=E_INVALIDARG;return;}
+    timestamp_append(l,heap,dst,first,count,offset);
+}
 static void WINAPI retail_cache_barrier(List *l,UINT cache,UINT engines,uint64_t address,uint64_t bytes){
     (void)cache;(void)engines;
     if (!state_recording(l,l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE))return;
@@ -2574,11 +2620,15 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
-    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0;
+    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,total_timestamps=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
-        total_barriers+=l->barrier_count;
-        if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
+        total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
+        if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
+        for(unsigned j=0;j<l->timestamp_count;j++){
+            TimestampOp *op=&l->timestamps[j];
+            if(op->dst&&!timestamp_destination(l,op->dst,op->offset,op->count))fatal("timestamp resolve destination changed");
+        }
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
@@ -2593,7 +2643,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
     }
     if(external){
-        if(total_dispatch||total_copy)fatal("external texture/root mixed submission unsupported");
+        if(total_dispatch||total_copy||total_timestamps)fatal("external texture/root mixed submission unsupported");
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("external texture queue wait failed");}
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             unsigned index=lists[i]->ordered[j];
@@ -2623,9 +2673,10 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // Mixed operations travel as one ordered wire packet. The host
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
-    int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!total_barriers;
-    if(kinds>1||inline_count||asynchronous||total_barriers){
-        size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers;
+    int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!total_barriers&&!total_timestamps;
+    if(kinds>1||inline_count||asynchronous||total_barriers||total_timestamps){
+        size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps;
+        if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
         // Every transmitted record, including unused wire words, is zeroed.
         uint8_t local[4096];
@@ -2635,13 +2686,23 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         memset(packet,0,bytes);
         size_t n=0;unsigned previous=0,groups=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
-            List *l=lists[i];unsigned op=l->ordered[j],kind=op==ORDER_GLOBAL_BARRIER?WIRE_GLOBAL_BARRIER:op>=128?21:op>=64?38:16;
+            List *l=lists[i];unsigned op=l->ordered[j];
+            unsigned kind;
+            if(op>=ORDER_TIMESTAMP_FIRST){
+                unsigned index=op-ORDER_TIMESTAMP_FIRST;
+                if(index>=l->timestamp_count)fatal("invalid timestamp order");
+                kind=l->timestamps[index].dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE;
+            }else kind=op==ORDER_GLOBAL_BARRIER?WIRE_GLOBAL_BARRIER:op>=128?21:op>=64?38:16;
             if(kind==21&&!l->images[op-128].words[0])continue;
             if(kind==38&&l->dispatches[op-64].pipeline->root->inline_abi)kind=42;
             if(kind!=previous){groups++;previous=kind;}
             uint8_t *p=packet+n*56;wh_put64(p,kind);p+=8;
             if(kind==WIRE_GLOBAL_BARRIER){n++;continue;}
-            if(kind==42){
+            if(kind==WIRE_TIMESTAMP_WRITE||kind==WIRE_TIMESTAMP_RESOLVE){
+                TimestampOp *c=&l->timestamps[op-ORDER_TIMESTAMP_FIRST];
+                wh_put64(p,c->heap->id);wh_put64(p+8,c->first);
+                if(c->dst){wh_put64(p+16,c->count);wh_put64(p+24,c->dst->id);wh_put64(p+32,c->offset);}
+            }else if(kind==42){
                 ComputeDispatch *c=&l->dispatches[op-64];wh_put64(p,c->pipeline->id);
                 for(unsigned k=0;k<32;k++){
                     uint8_t *arg=packet+(++n)*56;wh_put64(arg,43);
@@ -2942,6 +3003,10 @@ static List *snapshot_list(List *l){
         addref(&s->images[i].image->obj);
         if(s->images[i].buffer)addref(&s->images[i].buffer->obj);
         if(s->images[i].pipeline)addref(&s->images[i].pipeline->obj);
+    }
+    for(unsigned i=0;i<s->timestamp_count;i++){
+        addref(&s->timestamps[i].heap->obj);
+        if(s->timestamps[i].dst)addref(&s->timestamps[i].dst->obj);
     }
     if(s->root)addref(&s->root->obj);
     if(s->compute_root)addref(&s->compute_root->obj);
@@ -4081,6 +4146,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
