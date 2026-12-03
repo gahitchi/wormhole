@@ -387,6 +387,8 @@ type RootData=(u64,[u8;128]);
 // VkSampler until the immutable batch has been retired.
 enum TypedDescriptorPin {
     Image { _view:std::sync::Arc<RegisteredView> },
+    // Store retains the buffer through the batch's resource identity.
+    Uniform,
     Sampler { device:Device, handle:vk::Sampler },
 }
 impl Drop for TypedDescriptorPin{
@@ -535,7 +537,7 @@ pub(crate) struct Store{
     raytrace:Option<crate::raytrace::NativeBuilder>,
     blas:BTreeMap<u64,crate::raytrace::NativeBlas>,
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,props:vk::PhysicalDeviceMemoryProperties,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,robust_uniform:bool,props:vk::PhysicalDeviceMemoryProperties,
     retail_raster:Option<(crate::programs::Package,crate::gpu::RetailRaster)>,
     retail_handles:BTreeMap<u64,crate::gpu::RetailRasterKey>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
@@ -545,7 +547,7 @@ pub(crate) struct Store{
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,robust_uniform:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let raytrace=if raytrace{Some(crate::raytrace::NativeBuilder::new(instance,physical,device)?)}else{None};
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
@@ -595,7 +597,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,robust_uniform,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -653,7 +655,7 @@ impl Store{
         let mut transitions=Vec::new();
         let mut snapshot_bytes=self.evicted_bytes;
         for &id in ids{
-            if !unique.insert(id)||self.heaps.contains_key(&id){return Err(Error::Invalid);}
+            if !unique.insert(id)||self.heaps.contains_key(&id)||(!make&&self.uniform_pinned(id)){return Err(Error::Invalid);}
             let evicted=self.evicted.get(&id);
             let b=self.live.get(&id);
             let size=match (b,evicted){
@@ -730,6 +732,7 @@ impl Store{
     fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
+        if self.robust_uniform{usage|=vk::BufferUsageFlags::UNIFORM_BUFFER;}
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER;}
         if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
@@ -850,6 +853,7 @@ impl Store{
         self.release_heap_if_unused(id)
     }
     pub(crate) fn placed_destroy(&mut self,id:u64)->Result<()>{
+        if self.uniform_pinned(id){return Err(Error::Invalid);}
         if self.tile_views.contains_key(&id){self.drain()?;let v=self.tile_views.remove(&id).ok_or(Error::Backend)?;unsafe{self.device.destroy_buffer(v.handle,None);}return Ok(());}
         if self.table_snapshots.values().any(|&(backing,_,_,_)|backing==id){return Err(Error::Invalid);}
         if let Some(&(_,_,_,slot))=self.table_snapshots.get(&id){
@@ -1793,15 +1797,62 @@ impl Store{
         Ok(masks)
     }
 
+    pub(crate) fn typed_binding_masks(&self,pipeline:u64)->Result<[u32;3]>{
+        use crate::retail_descriptor::{Kind,Source};
+        let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let plan=self.retail_compute.as_ref().and_then(|lib|lib.typed_plan(index)).ok_or(Error::Invalid)?;
+        let mut masks=[0;3];
+        for r in plan.requirements(){
+            if matches!(r.source,Source::StaticSampler{..})&&r.binding.kind==Kind::Sampler{continue;}
+            let Source::Table{root_parameter:0,byte_offset}=r.source else{return Err(Error::Invalid)};
+            let access=match r.binding.kind{Kind::SampledImage=>0,Kind::StorageImage=>1,Kind::UniformBuffer=>2,_=>return Err(Error::Invalid)};
+            masks[access]|=1u32.checked_shl(byte_offset/32).ok_or(Error::Limit)?;
+        }
+        if masks[2]!=0&&!self.robust_uniform{return Err(Error::Invalid);}
+        Ok(masks)
+    }
+
+    fn uniform_pinned(&self,id:u64)->bool{
+        self.image_batches.values().any(|b|b.batch.snapshot().writes().iter().any(|w|
+            matches!(w.view,crate::retail_descriptor::View::Uniform{resource,..} if resource.id==id)))
+    }
+
+    // Explicit native wire record, NOT a decoded console V# or GPU VA.
+    // Words 0..5 are little-endian pairs for logical handle, offset and range.
+    fn resolve_uniform(&self,key:&crate::descriptor::Key)->Option<crate::retail_vk_descriptor::Resolved<TypedDescriptorPin>>{
+        use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
+        if !self.robust_uniform||key[6]!=0x57484342||key[7]!=0{return None;}
+        let wide=|i:usize|u64::from(key[i])|(u64::from(key[i+1])<<32);
+        let (id,offset,bytes)=(wide(0),wide(2),wide(4));
+        if id==0||offset%16!=0||bytes==0||bytes%16!=0||bytes>65536{return None;}
+        let (buffer,base,resource_bytes)=if let Some(p)=self.placed.get(&id){
+            let b=self.live.get(&p.heap)?;
+            (b,b.offset.checked_add(p.offset)?,p.size)
+        }else{
+            if self.heaps.contains_key(&id){return None;}
+            let b=self.live.get(&id)?;
+            (b,b.offset,b.size)
+        };
+        if offset.checked_add(bytes)?>resource_bytes{return None;}
+        let buffer_bytes=if buffer.arena_slot.is_some(){self.arena.as_ref()?.backing.size}else{buffer.size};
+        Some(vd::Resolved{view:rd::View::Uniform{resource:rd::Resource{id,generation:id},offset,bytes,resource_bytes},
+            native:vd::NativeView::Uniform{buffer:buffer.handle,base,buffer_bytes},
+            pin:std::sync::Arc::new(TypedDescriptorPin::Uniform)})
+    }
+
     pub(crate) fn capture_image_table(&mut self,pipeline:u64,table:&[crate::descriptor::Key])->Result<u64>{
+        self.image_binding_masks(pipeline)?;
+        self.capture_typed_table(pipeline,table)
+    }
+    pub(crate) fn capture_typed_table(&mut self,pipeline:u64,table:&[crate::descriptor::Key])->Result<u64>{
         use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
         if self.image_batches.len()>=256{return Err(Error::Limit);}
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
-        let plan=lib.image_sampler_plan(index).ok_or(Error::Invalid)?;
+        let plan=lib.typed_plan(index).ok_or(Error::Invalid)?;
         let native=lib.pipeline(index).ok_or(Error::Invalid)?;
-        let masks=self.image_binding_masks(pipeline)?;
-        if table.len()!=(32-(masks[0]|masks[1]).leading_zeros()) as usize{return Err(Error::Invalid);}
+        let masks=self.typed_binding_masks(pipeline)?;
+        if table.len()!=(32-(masks[0]|masks[1]|masks[2]).leading_zeros()) as usize{return Err(Error::Invalid);}
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
         let error=|e|match e{vd::Error::Vulkan(v)=>Error::from(v),_=>Error::Invalid};
         let layout=unsafe{vd::Layout::new(&self.device,plan.clone(),&limits)}.map_err(error)?;
@@ -1829,6 +1880,7 @@ impl Store{
             let slot=byte_offset/32;
             let write=(masks[1]>>slot)&1!=0;
             let key=table.get(slot as usize)?;
+            if (masks[2]>>slot)&1!=0{return self.resolve_uniform(key);}
             let view=self.resolve_descriptor_view(key,if write{2}else{1})?;
             let resource=view.view.resource().id;
             let image=self.images.get(&resource)?;
@@ -2423,7 +2475,10 @@ impl Store{
                             let (resource,first_mip,mips,first_layer,layers)=match w.view{
                                 crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=>(resource,first_mip,mips,first_layer,layers),
                                 crate::retail_descriptor::View::Sampler{..}=>continue,
-                                _=>return Err(Error::Invalid),
+                                crate::retail_descriptor::View::Uniform{resource,..}=>{
+                                    if !self.live.contains_key(&resource.id)&&!self.placed.contains_key(&resource.id){return Err(Error::Invalid);}
+                                    continue;
+                                },
                             };
                             let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
                             if image.dimension.is_line(){
@@ -2783,6 +2838,7 @@ impl Store{
         Ok(())
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.uniform_pinned(id){return Err(Error::Invalid);}
         if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
