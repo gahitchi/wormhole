@@ -9,7 +9,8 @@ int main(void){
     Device d={0};d.obj.refs=1;d.compute_enabled=1;d.inline_roots=1;
     CHECK(wh_rpc_connect(&d.rpc));uint8_t b[544]={0},reply[8];
     const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
-    const int raster=test_mode&&!strcmp(test_mode,"mixed-raster");
+    const int present=test_mode&&!strcmp(test_mode,"mixed-present");
+    const int raster=present||(test_mode&&!strcmp(test_mode,"mixed-raster"));
     if(raster)wh_put32(b,34); // graphics + buffer device address
     CALL(1,b,4,NULL,0);
     FILE *f=fopen("request.bin","rb");CHECK(f);
@@ -32,8 +33,9 @@ int main(void){
     const int array=tiled&&!strcmp(mode,"tiled-array");
     const int raw=tiled||(mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane")));
     const int plane=tiled||(raw&&!strcmp(mode,"raw-plane"));
-    BYTE *memory[4]={0};Resource *images[2]={0};
-    for(unsigned i=0;i<(external_buffer?4u:3u);i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
+    BYTE *memory[5]={0};Resource *images[2]={0};
+    unsigned memories=present?5u:external_buffer?4u:3u;
+    for(unsigned i=0;i<memories;i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
     uint64_t extent[2],align;
     for(unsigned i=0;i<2;i++){
         D3D12_RESOURCE_DESC shape={.Dimension=(!i&&plane)?D3D12_RESOURCE_DIMENSION_TEXTURE2D:D3D12_RESOURCE_DIMENSION_TEXTURE1D,
@@ -114,7 +116,12 @@ int main(void){
         memcpy(records+16,raw_words,32);
         CHECK(images[0]->obj.refs==1);
     }
-    Root *raster_root=NULL;Pipeline raster_pipeline={0};Resource target={0};
+    Root *raster_root=NULL;Pipeline raster_pipeline={0};Resource target={0};Resource *external_present=NULL;
+    if(present){
+        D3D12_RESOURCE_DESC pshape={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
+            .Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},.Layout=(D3D12_TEXTURE_LAYOUT)256};
+        CHECK(SUCCEEDED(retail_address_texture(&d,(uintptr_t)memory[4],&pshape,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,&IID_ID3D12Resource,(void **)&external_present)));
+    }
     Resource staging[3]={0};
     if(raster){
         f=fopen("raster-request.bin","rb");CHECK(f);
@@ -209,6 +216,15 @@ int main(void){
     DWORD old;CHECK(VirtualProtect(memory[1],4096,PAGE_NOACCESS,&old));
     CHECK(FAILED(typed_texture_preflight(t)));CHECK(VirtualProtect(memory[1],4096,old,&old));
     Queue q={0};q.obj.parent=&d;q.type=alloc.type;List *submitted[]={&list};
+    RetailQueue retail_q={0};retail_q.core=&q;
+    if(present){
+        Resource *src[]={&target};PresentPlane plane={.token=99,.resource_count=1,.resources=src};
+        CHECK(FAILED(retail_present(&retail_q,1,&plane,NULL))); // wrong state
+        src[0]=external_present;
+        DWORD protection;CHECK(VirtualProtect(memory[4],4096,PAGE_NOACCESS,&protection));
+        CHECK(FAILED(retail_present(&retail_q,1,&plane,NULL)));
+        CHECK(VirtualProtect(memory[4],4096,protection,&protection));
+    }
     for(unsigned pass=0;pass<2;pass++){
         float input[32],initial[32],output[32],params[8];float mul=pass?3.0f:2.0f,add=pass?7.0f:1.0f;
         for(unsigned j=0;j<32;j++){input[j]=(float)j+(float)pass*100;initial[j]=(float)j-200-(float)pass*100;}
@@ -265,6 +281,34 @@ int main(void){
                 wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
                 for(unsigned x=0;x<4;x++)CHECK(rgba[4*x]==(pass?0:255)&&rgba[4*x+1]==(pass?255:0)&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
             }
+            if(present){
+                // Record and execute the real presentation transition.
+                List p={0};p.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};p.phase=OPEN;p.allocator=&alloc;
+                D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+                tr.Transition.pResource=(ID3D12Resource *)&target;tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+                transition(&p,1,&tr);CHECK(SUCCEEDED(close_list(&p)));List *p_lists[]={&p};execute_now(&q,1,p_lists);
+                Resource *src[]={&target};PresentPlane plane={.token=100+2*pass,.resource_count=1,.resources=src};
+                CHECK(SUCCEEDED(retail_present(&retail_q,1,&plane,NULL)));
+                clear_list(&p);p.phase=OPEN;
+                tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
+                transition(&p,1,&tr);CHECK(SUCCEEDED(close_list(&p)));execute_now(&q,1,p_lists);clear_list(&p);
+                // The next frame comes from fresh CPU linear backing,
+                // using a distinguishable pixel pattern and the same WSI.
+                for(unsigned y=0;y<2;y++)for(unsigned x=0;x<4;x++){
+                    uint8_t pixel[4]={0,0,(uint8_t)(pass?127:255),255};
+                    memcpy(memory[4]+y*16+x*4,pixel,4);
+                }
+                src[0]=external_present;plane.token++;
+                CHECK(SUCCEEDED(retail_present(&retail_q,1,&plane,NULL)));
+                // Verify native shadow bytes, independent of successful WSI.
+                uint64_t row[]={2,external_present->id,staging[2].id,0,256,0};
+                for(unsigned k=0;k<6;k++)wh_put64(b+k*8,row[k]);CALL(21,b,48,NULL,0);
+                for(unsigned y=0;y<2;y++){
+                    wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
+                    for(unsigned x=0;x<4;x++)CHECK(rgba[x*4]==0&&rgba[x*4+1]==0&&rgba[x*4+2]==(pass?127:255)&&rgba[x*4+3]==255);
+                }
+            }
         }
     }
     clear_list(&list);free(list.dispatches);
@@ -277,10 +321,12 @@ int main(void){
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
     release(&images[0]->obj);release(&images[1]->obj);release(&cb->obj);
     if(external_buffer){CHECK(external->obj.refs==1);release(&external->obj);}
-    for(unsigned i=0;i<(external_buffer?4u:3u);i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
+    if(present){CHECK(external_present->obj.refs==1);release(&external_present->obj);}
+    for(unsigned i=0;i<memories;i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
+    if(present)puts("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2");
     if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
     else if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
     else if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
