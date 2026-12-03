@@ -15,6 +15,7 @@ typedef HRESULT (WINAPI *ConfigureVm)(void *);
 typedef HRESULT (WINAPI *CreateQueue)(void *,const D3D12_COMMAND_QUEUE_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *ComputeQueue)(void *,const uint32_t *,const GUID *,void **);
 typedef HRESULT (WINAPI *Frequency)(void *,UINT64 *);
+typedef HRESULT (WINAPI *Calibration)(void *,UINT64 *,UINT64 *);
 typedef ULONG (WINAPI *Release)(void *);
 typedef HRESULT (WINAPI *CreateHeap)(void *,const D3D12_QUERY_HEAP_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreateAlloc)(void *,D3D12_COMMAND_LIST_TYPE,const GUID *,void **);
@@ -132,6 +133,21 @@ int main(void){
         CHECK(frequency(q,&hz)==S_OK&&hz);
         CHECK(frequency(q,&repeat)==S_OK&&repeat==hz);
         if(i==0)expected=hz;else CHECK(hz==expected);
+        Calibration calibrate=METHOD(q,19,Calibration);
+        UINT64 gpu=UINT64_MAX,cpu=UINT64_MAX;
+        CHECK(calibrate(q,NULL,&cpu)==E_INVALIDARG&&cpu==UINT64_MAX);
+        CHECK(calibrate(q,&gpu,&gpu)==E_INVALIDARG&&gpu==UINT64_MAX);
+        LARGE_INTEGER before,after;
+        CHECK(QueryPerformanceCounter(&before));
+        HRESULT calibrated=calibrate(q,&gpu,&cpu);
+        CHECK(QueryPerformanceCounter(&after));
+        if(calibrated==S_OK){
+            CHECK(cpu>=(UINT64)before.QuadPart&&cpu<=(UINT64)after.QuadPart);
+            printf("V07 GUEST_CLOCK_CALIBRATION PASS queue=%u\n",i);
+        }else{
+            CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
+            printf("V07 GUEST_CLOCK_CALIBRATION UNSUPPORTED queue=%u\n",i);
+        }
         if(i==0||i==2){
             D3D12_COMMAND_LIST_TYPE type=i==0?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
             CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));

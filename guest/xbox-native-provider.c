@@ -8,6 +8,7 @@
 #include "xmem-backing.h"
 #include "fence-state.h"
 #include "frame-clock.h"
+#include "clock-calibration.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -3270,6 +3271,32 @@ static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *fr
     *frequency=value;
     return S_OK;
 }
+/* Xbox slot 19 returns GPU ticks and guest QPC ticks. The sample is
+ * bracketed in the guest so Linux and Wine clock epochs need not agree. */
+static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,UINT64 *cpu){
+    if(!gpu||!cpu||gpu==cpu)return E_INVALIDARG;
+    LARGE_INTEGER frequency;
+    if(!QueryPerformanceFrequency(&frequency)||frequency.QuadPart<=0)return E_FAIL;
+    uint64_t best_bound=UINT64_MAX,best_gpu=0,best_cpu=0;
+    for(unsigned i=0;i<3;i++){
+        LARGE_INTEGER before,after;uint8_t sample[24];
+        if(!QueryPerformanceCounter(&before)||before.QuadPart<0)return E_FAIL;
+        HRESULT hr=status(wh_rpc_call(&q->core->obj.parent->rpc,85,NULL,0,sample,sizeof(sample)));
+        if(FAILED(hr))return hr;
+        if(!QueryPerformanceCounter(&after)||after.QuadPart<0)return E_FAIL;
+        uint64_t midpoint,bound;
+        if(wh_get64(sample+8)&&wh_calibration_bracket((uint64_t)before.QuadPart,(uint64_t)after.QuadPart,
+            (uint64_t)frequency.QuadPart,wh_get64(sample+16),&midpoint,&bound)&&bound<best_bound){
+            best_bound=bound;best_gpu=wh_get64(sample);best_cpu=midpoint;
+        }
+        if(best_bound<=100000)break;
+    }
+    if(best_bound==UINT64_MAX)return E_FAIL;
+    *gpu=best_gpu;*cpu=best_cpu;
+    if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
+        fprintf(stderr,"V07 CLOCK_CALIBRATION bound_ns=%llu\n",(unsigned long long)best_bound);
+    return S_OK;
+}
 static HRESULT WINAPI retail_queue_signal_x(RetailQueue *q,Fence *f,uint64_t value,UINT flush){
     if (flush!=0 && flush!=0x08000000) return E_NOTIMPL;
     return queue_signal(q->core,f,value);
@@ -4242,6 +4269,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_queue_vt,16,retail_queue_signal);
     SLOT(retail_queue_vt,17,retail_queue_wait);
     SLOT(retail_queue_vt,18,retail_queue_timestamp_frequency);
+    SLOT(retail_queue_vt,19,retail_queue_clock_calibration);
     SLOT(retail_queue_vt,25,retail_queue_signal_x);
     SLOT(retail_queue_vt,32,retail_present);
     return TRUE;

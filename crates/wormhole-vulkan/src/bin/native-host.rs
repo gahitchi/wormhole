@@ -153,6 +153,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
         },
         81 if b.len()==8=>result(p::retail_release_images(id,u64_at(b,0)),vec![]),
+        85 if b.is_empty()=>{
+            let mut sample=[0u64;3];let code=p::queue_clock_calibration(id,&mut sample);
+            result(code,sample.into_iter().flat_map(u64::to_le_bytes).collect())
+        },
         82 if b.is_empty()=>{
             let mut hz=0u64;let code=p::queue_timestamp_frequency(id,&mut hz);
             result(code,hz.to_le_bytes().to_vec())
@@ -302,6 +306,32 @@ mod transport_tests{
         assert_eq!(call(82,&[]).unwrap(),first);
         call(2,&[]).unwrap();
         assert_eq!(call(82,&[]),Err(INVALID));
+    }
+    #[test]
+    #[ignore="requires Vulkan 1.3 and the validation layer"]
+    fn queue_clock_calibration_wire_vulkan(){
+        let mut session=Session{id:None};
+        let arena=File::open("/dev/null").unwrap();let mut scratch=Vec::new();
+        let mut call=|op,b:&[u8]|dispatch(&mut session,b"/",&arena,op,b,&mut scratch);
+        assert_eq!(call(85,&[]),Err(INVALID));
+        call(1,&0u32.to_le_bytes()).unwrap();
+        assert_eq!(call(85,&[0]),Err(INVALID));
+        match call(85,&[]){
+            Ok(first)=>{
+                assert_eq!(first.len(),24);
+                let second=call(85,&[]).unwrap();assert_eq!(second.len(),24);
+                assert!(u64_at(&first,8)>0&&u64_at(&second,8)>=u64_at(&first,8));
+                println!("V07 CLOCK_CALIBRATION_WIRE PASS deviation_ns={}",u64_at(&second,16));
+            },
+            Err(-5)=>{
+                assert_eq!(call(85,&[]),Err(-5));
+                println!("V07 CLOCK_CALIBRATION_WIRE UNSUPPORTED");
+            },
+            Err(e)=>panic!("unexpected calibration error {e}"),
+        }
+        assert!(u64_at(&call(82,&[]).unwrap(),0)>0);
+        call(2,&[]).unwrap();
+        assert_eq!(call(85,&[]),Err(INVALID));
     }
     #[test]
     #[ignore="requires Vulkan 1.3 and the validation layer"]

@@ -32,6 +32,11 @@ jobs:
           cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host ordered_timestamp_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/ordered-timestamp.log"
           grep -q 'V07 ORDERED_TIMESTAMP_WIRE PASS' "$RUNNER_TEMP/ordered-timestamp.log"
           ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/ordered-timestamp.log"
+          cargo +1.85.1 test --locked --manifest-path crates/wormhole-vulkan/Cargo.toml --bin native-host queue_clock_calibration_wire_vulkan -- --ignored --nocapture 2>&1 | tee "$RUNNER_TEMP/calibration.log"
+          grep -Eq 'V07 CLOCK_CALIBRATION_WIRE (PASS|UNSUPPORTED)' "$RUNNER_TEMP/calibration.log"
+          ! grep -q 'Vulkan validation ERROR' "$RUNNER_TEMP/calibration.log"
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=undefined crates/wormhole-vulkan/fixtures/clock-calibration-test.c -o "$RUNNER_TEMP/calibration-test"
+          "$RUNNER_TEMP/calibration-test"
       - name: Compile production provider and retail interface control
         run: |
           cc=x86_64-w64-mingw32-gcc
@@ -47,4 +52,5 @@ jobs:
             ${{ runner.temp }}/timestamp-wire.log
             ${{ runner.temp }}/timestamp-execution.log
             ${{ runner.temp }}/ordered-timestamp.log
+            ${{ runner.temp }}/calibration.log
           if-no-files-found: warn

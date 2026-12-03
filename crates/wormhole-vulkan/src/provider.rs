@@ -624,6 +624,15 @@ pub unsafe extern "C" fn wh_native_bvh_prebuild_v2(id:u64,count:u32,stride:u64,f
 
 /// Query the selected native device clock; unsupported timestamp domains
 /// leave the output untouched and do not poison a healthy session.
+pub fn queue_clock_calibration(id:u64,out:&mut [u64;3])->i32{
+    status(||{
+        let registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let sample=session.context.clock_calibration().map_err(|_|BACKEND)?.ok_or(UNSUPPORTED)?;
+        *out=sample;Ok(())
+    })
+}
 pub fn queue_timestamp_frequency(id:u64,out:&mut u64)->i32{
     status(||{
         let hz=metadata_call(id,|s|s.queue_timestamp_frequency())?.ok_or(UNSUPPORTED)?;

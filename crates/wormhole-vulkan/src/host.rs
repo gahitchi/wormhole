@@ -242,9 +242,32 @@ mod mvp_profile_tests{
         assert!(!validate_mvp_profile(0,|_|None).unwrap());
     }
 }
+// The KHR and EXT entry points have identical sample semantics but
+// distinct extension enablement and dispatch names.
+enum CalibrationLoader {
+    Khr(ash::khr::calibrated_timestamps::Device),
+    Ext(ash::ext::calibrated_timestamps::Device),
+}
+impl CalibrationLoader {
+    fn sample(&self,domain:vk::TimeDomainKHR)->Result<(Vec<u64>,u64)>{
+        let info=[vk::CalibratedTimestampInfoKHR::default().time_domain(vk::TimeDomainKHR::DEVICE),
+                  vk::CalibratedTimestampInfoKHR::default().time_domain(domain)];
+        Ok(unsafe{match self{
+            Self::Khr(loader)=>loader.get_calibrated_timestamps(&info)?,
+            Self::Ext(loader)=>loader.get_calibrated_timestamps(&info)?,
+        }})
+    }
+}
+fn calibration_domain(domains:&[vk::TimeDomainKHR])->Option<vk::TimeDomainKHR>{
+    if !domains.contains(&vk::TimeDomainKHR::DEVICE){return None;}
+    [vk::TimeDomainKHR::CLOCK_MONOTONIC, vk::TimeDomainKHR::CLOCK_MONOTONIC_RAW]
+        .into_iter().find(|domain|domains.contains(domain))
+}
+
 /// Field order is intentional: destroy device, instance, then loader/callback data.
 pub(crate) struct Context {
     buffers:Option<crate::persistent::Store>,
+    calibration:Option<(CalibrationLoader,vk::TimeDomainKHR,u32)>,
     device_guard:DeviceGuard,
     guard:InstanceGuard,
     _entry:Entry,
@@ -432,6 +455,32 @@ impl Context {
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
     if present{extension_names.push(ash::khr::swapchain::NAME.as_ptr());}
     if raytrace{extension_names.extend([ash::khr::acceleration_structure::NAME.as_ptr(),ash::khr::deferred_host_operations::NAME.as_ptr()]);}
+    // Optional capability: absence must not prevent title initialization.
+    // Query only extensions advertised by the selected physical device.
+    let mut calibration_choice=None;
+    if persistent_cache{
+        let available=unsafe{instance.enumerate_device_extension_properties(physical)?};
+        let has=|name:&CStr|available.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==name);
+        let bits=unsafe{instance.get_physical_device_queue_family_properties(physical)}[family as usize].timestamp_valid_bits;
+        if (1..=64).contains(&bits){
+            if has(ash::khr::calibrated_timestamps::NAME){
+                let loader=ash::khr::calibrated_timestamps::Instance::new(&entry,&instance);
+                if let Ok(domains)=unsafe{loader.get_physical_device_calibrateable_time_domains(physical)}{
+                    if let Some(domain)=calibration_domain(&domains){calibration_choice=Some((true,domain,bits));}
+                }
+            }
+            if calibration_choice.is_none()&&has(ash::ext::calibrated_timestamps::NAME){
+                let loader=ash::ext::calibrated_timestamps::Instance::new(&entry,&instance);
+                if let Ok(domains)=unsafe{loader.get_physical_device_calibrateable_time_domains(physical)}{
+                    if let Some(domain)=calibration_domain(&domains){calibration_choice=Some((false,domain,bits));}
+                }
+            }
+        }
+        if let Some((khr,domain,bits))=calibration_choice{
+            extension_names.push(if khr{ash::khr::calibrated_timestamps::NAME.as_ptr()}else{ash::ext::calibrated_timestamps::NAME.as_ptr()});
+            println!("V07 CLOCK_CALIBRATION_AVAILABLE khr={khr} domain={domain:?} valid_bits={bits}");
+        }else{println!("V07 CLOCK_CALIBRATION_UNSUPPORTED");}
+    }
     let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
     let mut accel=vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(raytrace);
     let mut create = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extension_names)
@@ -473,7 +522,12 @@ impl Context {
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
         let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
-        Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
+        let calibration=calibration_choice.map(|(khr,domain,bits)|{
+            let loader=if khr{CalibrationLoader::Khr(ash::khr::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))}
+                else{CalibrationLoader::Ext(ash::ext::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))};
+            (loader,domain,bits)
+        });
+        Ok(Self{buffers,calibration,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{
         if validate_mvp_profile(mask,|key|std::env::var(key).ok())?{
@@ -514,6 +568,16 @@ impl Context {
         vram && upload && readback
     }
 
+    // Sample the GPU device clock together with a supported Linux monotonic
+    // clock. The guest independently brackets this RPC in its own QPC epoch.
+    pub(crate) fn clock_calibration(&self)->Result<Option<[u64;3]>>{
+        if self.failed||self.errors.load(Ordering::Relaxed)!=0{return Err("context poisoned".into());}
+        let Some((loader,domain,bits))=self.calibration.as_ref() else{return Ok(None);};
+        let (samples,deviation)=loader.sample(*domain)?;
+        if samples.len()!=2||self.errors.load(Ordering::Relaxed)!=0{return Err("invalid calibration sample".into());}
+        let mask=u64::MAX>>(64-*bits);
+        Ok(Some([samples[0]&mask,samples[1],deviation]))
+    }
     pub(crate) fn timeline(&self)->Result<u64>{
         if self.failed{return Err("context poisoned".into());}
         if self.errors.load(Ordering::Relaxed)!=0{return Err("Vulkan validation errors".into());}
