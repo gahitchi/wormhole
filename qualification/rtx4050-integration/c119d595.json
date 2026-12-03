@@ -1,0 +1,52 @@
+{
+  "scope": "local_build_software_regression_and_blocked_hardware_attempt",
+  "revision": "c119d595b2781cb10293f6ea2f48979703818595",
+  "parents_of_source_integration": [
+    "4a08b67820c48ffb5c9c26b7c9ff00c449f04dc8",
+    "9a83271463694beee25e57deb9a37052fe819664"
+  ],
+  "cargo_profile": "native-tuned",
+  "rustc": "1.85.1",
+  "compiler_commit": "05b8a67a96c16eb026177cc0d9278a9fba4d7a39",
+  "provider_abi": "v07-bvh",
+  "build_passed": true,
+  "bundle_manifest_sha256": "e493164bada647e84fe41c76eb241ddcb978dcb234caa6ae4ec7cb37e4405a86",
+  "binary_sha256": {
+    "native-host": "88e8697a228dcefaba6559689278c7e70f6779c542a65436622d68f80c3ecffb",
+    "d3d12_xs_native.dll": "4a91bc3b11b8c0c385c949c16a521e4e77e5e69e557a7f79b80404fb481dba95",
+    "xbox-compute-guest.exe": "e22832d4543f9be4280873402b87242b54bd44f9e0d63149564e17e07eff24cb"
+  },
+  "target": {
+    "device": "10de:28e1",
+    "driver": "620.73.04",
+    "reported_vram_mib": 6141,
+    "vulkan_enumeration_succeeded": false,
+    "render_nodes_visible": false
+  },
+  "software_regression": {
+    "icd": "SwiftShader",
+    "rust_release_library_passed": 109,
+    "rust_release_native_host_passed": 5,
+    "synchronization_validation_enabled": true,
+    "inventory_audit_enabled": true,
+    "python_native_passed": 128,
+    "python_native_failed": 1,
+    "failed_test": "test_runtime_network_status.NetworkStatusTests.test_real_linux_snapshot",
+    "interface_flags_errno": 1,
+    "tuxbox_python_tests_passed": 14
+  },
+  "production_overlay_and_static_import_audit_passed": true,
+  "hardware_qualification_passed": false,
+  "first_failed_stage": "wineboot",
+  "failed_call": "launch_supervisor.run_peer -> auxiliary([wine, \"wineboot.exe\", \"--init\"]) -> wineserver bind",
+  "errno": 1,
+  "supervision_sha256": "022d02f694fc9abae69bc29750390267fb5aeff9c204bc4f08be1af248de816e",
+  "native_host_started": false,
+  "graphics_device_workload_verified": false,
+  "synthetic_xmem_transfer_verified": false,
+  "actual_xmem_load_verified": false,
+  "actual_xmem_transfer_verified": false,
+  "title_started": false,
+  "gameplay_verified": false,
+  "title_performance_samples": 0
+}
