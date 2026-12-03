@@ -54,7 +54,9 @@ jobs:
         run: |
           set -euo pipefail
           cc=x86_64-w64-mingw32-gcc
-          "$cc" -std=c11 -O2 -Wall -Wextra -Wno-misleading-indentation -shared guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Wno-misleading-indentation -shared guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c guest/xbox-native-provider.def -lws2_32 -luuid -o "$RUNNER_TEMP/d3d12_xs.dll"
+          python3 tools/native-vulkan/check_mvp_exports.py --bvh-extension "$RUNNER_TEMP/d3d12_xs.dll" | tee "$RUNNER_TEMP/typed-exports.log"
+          "$cc" -std=c11 -O2 guest/native-typed-loader-control.c -o "$RUNNER_TEMP/typed-loader-control.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Wno-misleading-indentation guest/native-typed-guest-control.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-guest-control.exe"
       - name: Execute guest capture, deferred lifetime and ordered packet control
         shell: bash
@@ -62,6 +64,8 @@ jobs:
           set -euo pipefail
           export WINEPREFIX="$RUNNER_TEMP/wine-typed" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='mscoree=d;mshtml=d'
           timeout 120s wineboot --init
+          timeout 90s wine "$RUNNER_TEMP/typed-loader-control.exe" 2>&1 | tee "$RUNNER_TEMP/typed-loader.log"
+          grep -F 'V07 PRODUCTION_DLL_LOADER PASS exports=7 exact_path=1' "$RUNNER_TEMP/typed-loader.log"
           timeout 90s wine "$RUNNER_TEMP/typed-guest-control.exe" 2>&1 | tee "$RUNNER_TEMP/typed-guest.log"
           grep -F 'V07 TYPED_GUEST_CONTROL PASS snapshots=1 deferred=1 dispatches=1 rejected=5' "$RUNNER_TEMP/typed-guest.log"
           timeout 60s wineserver -w
@@ -81,7 +85,7 @@ jobs:
           export VK_DRIVER_FILES="${icds[0]}"
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
           export WINEPREFIX="$RUNNER_TEMP/wine-typed" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='mscoree=d;mshtml=d'
-          python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-e2e" | tee "$RUNNER_TEMP/typed-e2e.log"
+          python3 -O guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-e2e" | tee "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1' "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
           audit="$RUNNER_TEMP/e2e-target/release/retail-compute-audit"
@@ -89,10 +93,10 @@ jobs:
           python3 - "$RUNNER_TEMP/compute-audit.json" <<'PY'
           import json,sys
           r=json.load(open(sys.argv[1]))
-          assert (r["identities"],r["physical_plans"],r["static_profile_candidates"],r["gpu_execution_verified"])==(1,1,1,False)
+          if (r["identities"],r["physical_plans"],r["static_profile_candidates"],r["gpu_execution_verified"])!=(1,1,1,False): raise SystemExit("inventory counts mismatch")
           row=r["entries"][0]
-          assert [row[k] for k in ("sampled_images","storage_images","uniform_buffers","samplers")]==[1,1,1,1]
-          assert row["blockers"]==[]
+          if [row[k] for k in ("sampled_images","storage_images","uniform_buffers","samplers")]!=[1,1,1,1]: raise SystemExit("descriptor counts mismatch")
+          if row["blockers"]!=[]: raise SystemExit("unexpected admission blockers")
           print("V07 OFFLINE_COMPUTE_AUDIT PASS identities=1 candidates=1")
           PY
           python3 - "$RUNNER_TEMP/typed-e2e/public.json" "$RUNNER_TEMP/invalid-compute-manifest.json" <<'PY'
@@ -105,10 +109,10 @@ jobs:
             echo "mutated inventory was accepted" >&2; exit 1
           fi
           test ! -s "$RUNNER_TEMP/rejected-compute-audit.json"
-          python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
+          python3 -O guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e" texture | tee "$RUNNER_TEMP/typed-texture-e2e.log"
           grep -F 'V07 GUEST_ADDRESS_TEXTURE_VULKAN PASS bytes=256 padding=1 partial_write=1' "$RUNNER_TEMP/typed-texture-e2e.log"
           for mode in raw-line raw-plane tiled-plane tiled-array mixed mixed-buffer mixed-depth mixed-msaa mixed-raster mixed-depth-draw mixed-depth-lequal mixed-depth-greater mixed-depth-gequal mixed-depth-less-read mixed-depth-greater-read; do
-            python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-$mode" "$mode" | tee "$RUNNER_TEMP/typed-$mode.log"
+            python3 -O guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-$mode" "$mode" | tee "$RUNNER_TEMP/typed-$mode.log"
           done
           grep -F 'V07 RAW_LINEAR_SRV_VULKAN PASS dimension=1D bytes=256' "$RUNNER_TEMP/typed-raw-line.log"
           grep -F 'V07 RAW_LINEAR_SRV_VULKAN PASS dimension=2D bytes=256' "$RUNNER_TEMP/typed-raw-plane.log"
@@ -125,7 +129,7 @@ jobs:
             grep -F "V07 MIXED_DEPTH_PROFILE_VULKAN PASS profile=$profile bytes=64 draws=4" "$RUNNER_TEMP/typed-$mode.log"
             profile=$((profile+1))
           done
-          xvfb-run -a -s '-screen 0 640x480x24' python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-present" mixed-present | tee "$RUNNER_TEMP/typed-mixed-present.log"
+          xvfb-run -a -s '-screen 0 640x480x24' python3 -O guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-present" mixed-present | tee "$RUNNER_TEMP/typed-mixed-present.log"
           grep -F 'V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128' "$RUNNER_TEMP/typed-mixed-present.log"
       - name: Package exact candidate binaries after guest execution passes
         if: success()
@@ -134,7 +138,7 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/v07-launch-candidate"
           mkdir -p "$out"
-          cp "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/e2e-target/release/retail-compute-audit" "$RUNNER_TEMP/d3d12_xs.dll" "$RUNNER_TEMP/typed-guest-control.exe" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e.exe" guest/run-typed-guest-e2e.py "$out/"
+          cp "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/e2e-target/release/retail-compute-audit" "$RUNNER_TEMP/d3d12_xs.dll" "$RUNNER_TEMP/typed-guest-control.exe" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-loader-control.exe" guest/run-typed-guest-e2e.py "$out/"
           git rev-parse HEAD > "$out/REVISION"
           test "$(cat "$out/REVISION")" = "$GITHUB_SHA"
           {
@@ -143,7 +147,7 @@ jobs:
             x86_64-w64-mingw32-gcc --version | head -n 1
             glslc --version
           } > "$out/BUILD-INFO"
-          (cd "$out"; sha256sum native-host retail-compute-audit d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
+          (cd "$out"; sha256sum native-host retail-compute-audit d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe typed-loader-control.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
       - name: Retain software-qualified guest execution candidate
         if: success()
         uses: actions/upload-artifact@v4
@@ -158,6 +162,8 @@ jobs:
         with:
           name: v07-typed-guest-log
           path: |
+            ${{ runner.temp }}/typed-exports.log
+            ${{ runner.temp }}/typed-loader.log
             ${{ runner.temp }}/compute-audit.json
             ${{ runner.temp }}/typed-guest.log
             ${{ runner.temp }}/typed-e2e.log
