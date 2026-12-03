@@ -3633,26 +3633,69 @@ static void retail_raw_buffer(Device *d,UINT slot,const D3D12_RESOURCE_DESC *sha
         fprintf(stderr,"WORMHOLE_NATIVE_RAW_VIEW slot=%u address=%llx width=%llu first=%llu elements=%u\n",
                 slot,(unsigned long long)address,(unsigned long long)width,(unsigned long long)first,elements);
 }
-/* Typed addressed SRV metadata. This is a guest V#, never a host GPU VA.
- * RDNA2 GFX10 FORMAT=11 (16_UINT), stride=2, NUM_RECORDS in elements,
- * X001 component selectors, resource level 1, structured bounds mode 0.
- * Only the reviewed R16_UINT SRV profile is accepted; direct heap execution
- * remains rejected by capture_compute_table. */
-static const char *retail_r16_srv_record(const D3D12_RESOURCE_DESC *shape,uint64_t address,
-                                        uint64_t first,UINT elements,UINT stride,UINT flags,
-                                        uint32_t record[8]){
+/* GFX10 SQ_BUF_RSRC: structured SRVs count elements in NUM_RECORDS and
+ * use OOB_SELECT=0 to check both index and in-element offset. Untyped
+ * dword loads use the same 32_FLOAT carrier as the raw-buffer path. */
+static const char *retail_buffer_srv_record(const D3D12_RESOURCE_DESC *shape,uint64_t address,
+                                            const D3D12_SHADER_RESOURCE_VIEW_DESC *view,uint32_t record[8]){
+    const D3D12_BUFFER_SRV *v=&view->Buffer;
     const uint64_t limit=UINT64_C(1)<<48;
     if(!shape||shape->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return "resource-shape";
-    if(stride||flags)return "typed-format";
-    uint64_t width=shape->Width,bytes=(uint64_t)elements*2;
-    if(!elements||first>width/2||bytes>width-first*2)return "element-range";
-    if(!address||(address&1)||address>=limit||width>limit-address)return "address-range";
-    uint64_t base=address+first*2,checked=base;
+    UINT stride,alignment,control;
+    if(view->Format==DXGI_FORMAT_R16_UINT){
+        if(v->StructureByteStride||v->Flags)return "typed-format";
+        stride=alignment=2;
+        control=4u|(1u<<9)|(11u<<12)|(1u<<24);
+    }else{
+        stride=v->StructureByteStride;
+        if(view->Format!=DXGI_FORMAT_UNKNOWN||v->Flags||!stride||stride%4||
+           stride>D3D12_REQ_MULTI_ELEMENT_STRUCTURE_SIZE_IN_BYTES)return "structured-format";
+        if(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)return "srv-flags";
+        alignment=4;
+        control=0xfacu|(22u<<12)|(1u<<24);
+    }
+    const uint64_t width=shape->Width,bytes=(uint64_t)v->NumElements*stride;
+    if(!v->NumElements||v->FirstElement>width/stride||
+       bytes>width-v->FirstElement*stride)return "element-range";
+    if(!address||address%alignment||address>=limit||width>limit-address)return "address-range";
+    const uint64_t base=address+v->FirstElement*stride;
+    uint64_t checked=base;
     const char *reason=retail_mapping_error(base,bytes,&checked);
     if(reason)return reason;
-    uint32_t words[8]={(uint32_t)base,(uint32_t)(base>>32)|(2u<<16),elements,
-                       4u|(1u<<9)|(11u<<12)|(1u<<24),0,0,0,0};
+    const uint32_t words[8]={(uint32_t)base,(uint32_t)(base>>32)|(stride<<16),
+                             v->NumElements,control,0,0,0,0};
     memcpy(record,words,sizeof(words));return NULL;
+}
+
+static void retail_buffer_srv(Device *d,UINT slot,const D3D12_RESOURCE_DESC *shape,uint64_t address,
+                              const D3D12_SHADER_RESOURCE_VIEW_DESC *view,D3D12_CPU_DESCRIPTOR_HANDLE dst,
+                              const void *caller){
+    const D3D12_BUFFER_SRV *v=&view->Buffer;
+    if(view->Format!=DXGI_FORMAT_R16_UINT&&view->Format!=DXGI_FORMAT_UNKNOWN){
+        retail_raw_buffer(d,slot,shape,address,view->Format,v->FirstElement,v->NumElements,
+                          v->StructureByteStride,v->Flags,dst);
+        return;
+    }
+    uint32_t record[8];
+    const char *reason=retail_buffer_srv_record(shape,address,view,record);
+    if(view->Format==DXGI_FORMAT_UNKNOWN&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
+        static LONG logged;
+        if(reason||InterlockedIncrement(&logged)<=32){
+            MEMORY_BASIC_INFORMATION region;
+            if(VirtualQuery(caller,&region,sizeof(region))&&region.AllocationBase==GetModuleHandleW(NULL))
+                fprintf(stderr,"V07 STRUCTURED_SRV_CALL slot=%u return_rva=%llx stride=%u first=%llu elements=%u rejected=%d\n",
+                        slot,(unsigned long long)((uintptr_t)caller-(uintptr_t)region.AllocationBase),
+                        v->StructureByteStride,(unsigned long long)v->FirstElement,v->NumElements,reason!=NULL);
+        }
+    }
+    if(reason){reject_retail_view(slot,D3D12_SRV_DIMENSION_BUFFER,view->Format,address!=0,0,reason);return;}
+    store_retail_view(d,slot,D3D12_SRV_DIMENSION_BUFFER,view->Format,1,dst,record);
+    if(view->Format==DXGI_FORMAT_R16_UINT&&slot==70&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
+        static LONG logged;
+        if(InterlockedIncrement(&logged)<=32)
+            fprintf(stderr,"V07 TYPED_SRV slot=70 format=57 width=%llu first=%llu elements=%u stride=2 execution_qualified=0\n",
+                    (unsigned long long)shape->Width,(unsigned long long)v->FirstElement,v->NumElements);
+    }
 }
 /* Address-only single-mip XG R8 and RGBA8 SRVs. Guest T# metadata only.
  * Mesa gfx10-rsrc.json: IMG_FORMAT_8_UNORM=1, IMG_FORMAT_8_8_8_8_UNORM=56.
@@ -3793,22 +3836,7 @@ static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape
        desc->view.Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
         reject_retail_view(70,desc?desc->view.ViewDimension:0,desc?desc->view.Format:0,
                            desc&&desc->address,0,"address-srv");
-    const D3D12_BUFFER_SRV *v=&desc->view.Buffer;
-    if(desc->view.Format==DXGI_FORMAT_R16_UINT){
-        uint32_t record[8];
-        const char *reason=retail_r16_srv_record(shape,desc->address,v->FirstElement,v->NumElements,
-                                               v->StructureByteStride,v->Flags,record);
-        if(reason)reject_retail_view(70,D3D12_SRV_DIMENSION_BUFFER,desc->view.Format,desc->address!=0,0,reason);
-        store_retail_view(d,70,D3D12_SRV_DIMENSION_BUFFER,desc->view.Format,1,dst,record);
-        static volatile LONG typed_logged;
-        if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")&&InterlockedIncrement(&typed_logged)<=32){
-            fprintf(stderr,"V07 TYPED_SRV slot=70 format=57 width=%llu first=%llu elements=%u stride=2 execution_qualified=0\n",
-                    (unsigned long long)shape->Width,(unsigned long long)v->FirstElement,v->NumElements);fflush(stderr);
-        }
-        return;
-    }
-    retail_raw_buffer(d,70,shape,desc->address,desc->view.Format,v->FirstElement,v->NumElements,
-                      v->StructureByteStride,v->Flags,dst);
+    retail_buffer_srv(d,70,shape,desc->address,&desc->view,dst,__builtin_return_address(0));
 }
 
 /* Publish only records authorized by the actual native image store.
@@ -3880,10 +3908,8 @@ static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI
 static int retail_full_mip(UINT first,UINT levels,FLOAT lod){return !first&&(levels==1||levels==UINT32_MAX)&&lod==0.0f;}
 static void WINAPI retail_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE dst){
     if(r&&r->obj.parent==d&&r->retail_addressed&&desc&&desc->ViewDimension==D3D12_SRV_DIMENSION_BUFFER&&desc->Shader4ComponentMapping==D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING){
-        const D3D12_BUFFER_SRV *v=&desc->Buffer;
-        if(desc->Format==DXGI_FORMAT_R16_UINT){uint32_t record[8];const char *why=retail_r16_srv_record(&r->desc,r->guest_va,v->FirstElement,v->NumElements,v->StructureByteStride,v->Flags,record);
-            if(why)reject_retail_view(18,desc->ViewDimension,desc->Format,1,0,why);store_retail_view(d,18,desc->ViewDimension,desc->Format,1,dst,record);return;}
-        retail_raw_buffer(d,18,&r->desc,r->guest_va,desc->Format,v->FirstElement,v->NumElements,v->StructureByteStride,v->Flags,dst);return;
+        retail_buffer_srv(d,18,&r->desc,r->guest_va,desc,dst,__builtin_return_address(0));
+        return;
     }
     if(r&&r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER){
         D3D12_SHADER_RESOURCE_VIEW_DESC inferred={0};

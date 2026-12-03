@@ -200,11 +200,11 @@ def build(a):
         (stage / "build-inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
         copy_file(target / profile / "native-host", stage / "native-host")
         cc = "x86_64-w64-mingw32-gcc"
-        run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
+        run([cc, "-Wl,--no-insert-timestamp", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
              "-shared", guest / "xbox-native-provider.c", guest / "rpc-client.c",
              guest / "xmem-backing.c", fixture / "xbox-native-provider.def", "-lws2_32", "-luuid", "-o", stage / "d3d12_xs_native.dll"])
         verify_exports(stage / "d3d12_xs_native.dll", abi=RETAIL_ABI)
-        run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", fixture / "xbox-compute-guest.c",
+        run([cc, "-Wl,--no-insert-timestamp", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", fixture / "xbox-compute-guest.c",
              "-luuid", "-o", stage / "xbox-compute-guest.exe"])
         imports = subprocess.check_output(["x86_64-w64-mingw32-objdump", "-p",
                                            str(stage / "d3d12_xs_native.dll")], text=True)

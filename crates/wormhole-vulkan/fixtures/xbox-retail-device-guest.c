@@ -125,6 +125,26 @@ static int raw_view_control(void *dev){
     METHOD(dev,19,WriteUav)(dev,resource,NULL,&write,dst);
     for(unsigned i=1;i<=3;i++)CHECK(!memcmp(region+32*i,expected,sizeof(expected)));
     for(unsigned i=0;i<32;i++)CHECK(region[i]==0xa9 && region[128+i]==0xa9);
+    /* Title's addressed single-record view followed by a placed subrange
+     * starting at element one. Check all 32 bytes and adjacent slots. */
+    read.view.Format=DXGI_FORMAT_UNKNOWN;
+    read.view.Buffer=(D3D12_BUFFER_SRV){.NumElements=1,.StructureByteStride=2048};
+    D3D12_RESOURCE_DESC exact=shape;
+    exact.Width=2048;
+    memset(region,0xa9,128);
+    dst.ptr=(SIZE_T)region+32;
+    METHOD(dev,70,WriteAddressSrv)(dev,&exact,&read,dst);
+    uint64_t base=read.address;
+    uint32_t structured[8]={(uint32_t)base,(uint32_t)(base>>32)|0x08000000u,1,0x01016facu};
+    CHECK(!memcmp(region+32,structured,sizeof(structured)));
+    read.view.Buffer=(D3D12_BUFFER_SRV){.FirstElement=1,.NumElements=3,.StructureByteStride=12};
+    dst.ptr+=32;
+    METHOD(dev,18,WriteSrv)(dev,resource,&read.view,dst);
+    base+=12;
+    structured[0]=(uint32_t)base;structured[1]=(uint32_t)(base>>32)|0x000c0000u;structured[2]=3;
+    CHECK(!memcmp(region+64,structured,sizeof(structured)));
+    for(unsigned i=0;i<32;i++)CHECK(region[i]==0xa9&&region[96+i]==0xa9);
+    puts("V07_STRUCTURED_SRV_CONTROL=PASS slots=70,18 stride=2048,12 records=1,3");
     CHECK(!METHOD(resource,2,Release)(resource));
     CHECK(VirtualFree(data,0,MEM_RELEASE));
     return 0;
