@@ -42,6 +42,28 @@ class ShaderCacheHotpath(unittest.TestCase):
             run.assert_called_once_with(["spirv-val", "--target-env", "vulkan1.3",
                                          self.root / "shader.spv"], self.root / "cache-validate.log")
 
+    def test_warm_module_snapshot_and_size_limit(self):
+        with patch.object(package, "run") as run, \
+             patch.object(package, "read_bounded", wraps=package.read_bounded) as read:
+            receipt, module = package.validate_cached_package(self.root, self.key, module_limit=1024)
+            self.assertEqual(receipt, self.receipt)
+            self.assertEqual(module, self.module)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(read.call_args_list[1].args, (self.root / "shader.spv", 1024))
+            run.assert_called_once()
+        with patch.object(package, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "size limit"):
+                package.validate_cached_package(self.root, self.key, module_limit=19)
+            run.assert_not_called()
+        bad = b"bad"
+        (self.root / "shader.spv").write_bytes(bad)
+        self.receipt["module_sha256"] = hashlib.sha256(bad).hexdigest()
+        (self.root / "receipt.json").write_text(json.dumps(self.receipt))
+        with patch.object(package, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "SPIR-V size"):
+                package.validate_cached_package(self.root, self.key, module_limit=1024)
+            run.assert_not_called()
+
     def test_reject_modified_module_and_key_before_validator(self):
         with patch.object(package, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "identity mismatch"):
