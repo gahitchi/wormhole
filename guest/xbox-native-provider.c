@@ -2878,10 +2878,42 @@ static HRESULT sync_xg_texture(Resource *r,int download){
 /* Mixed external submissions use the same validated image transfer
  * engine as the copy-only path. Preflight every row before any GPU work.
  * Addressed buffer copies use the existing bounded staging projections.
- * Draws and legacy inline dispatches remain outside this profile. */
+ * The narrow existing retail raster draw is admitted separately; other
+ * graphics operations and legacy inline dispatches remain outside. */
 static HRESULT mixed_image_preflight(Device *d,const ImageOp *op){
     unsigned kind=(unsigned)op->words[0];
     if(!kind)return S_OK;
+    if(kind==6){
+        Resource *target=op->image,*srv=op->buffer;Pipeline *p=op->pipeline;
+        if(!target||!srv||!p||!p->retail_raster||p->compute||p->depth_format!=DXGI_FORMAT_UNKNOWN||
+           target->xg_addressed||target->attachment_addressed||target->backing||target->reserved||
+           target->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||target->desc.SampleDesc.Count!=1||
+           !(target->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)||p->format!=target->desc.Format||
+           srv->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||srv->reserved||srv->mapped||!resource_resident(srv)||
+           op->words[1]!=target->id||op->words[2]!=p->id||op->words[3]!=srv->id||
+           op->before!=D3D12_RESOURCE_STATE_RENDER_TARGET||op->after!=op->before||
+           (srv->backing&&!srv->retail_addressed)||!backing_live(srv))return E_INVALIDARG;
+        uint64_t offset=op->words[4],bytes=srv->desc.Width;
+        if(offset%4||offset>=bytes||(bytes-offset)%4)return E_INVALIDARG;
+        if(!srv->retail_addressed)return S_OK;
+        bytes-=offset;
+        if(!typed_address_enabled()||bytes>8u*1024u*1024u||offset>UINT64_MAX-srv->guest_va)return E_NOTIMPL;
+        uint64_t resolved=0;Resource *owner=typed_retain(d,0,srv->guest_va+offset,bytes,&resolved);
+        if(owner!=srv||resolved!=offset){if(owner)release(&owner->obj);return E_INVALIDARG;}
+        release(&owner->obj);
+        WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
+        HRESULT hr=project_virtual(srv,offset,bytes,&lease,runs,&count);
+        if(SUCCEEDED(hr)){
+            uint64_t covered=0;
+            if(!count||count>WH_MAX_RUNS)hr=E_INVALIDARG;
+            for(uint32_t i=0;i<count&&SUCCEEDED(hr);i++){
+                if(!runs[i].bytes||runs[i].bytes>bytes-covered||!writable_run(runs[i].address,runs[i].bytes)){hr=E_ACCESSDENIED;break;}
+                covered+=runs[i].bytes;
+            }
+            if(SUCCEEDED(hr)&&covered!=bytes)hr=E_INVALIDARG;
+        }
+        wh_backing_release(&lease);return hr;
+    }
     if(kind!=2&&kind!=4&&kind!=5&&kind!=8&&kind!=9&&kind!=10)return E_NOTIMPL;
     Resource *a=op->image,*b=op->buffer;
     if(!b||a==b||a->attachment_addressed||b->attachment_addressed||a->backing||b->backing||
@@ -2899,6 +2931,10 @@ static HRESULT mixed_image_preflight(Device *d,const ImageOp *op){
 static void mixed_image_execute(Device *d,const ImageOp *op){
     unsigned kind=(unsigned)op->words[0];if(!kind)return;
     if(FAILED(mixed_image_preflight(d,op)))fatal("mixed image projection changed");
+    if(kind==6&&op->buffer->retail_addressed){
+        uint64_t offset=op->words[4];
+        if(FAILED(upload_virtual(op->buffer,offset,op->buffer->desc.Width-offset)))fatal("mixed retail root SRV upload failed");
+    }
     // Import destination contents too: partial subresource writes must
     // preserve texels not touched by this transfer.
     if(op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,0)))fatal("mixed image import failed");
@@ -3007,7 +3043,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
         }
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
-        unsigned synchronized=0,texture_uploads=0,texture_writes=0,buffer_uploads=0,buffer_writes=0;
+        unsigned synchronized=0,texture_uploads=0,texture_writes=0,buffer_uploads=0,buffer_writes=0,draws=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
             if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
@@ -3017,7 +3053,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 buffer_uploads+=c->src->retail_addressed!=0;buffer_writes+=c->dst->retail_addressed!=0;
                 continue;
             }else if(mixed_external&&op>=128&&op<192){
-                mixed_image_execute(d,&l->images[op-128]);continue;
+                ImageOp *image=&l->images[op-128];
+                mixed_image_execute(d,image);draws+=image->words[0]==6;continue;
             }else{
                 if(op<64||op>=128)fatal("addressed CBV dispatch order");
                 ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
@@ -3053,6 +3090,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         queue->ticket=0;
         if(addressed_cbv)fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);
         if(addressed_texture)fprintf(stderr,"V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=%u writebacks=%u dispatches=%llu\n",texture_uploads,texture_writes,(unsigned long long)total_dispatch);
+        if(draws)fprintf(stderr,"V07 TYPED_MIXED_RASTER draws=%u\n",draws);
         if(external_copy)fprintf(stderr,"V07 TYPED_MIXED_BUFFER_SYNC uploads=%u writebacks=%u\n",buffer_uploads,buffer_writes);
         if(mixed_external)fprintf(stderr,"V07 TYPED_MIXED_EXTERNAL dispatches=%llu copies=%llu images=%llu barriers=%llu\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,(unsigned long long)total_barriers);
         return;
