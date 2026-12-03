@@ -427,9 +427,49 @@ mod timeline_progress_tests{
         p.observe(u64::MAX).unwrap();assert!(p.next().is_err());
     }
 }
+// Physical-device format properties and limits are immutable for this
+// device. Query supported color formats once, not for each texture/PSO.
+const COLOR_FORMATS:[(u32,vk::Format,u64);6]=[
+    (10,vk::Format::R16G16B16A16_SFLOAT,8),
+    (24,vk::Format::A2B10G10R10_UNORM_PACK32,4),
+    (28,vk::Format::R8G8B8A8_UNORM,4),
+    (29,vk::Format::R8G8B8A8_SRGB,4),
+    (87,vk::Format::B8G8R8A8_UNORM,4),
+    (91,vk::Format::B8G8R8A8_SRGB,4),
+];
+fn color_capabilities(mut properties:impl FnMut(vk::Format)->vk::FormatFeatureFlags)->u8{
+    let required=vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+    COLOR_FORMATS.iter().enumerate().fold(0,|mask,(i,&(_,format,_))|
+        if properties(format).contains(required){mask|(1u8<<i)}else{mask})
+}
+fn supported_color_format(mask:u8,dxgi:u32)->Result<(vk::Format,u64)>{
+    let (i,&(_,format,texel))=COLOR_FORMATS.iter().enumerate().find(|(_,entry)|entry.0==dxgi).ok_or(Error::Invalid)?;
+    if mask&(1u8<<i)==0{return Err(Error::Invalid);}
+    Ok((format,texel))
+}
+#[cfg(test)]
+mod color_capability_tests{
+    use super::*;
+    #[test]fn cached_formats_preserve_exact_device_support(){
+        let required=vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+        let mut calls=0;
+        let mask=color_capabilities(|format|{
+            calls+=1;
+            if format==vk::Format::R8G8B8A8_UNORM||format==vk::Format::R16G16B16A16_SFLOAT{required}
+            else{required&!vk::FormatFeatureFlags::TRANSFER_DST}
+        });
+        assert_eq!(calls,6);
+        for _ in 0..4096{
+            assert_eq!(supported_color_format(mask,28).unwrap(),(vk::Format::R8G8B8A8_UNORM,4));
+            assert_eq!(supported_color_format(mask,10).unwrap(),(vk::Format::R16G16B16A16_SFLOAT,8));
+            for code in [0,24,29,87,91,255]{assert!(supported_color_format(mask,code).is_err());}
+        }
+        assert_eq!(calls,6);
+    }
+}
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,cpu_device:bool,color_mask:u8,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,progress:TimelineProgress,copy_policy:CopyPolicy,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
@@ -437,7 +477,11 @@ pub(crate) struct Store{
 impl Store{
     pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
-        let physical_limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+        let physical_props=unsafe{instance.get_physical_device_properties(physical)};
+        let physical_limits=physical_props.limits;
+        let max_image_dimension=physical_limits.max_image_dimension2_d;
+        let cpu_device=physical_props.device_type==vk::PhysicalDeviceType::CPU;
+        let color_mask=color_capabilities(|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features);
         let runtime=runtime_budget()?;
         let copy_policy=CopyPolicy::configured()?;
         println!("V06 COPY_POLICY {}",copy_policy.label());
@@ -484,7 +528,7 @@ impl Store{
         let cb=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))}{
             Ok(v)=>v[0],Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cb,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1281,23 +1325,10 @@ impl Store{
         Ok(ticket)
     }
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
-        let (format,texel)=match dxgi{
-            10=>(vk::Format::R16G16B16A16_SFLOAT,8),
-            24=>(vk::Format::A2B10G10R10_UNORM_PACK32,4),
-            28=>(vk::Format::R8G8B8A8_UNORM,4),
-            29=>(vk::Format::R8G8B8A8_SRGB,4),
-            87=>(vk::Format::B8G8R8A8_UNORM,4),
-            91=>(vk::Format::B8G8R8A8_SRGB,4),
-            _=>return Err(Error::Invalid),
-        };
-        let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
-        if !props.optimal_tiling_features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST){
-            return Err(Error::Invalid);
-        }
-        Ok((format,texel))
+        supported_color_format(self.color_mask,dxgi)
     }
     fn image_spec(&self,width:u32,height:u32,dxgi:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
-        let limit=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits.max_image_dimension2_d
+        let limit=self.max_image_dimension
             .min(if std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048});
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
         let (format,texel)=self.color_format(dxgi)?;
@@ -1415,7 +1446,7 @@ impl Store{
         if !self.translated||!self.bda{return Err(Error::Invalid);}
         if self.compute_handles.len()>=128{return Err(Error::Limit);}
         if self.compute_library.is_none(){self.compute_library=Some(crate::programs::ComputeLibrary::load(dir).map_err(|e|{eprintln!("V06Q library: {e}");Error::Backend})?);}
-        let software=unsafe{self.instance.get_physical_device_properties(self.physical)}.device_type==vk::PhysicalDeviceType::CPU&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
+        let software=self.cpu_device&&std::env::var_os("WORMHOLE_REQUIRE_CPU").is_some();
         let resolve_start=pipeline_timing(self.pipeline_timings);
         let (identity,package)=self.compute_library.as_mut().ok_or(Error::Backend)?.resolve(data,software).map_err(|e|{eprintln!("V06 compute resolution: {e}");Error::Invalid})?.ok_or(Error::Invalid)?;
         report_pipeline_timing(resolve_start,"compute","resolve");
