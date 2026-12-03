@@ -1,0 +1,85 @@
+# V07 typed Vulkan launch readiness
+
+## Immutable software-qualified baseline
+
+- Source: `8901b8fde53db08b267bafecc8cd6623310cbecd`
+- CI: https://github.com/gahitchi/wormhole/actions/runs/47133364848
+- Software Vulkan job: 144348776336
+- Guest ABI and real guest-to-host execution job: 144348776322
+- Guest log artifact: 15740120080; software log artifact: 15738311207.
+- Parent publication checkpoint: `9a83271463694beee25e57deb9a37052fe819664`.
+- The baseline is 76 commits ahead of that publication checkpoint. This is a separate development branch, not a merge or replacement of other contributors' branches.
+
+## Evidence and bounds
+
+The baseline compiled the provider and exercised actual guest code through Wine, native-host RPC and CPU Vulkan (Lavapipe), with synchronization validation enabled. The public fixtures are not the title.
+
+| Verified profile | Receipt |
+| --- | --- |
+| Static sampler and image descriptors | 128 bytes, opaque-white border, four invalid cases |
+| Mixed image/CBV/sampler tables | 512 bytes, two snapshots, direct and placed backing |
+| Guest capture and deferred ownership | one snapshot, one deferred execution, five rejected inputs |
+| Guest-to-host compute | 256 bytes |
+| Addressed CBV refresh | 512 bytes, fresh on each submission |
+| Linear texture partial writes | 256 bytes, preserved padding |
+| Raw linear SRVs | 1D and 2D, 256 bytes each |
+| Raw tiled SRVs | plane and nonzero array base, 256 bytes each |
+| Ordered external transfers | mixed image and buffer submissions, copy-to-CBV and writeback dependencies |
+| Native raster | 64 color bytes, two draws |
+| MSAA color resolve | four samples, 64 color bytes, two resolves |
+| Full depth/stencil clears | two executions, invalid aspect/value/backing rejection |
+| Depth-tested draw | 64 color bytes, four draws, LESS/write and occlusion verified indirectly by color |
+| Native WSI | two rendered and two guest-backed frames, checked tokens and source pixels |
+
+The additional comparison profiles (LESS_EQUAL, GREATER, GREATER_EQUAL with writes; LESS and GREATER without writes) are implemented at `37d821a81800b5fce7ce6e5150543cbba8ad5fdf` but must pass their own CI. Do not equate branch HEAD with the baseline.
+
+## Offline work and release gate
+
+- Check both jobs against the exact commit, not a branch-name-only result.
+- Fix failing controls; do not remove validation or relax expected values.
+- Preserve the existing D3D12 backend and other contributors' branches.
+- Review title-specific shader/root identities, descriptor coverage and actual prior blocker receipts before expanding compatibility. Synthetic profiles do not establish coverage of every title shader or API.
+- The CI guest job packages the built native-host, compiled provider DLL, public controls and fixture runner only after guest execution succeeds. Verify SHA256SUMS, REVISION and BUILD-INFO; the software job must independently be green on the same revision. The artifact is not a game distribution or a full runtime installer.
+- Host and guest binaries are built with pinned Rust 1.85.1 and the recorded MinGW compiler. CI binaries may have system-library requirements; verify them on Arch, or rebuild the pinned revision locally.
+- Production inputs remain local: legally obtained title files, matching private compute package and reflection manifest, matching raster package, original runtime dependencies, and correctly mapped title drives. Do not publish title binaries, shader assets, raw memory or credentials.
+
+## Feature gates
+
+Synthetic tests opt in to the following supported paths. Do not automatically enable every gate in a production launch without reviewing exact resource and shader coverage.
+
+- Host: WORMHOLE_NATIVE_RETAIL_COMPUTE (package path), WORMHOLE_NATIVE_RETAIL_BINDINGS (manifest path), WORMHOLE_NATIVE_RETAIL_PSO (matching raster package path).
+- Guest: WORMHOLE_NATIVE_RETAIL_TYPED_GUEST=1, WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC=1, WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1, WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1, WORMHOLE_NATIVE_XG_CONTROL=1.
+- Both processes for optional depth profiles: WORMHOLE_NATIVE_RETAIL_DEPTH_TEST=1.
+- Host presentation: WORMHOLE_NATIVE_PRESENT=1, optionally WORMHOLE_NATIVE_DYNAMIC_PRESENT=1.
+- WORMHOLE_REQUIRE_CPU=1 and Lavapipe ICD selection are CI-only settings, not physical GPU launch settings.
+
+## Roadmap (unchanged V00–V08 scope)
+
+| Stage | Status | Exit gate |
+| --- | --- | --- |
+| V00 Architecture/upstream audit | Established; keep reconciling changes | reviewed base and conflict audit |
+| V01 Native Vulkan foundation and CI | Implemented and exercised | pinned build, API features, validation |
+| V02 Memory engine | Bounded profiles exercised; broader title coverage open | real resource allocation, residency, mapping, pressure |
+| V03 Shader engine | Supported translated profiles exercised; title coverage incomplete | exact retail binding plans and shader execution |
+| V04 Command translation | Mixed supported profiles software-qualified | ordered commands, lifetimes, copies, synchronization |
+| V05 Graphics pipeline | Supported draw, clear, resolve, presentation software-qualified | broader title pipeline/descriptor compatibility |
+| V06 Runtime integration | Guest-to-host route exercised; title-specific runtime open | exact launcher, drives, runtime dependencies, exception capture |
+| V07 Title initialization | Current critical path; no successful title acceptance | software gate, reconcile and package, physical GPU and title init receipts |
+| V08 Gameplay optimization | Not started as a qualified gameplay phase | stable playable title, performance and memory measurements |
+
+### Laptop-independent remaining gates
+
+1. Qualify new comparison profiles and preserve both CI logs and binaries.
+2. Reconcile independently developed changes against the exact qualified source; review conflicts instead of merging blindly.
+3. Audit previous title failures against actual descriptor/root-signature/shader coverage and prepare targeted fixes where public fixtures suffice.
+4. Verify launch prerequisites and assemble a pinned candidate with reproducible commands and explicit feature gates.
+
+### Physical acceptance (not covered by GitHub CPU Vulkan)
+
+1. Select the RTX 4050 explicitly; check driver/ICD, VRAM and disk headroom, verify hashes or rebuild. Run public controls with hardware-required selection and validation.
+2. Validate local title dependencies and private shader manifests; capture the original executable's startup log and native-host receipts.
+3. Progress past previous allocation, pipeline/descriptor and initialization failures using actual new receipts. Require original-title draw and presentation provenance; synthetic frames do not count.
+4. Require loading completion and interactive gameplay before declaring launch success.
+5. Begin V08 performance work using frame times, memory usage and stability; do not infer FPS from CPU Vulkan fixtures.
+
+The existing D3D12 path stays available as a separate fallback. No Xbox emulation or gameplay completion is claimed.
