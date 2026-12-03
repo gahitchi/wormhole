@@ -22,6 +22,8 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
+    const int mixed=mode&&!strcmp(mode,"mixed");
+    if(mixed)CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1"));
     const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
     const int array=tiled&&!strcmp(mode,"tiled-array");
     const int raw=tiled||(mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane")));
@@ -93,7 +95,49 @@ int main(void){
         memcpy(records+16,raw_words,32);
         CHECK(images[0]->obj.refs==1);
     }
+    Resource staging[2]={0};
+    D3D12_TEXTURE_COPY_LOCATION footprint={0},sub={0};
+    if(mixed){
+        for(unsigned i=0;i<2;i++){
+            wh_put64(b,1024);CALL(10,b,8,reply,8);
+            staging[i].obj=(Obj){.refs=1,.kind=RES,.parent=&d};staging[i].id=wh_get64(reply);
+            staging[i].desc=shape;staging[i].heap.Type=i?D3D12_HEAP_TYPE_READBACK:D3D12_HEAP_TYPE_UPLOAD;
+        }
+        // Native staging -> partial external texture upload -> typed
+        // dispatch -> external texture download -> native buffer copy.
+        // Transition through legal compute-queue states and restore them
+        // so a second execution of this recorded list is valid.
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=(ID3D12Resource *)images[0];
+        tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_DEST;transition(&list,1,&tr);
+        footprint.pResource=(ID3D12Resource *)&staging[0];footprint.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        footprint.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R32G32B32A32_FLOAT,8,1,1,256};
+        sub.pResource=(ID3D12Resource *)images[0];sub.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_BOX box={0,0,0,4,1,1};
+        copy_texture(&list,&sub,0,0,0,&footprint,&box);
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        transition(&list,1,&tr);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==3);
+    }
     dispatch_compute(&list,4,1,1);CHECK(SUCCEEDED(list.error)&&list.dispatch_count==1);
+    if(mixed){
+        retail_cache_barrier(&list,0,0,0,0);
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=(ID3D12Resource *)images[1];tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        transition(&list,1,&tr);
+        sub.pResource=(ID3D12Resource *)images[1];footprint.pResource=(ID3D12Resource *)&staging[1];
+        copy_texture(&list,&footprint,0,0,0,&sub,NULL);
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        transition(&list,1,&tr);
+        // Upload buffer has a direct native ID. Use the already supported
+        // native placed flag to allow this destination in the copy ABI.
+        staging[0].placed=1;staging[1].placed=1;
+        copy_buffer(&list,&staging[0],512,&staging[1],0,128);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==6&&list.count==1&&list.barrier_count==1);
+    }
     if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
     list.phase=CLOSED;
     TypedSnapshot *t=list.dispatches[0].typed;
@@ -114,6 +158,10 @@ int main(void){
                 float pixel[4];for(unsigned c=0;c<4;c++)pixel[c]=100.0f*(float)pass+20.0f*(float)layer+(float)c;
                 memcpy(memory[0]+4096*layer,pixel,sizeof(pixel));
             }
+        }else if(mixed){
+            float seed[32];for(unsigned j=0;j<32;j++)seed[j]=input[j]+1000;
+            memcpy(memory[0],seed,sizeof(seed));
+            wh_put64(b,staging[0].id);wh_put64(b+8,0);memcpy(b+16,input,sizeof(input));CALL(11,b,16+sizeof(input),NULL,0);
         }else memcpy(memory[0],input,sizeof(input));
         memcpy(memory[1],initial,sizeof(initial));memcpy(memory[2]+256,params,sizeof(params));
         execute_ordered(&q,1,submitted);
@@ -129,18 +177,25 @@ int main(void){
                 for(unsigned j=16;j<4096;j++)CHECK(memory[0][4096*layer+j]==0xa5);
             }
         }else{
-            CHECK(!memcmp(memory[0],input,sizeof(input)));
+            if(mixed){
+                float source[32],copied[32];memcpy(source,memory[0],sizeof(source));
+                for(unsigned j=0;j<32;j++)CHECK(source[j]==input[j]+(j<16?0:1000));
+                wh_put64(b,staging[0].id);wh_put64(b+8,512);wh_put32(b+16,sizeof(copied));CALL(12,b,20,copied,sizeof(copied));
+                CHECK(!memcmp(copied,output,sizeof(copied)));
+            }else CHECK(!memcmp(memory[0],input,sizeof(input)));
             for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
         }
         for(uint64_t j=128;j<extent[1];j++)CHECK(memory[1][j]==0x5a);
     }
     clear_list(&list);free(list.dispatches);
+    if(mixed)for(unsigned i=0;i<2;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(15,b,8,NULL,0);}
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
     release(&images[0]->obj);release(&images[1]->obj);release(&cb->obj);
     for(unsigned i=0;i<3;i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
+    if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
     if(tiled)printf("V07 RAW_TILED_SRV_E2E PASS shape=%s bytes=256 alias_rejected=1 layer_range=%s\n",array?"array":"plane",array?"1:2":"0:1");
     else if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
     puts("V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2");return 0;
