@@ -109,3 +109,23 @@ If CARGO_TARGET_DIR is set, use its release directory instead. The command consu
 - These branches have been reviewed by their documented scope; no merge was performed. Exact combined source reconciliation still requires review of overlapping provider/host implementations and the local source export. Reuse existing launch supervision rather than introducing a competing launcher.
 
 Slot 57 is still explicitly unsupported. Its bounded header fingerprint and caller RVA are insufficient to reconstruct the serialized graphics ABI. No fabricated PSO or false success is permitted. Prioritize a verified contract and evidence of the fallback, not arbitrary descriptor guesses. The next title launch needs to distinguish serialized PSO refusal from subsequent direct/stream PSO creation and the actual first fatal failure.
+
+## Typed production overlay and candidate integrity
+
+The typed qualification workflow builds the current `guest/xbox-native-provider.c` using its explicit seven-export definition, rather than the older MVP fixture provider. The earlier artifact at `fb3558a705af15aac77c698d5ee4a7b561dbfd06` predates the required export check and must not be used as a title launch provider.
+
+The new artifact format includes the host, offline inventory auditor, production DLL, four public PE controls, fixture runner, REVISION, BUILD-INFO and SHA256SUMS. Verify the exact revision and both successful CI jobs on GitHub before using an artifact. Its checksums establish local integrity against the supplied manifest, not authenticity or independent proof of execution.
+
+From a clean checkout of the exact accepted revision, with the candidate artifact extracted into a new private directory:
+
+```sh
+python3 tools/native-vulkan/typed_candidate.py \
+  --bundle "$CANDIDATE" --revision "$REVISION" --ci-run "$RUN_ID"
+
+python3 tools/native-vulkan/production_overlay.py \
+  --bundle "$CANDIDATE" --revision "$REVISION" \
+  --typed-ci-run "$RUN_ID" --software --xmem "$XMEM" \
+  --module "$MODULE" --out "$NEW_OVERLAY"
+```
+
+Repeat `--module` for the reviewed module inventory. The software flag records the artifact's qualification provenance; it does not select the physical launch device. The overlay tool uses the established accepted XMem hash and import audit; it copies only the two provider DLLs into a new directory and checks the resulting hashes. It does not execute the game, change the existing installation or establish hardware qualification. The existing MVP bundle route retains its original contract.
