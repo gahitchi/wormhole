@@ -20,7 +20,13 @@ fn result(code:i32,data:Vec<u8>)->Reply{if code==0{Ok(data)}else{Err(code)}}
 // infallible Vec growth while handling bounded but potentially large frames.
 fn try_resize(buffer:&mut Vec<u8>,n:usize)->std::result::Result<(),i32>{
     if n>buffer.len(){
-        buffer.try_reserve_exact(n-buffer.len()).map_err(|_|SIZE)?;
+        // Amortize growth for recurring small requests. Large transfers
+        // retain exact reservation to avoid overshooting the memory cap.
+        if n<=SCRATCH_RETAIN{
+            buffer.try_reserve(n-buffer.len()).map_err(|_|SIZE)?;
+        }else{
+            buffer.try_reserve_exact(n-buffer.len()).map_err(|_|SIZE)?;
+        }
     }
     buffer.resize(n,0);Ok(())
 }
@@ -48,10 +54,8 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         10 if b.len()==8=>{let mut buf=0;let code=unsafe{p::wh_native_buffer_create_v2(id,u64_at(b,0),&mut buf)};result(code,buf.to_le_bytes().to_vec())},
         11 if (17..=16+MAX).contains(&b.len())=>result(unsafe{p::wh_native_buffer_write_v2(id,u64_at(b,0),u64_at(b,8),b[16..].as_ptr(),b.len()-16)},vec![]),
         12 if b.len()==20=>{
-            let n=u32_at(b,16) as usize;if n==0||n>MAX{return Err(INVALID);}
-            let mut out=zeroed(n)?;
-            let code=unsafe{p::wh_native_buffer_read_v2(id,u64_at(b,0),u64_at(b,8),out.as_mut_ptr(),n)};
-            result(code,out)
+            let n=u32_at(b,16) as usize;
+            p::native_buffer_read_owned(id,u64_at(b,0),u64_at(b,8),n)
         },
         13 if b.len()==28=>result(p::wh_native_buffer_fill_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u32_at(b,24)),vec![]),
         14 if b.len()==40=>result(p::wh_native_buffer_copy_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),u64_at(b,32)),vec![]),
@@ -105,16 +109,17 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             // Keep a private staging copy: rejected readbacks must not
             // modify shared guest memory, and uploads must not borrow a
             // concurrently writable mapping as an immutable Rust slice.
-            try_resize(scratch,n)?;
-            let data=&mut scratch[..];
             if op==30{
+                try_resize(scratch,n)?;
+                let data=&mut scratch[..];
                 arena.read_exact_at(data,0).map_err(|_|BACKEND)?;
                 let code=unsafe{p::wh_native_buffer_write_v2(id,buffer,offset,data.as_ptr(),n)};
                 if code!=0{return Err(code);}
             }else{
-                let code=unsafe{p::wh_native_buffer_read_v2(id,buffer,offset,data.as_mut_ptr(),n)};
-                if code!=0{return Err(code);}
-                arena.write_all_at(data,0).map_err(|_|BACKEND)?;
+                // Reuse the provider's validated, owned snapshot rather
+                // than allocating and copying into a second staging buffer.
+                let data=p::native_buffer_read_owned(id,buffer,offset,n)?;
+                arena.write_all_at(&data,0).map_err(|_|BACKEND)?;
             }
             println!("V06M ARENA {} bytes={n}",if op==30{"UPLOAD"}else{"READBACK"});
             Ok(vec![])
@@ -175,6 +180,24 @@ mod transport_tests{
         try_resize(&mut buffer,2).unwrap();
         assert_eq!(buffer,[7,8]);
         assert_eq!(zeroed(4).unwrap(),[0,0,0,0]);
+    }
+    #[test]fn incremental_small_requests_reuse_capacity(){
+        let mut buffer=Vec::new();let mut changes=0;let mut previous=0;
+        for n in 1..=4096{
+            try_resize(&mut buffer,n).unwrap();
+            assert_eq!(buffer.len(),n);
+            if buffer.capacity()!=previous{changes+=1;previous=buffer.capacity();}
+        }
+        assert!(changes<=32);
+        assert!(buffer.capacity()<=SCRATCH_RETAIN);
+    }
+    #[test]fn owned_readback_rejects_bad_size_or_session(){
+        assert_eq!(p::native_buffer_read_owned(0,0,0,0),Err(INVALID));
+        assert_eq!(p::native_buffer_read_owned(0,0,0,MAX+1),Err(INVALID));
+        assert_eq!(p::native_buffer_read_owned(0,0,0,8),Err(INVALID));
+        let mut output=[0x5a;8];
+        assert_eq!(unsafe{p::wh_native_buffer_read_v2(0,0,0,output.as_mut_ptr(),8)},INVALID);
+        assert_eq!(output,[0x5a;8]);
     }
     #[test]fn scratch_retention_bound(){
         let mut buffer=vec![7;4096];let cap=buffer.capacity();
