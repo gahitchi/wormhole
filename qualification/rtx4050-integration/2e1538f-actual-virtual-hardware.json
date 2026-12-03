@@ -1,0 +1,25 @@
+{
+  "scope": "isolated_actual_xmem_virtual_gpu_control",
+  "guest_revision": "2e1538f2fe2efd0713628909a947ba1484806d2e",
+  "native_host_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "actual_xmem_sha256": "f261071a6334e593c4c8aad26c191c67b89bb7dc8475a963aea9a6b99afe2f17",
+  "device": "10de:28e1",
+  "actual_allocations": 3,
+  "virtual_dword_writes": {
+    "direct": 4,
+    "compute": 4,
+    "deferred": 3
+  },
+  "host_requests": 83,
+  "passed": true,
+  "actual_virtual_allocator_verified": true,
+  "cooperative_release_verified": true,
+  "production_mutation_coverage_verified": false,
+  "title_started": false,
+  "gameplay_verified": false,
+  "sha256": {
+    "result/guest.log": "02e83f709ea1990b48372853ef856e9ba24686514b43006d2db7d945a127ad79",
+    "result/host.log": "287b70c864bea7d101d5ad86fb1142ff67016e6274668666c66ab57fc683833b"
+  },
+  "evidence": "User-reported local terminal output; binary and raw logs retained locally."
+}
