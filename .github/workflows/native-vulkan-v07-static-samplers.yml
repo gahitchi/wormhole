@@ -22,7 +22,7 @@ jobs:
       - name: Portable candidate and overlay integrity regression
         run: |
           cd tools/native-vulkan
-          python3 -O -m unittest -v test_typed_candidate test_production_overlay test_typed_launch_plan test_observe_v07
+          python3 -O -m unittest -v test_typed_candidate test_production_overlay test_typed_launch_plan test_observe_v07 test_typed_hardware
       - name: Compile and run full candidate suite with synchronization validation
         shell: bash
         run: |
