@@ -1595,12 +1595,12 @@ impl Store{
         let (format,_)=self.color_format(dxgi)?;
         if !self.graphics{return Err(Error::Invalid);}
         let resolve_start=pipeline_timing(self.pipeline_timings);
-        let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         if self.graphics_handles.len()>=128{return Err(Error::Limit);}
         if self.library.is_none(){
             self.library=Some(crate::programs::Library::load(dir).map_err(|e|{eprintln!("V06I library: {e}");Error::Backend})?);
         }
-        let (index,package)=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
+        let (index,package)=self.library.as_ref().ok_or(Error::Backend)?.resolve(data)
+            .map_err(|_|Error::Invalid)?.ok_or(Error::Invalid)?;
         // Fixed graphics state is validated by the PE boundary; format is
         // the one variable native pipeline state in this bounded profile.
         report_pipeline_timing(resolve_start,"graphics","resolve");
