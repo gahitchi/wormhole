@@ -14,11 +14,11 @@ class Candidate(unittest.TestCase):
         self.bundle=self.root/"bundle"
         self.bundle.mkdir()
         self.rev="a"*40
-        self.run="12345"
+        self.run_id="12345"
         for name in tc.FILES:
             (self.bundle/name).write_bytes(b"synthetic fixture")
         (self.bundle/"REVISION").write_text(self.rev+"\n")
-        (self.bundle/"BUILD-INFO").write_text("run_id="+self.run+"\nrun_attempt=1\nqualification=software-vulkan-only\nrustc 1.85.1 test\nMinGW test\nglslc test\n")
+        (self.bundle/"BUILD-INFO").write_text("run_id="+self.run_id+"\nrun_attempt=1\nqualification=software-vulkan-only\nrustc 1.85.1 test\nMinGW test\nglslc test\n")
         self.seal()
         p=patch("typed_candidate.native_exports",return_value={})
         self.exports=p.start()
@@ -29,7 +29,7 @@ class Candidate(unittest.TestCase):
             tc.sha(self.bundle/n)+"  "+n+"\n" for n in sorted(tc.FILES)))
 
     def verify(self):
-        return tc.verify_bundle(self.bundle,self.rev,self.run)
+        return tc.verify_bundle(self.bundle,self.rev,self.run_id)
 
     def test_exact_inventory(self):
         result=self.verify()
@@ -52,7 +52,7 @@ class Candidate(unittest.TestCase):
 
     def test_resealed_wrong_run(self):
         p=self.bundle/"BUILD-INFO"
-        p.write_text(p.read_text().replace(self.run,"999"))
+        p.write_text(p.read_text().replace(self.run_id,"999"))
         self.seal()
         with self.assertRaisesRegex(RuntimeError,"build identity mismatch"):
             self.verify()
