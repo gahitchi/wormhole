@@ -11,9 +11,10 @@ int main(void){
     const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int present=test_mode&&!strcmp(test_mode,"mixed-present");
     const int raster=present||(test_mode&&!strcmp(test_mode,"mixed-raster"));
+    const int depth=test_mode&&!strcmp(test_mode,"mixed-depth");
     const int msaa=test_mode&&!strcmp(test_mode,"mixed-msaa");
     if(raster)wh_put32(b,34); // graphics + buffer device address
-    else if(msaa)wh_put32(b,2);
+    else if(msaa||depth)wh_put32(b,2);
     CALL(1,b,4,NULL,0);
     FILE *f=fopen("request.bin","rb");CHECK(f);
     size_t n=fread(b,1,sizeof(b),f);CHECK(!ferror(f)&&feof(f));fclose(f);
@@ -29,7 +30,7 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int external_buffer=raster||(mode&&!strcmp(mode,"mixed-buffer"));
-    const int mixed=msaa||external_buffer||(mode&&!strcmp(mode,"mixed"));
+    const int mixed=depth||msaa||external_buffer||(mode&&!strcmp(mode,"mixed"));
     if(mixed)CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1"));
     const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
     const int array=tiled&&!strcmp(mode,"tiled-array");
@@ -91,7 +92,7 @@ int main(void){
     D3D12_CONSTANT_BUFFER_VIEW_DESC desc={.BufferLocation=(uintptr_t)memory[2]+256,.SizeInBytes=32};
     retail_cbv(&d,&desc,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=heap.base+96});
     CHECK((raw||images[0]->typed_registered)&&images[1]->typed_registered&&cb->typed_registered);
-    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=(raster||msaa)?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    Allocator alloc={0};alloc.obj=(Obj){.refs=1,.kind=ALLOC,.parent=&d};alloc.type=(raster||msaa||depth)?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;
     List list={0};list.obj=(Obj){.vt=retail_list6_vt,.refs=1,.kind=LIST,.parent=&d};list.phase=OPEN;list.allocator=&alloc;
     bind_compute_root(&list,root);bind_pipeline(&list,&pipeline);
     Heap *heaps[]={&heap};bind_descriptor_heaps(&list,1,heaps);
@@ -126,6 +127,18 @@ int main(void){
     }
     Resource staging[3]={0};
     Resource *msaa_src=NULL;void *msaa_range=NULL;Heap *rtv=NULL;
+    Resource *depth_src=NULL;void *depth_range=NULL;Heap *dsv=NULL;
+    if(depth){
+        D3D12_RESOURCE_DESC ds={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Alignment=65536,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
+            .Format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+        uint64_t size,alignment;
+        CHECK(SUCCEEDED(retail_msaa_requirements(&d,&ds,&size,&alignment))&&alignment==65536&&size<=4194304);
+        depth_range=VirtualAlloc(NULL,(SIZE_T)size,MEM_RESERVE,PAGE_NOACCESS);CHECK(depth_range);
+        CHECK(SUCCEEDED(retail_address_attachment(&d,(uintptr_t)depth_range,&ds,D3D12_RESOURCE_STATE_DEPTH_WRITE,NULL,&IID_ID3D12Resource,(void **)&depth_src)));
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV,.NumDescriptors=1};
+        CHECK(SUCCEEDED(create_heap(&d,&hd,&IID_ID3D12DescriptorHeap,(void **)&dsv)));
+        create_dsv(&d,depth_src,NULL,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=dsv->base});
+    }
     if(msaa){
         D3D12_RESOURCE_DESC color={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Alignment=65536,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
             .Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={4,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -231,6 +244,23 @@ int main(void){
         tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
         transition(&list,1,&tr);
         CHECK(SUCCEEDED(list.error)&&list.image_count==10);
+    }
+    if(depth){
+        clear_dsv(&list,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=dsv->base},(D3D12_CLEAR_FLAGS)3,0.25f,71,0,NULL);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==7);
+        ImageOp invalid=list.images[6];CHECK(SUCCEEDED(mixed_image_preflight(&d,&invalid)));
+        invalid.words[2]=1;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+        invalid=list.images[6];invalid.words[3]=0x7fc00000;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+        invalid=list.images[6];invalid.words[4]=256;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+        CHECK(VirtualAlloc(depth_range,4096,MEM_COMMIT,PAGE_READWRITE)==depth_range);
+        CHECK(FAILED(mixed_image_preflight(&d,&list.images[6])));
+        CHECK(VirtualFree(depth_range,4096,MEM_DECOMMIT));
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=(ID3D12Resource *)depth_src;tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_DEPTH_WRITE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_DEPTH_READ;
+        transition(&list,1,&tr);
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_DEPTH_READ;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        transition(&list,1,&tr);CHECK(SUCCEEDED(list.error)&&list.image_count==9);
     }
     if(msaa){
         FLOAT color[]={0,1,1,1};
@@ -367,6 +397,10 @@ int main(void){
     }
     clear_list(&list);free(list.dispatches);
     if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
+    if(depth){
+        release(&dsv->obj);CHECK(depth_src->obj.refs==1);release(&depth_src->obj);
+        CHECK(VirtualFree(depth_range,0,MEM_RELEASE));
+    }
     if(msaa){
         CHECK(target.obj.refs==1);wh_put64(b,target.id);CALL(22,b,8,NULL,0);
         release(&rtv->obj);CHECK(msaa_src->obj.refs==1);release(&msaa_src->obj);
@@ -385,6 +419,7 @@ int main(void){
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
+    if(depth)puts("V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil");
     if(msaa)puts("V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3");
     if(present)puts("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2");
     if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
