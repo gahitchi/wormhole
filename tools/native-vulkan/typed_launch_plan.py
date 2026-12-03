@@ -78,6 +78,24 @@ def inventory_audit(bundle,compute,bindings):
                 "inventory count mismatch")
     return report
 
+def raster_audit(bundle,path,expected_digest):
+    proc=subprocess.run([str(bundle/"retail-compute-audit"),"--raster",str(path)],
+                        env={"PATH":os.defpath,"LC_ALL":"C"},capture_output=True,check=True,timeout=60)
+    mvp.require(len(proc.stdout)<=16384,"oversized raster audit")
+    report=json.loads(proc.stdout)
+    mvp.require(report.get("schema")==1 and report.get("scope")=="static_raster_admission_only"
+                and report.get("package_sha256")==expected_digest
+                and report.get("root_profile_supported") is True
+                and report.get("gpu_execution_verified") is False
+                and report.get("title_identity_verified") is False
+                and type(report.get("guest_root_prefilter_matches")) is bool,
+                "unexpected raster audit")
+    for field in ("root_sha256","vertex_guest_sha256","fragment_guest_sha256",
+                  "vertex_spirv_sha256","fragment_spirv_sha256"):
+        mvp.require(isinstance(report.get(field),str) and re.fullmatch(r"[0-9a-f]{64}",report[field]),
+                    "invalid raster identity")
+    return report
+
 def prepare(a):
     mvp.check_revision(a.revision)
     bundle=a.bundle.absolute()
@@ -97,6 +115,7 @@ def prepare(a):
                     "plan output overlaps verified input")
     mvp.require(not out.exists(),"plan output already exists")
     report=inventory_audit(bundle,paths["compute"],paths["bindings"])
+    raster_report=raster_audit(bundle,paths["raster"],inputs["raster"]["sha256"])
     for name,path in paths.items():
         mvp.require(private_input(path,limits[name])==inputs[name],"private input changed during audit")
     mvp.require(candidate.verify_bundle(bundle,a.revision,a.ci_run)==build,"candidate changed")
@@ -105,6 +124,8 @@ def prepare(a):
     out.mkdir(mode=0o700,parents=True,exist_ok=False)
     plan={"format":"wormhole-v07-typed-launch-plan-v1","revision":a.revision,"ci_run":a.ci_run,
           "ci_completion_independently_verified":False,"raster_identity_verified":False,
+          "raster_static_profile_supported":True,
+          "raster_guest_prefilter_matches":raster_report["guest_root_prefilter_matches"],
           "combined_xmem_execution_verified":False,
           "device":a.device,"candidate_checksums_sha256":build["checksums_sha256"],
           "overlay_manifest_sha256":sup.digest(providers/"manifest.json"),
@@ -115,6 +136,7 @@ def prepare(a):
           "inventory_complete":report["static_profile_candidates"]==report["identities"]}
     sup.atomic_json(out/"private-plan.json",plan)
     sup.atomic_json(out/"compute-admission.json",report)
+    sup.atomic_json(out/"raster-admission.json",raster_report)
     print("V07 TYPED LAUNCH PREFLIGHT PASS execution=0 hardware=0")
     return plan
 
