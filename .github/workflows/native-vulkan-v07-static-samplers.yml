@@ -19,6 +19,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-validationlayers glslc
           rustup toolchain install 1.85.1 --profile minimal
+      - name: Portable candidate and overlay integrity regression
+        run: |
+          cd tools/native-vulkan
+          python3 -O -m unittest -v test_typed_candidate test_production_overlay
       - name: Compile and run full candidate suite with synchronization validation
         shell: bash
         run: |
@@ -148,6 +152,7 @@ jobs:
             glslc --version
           } > "$out/BUILD-INFO"
           (cd "$out"; sha256sum native-host retail-compute-audit d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe typed-loader-control.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
+          python3 -O tools/native-vulkan/typed_candidate.py --bundle "$out" --revision "$GITHUB_SHA" --ci-run "$GITHUB_RUN_ID" > "$RUNNER_TEMP/typed-candidate-verified.json"
       - name: Retain software-qualified guest execution candidate
         if: success()
         uses: actions/upload-artifact@v4
@@ -162,6 +167,7 @@ jobs:
         with:
           name: v07-typed-guest-log
           path: |
+            ${{ runner.temp }}/typed-candidate-verified.json
             ${{ runner.temp }}/typed-exports.log
             ${{ runner.temp }}/typed-loader.log
             ${{ runner.temp }}/compute-audit.json
