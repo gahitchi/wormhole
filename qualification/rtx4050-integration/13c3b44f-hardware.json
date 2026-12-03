@@ -1,0 +1,26 @@
+{
+  "scope": "physical_consolidated_launch_qualification",
+  "revision": "13c3b44fb721cdc52cd1f512ce23fdc08201210e",
+  "passed": true,
+  "software": false,
+  "device": "10de:28e1",
+  "cargo_profile": "native-tuned",
+  "capacity_profile": {
+    "WORMHOLE_NATIVE_MVP_CAPACITY": "1",
+    "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB": "256",
+    "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB": "192",
+    "WORMHOLE_NATIVE_GPU_ARENA_MIB": "96",
+    "WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB": "512"
+  },
+  "dynamic_present": true,
+  "title_execution_authorized": false,
+  "title_execution_verified": false,
+  "actual_xmem_loaded": true,
+  "actual_xmem_transfer_verified": false,
+  "receipt_sha256": "a9594cdadf1aa8d97d077339e02bc1808898ef06c6461ada45c3503d610e74dc",
+  "supervision_sha256": "ecbab9242e863767a55f281ec47b6ea26f4ec7ab473fa481b128560ed101d017",
+  "production_probe_sha256": "427869b1e001ef1d9ef0f902e70c1c9d5e77cae2e0da5c71381cfe4c8e538f26",
+  "summary_sha256": "bff6f9ebeed9d7ff35b819940508383b654655042b1d035b28b3c9a000ac0d7b",
+  "bundle_manifest_sha256": "1462e1a587f09eff2db50d09df4870701d0e66be4f8c55dacbf5b817156e0c6f",
+  "evidence": "User-reported local terminal output; raw receipts retained locally. All seven hosted audit jobs passed in 47188385675. Slot 9 remains fail-closed."
+}
