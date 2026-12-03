@@ -16,8 +16,9 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane"): raise ValueError("unknown fixture mode")
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array"): raise ValueError("unknown fixture mode")
     texture = bool(mode)
+    tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
     work.mkdir(parents=True, exist_ok=False)
     rts = words(1,1,24,1,104,0,0,0,36,3,44,0,1,3,1,2,1,1,5,1,0,2,1,7,1,1,
@@ -40,7 +41,11 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
             glsl=glsl.replace(b"texture1D src",b"texture1DArray src").replace(b"sampler1D(src,sample_state),uv",b"sampler1DArray(src,sample_state),vec2(uv,0.0)")
         elif mode=="raw-plane":
             glsl=glsl.replace(b"texture1D src",b"texture2DArray src").replace(b"sampler1D(src,sample_state),uv",b"sampler2DArray(src,sample_state),vec3(uv,0.25,0.0)")
-        if raw: shader+=mode.encode()
+        elif mode=="tiled-plane":
+            glsl=glsl.replace(b"texture1D src",b"texture2D src").replace(b"sampler1D(src,sample_state),uv",b"sampler2D(src,sample_state),vec2(0.5)")
+        elif mode=="tiled-array":
+            glsl=glsl.replace(b"texture1D src",b"texture2DArray src").replace(b"sampler1D(src,sample_state),uv",b"sampler2DArray(src,sample_state),vec3(0.5,0.5,float(x&1))")
+        if raw or tiled: shader+=mode.encode()
     spv = subprocess.run(["glslc","-fshader-stage=compute","-o","-","-"],input=glsl,stdout=subprocess.PIPE,check=True).stdout
     pkg = b"WHCSO1\0\0" + words(1,len(root),len(shader),len(spv),4) + root + shader + spv + words(1,3,0,1,1029,1,1,2055,2,1,3072,3)
     digest = lambda b: hashlib.sha256(b).hexdigest()
@@ -56,6 +61,9 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
         if raw:
             bindings[0]["arrayed"]=1
             if mode=="raw-plane": bindings[0]["dimension"]="2D"
+        if tiled:
+            bindings[0]["dimension"]="2D"
+            bindings[0]["arrayed"]=int(mode=="tiled-array")
     (work/"public.pkg").write_bytes(pkg)
     (work/"public.json").write_text(json.dumps([dict(index=0,root_sha256=digest(root),shader_sha256=digest(shader),
         normalized_spirv_sha256=digest(spv),physical_resources=physical,bindings=bindings)]))
@@ -93,6 +101,13 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
                     marker=f"V07 RAW_LINEAR_SRV_E2E PASS dimension={dim} bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1"
                     assert marker in guest_text
                     print(f"V07 RAW_LINEAR_SRV_VULKAN PASS dimension={dim} bytes=256")
+                if tiled:
+                    shape="array" if mode=="tiled-array" else "plane"
+                    layer_range="1:2" if shape=="array" else "0:1"
+                    marker=f"V07 RAW_TILED_SRV_E2E PASS shape={shape} bytes=256 alias_rejected=1 layer_range={layer_range}"
+                    assert marker in guest_text
+                    assert host_text.count("V07 RETAIL_XG_UPLOAD bytes=")==2
+                    print(f"V07 RAW_TILED_SRV_VULKAN PASS shape={shape} bytes=256 layer_range={layer_range}")
             else:
                 assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
                 assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
