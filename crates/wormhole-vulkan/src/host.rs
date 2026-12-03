@@ -426,7 +426,10 @@ impl Context {
         .synchronization2(true).dynamic_rendering(true).shader_demote_to_helper_invocation(retail_raster);
     let cube_array=unsafe{instance.get_physical_device_features(physical)}.image_cube_array==vk::TRUE;
     println!("V07 CUBE_ARRAY_FEATURE enabled={cube_array}");
-    let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
+    // Retail uniform bindings require robust access even without retail raster.
+    let robust_uniform=(retail_raster||std::env::var_os("WORMHOLE_NATIVE_RETAIL_COMPUTE").is_some())
+        &&unsafe{instance.get_physical_device_features(physical)}.robust_buffer_access==vk::TRUE;
+    let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(robust_uniform)
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
         .sparse_binding(sparse).sparse_residency_buffer(sparse);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
@@ -472,7 +475,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,robust_uniform,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{
