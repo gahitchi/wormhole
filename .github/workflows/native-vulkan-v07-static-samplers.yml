@@ -106,6 +106,31 @@ jobs:
           done
           xvfb-run -a -s '-screen 0 640x480x24' python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-present" mixed-present | tee "$RUNNER_TEMP/typed-mixed-present.log"
           grep -F 'V07 MIXED_PRESENT_VULKAN PASS native=2 external=2 bytes=128' "$RUNNER_TEMP/typed-mixed-present.log"
+      - name: Package exact candidate binaries after guest execution passes
+        if: success()
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/v07-launch-candidate"
+          mkdir -p "$out"
+          cp "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/d3d12_xs.dll" "$RUNNER_TEMP/typed-guest-control.exe" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-texture-e2e.exe" guest/run-typed-guest-e2e.py "$out/"
+          git rev-parse HEAD > "$out/REVISION"
+          test "$(cat "$out/REVISION")" = "$GITHUB_SHA"
+          {
+            printf 'run_id=%s\nrun_attempt=%s\nqualification=software-vulkan-only\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            rustc +1.85.1 --version
+            x86_64-w64-mingw32-gcc --version | head -n 1
+            glslc --version
+          } > "$out/BUILD-INFO"
+          (cd "$out"; sha256sum native-host d3d12_xs.dll typed-guest-control.exe typed-guest-e2e.exe typed-texture-e2e.exe run-typed-guest-e2e.py REVISION BUILD-INFO > SHA256SUMS; sha256sum -c SHA256SUMS)
+      - name: Retain software-qualified guest execution candidate
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v07-launch-candidate-${{ github.sha }}
+          path: ${{ runner.temp }}/v07-launch-candidate/
+          if-no-files-found: error
+          retention-days: 30
       - name: Retain guest ABI control evidence
         if: always()
         uses: actions/upload-artifact@v4
