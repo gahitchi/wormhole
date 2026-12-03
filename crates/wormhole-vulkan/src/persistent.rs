@@ -122,6 +122,32 @@ struct Image{handle:vk::Image,view:vk::ImageView,memory:vk::DeviceMemory,width:u
 enum ImageCommand{Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32),
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4])}
+// Dynamic state reuse is limited to the exact same persistent pipeline.
+// A pipeline change or non-draw command resets every tracked value.
+#[derive(Clone,Copy,PartialEq,Eq)]
+struct DrawState{pipeline:vk::Pipeline,layout:vk::PipelineLayout,extent:[u32;2],rect:[u32;4],push:[u8;128]}
+fn draw_reuse(previous:Option<&DrawState>,next:&DrawState)->[bool;4]{
+    let Some(p)=previous.filter(|p|p.pipeline==next.pipeline&&p.layout==next.layout)else{return [false;4];};
+    [true,p.extent==next.extent,p.rect==next.rect,p.push==next.push]
+}
+#[cfg(test)]
+mod draw_state_tests{
+    use super::*;
+    use ash::vk::Handle;
+    #[test]fn reuse_is_exact_and_resettable(){
+        let a=DrawState{pipeline:vk::Pipeline::from_raw(1),layout:vk::PipelineLayout::from_raw(2),extent:[8,8],rect:[0,0,8,8],push:[0;128]};
+        assert_eq!(draw_reuse(None,&a),[false;4]);
+        assert_eq!(draw_reuse(Some(&a),&a),[true;4]);
+        let mut b=a;b.rect[0]=1;b.push[0]=1;
+        assert_eq!(draw_reuse(Some(&a),&b),[true,true,false,false]);
+        b=a;b.extent[0]=16;
+        assert_eq!(draw_reuse(Some(&a),&b),[true,false,true,true]);
+        b=a;b.pipeline=vk::Pipeline::from_raw(3);
+        assert_eq!(draw_reuse(Some(&a),&b),[false;4]);
+        b=a;b.layout=vk::PipelineLayout::from_raw(4);
+        assert_eq!(draw_reuse(Some(&a),&b),[false;4]);
+    }
+}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
 // Union of half-open ranges; adjacent ranges are merged too. Queries need
 // only the last range whose start precedes the requested end.
@@ -1713,7 +1739,9 @@ impl Store{
             unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
         };
         unsafe{
+            let mut draw_state=None;
             for cmd in native.iter().copied(){
+                if !matches!(cmd,ImageCommand::Draw(..)){draw_state=None;}
                 match cmd{
                     ImageCommand::Clear(view,width,height,rgba,old,image)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
@@ -1752,9 +1780,12 @@ impl Store{
                     },
                     ImageCommand::Draw(image,view,width,height,pipeline,layout,push,rect)=>{
                         transition(d,cb,image,vk::ImageLayout::GENERAL,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                        crate::gpu::draw_push_view(d,cb,view,pipeline,layout,width,height,
+                        let next=DrawState{pipeline,layout,extent:[width,height],rect,push};
+                        let [reuse_pipeline,reuse_viewport,reuse_scissor,reuse_push]=draw_reuse(draw_state.as_ref(),&next);
+                        crate::gpu::draw_persistent_view(d,cb,view,pipeline,layout,width,height,
                             crate::texture::DrawRect{x:rect[0],y:rect[1],width:rect[2],height:rect[3]},
-                            vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None);
+                            &push,reuse_pipeline,reuse_viewport,reuse_scissor,reuse_push);
+                        draw_state=Some(next);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
