@@ -45,3 +45,10 @@ must be wired before real dispatch. Storage image format must be verified
 against the actual view (do not assume every translated RGBA32F declaration
 matches the game's backing). Uniform buffer alignment and range limits come
 from the actual device. Static samplers must use verified root metadata.
+
+## C1 acceptance update (2026-12-03)
+
+- Descriptor Contract CI at 0ed5cba37796afbf820bc63bbb0f48a57784eafa: passed, including original software-Vulkan dispatch and readback (run 47008495011).
+- Laptop runner output supplied by the user: qualified checkpoint, isolated remote import, unit tests, native host typecheck, RTX 4050 descriptor dispatch/readback all passed.
+- Physical acceptance covers the independent descriptor fixture, not a title dispatch. The combined source/diagnostics archive has been generated locally but is not yet reviewed or reconciled with GitHub.
+- Next: inspect the source-only handoff and bounded last-run API diagnostics; resolve the pre-dispatch breakpoint and wire live descriptor/texture binding into the actual persistent runtime. Preserve original title packages locally.
