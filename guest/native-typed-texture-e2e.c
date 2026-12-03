@@ -10,7 +10,8 @@ int main(void){
     CHECK(wh_rpc_connect(&d.rpc));uint8_t b[544]={0},reply[8];
     const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int present=test_mode&&!strcmp(test_mode,"mixed-present");
-    const int raster=present||(test_mode&&!strcmp(test_mode,"mixed-raster"));
+    const int depth_draw=test_mode&&!strcmp(test_mode,"mixed-depth-draw");
+    const int raster=present||depth_draw||(test_mode&&!strcmp(test_mode,"mixed-raster"));
     const int depth=test_mode&&!strcmp(test_mode,"mixed-depth");
     const int msaa=test_mode&&!strcmp(test_mode,"mixed-msaa");
     if(raster)wh_put32(b,34); // graphics + buffer device address
@@ -128,7 +129,7 @@ int main(void){
     Resource staging[3]={0};
     Resource *msaa_src=NULL;void *msaa_range=NULL;Heap *rtv=NULL;
     Resource *depth_src=NULL;void *depth_range=NULL;Heap *dsv=NULL;
-    if(depth){
+    if(depth||depth_draw){
         D3D12_RESOURCE_DESC ds={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Alignment=65536,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
             .Format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
         uint64_t size,alignment;
@@ -171,6 +172,7 @@ int main(void){
         raster_pipeline.obj=(Obj){.refs=1,.kind=PIPELINE,.parent=&d};
         raster_pipeline.id=wh_get64(reply);raster_pipeline.root=raster_root;
         raster_pipeline.retail_raster=1;raster_pipeline.format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        if(depth_draw)raster_pipeline.depth_format=DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
         wh_put32(b,4);wh_put32(b+4,2);wh_put32(b+8,28);wh_put32(b+12,1);CALL(20,b,16,reply,8);
         target.obj=(Obj){.refs=1,.kind=RES,.parent=&d};target.id=wh_get64(reply);
         target.desc=(D3D12_RESOURCE_DESC){.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=4,.Height=2,.DepthOrArraySize=1,.MipLevels=1,
@@ -228,12 +230,26 @@ int main(void){
         // exactly as the production bind method would; do not weaken that
         // method's title hash gate just for this execution control.
         list.graphics_srv=cb;addref(&cb->obj);list.graphics_srv_offset=256;
-        list.target=&target;addref(&target.obj);list.topology=4;list.has_viewport=1;list.has_scissor=1;
+        if(depth_draw){
+            D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+            CHECK(SUCCEEDED(create_heap(&d,&hd,&IID_ID3D12DescriptorHeap,(void **)&rtv)));
+            D3D12_CPU_DESCRIPTOR_HANDLE color_handle={.ptr=rtv->base},depth_handle={.ptr=dsv->base};
+            create_rtv(&d,&target,NULL,color_handle);
+            FLOAT blue[]={0,0,1,1};clear_rtv(&list,color_handle,blue,0,NULL);
+            clear_dsv(&list,depth_handle,(D3D12_CLEAR_FLAGS)3,0.5f,71,0,NULL);
+            targets(&list,1,&color_handle,FALSE,&depth_handle);
+            CHECK(SUCCEEDED(list.error)&&list.image_count==8&&list.depth_target==depth_src);
+        }else{list.target=&target;addref(&target.obj);}
+        list.topology=4;list.has_viewport=1;list.has_scissor=1;
         list.viewport=(D3D12_VIEWPORT){0,0,4,2,0,1};list.scissor=(RECT){0,0,4,2};
-        draw(&list,3,1,0,0);CHECK(SUCCEEDED(list.error)&&list.image_count==7);
-        ImageOp *draw_op=&list.images[6];CHECK(SUCCEEDED(mixed_image_preflight(&d,draw_op)));
+        draw(&list,3,1,0,0);CHECK(SUCCEEDED(list.error)&&list.image_count==(depth_draw?9u:7u));
+        ImageOp *draw_op=&list.images[depth_draw?8:6];CHECK(SUCCEEDED(mixed_image_preflight(&d,draw_op)));
         uint64_t saved=draw_op->words[4];draw_op->words[4]=1024;
         CHECK(FAILED(mixed_image_preflight(&d,draw_op)));draw_op->words[4]=saved;
+        if(depth_draw){
+            ImageOp invalid=*draw_op;invalid.words[1]^=UINT64_C(1)<<32;CHECK(FAILED(mixed_image_preflight(&d,&invalid)));
+            draw(&list,3,1,3,0);CHECK(SUCCEEDED(list.error)&&list.image_count==10);
+        }
         D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
         tr.Transition.pResource=(ID3D12Resource *)&target;tr.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         tr.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -243,7 +259,7 @@ int main(void){
         copy_texture(&list,&footprint,0,0,0,&sub,NULL);
         tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_RENDER_TARGET;
         transition(&list,1,&tr);
-        CHECK(SUCCEEDED(list.error)&&list.image_count==10);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==(depth_draw?13u:10u));
     }
     if(depth){
         clear_dsv(&list,(D3D12_CPU_DESCRIPTOR_HANDLE){.ptr=dsv->base},(D3D12_CLEAR_FLAGS)3,0.25f,71,0,NULL);
@@ -363,7 +379,9 @@ int main(void){
         if(raster){
             uint8_t rgba[16];for(unsigned y=0;y<2;y++){
                 wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
-                for(unsigned x=0;x<4;x++)CHECK(rgba[4*x]==(pass?0:255)&&rgba[4*x+1]==(pass?255:0)&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
+                for(unsigned x=0;x<4;x++){
+                    CHECK(rgba[4*x]==(depth_draw?255:pass?0:255)&&rgba[4*x+1]==(pass?255:0)&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
+                }
             }
             if(present){
                 // Record and execute the real presentation transition.
@@ -397,7 +415,7 @@ int main(void){
     }
     clear_list(&list);free(list.dispatches);
     if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
-    if(depth){
+    if(depth||depth_draw){
         release(&dsv->obj);CHECK(depth_src->obj.refs==1);release(&depth_src->obj);
         CHECK(VirtualFree(depth_range,0,MEM_RELEASE));
     }
@@ -407,6 +425,7 @@ int main(void){
         CHECK(VirtualFree(msaa_range,0,MEM_RELEASE));
     }
     if(raster){
+        if(depth_draw)release(&rtv->obj);
         CHECK(target.obj.refs==1&&raster_pipeline.obj.refs==1&&raster_root->obj.refs==1);
         wh_put64(b,target.id);CALL(22,b,8,NULL,0);
         wh_put64(b,raster_pipeline.id);CALL(24,b,8,NULL,0);free(raster_root);
@@ -422,7 +441,8 @@ int main(void){
     if(depth)puts("V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil");
     if(msaa)puts("V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3");
     if(present)puts("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2");
-    if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
+    if(depth_draw)puts("V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1");
+    else if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
     else if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
     else if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
     if(tiled)printf("V07 RAW_TILED_SRV_E2E PASS shape=%s bytes=256 alias_rejected=1 layer_range=%s\n",array?"array":"plane",array?"1:2":"0:1");
