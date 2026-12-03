@@ -1412,40 +1412,52 @@ static HRESULT project_virtual(Resource *r,uint64_t offset,uint64_t bytes,WhBack
     if(FAILED(hr)||!backing_live(r)){wh_backing_release(lease);return FAILED(hr)?hr:E_FAIL;}
     return S_OK;
 }
-static HRESULT upload_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+/* Caller-supplied staging allows dependency sequences to reserve all
+ * guest-side transfer scratch before their first visible side effect. */
+static HRESULT upload_virtual_into(Resource *r,uint64_t offset,uint64_t bytes,uint8_t *data,size_t capacity){
+    if(!data||!bytes||bytes>capacity||bytes>16u*1024u*1024u)return E_INVALIDARG;
     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
     HRESULT hr=project_virtual(r,offset,bytes,&lease,runs,&count);if(FAILED(hr))return hr;
-    uint8_t *packet=malloc((size_t)bytes+16);if(!packet){wh_backing_release(&lease);return E_OUTOFMEMORY;}
-    wh_put64(packet,r->id);wh_put64(packet+8,offset);size_t pos=16;
+    size_t pos=0;
     for(uint32_t i=0;i<count;i++){
         SIZE_T read=0;
-        if(!ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,packet+pos,(SIZE_T)runs[i].bytes,&read)||read!=runs[i].bytes){hr=E_FAIL;break;}
+        if(!runs[i].bytes||runs[i].bytes>bytes-pos||
+           !ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,data+pos,(SIZE_T)runs[i].bytes,&read)||read!=runs[i].bytes){hr=E_FAIL;break;}
         pos+=(size_t)read;
     }
     wh_backing_release(&lease);
-    if(FAILED(hr)||pos!=bytes+16||!backing_live(r)){free(packet);return E_FAIL;}
-    hr=status(wh_rpc_call(&r->obj.parent->rpc,11,packet,pos,NULL,0));free(packet);
+    if(FAILED(hr)||pos!=bytes||!backing_live(r))return E_FAIL;
+    hr=status(wh_rpc_upload(&r->obj.parent->rpc,r->id,offset,data,pos));
     return backing_live(r)?hr:E_FAIL;
+}
+static HRESULT upload_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+    if(!bytes||bytes>16u*1024u*1024u)return E_INVALIDARG;
+    uint8_t *data=malloc((size_t)bytes);if(!data)return E_OUTOFMEMORY;
+    HRESULT hr=upload_virtual_into(r,offset,bytes,data,(size_t)bytes);
+    free(data);return hr;
 }
 /* Copy-only staged writeback. The XMem hold protects the acquired backing
  * allocation, not the current guest mapping. The caller must externally
  * synchronize guest CPU accesses and remapping across this submission.
  * No writable shader VA, persistent Vulkan alias or zero-copy claim. */
-static int writable_run(uint64_t address,uint64_t bytes){
-    if(!address||bytes>UINT64_MAX-address)return 0;
+static int accessible_run(uint64_t address,uint64_t bytes,int write){
+    if(!address||!bytes||bytes>UINT64_MAX-address)return 0;
     uint64_t end=address+bytes;
     while(address<end){
         MEMORY_BASIC_INFORMATION m;
         if(!VirtualQuery((const void *)(uintptr_t)address,&m,sizeof(m))||m.State!=MEM_COMMIT||
            (m.Protect&(PAGE_GUARD|PAGE_NOACCESS)))return 0;
         DWORD protection=m.Protect&0xff;
-        if(protection!=PAGE_READWRITE&&protection!=PAGE_EXECUTE_READWRITE)return 0;
+        if(protection!=PAGE_READWRITE&&protection!=PAGE_EXECUTE_READWRITE&&
+           (write||(protection!=PAGE_READONLY&&protection!=PAGE_WRITECOPY&&
+                    protection!=PAGE_EXECUTE_READ&&protection!=PAGE_EXECUTE_WRITECOPY)))return 0;
         uint64_t base=(uint64_t)(uintptr_t)m.BaseAddress;
         if(base>address||m.RegionSize>UINT64_MAX-base||base+m.RegionSize<=address)return 0;
         address=base+m.RegionSize;
     }
     return 1;
 }
+static int writable_run(uint64_t address,uint64_t bytes){return accessible_run(address,bytes,1);}
 static HRESULT writable_projection(Resource *r,uint64_t offset,uint64_t bytes,WhBacking *lease,WhBackingRun *runs,uint32_t *count){
     if(!r->retail_addressed&&r->state!=D3D12_RESOURCE_STATE_COPY_DEST)return E_INVALIDARG;
     HRESULT hr=project_virtual(r,offset,bytes,lease,runs,count);
@@ -1455,29 +1467,34 @@ static HRESULT writable_projection(Resource *r,uint64_t offset,uint64_t bytes,Wh
     if(!backing_live(r)){wh_backing_release(lease);return E_FAIL;}
     return S_OK;
 }
-static HRESULT download_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+static HRESULT download_virtual_into(Resource *r,uint64_t offset,uint64_t bytes,uint8_t *data,size_t capacity){
+    if(!data||!bytes||bytes>capacity||bytes>16u*1024u*1024u)return E_INVALIDARG;
     // Read GPU staging into local memory before acquiring the CPU lease.
-    uint8_t *data=malloc((size_t)bytes);if(!data)return E_OUTOFMEMORY;
     uint8_t packet[20];wh_put64(packet,r->id);wh_put64(packet+8,offset);wh_put32(packet+16,(uint32_t)bytes);
     HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,12,packet,sizeof(packet),data,(size_t)bytes));
-    if(FAILED(hr)||!backing_live(r)){free(data);return FAILED(hr)?hr:E_FAIL;}
+    if(FAILED(hr)||!backing_live(r))return FAILED(hr)?hr:E_FAIL;
     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
-    hr=writable_projection(r,offset,bytes,&lease,runs,&count);if(FAILED(hr)){free(data);return hr;}
+    hr=writable_projection(r,offset,bytes,&lease,runs,&count);if(FAILED(hr))return hr;
     NoteWrite note=lease.module?(NoteWrite)(Slot)GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite"):NULL;
     size_t pos=0;
     for(uint32_t i=0;i<count;i++){
         SIZE_T written=0;
-        if(!backing_live(r)){hr=E_FAIL;break;}
+        if(!backing_live(r)||!runs[i].bytes||runs[i].bytes>bytes-pos){hr=E_FAIL;break;}
         BOOL ok=WriteProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)runs[i].address,data+pos,(SIZE_T)runs[i].bytes,&written);
         if(written>runs[i].bytes){hr=E_FAIL;break;}
-        // Publish the guest virtual interval, not the process pointer.
-        // Even a reported partial write must notify tracking.
+        // Publish the guest virtual interval, including reported partial writes.
         if(note&&written)note(r->guest_va+offset+pos,written);
         if(!ok||written!=runs[i].bytes){hr=E_FAIL;break;}
         pos+=(size_t)written;
     }
-    wh_backing_release(&lease);free(data);
+    wh_backing_release(&lease);
     return SUCCEEDED(hr)&&pos==bytes&&backing_live(r)?S_OK:E_FAIL;
+}
+static HRESULT download_virtual(Resource *r,uint64_t offset,uint64_t bytes){
+    if(!bytes||bytes>16u*1024u*1024u)return E_INVALIDARG;
+    uint8_t *data=malloc((size_t)bytes);if(!data)return E_OUTOFMEMORY;
+    HRESULT hr=download_virtual_into(r,offset,bytes,data,(size_t)bytes);
+    free(data);return hr;
 }
 /* One explicit synthetic RTS0 profile: one pixel-visible root constant
  * parameter, b0 space0, four DWORDs. Never infer arbitrary SGPR packing. */
@@ -2719,7 +2736,11 @@ static void preflight_timestamp_copies(UINT count,List *const *lists){
         WhBackingRun src[WH_MAX_RUNS],dst[WH_MAX_RUNS];
         uint32_t ns=WH_MAX_RUNS,nd=WH_MAX_RUNS;
         HRESULT hr=S_OK;
-        if(c->src->backing)hr=project_virtual(c->src,c->so,c->n,&src_lease,src,&ns);
+        if(c->src->backing){
+            hr=project_virtual(c->src,c->so,c->n,&src_lease,src,&ns);
+            for(uint32_t k=0;SUCCEEDED(hr)&&k<ns;k++)
+                if(!accessible_run(src[k].address,src[k].bytes,0))hr=E_ACCESSDENIED;
+        }
         if(SUCCEEDED(hr)&&c->dst->backing)hr=writable_projection(c->dst,c->doff,c->n,&dst_lease,dst,&nd);
         if(SUCCEEDED(hr)&&c->src->backing&&c->dst->backing)
             for(uint32_t a=0;a<ns;a++)for(uint32_t b=0;b<nd;b++)
@@ -2742,7 +2763,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     if(!capacity||capacity>6464)fatal("invalid timestamp segment capacity");
     uint8_t *packet=calloc(capacity,56);
     if(!packet)fatal("timestamp segment allocation");
-    size_t rows=0;unsigned writes=0,external_copies=0;
+    size_t rows=0,scratch_size=0;unsigned writes=0,external_copies=0;
     /* Construct and validate the entire wire sequence before any upload,
      * download or native submit. Packet bytes are reused for execution. */
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -2757,16 +2778,22 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             wh_put64(p+8,c->heap->id);wh_put64(p+16,c->first);
             if(c->dst){
                 wh_put64(p+24,c->count);wh_put64(p+32,c->dst->id);wh_put64(p+40,c->offset);
+                if(c->dst->backing&&(uint64_t)c->count*8>scratch_size)scratch_size=(size_t)c->count*8;
             }
         }else if(op==ORDER_GLOBAL_BARRIER)wh_put64(p,WIRE_GLOBAL_BARRIER);
         else if(op<64&&op<l->count){
             Copy *c=&l->copies[op];
             wh_put64(p,16);wh_put64(p+8,c->src->id);wh_put64(p+16,c->so);
             wh_put64(p+24,c->dst->id);wh_put64(p+32,c->doff);wh_put64(p+40,c->n);
+            if((c->src->backing||c->dst->backing)&&c->n>scratch_size)scratch_size=(size_t)c->n;
         }else fatal("unsupported timestamp segment operation");
     }
     if(rows!=capacity||wh_rpc_call(&d->rpc,86,packet,rows*56,NULL,0))
         fatal("native timestamp whole-sequence preflight failed");
+    if(!scratch_size||scratch_size>16u*1024u*1024u)fatal("invalid timestamp transfer scratch capacity");
+    uint8_t local[4096];
+    uint8_t *scratch=scratch_size<=sizeof(local)?local:malloc(scratch_size);
+    if(!scratch)fatal("timestamp transfer scratch allocation");
     /* Wait before first CPU upload, even if the first segment is empty.
      * Each synchronous segment subsequently retires before publication. */
     if(queue->ticket){
@@ -2781,7 +2808,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             pending++;
             if(c->dst&&c->dst->backing){
                 flush_timestamp_rows(d,packet+first*56,&pending);first=index+1;
-                if(FAILED(download_virtual(c->dst,c->offset,(uint64_t)c->count*8)))
+                if(FAILED(download_virtual_into(c->dst,c->offset,(uint64_t)c->count*8,scratch,scratch_size)))
                     fatal("dependent timestamp writeback failed");
                 writes+=c->count;
             }
@@ -2790,13 +2817,13 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             int external=c->src->backing||c->dst->backing;
             if(external){
                 flush_timestamp_rows(d,packet+first*56,&pending);first=index;
-                if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))
+                if(c->src->backing&&FAILED(upload_virtual_into(c->src,c->so,c->n,scratch,scratch_size)))
                     fatal("dependent timestamp source upload failed");
             }
             pending++;
             if(external){
                 flush_timestamp_rows(d,packet+first*56,&pending);first=index+1;
-                if(c->dst->backing&&FAILED(download_virtual(c->dst,c->doff,c->n)))
+                if(c->dst->backing&&FAILED(download_virtual_into(c->dst,c->doff,c->n,scratch,scratch_size)))
                     fatal("dependent timestamp copy writeback failed");
                 if(!backing_live(c->src)||!backing_live(c->dst))fatal("dependent timestamp backing retired");
                 external_copies++;
@@ -2804,6 +2831,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
         }else pending++;
     }
     flush_timestamp_rows(d,packet+first*56,&pending);free(packet);
+    if(scratch!=local)free(scratch);
     queue->ticket=0;
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
 }

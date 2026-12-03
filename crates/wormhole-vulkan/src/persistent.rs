@@ -2605,7 +2605,7 @@ impl Store{
                 60 if row[1..]==[0;6]=>{},
                 16 if row[6]==0=>{
                     copies+=1;if copies>4096{return Err(Error::Limit);}
-                    self.plan_copy(row[1..6].try_into().map_err(|_|Error::Invalid)?)?;
+                    let _=self.plan_copy(row[1..6].try_into().map_err(|_|Error::Invalid)?)?;
                 },
                 _=>return Err(Error::Invalid)
             }
