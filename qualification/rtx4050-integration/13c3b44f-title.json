@@ -1,0 +1,44 @@
+{
+  "scope": "v07_title_observation",
+  "engine_revision": "13c3b44fb721cdc52cd1f512ce23fdc08201210e",
+  "observer_revision": "c70bca4e35d8ffddbbb3fc7140a3132f87d4f0b2",
+  "qualified_summary_sha256": "bff6f9ebeed9d7ff35b819940508383b654655042b1d035b28b3c9a000ac0d7b",
+  "title_started": true,
+  "gameplay_verified": false,
+  "namespace_exit": 1,
+  "timestamp_control": {
+    "passed": true,
+    "supervision_sha256": "4bf0707731012cd2397a8c1776d89b98e5d8eb32e01018345b1181799519d973"
+  },
+  "retail_control": {
+    "passed": true,
+    "supervision_sha256": "3ead00e9d19955f68bd370f2a0671ccbc77adf4c0718c7e2742aec79cddcf5f3"
+  },
+  "execution": {
+    "passed": false,
+    "guest_exit": 1,
+    "host_exit": -15,
+    "supervision_sha256": "c0c53b567a45e6d593e948da777dc773e5095d7c7ed31526ac4200c2ab470a7c"
+  },
+  "timestamp_result": {
+    "frequency_hz": 1000000000,
+    "valid_bits": 64,
+    "calibration": "PASS",
+    "queues": 6
+  },
+  "timestamp_result_sha256": "5e1e78c95e0068a60c4e0cefc2ffe2eb75177ec513dfe505f77bf16558ef747a",
+  "clzero_install_observed": true,
+  "unsupported_callers": [
+    {
+      "interface": "Allocator",
+      "slot": 9,
+      "return_rva": "0x188501"
+    }
+  ],
+  "native_rtx_workload_observed": true,
+  "successful_presents": 0,
+  "vulkan_validation_errors": 0,
+  "g_mapping_verified": true,
+  "t_mapping_verified": true,
+  "evidence": "User-reported local terminal output; raw receipts retained locally."
+}
