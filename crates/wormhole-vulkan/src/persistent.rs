@@ -25,6 +25,23 @@ mod budget_tests{
         assert_eq!(live_headroom(u64::MAX,u64::MAX-1,0,1),0);
     }
 }
+// The existing admission policy counts both resource records and backing
+// arena slots. First use of an arena must reserve both slots atomically.
+fn slots_fit(used:usize,additional:usize,limit:usize)->bool{
+    used.checked_add(additional).is_some_and(|total|total<=limit)
+}
+#[cfg(test)]
+mod slot_budget_tests{
+    use super::*;
+    #[test]fn first_arena_requires_two_slots(){
+        assert!(slots_fit(62,2,64));
+        assert!(!slots_fit(63,2,64));
+        assert!(slots_fit(63,1,64));
+        assert!(!slots_fit(64,1,64));
+        assert!(!slots_fit(usize::MAX,1,usize::MAX));
+        assert!(!slots_fit(0,1,0));
+    }
+}
 fn runtime_budget()->Result<Option<u64>>{
     match std::env::var("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB"){
         Ok(s)=>s.parse::<u64>().ok().filter(|n|(64..=8192).contains(n)).map(|n|Some(n*MIB)).ok_or(Error::Invalid),
@@ -649,13 +666,22 @@ impl Store{
         // addresses within the 32-bit console aperture.
         let reservation=ranges.allocate(PLACEMENT_ALIGN,PLACEMENT_ALIGN).map_err(|_|Error::Limit)?;
         let backing=self.allocate_backing(capacity,true,false)?;
+        // Validate the full address aperture before publishing the backing.
+        // Subsequent suballocation cannot overflow after changing the range index.
+        if backing.address.checked_add(capacity-1).is_none(){
+            unsafe{backing.free_owned(&self.device);}
+            return Err(Error::Backend);
+        }
         self.allocated+=backing.allocated;self.heap_usage[backing.heap]+=backing.allocated;
         println!("V06 GPU_ARENA_CREATE bytes={capacity} allocated={} heap={}",backing.allocated,backing.heap);
         self.arena=Some(DeviceArena{backing,ranges,reservation});Ok(())
     }
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
-        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
+        let first_arena=local&&self.arena_capacity.is_some()&&self.arena.is_none();
+        let slots=1+usize::from(first_arena);
+        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||
+            !slots_fit(self.allocation_slots(),slots,self.max_count){return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let buffer=if local&&self.arena_capacity.is_some(){
             // Reject a request that cannot fit before reserving the arena.
