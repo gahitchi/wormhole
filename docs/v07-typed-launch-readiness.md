@@ -129,3 +129,22 @@ python3 tools/native-vulkan/production_overlay.py \
 ```
 
 Repeat `--module` for the reviewed module inventory. The software flag records the artifact's qualification provenance; it does not select the physical launch device. The overlay tool uses the established accepted XMem hash and import audit; it copies only the two provider DLLs into a new directory and checks the resulting hashes. It does not execute the game, change the existing installation or establish hardware qualification. The existing MVP bundle route retains its original contract.
+
+## Typed launch environment preflight
+
+The existing `observe_v07.py` hardware acceptance gate remains unchanged. It does not accept a software-only typed artifact as a replacement for the previously hardware-qualified bundle. The new `typed_launch_plan.py` prepares a private plan, without starting Wine, a Vulkan device or the title. It checks the candidate and overlay, the pinned compiler identity, the exact compute package/manifest through the packaged auditor, and private input identities before and after the audit.
+
+```sh
+python3 tools/native-vulkan/typed_launch_plan.py \
+  --revision "$REVISION" --ci-run "$RUN_ID" \
+  --bundle "$CANDIDATE" --overlay "$NEW_OVERLAY" \
+  --compiler "$LEONIDA" --compute "$COMPUTE_PACKAGE" \
+  --bindings "$BINDING_MANIFEST" --raster "$RASTER_PACKAGE" \
+  --device 10de:28e1 \
+  --logical-mib 4096 --physical-mib 3072 --arena-mib 2048 --reserve-mib 512 \
+  --out "$NEW_PLAN"
+```
+
+The example capacity is an explicit bounded trial profile, not a measured game requirement. Review it against available physical memory and actual title allocation demand. The plan selects a physical device without retaining CPU-only CI selectors or RPC credentials. Typed features, staged XMem access, and depth testing are proposed for integration qualification, not evidence that the combined profile runs the title. It hashes the raster package but does not yet verify its shader identities. An incomplete static compute inventory is recorded as such; it does not authorize or deny execution by itself. The private plan and audit report are not public CI artifacts.
+
+To complete the physical handoff, the exact candidate must pass the public controls on the chosen GPU, then the combined production-provider/runtime and actual backing integration gates. Verify both hosted CI jobs independently and preserve all previous accepted receipts; do not modify the old launcher's accepted revision constants merely to admit this candidate.
