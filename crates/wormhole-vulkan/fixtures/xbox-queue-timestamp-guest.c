@@ -35,6 +35,10 @@ typedef HRESULT (WINAPI *PoolReset)(void *,void *,uintptr_t,uintptr_t);
 typedef void (WINAPI *QueryCmd)(void *,void *,D3D12_QUERY_TYPE,UINT);
 typedef void (WINAPI *ResolveCmd)(void *,void *,D3D12_QUERY_TYPE,UINT,UINT,void *,UINT64);
 typedef void (WINAPI *Execute)(void *,UINT,void *const *);
+typedef void (WINAPI *ExecuteFrame)(void *,UINT,void *const *,UINT64,UINT);
+typedef HRESULT (WINAPI *FrameInterval)(void *,void *,UINT,UINT,UINT);
+typedef HRESULT (WINAPI *FrameSchedule)(void *,UINT,UINT,const void *,UINT);
+typedef HRESULT (WINAPI *FrameWait)(void *,UINT,UINT,const void *,UINT,UINT64 *);
 typedef HRESULT (WINAPI *Map)(void *,UINT,const D3D12_RANGE *,void **);
 typedef void (WINAPI *Unmap)(void *,UINT,const D3D12_RANGE *);
 typedef UINT64 (WINAPI *Address)(void *);
@@ -171,6 +175,20 @@ static int address_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type,in
         CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
         CHECK(!METHOD(signaler,2,Release)(signaler));CHECK(!METHOD(fence,2,Release)(fence));
         puts("V07 GUEST DWORD DEFERRED PASS list_released=1 source_retained=1");
+    }else if(retail){
+        UINT64 token=0;
+        if(type==D3D12_COMMAND_LIST_TYPE_DIRECT){
+            CHECK(METHOD(dev,78,FrameInterval)(dev,NULL,16667,2,0)==S_OK);
+            CHECK(METHOD(dev,79,FrameSchedule)(dev,0,0,NULL,0)==S_OK);
+            CHECK(METHOD(dev,79,FrameSchedule)(dev,2,0,NULL,0)==S_OK);
+            CHECK(METHOD(dev,80,FrameWait)(dev,0,1000,NULL,0,&token)==S_OK&&token);
+        }
+        METHOD(queue,35,ExecuteFrame)(queue,1,&list,token,0);
+        if(token){
+            UINT64 same=token;
+            CHECK(METHOD(dev,80,FrameWait)(dev,2,0,NULL,0,&same)==S_FALSE&&same==token);
+        }
+        printf("V07 RETAIL EXECUTE FRAME PASS type=%u token=%u\n",(unsigned)type,token!=0);
     }else METHOD(queue,10,Execute)(queue,1,&list);
     void *data=NULL;D3D12_RANGE eight={0,8},none={0,0};
     CHECK(METHOD(dst,8,Map)(dst,0,&eight,&data)==S_OK&&data);

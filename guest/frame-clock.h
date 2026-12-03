@@ -69,6 +69,16 @@ static unsigned frame_index(WhFrameClock *c, uint64_t token){
     return i;
 }
 
+/* Submission may reference a live origin without consuming it. Zero
+ * denotes an unassociated submission in the bounded candidate profile. */
+static int frame_submission_token(WhFrameClock *c,uint64_t token){
+    if(!token)return 1;
+    AcquireSRWLockShared(&c->lock);
+    int valid=token>=c->first_token&&token<=c->last_token&&
+        (token==c->pending||frame_index(c,token)<c->count);
+    ReleaseSRWLockShared(&c->lock);
+    return valid;
+}
 static void frame_presented(WhFrameClock *c, uint64_t token){
     AcquireSRWLockExclusive(&c->lock);
     if (token && c->pending == token){

@@ -95,6 +95,11 @@ jobs:
           for type in 0 2; do grep -Fq "V07 GUEST DWORD NATIVE PASS type=$type exact=2 invalid=2" "$RUNNER_TEMP/timestamp-base/guest.log"; done
           grep -Fq "V07 GUEST DWORD DEFERRED PASS list_released=1 source_retained=1" "$RUNNER_TEMP/timestamp-base/guest.log"
           timeout 45s wineserver -w
+          unset WORMHOLE_TEST_TIMESTAMP_BASE WORMHOLE_TEST_TIMESTAMP_XMEM WORMHOLE_TEST_EXTERNAL_TIMESTAMP
+          export WINEDLLOVERRIDES='d3d12_xs=n;mscoree=d;mshtml=d'
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-retail-frame" --marker "V07 RETAIL TIMESTAMP CONTROL PASS" --guest-marker "V07 RETAIL EXECUTE FRAME PASS type=0 token=1"
+          grep -Fxq 'V07 RETAIL EXECUTE FRAME PASS type=2 token=0' "$RUNNER_TEMP/timestamp-retail-frame/guest.log"
+          timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |
           set -euo pipefail
@@ -154,6 +159,7 @@ jobs:
             ${{ runner.temp }}/allocator-callback.log
             ${{ runner.temp }}/timestamp-base/*.log
             ${{ runner.temp }}/timestamp-xmem/*.log
+            ${{ runner.temp }}/timestamp-retail-frame/*.log
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
             ${{ runner.temp }}/typed-guest/*.log

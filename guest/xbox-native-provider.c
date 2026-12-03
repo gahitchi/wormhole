@@ -3837,6 +3837,22 @@ static HRESULT WINAPI retail_compute_queue(Device *d,const XboxComputeQueueDesc 
 static void WINAPI retail_execute(RetailQueue *q,UINT count,List *const *lists){
     execute(q->core,count,lists);
 }
+/* Observed slot 35 zero-flags candidate: regular command-list execution
+ * associated with an already issued/pending frame origin. Extended
+ * flags and larger batches are not inferred from the call convention. */
+static void WINAPI retail_execute_frame(RetailQueue *q,UINT count,List *const *lists,uint64_t token,UINT flags){
+    List *snapshot[64];SIZE_T got=0;
+    if(flags||!count||count>64||!lists||
+       !frame_submission_token(&q->core->obj.parent->frames,token)||
+       !ReadProcessMemory(GetCurrentProcess(),lists,snapshot,count*sizeof(*snapshot),&got)||
+       got!=count*sizeof(*snapshot)){
+        fprintf(stderr,"V07 RETAIL_EXECUTE_FRAME_REJECT count=%u flags=%u\n",count,flags);
+        fatal("unsupported extended retail queue submission");
+    }
+    execute(q->core,count,snapshot);
+    if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
+        fprintf(stderr,"V07 RETAIL_EXECUTE_FRAME_ACCEPT count=%u token_present=%u\n",count,token!=0);
+}
 static HRESULT WINAPI retail_queue_signal(RetailQueue *q,Fence *f,uint64_t value){
     return queue_signal(q->core,f,value);
 }
@@ -4865,6 +4881,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_queue_vt,19,retail_queue_clock_calibration);
     SLOT(retail_queue_vt,25,retail_queue_signal_x);
     SLOT(retail_queue_vt,32,retail_present);
+    SLOT(retail_queue_vt,35,retail_execute_frame);
     return TRUE;
 }
 static int retail_profile(const void *params){
