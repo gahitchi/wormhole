@@ -1,0 +1,11 @@
+; SPDX-License-Identifier: GPL-3.0-only
+; Preserve the reviewed Xbox entry point ordinals and private BVH bridge.
+LIBRARY d3d12_xs
+EXPORTS
+    GetFrameBufferPreserveMemorySizeBytes=wh_framebuffer_preserve_bytes @2
+    D3D12ConfigureVirtualMemoryX=wh_configure_virtual_memory @5
+    D3D12SerializeVersionedRootSignature=wh_serialize_versioned_root_signature @11
+    D3D12XboxCreateDevice             @13
+    D3D12XboxGetProcessDebugFlags     @15
+    D3D12XboxSetProcessDebugFlags     @16
+    WhNativeBvhPrebuild @4096
