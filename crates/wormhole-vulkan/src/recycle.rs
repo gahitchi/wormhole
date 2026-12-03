@@ -21,14 +21,25 @@ impl Arena {
         Ok(Self{free:BTreeMap::from([(0,size)]),by_size:BTreeSet::from([(size,0)]),live:BTreeMap::new(),pending:BTreeMap::new(),next:1,completed:0})
     }
     pub fn allocate(&mut self,size:u64,alignment:u64)->Result<Allocation>{
+        self.allocate_edge(size,alignment,false)
+    }
+    // Small immutable metadata grows from the upper edge of its best-fit
+    // extent. This preserves the lower aligned prefix for large buffers.
+    // No existing range moves and both policies share retirement state.
+    pub(crate) fn allocate_tail(&mut self,size:u64,alignment:u64)->Result<Allocation>{
+        self.allocate_edge(size,alignment,true)
+    }
+    fn allocate_edge(&mut self,size:u64,alignment:u64,tail:bool)->Result<Allocation>{
         if size==0 || !alignment.is_power_of_two(){return Err("invalid size or alignment".into());}
         // A range shorter than the request cannot fit, irrespective of
         // alignment. Search size-eligible ranges from smallest upward,
         // preferring exact fits and preserving larger contiguous extents.
         let (base,len,offset,end)=self.by_size.range((size,0)..).find_map(|&(len,base)|{
-            let offset=base.checked_add(alignment-1)? & !(alignment-1);
+            let limit=base.checked_add(len)?;
+            let offset=if tail{limit.checked_sub(size)? & !(alignment-1)}
+                else{base.checked_add(alignment-1)? & !(alignment-1)};
             let end=offset.checked_add(size)?;
-            (end<=base.checked_add(len)?).then_some((base,len,offset,end))
+            (offset>=base&&end<=limit).then_some((base,len,offset,end))
         }).ok_or("no available arena range")?;
         let next=self.next.checked_add(1).ok_or("allocation generation exhausted")?;
         let a=Allocation{id:self.next,offset,size};
@@ -39,6 +50,17 @@ impl Arena {
         self.next=next;
         self.live.insert(a.id,a);
         Ok(a)
+    }
+    // Failure-only diagnostic: distinguish exhaustion from free space
+    // that cannot satisfy the requested alignment and contiguous extent.
+    pub(crate) fn free_extent_stats(&self,alignment:u64)->(u64,u64,usize){
+        debug_assert!(alignment.is_power_of_two());
+        let total=self.free.values().copied().sum();
+        let largest=self.free.iter().filter_map(|(&base,&len)|{
+            let aligned=base.checked_add(alignment-1)? & !(alignment-1);
+            Some((base+len).saturating_sub(aligned))
+        }).max().unwrap_or(0);
+        (total,largest,self.free.len())
     }
     // Reclamation is legal only when the permanent null-address reservation
     // is the sole live range and no retired GPU ranges await collection.
@@ -164,6 +186,64 @@ mod tests{
         assert_eq!(a.resolve(y.id).unwrap(),y);
         a.release_completed(y.id,3).unwrap();
         assert_eq!(a.allocate(128,1).unwrap().offset,0);
+    }
+    #[test]fn metadata_tail_preserves_contiguous_buffer_extent(){
+        const PAGE:u64=65536;
+        let mut head=Arena::new(6*PAGE).unwrap();
+        let mut tail=Arena::new(6*PAGE).unwrap();
+        for a in [&mut head,&mut tail]{a.allocate(PAGE,PAGE).unwrap();}
+        let first_head=head.allocate(PAGE,PAGE).unwrap();
+        let first_tail=tail.allocate(PAGE,PAGE).unwrap();
+        let meta_head=head.allocate(32,32).unwrap();
+        let meta_tail=tail.allocate_tail(32,32).unwrap();
+        assert_eq!(meta_head.offset,2*PAGE);
+        assert_eq!(meta_tail.offset,6*PAGE-32);
+        let second_head=head.allocate(PAGE,PAGE).unwrap();
+        let second_tail=tail.allocate(PAGE,PAGE).unwrap();
+        for (a,first,second) in [(&mut head,first_head,second_head),(&mut tail,first_tail,second_tail)]{
+            a.release_completed(first.id,1).unwrap();
+            a.release_completed(second.id,1).unwrap();
+        }
+        assert_eq!(head.free_extent_stats(PAGE),(5*PAGE-32,3*PAGE,2));
+        assert_eq!(tail.free_extent_stats(PAGE),(5*PAGE-32,5*PAGE-32,1));
+        assert!(head.allocate(4*PAGE,PAGE).is_err());
+        let big=tail.allocate(4*PAGE,PAGE).unwrap();
+        assert_eq!(big.offset,PAGE);
+        assert_eq!(tail.resolve(meta_tail.id).unwrap(),meta_tail);
+        tail.release_completed(big.id,2).unwrap();
+        tail.release_completed(meta_tail.id,2).unwrap();
+        assert_eq!(tail.free_extent_stats(PAGE),(5*PAGE,5*PAGE,1));
+    }
+    #[test]fn mixed_edge_allocation_matches_linear_oracle(){
+        let mut a=Arena::new(16384).unwrap();
+        let mut active:Vec<Allocation>=Vec::new();let mut seed=71u32;
+        for tick in 1..=8192u64{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if !active.is_empty()&&seed%3==0{
+                let i=seed as usize%active.len();
+                a.release_completed(active.swap_remove(i).id,tick).unwrap();
+            }else{
+                let size=1+(seed>>16) as u64%256;
+                let align=1u64<<((seed>>8)%9);
+                let tail=seed&1!=0;
+                let expected=a.free.iter().filter_map(|(&base,&len)|{
+                    if len<size{return None;}
+                    let offset=if tail{(base+len-size)&!(align-1)}else{(base+align-1)&!(align-1)};
+                    (offset>=base&&offset+size<=base+len).then_some((len,base,offset))
+                }).min();
+                let result=if tail{a.allocate_tail(size,align)}else{a.allocate(size,align)};
+                match (expected,result){
+                    (Some((_,_,offset)),Ok(x))=>{assert_eq!(offset,x.offset);active.push(x);},
+                    (None,Err(_))=>{},_=>panic!("mixed allocator mismatch"),
+                }
+            }
+            assert_eq!(a.by_size,a.free.iter().map(|(&b,&n)|(n,b)).collect());
+            let mut extents:Vec<_>=a.free.iter().map(|(&b,&n)|(b,n)).collect();
+            extents.extend(active.iter().map(|x|(x.offset,x.size)));
+            extents.sort_unstable();let mut end=0;
+            for (base,len) in extents{assert_eq!(base,end);end+=len;}
+            assert_eq!(end,16384);
+        }
     }
     #[test]fn best_fit_preserves_large_extent(){
         let mut a=Arena::new(1024).unwrap();
