@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
 """Run the public guest ABI fixture against the actual native Linux server."""
+import argparse
+import re
 import hashlib
 import json
 import os
@@ -17,13 +19,42 @@ def require(condition, message):
 def words(*v):
     return struct.pack("<" + "I" * len(v), *v)
 
+def fixture_environment(base,device=None):
+    env={k:v for k,v in base.items() if not k.startswith(("WORMHOLE_","WH_PUBLIC_","WH_TEST_"))}
+    if device is None:
+        env["WORMHOLE_REQUIRE_CPU"]="1"
+    else:
+        require(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}",device) is not None,"explicit vendor:device required")
+        env["WORMHOLE_REQUIRE_DEVICE_ID"]=device
+    env["VK_LAYER_ENABLES"]="VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT"
+    return env
+
+def selected_device(host_text,device):
+    identities=[line for line in host_text.splitlines() if line.startswith("selected_identity ")]
+    require(len(identities)==1,"expected exactly one Vulkan device identity")
+    identity=identities[0]
+    if device is None:
+        require("type=CPU " in identity,"expected CPU Vulkan device")
+    else:
+        vendor,product=device.split(":")
+        require(identity.startswith(f"selected_identity vendor={vendor} device={product} ") and
+                "type=CPU " not in identity,"unexpected physical device")
+    return identity
+
 def main():
-    host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
-    mode = sys.argv[4] if len(sys.argv)==5 else ""
+    p=argparse.ArgumentParser(description=__doc__)
+    for name in ("host","guest","work"):
+        p.add_argument(name,type=Path)
+    p.add_argument("mode",nargs="?",default="")
+    p.add_argument("--device",help="Require exact non-CPU Vulkan vendor:device instead of CPU qualification")
+    a=p.parse_args()
+    host,guest,work=(x.resolve() for x in (a.host,a.guest,a.work))
+    mode=a.mode
+    device=a.device
     profiles={"mixed-depth-draw":1,"mixed-depth-lequal":2,"mixed-depth-greater":3,"mixed-depth-gequal":4,
         "mixed-depth-less-read":5,"mixed-depth-greater-read":6}
     depth_profile=profiles.get(mode,0)
-    if len(sys.argv)>5 or (mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa","mixed-depth") and not depth_profile): raise ValueError("unknown fixture mode")
+    if (mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa","mixed-depth") and not depth_profile): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -75,9 +106,9 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
     (work/"public.json").write_text(json.dumps([dict(index=0,root_sha256=digest(root),shader_sha256=digest(shader),
         normalized_spirv_sha256=digest(spv),physical_resources=physical,bindings=bindings)]))
     (work/"request.bin").write_bytes(words(len(root),len(shader))+root+shader)
-    env = dict(os.environ,WORMHOLE_NATIVE_RETAIL_COMPUTE=str(work/"public.pkg"),
-               WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"), WORMHOLE_REQUIRE_CPU="1")
-    env.pop("WORMHOLE_NATIVE_ARENA",None)
+    env = fixture_environment(os.environ,device)
+    env.update(WORMHOLE_NATIVE_RETAIL_COMPUTE=str(work/"public.pkg"),
+               WORMHOLE_NATIVE_RETAIL_BINDINGS=str(work/"public.json"))
     env["WH_PUBLIC_TEXTURE_MODE"]=mode
     if mode in ("mixed-raster","mixed-present") or depth_profile:
         # Public synthetic raster pair using the exact supported root ABI.
@@ -137,8 +168,7 @@ void main(){out_color=color;}
             host_text=(work/"host.log").read_text(errors="replace")
             require("Vulkan validation ERROR" not in host_text, "native Vulkan validation error")
             require("V06E HOST PASS" in host_text, "native host completion missing")
-            identities=[line for line in host_text.splitlines() if line.startswith("selected_identity ")]
-            require(len(identities)==1 and "type=CPU " in identities[0], "expected exactly one CPU Vulkan device")
+            identity=selected_device(host_text,device)
             layers=[line for line in host_text.splitlines() if line.startswith("validation_layer spec=")]
             require(len(layers)==1, "expected exactly one validation layer identity")
             receipts=[]
@@ -209,9 +239,10 @@ void main(){out_color=color;}
                 require("V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text, "qualification check 36 failed")
                 require(host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3, "qualification check 37 failed")
                 require(guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2, "qualification check 38 failed")
-                receipts.append("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
+                receipts.append(f"V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only={int(device is None)}")
                 receipts.append("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
             for receipt in receipts: print(receipt)
+            print(f"V07 FIXTURE_DEVICE_PASS mode={mode or 'compute'} selector={device or 'cpu'}")
         finally:
             if proc.poll() is None:
                 proc.terminate()
