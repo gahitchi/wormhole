@@ -1,0 +1,12 @@
+{
+  "scope": "native_tuned_offline_build",
+  "revision": "92fcd82445e223329b35abf2833cb91a4224a5db",
+  "cargo_profile": "native-tuned",
+  "manifest_sha256": "b0f7791ac7149df3ddbe668f9030e34a6c0a048dc39a402a6ad898fd6a63b465",
+  "binary_sha256": {
+    "native-host": "88e8697a228dcefaba6559689278c7e70f6779c542a65436622d68f80c3ecffb",
+    "d3d12_xs_native.dll": "a531dafacb03d864f1d430845310e17d55788b763fe327112e421a70aa3b98db",
+    "xbox-compute-guest.exe": "13a93dfed7c65dec017befce81b901ab5ebb9d7ac43eeef57eef16ad5b6c5114"
+  },
+  "retail_control_sha256": "12cb71fd27fe06d8bcf51cb44892be339d14a50459d107d04ffdbf37be11e9d6"
+}

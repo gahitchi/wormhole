@@ -20,10 +20,10 @@ import prepare_v07_support as support
 import production_launch as production
 import v07_runtime_control as runtime
 
-REVISION = "f7f2ebfab668798bb00b08c276a6e8cb530f1b57"
-SUMMARY = "7c6cbc26ef01cc8d2f958c7ea6bb199ac60c55b6f12d3f22e79e9afeba6a2073"
+REVISION = "92fcd82445e223329b35abf2833cb91a4224a5db"
+REVIEWED_MANIFEST = "b0f7791ac7149df3ddbe668f9030e34a6c0a048dc39a402a6ad898fd6a63b465"
 BASELINE_CONFIG = "1774740600ef74f1f1521517e5275410920912feb2e196afcabc714913686f94"
-CONTROL = "a9615c5e2eb1c78ddc50173a28d459272dcb76ba4afa818fe4019e63f911246f"
+CONTROL = "12cb71fd27fe06d8bcf51cb44892be339d14a50459d107d04ffdbf37be11e9d6"
 PACKAGES = {
     "retail-pso.private.whpso": "9950eca36b86f66cdc39e1e553380ed8d42e88ccf72bf86730911f91cd068db4",
     "retail-compute.private.whcso": "2cfb6bbb1c67edc4bad1b34ba388db5e550f28c8f29d26b8fc3af057f7930701",
@@ -36,10 +36,15 @@ def metadata(path):
     return json.loads(path.read_text())
 
 
-def verified_inputs(run, baseline, control):
-    v07.require_hash(run/"summary.json", SUMMARY)
+def verified_inputs(run, baseline, control, summary_sha256):
+    v07.require_hash(run/"summary.json", summary_sha256)
     summary = metadata(run/"summary.json")
-    mvp.require(summary["passed"] and summary["revision"] == REVISION
+    mvp.require(summary["passed"] is True and summary["scope"] == "consolidated_launch_qualification"
+                and summary["dynamic_present"] is True
+                and summary["capacity_profile"] == mvp.capacity_profile(256,192,96,512,False)
+                and summary["actual_xmem_transfer_verified"] is False
+                and summary["title_execution_verified"] is False and summary["title_execution_authorized"] is False
+                and summary["revision"] == REVISION
                 and summary["device"] == v07.DEVICE and summary["software"] is False
                 and summary["cargo_profile"] == "native-tuned", "hardware qualification mismatch")
     for name, key in [("execution/receipt.json", "receipt_sha256"),
@@ -48,15 +53,30 @@ def verified_inputs(run, baseline, control):
         v07.require_hash(run/name, summary[key])
     receipt = metadata(run/"execution/receipt.json")
     probe = metadata(run/"production-probe/receipt.json")
+    mvp.require(receipt["passed"] is True and receipt["scope"] == "synthetic_consolidated_mvp_xmem"
+                and receipt["revision"] == probe["revision"] == REVISION
+                and receipt["supervision_sha256"] == summary["supervision_sha256"]
+                and receipt["capacity_profile"] == summary["capacity_profile"]
+                and receipt["dynamic_present"] is True and receipt["device"] == v07.DEVICE
+                and receipt["software"] is False and receipt["backend"] == "native-vulkan"
+                and receipt["cargo_profile"] == "native-tuned" and probe["passed"] is True
+                and probe["scope"] == "production_provider_loader_probe", "physical workload receipt mismatch")
+    # Guest results of the two independently reviewed consolidated RTX runs.
+    v07.require_hash(run/"execution/execution/guest.log", "8a31388774df6baa159f0634e21d0b900aa3371eab4d6acfa4ba3a180d990398")
+    v07.require_hash(run/"production-probe/execution/guest.log", "db5df85eea61418e938f2b2c7bc7c66fafc4015270ae29ef4c33c7feac4f3ba4")
     v07.require_hash(run/"production-probe/execution/supervision.json", probe["supervision_sha256"])
     v07.require_hash(run/"production-plan/plan.json", probe["plan_sha256"])
-    v07.require_hash(run/"bundle/manifest.json", receipt["manifest_sha256"])
+    mvp.require(receipt["manifest_sha256"] == REVIEWED_MANIFEST, "physical receipt references another build")
+    v07.require_hash(run/"bundle/manifest.json", REVIEWED_MANIFEST)
     for directory in [run/"execution/execution", run/"production-probe/execution"]:
         supervision = metadata(directory/"supervision.json")
         mvp.require(supervision["passed"] and supervision["phase"] == "complete"
                     and supervision["guest_exit"] == supervision["host_exit"] == 0, "supervisor failed")
         for name, digest in supervision["logs"].items():
             v07.require_hash(directory/name, digest)
+        _, counts, _ = sup.scan_log(directory/"host.log", fragments=(GPU,BACKEND,"Vulkan validation ERROR"))
+        mvp.require(counts[GPU] and counts[BACKEND] and not counts["Vulkan validation ERROR"],
+                    "qualification host or validation mismatch")
     plan, bundle, compiler = production.verify_plan(run/"production-plan", accepted_revision=REVISION)
     mvp.require(bundle == run/"bundle" and plan["device"] == v07.DEVICE
                 and probe["actual_xmem_loaded"] and probe["actual_xmem_transfer_verified"] is False,
@@ -113,7 +133,7 @@ def sample(directory):
 def worker(config):
     args = metadata(config)
     run, baseline, control = (Path(args[k]) for k in ("run","baseline","control"))
-    cfg, records, hashes, bundle, compiler = verified_inputs(run,baseline,control)
+    cfg, records, hashes, bundle, compiler = verified_inputs(run,baseline,control,args["summary_sha256"])
     out = config.parent
     stage = out/"application"
     observation.check_stage(stage,records,hashes)
@@ -135,7 +155,8 @@ def worker(config):
         sup.run_peer(bundle/"native-host",control/"retail-device.exe",bundle,out/"retail-control",control_env,
                      cfg["wine"],cfg["wineserver"],marker="V07 retail addressed raw SRV and UAV passed",
                      guest_markers=("V07_MVP_LINEAR_1D_CONTROL=PASS requested=0,4096 payload_each=1024",
-                                    "V07_LINEAR_1D_ADDRESS_SRV=PASS kind=8 bytes=32 requested=0,4096"),
+                                    "V07_LINEAR_1D_ADDRESS_SRV=PASS kind=8 bytes=32 requested=0,4096",
+                                    "V07_STRUCTURED_SRV_CONTROL=PASS slots=70,18 stride=2048,12 records=1,3"),
                      host_markers=host_markers,guard=sample,timeout=600)
         env.update(WORMHOLE_NATIVE_RETAIL_PSO=str(baseline/"retail-pso.private.whpso"),
                    WORMHOLE_NATIVE_RETAIL_COMPUTE=str(baseline/"retail-compute.private.whcso"),
@@ -154,6 +175,7 @@ def main():
     for k in ("run","baseline","control","out"):
         parser.add_argument("--"+k,type=Path)
     parser.add_argument("--authorize-initialization", action="store_true")
+    parser.add_argument("--summary-sha256", help="Digest captured after the fresh hardware qualifier succeeded")
     parser.add_argument("--check-inputs", action="store_true")
     args = parser.parse_args()
     if args.worker:
@@ -162,7 +184,9 @@ def main():
         return
     mvp.require(args.run and args.baseline and args.control, "explicit inputs required")
     inputs = {k:getattr(args,k).resolve(strict=True) for k in ("run","baseline","control")}
-    cfg,records,_,_,_ = verified_inputs(**inputs)
+    mvp.require(args.summary_sha256 and re.fullmatch(r"[a-f0-9]{64}",args.summary_sha256),
+                "exact hardware summary digest required")
+    cfg,records,_,_,_ = verified_inputs(**inputs,summary_sha256=args.summary_sha256)
     if args.check_inputs:
         print("V07 title inputs verified")
         return
@@ -177,10 +201,10 @@ def main():
     (out/"application").mkdir()
     sup.atomic_json(out/"headroom.json",v07.headroom(out,cfg["capacity_profile"]))
     config = out/"private-config.json"
-    sup.atomic_json(config,{k:str(v) for k,v in inputs.items()})
+    sup.atomic_json(config,{**{k:str(v) for k,v in inputs.items()},"summary_sha256":args.summary_sha256})
     command = observation.mount_command(out,records,config,display,worker_script=__file__)
     report = {"scope":"v07_title_observation","engine_revision":REVISION,
-              "qualified_summary_sha256":SUMMARY,"title_started":False,"gameplay_verified":False}
+              "qualified_summary_sha256":args.summary_sha256,"title_started":False,"gameplay_verified":False}
     try:
         with (out/"namespace.log").open("wb") as log:
             proc = subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=cfg["timeout"]+900)
