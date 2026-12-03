@@ -77,6 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-guest-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-guest-e2e.exe"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -shared guest/native-typed-xmem-fixture.c -o "$RUNNER_TEMP/typed-xmem-fixture.dll"
           x86_64-w64-mingw32-gcc -std=c11 -O2 guest/native-typed-texture-e2e.c guest/rpc-client.c guest/xmem-backing.c -lws2_32 -luuid -o "$RUNNER_TEMP/typed-texture-e2e.exe"
           CARGO_TARGET_DIR="$RUNNER_TEMP/e2e-target" cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --release --locked --bin native-host --bin retail-compute-audit
       - name: Real guest to native Vulkan execution
@@ -124,6 +125,8 @@ jobs:
           grep -F 'V07 RAW_TILED_SRV_VULKAN PASS shape=array bytes=256 layer_range=1:2' "$RUNNER_TEMP/typed-tiled-array.log"
           grep -F 'V07 MIXED_EXTERNAL_VULKAN PASS bytes=256 submissions=2' "$RUNNER_TEMP/typed-mixed.log"
           grep -F 'V07 MIXED_BUFFER_VULKAN PASS bytes=256 submissions=2 ordered_writeback=1' "$RUNNER_TEMP/typed-mixed-buffer.log"
+          python3 -O guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-texture-e2e.exe" "$RUNNER_TEMP/typed-mixed-xmem" mixed-buffer --synthetic-xmem "$RUNNER_TEMP/typed-xmem-fixture.dll" | tee "$RUNNER_TEMP/typed-mixed-xmem.log"
+          grep -F 'V07 SYNTHETIC_XMEM_VULKAN PASS remap=1 writes=8 leases_balanced=1' "$RUNNER_TEMP/typed-mixed-xmem.log"
           grep -F 'V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2' "$RUNNER_TEMP/typed-mixed-raster.log"
           "$audit" --raster "$RUNNER_TEMP/typed-mixed-raster/public-raster.whpso" > "$RUNNER_TEMP/raster-audit.json"
           python3 -O - "$RUNNER_TEMP/typed-mixed-raster/public-raster.whpso" "$RUNNER_TEMP/raster-audit.json" "$RUNNER_TEMP/invalid-raster.whpso" <<'PY'
@@ -216,6 +219,9 @@ jobs:
             ${{ runner.temp }}/typed-mixed-buffer.log
             ${{ runner.temp }}/typed-mixed-buffer/host.log
             ${{ runner.temp }}/typed-mixed-buffer/guest.log
+            ${{ runner.temp }}/typed-mixed-xmem.log
+            ${{ runner.temp }}/typed-mixed-xmem/host.log
+            ${{ runner.temp }}/typed-mixed-xmem/guest.log
             ${{ runner.temp }}/typed-mixed-raster.log
             ${{ runner.temp }}/typed-mixed-raster/host.log
             ${{ runner.temp }}/typed-mixed-raster/guest.log
