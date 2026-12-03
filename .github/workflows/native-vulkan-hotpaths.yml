@@ -1,13 +1,13 @@
 name: Native Vulkan hotpaths
 on:
   push:
-    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release]
+    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release, perf/native-vulkan-runtime-policy]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-hotpaths.yml'
   pull_request:
-    branches: [mvp/v07-initialization, perf/native-vulkan-graphics-state]
+    branches: [mvp/v07-initialization, perf/native-vulkan-graphics-state, perf/native-vulkan-heap-capacity]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -179,7 +179,7 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
           export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
           trap 'wineserver -k 2>/dev/null || true' EXIT
-          WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_COMPUTE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --host-marker "V06E HOST PASS"
+          WORMHOLE_NATIVE_TEST_DESCRIPTOR_INDEX=1 WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1 WORMHOLE_NATIVE_COMPUTE=1 python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-native-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-descriptors" --marker "V06 DESCRIPTOR METADATA PASS slots=4096 views=3 sampler=1 copied=4 retained=1 table_rejected=1" --guest-marker "V06 DESCRIPTOR OVERLAP PASS directions=2 self=1 empty=1 refs=exact" --guest-marker "V06 DESCRIPTOR INDEX PASS heaps=48 retired=48 stack=32 heap=33 refs=exact" --host-marker "V06E HOST PASS"
           grep -Fxq 'V06 DESCRIPTOR RTV COPY PASS pixels=6' "$RUNNER_TEMP/hotpaths-descriptors/guest.log"
           grep -Eq '^selected_identity .*type=CPU' "$RUNNER_TEMP/hotpaths-descriptors/host.log"
           grep -q '^validation_layer ' "$RUNNER_TEMP/hotpaths-descriptors/host.log"
