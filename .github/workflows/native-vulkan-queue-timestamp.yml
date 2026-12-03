@@ -100,7 +100,7 @@ jobs:
           # admission policy; full slot-35 dataflow remains a hardware gate.
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/frame-submission-test.c -o "$RUNNER_TEMP/frame-submission-test.exe"
           timeout 30s wine "$RUNNER_TEMP/frame-submission-test.exe" 2>&1 | tee "$RUNNER_TEMP/frame-submission.log"
-          grep -Fxq 'V07 FRAME SUBMISSION TOKEN PASS issued=1 pending=1 retired=2 repeat=1 epoch=1' "$RUNNER_TEMP/frame-submission.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 FRAME SUBMISSION TOKEN PASS issued=1 pending=1 retired=2 repeat=1 epoch=1")==1' "$RUNNER_TEMP/frame-submission.log"
           timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |
