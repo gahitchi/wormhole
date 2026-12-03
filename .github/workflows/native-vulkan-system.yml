@@ -1,13 +1,13 @@
 name: Native Vulkan system hotpaths
 on:
   push:
-    branches: [perf/native-vulkan-system]
+    branches: [perf/native-vulkan-system, perf/native-vulkan-rpc-readback]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-system.yml'
   pull_request:
-    branches: [perf/native-vulkan-hotpaths]
+    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
