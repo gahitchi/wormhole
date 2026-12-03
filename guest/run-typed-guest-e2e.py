@@ -62,9 +62,12 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
             guest_text=(work/"guest.log").read_text(errors="replace")
             host_text=(work/"host.log").read_text(errors="replace")
             assert "V07 TYPED_GUEST_E2E PASS bytes=256 deferred=1 native_dispatch=1" in guest_text
-            assert "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1" in host_text
+            assert "V07 TYPED_ADDRESS_CBV_E2E PASS bytes=512 dispatches=2 overlap_rejected=1 guard_page=1" in guest_text
+            assert host_text.count("V07 IMAGE_TABLE_DISPATCH_COMPLETED count=1") == 3
+            assert guest_text.count("V07 TYPED_ADDRESS_CBV_SYNC count=1 dispatches=1") == 2
             assert "Vulkan validation ERROR" not in host_text
             print("V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1")
+            print("V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1")
         finally:
             if proc.poll() is None:
                 proc.terminate()
