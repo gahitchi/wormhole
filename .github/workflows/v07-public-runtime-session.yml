@@ -1,0 +1,33 @@
+name: Public runtime session contract
+on:
+  pull_request:
+    branches: [v07/runtime-candidate-integration]
+    paths:
+      - 'tests/gdk-service-reference/runtime_session.h'
+      - 'tests/gdk-service-reference/runtime_session_test.cpp'
+      - 'tests/gdk-service-reference/vendor_runtime_backend.h'
+      - '.github/workflows/v07-public-runtime-session.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: public-runtime-session-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Portable ownership and failure-contract tests
+        run: |
+          set -euo pipefail
+          for compiler in g++ clang++; do
+            "$compiler" -std=c++17 -Wall -Wextra -Wpedantic -Werror -O2 \
+              -fsanitize=undefined -fno-sanitize-recover=all \
+              tests/gdk-service-reference/runtime_session_test.cpp \
+              -o "$RUNNER_TEMP/public-session-test"
+            "$RUNNER_TEMP/public-session-test"
+          done

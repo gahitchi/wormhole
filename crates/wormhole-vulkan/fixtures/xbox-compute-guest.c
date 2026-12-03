@@ -262,6 +262,8 @@ int main(void){
     const char *mixed_flag=getenv("WORMHOLE_NATIVE_COMPUTE_MIXED");int mixed=mixed_flag&&strcmp(mixed_flag,"1")==0;CHECK(!mixed||multi);
     const char *direct_flag=getenv("WORMHOLE_NATIVE_COMPUTE_DIRECT");int direct=direct_flag&&strcmp(direct_flag,"1")==0;CHECK(!direct||mixed);
     int jit=getenv("WORMHOLE_NATIVE_COMPUTE_JIT_TEST")!=NULL;CHECK(!jit||!multi);
+    int ring=getenv("WORMHOLE_NATIVE_TEST_ASYNC_COMPUTE_RING")!=NULL;
+    CHECK(!ring||(!multi&&!jit&&!direct));
     static uint8_t rb[128],cs[1048577],cs2[1048577];size_t nr=read_file("root.guest",rb,sizeof(rb)),nc=read_file("cs.guest",cs,sizeof(cs));CHECK(nr==88&&nc);
     HMODULE m=LoadLibraryA("d3d12_xs_native.dll");CHECK(m);
     Factory factory=(Factory)(Slot)GetProcAddress(m,"D3D12XboxCreateDevice");CHECK(factory);
@@ -296,6 +298,7 @@ int main(void){
     }
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=512;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;desc.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_DEFAULT;heap.CreationNodeMask=heap.VisibleNodeMask=1;
+    if(ring)desc.Width=7*256;
     void *out=NULL,*readback=NULL,*cq=NULL,*ca=NULL,*cl=NULL,*q=NULL,*a=NULL,*l=NULL;
     uint64_t retired_va=0;
     if(direct){
@@ -323,10 +326,35 @@ int main(void){
     }
     D3D12_COMMAND_QUEUE_DESC qd={0};qd.Type=direct?D3D12_COMMAND_LIST_TYPE_DIRECT:D3D12_COMMAND_LIST_TYPE_COMPUTE;uint32_t ld[4]={(uint32_t)qd.Type,0,1,0};
     CHECK(!AT(d,8,CreateQueue)(d,&qd,&IID_ID3D12CommandQueue,&cq)&&!AT(d,9,CreateAlloc)(d,qd.Type,&IID_ID3D12CommandAllocator,&ca)&&!AT(d,73,CreateList)(d,ld,ca,NULL,&IID_ID3D12GraphicsCommandList,&cl));
-    AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+260);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+    AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,va+desc.Width-252);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
     if(direct){
         CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
         AT(cl,33,Bind)(cl,root);AT(cl,45,BindUav)(cl,0,retired_va);CHECK(AT(cl,9,NoArg)(cl)==E_INVALIDARG);
+    }
+    if(ring){
+        void *fence=NULL;
+        CHECK(!AT(d,36,CreateFence)(d,0,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,&fence));
+        for(unsigned i=0;i<7;i++){
+            CHECK(!AT(ca,8,NoArg)(ca)&&!AT(cl,10,ResetList)(cl,ca,NULL));
+            AT(cl,25,Bind)(cl,pso);AT(cl,33,Bind)(cl,root);
+            AT(cl,45,BindUav)(cl,0,va+i*256);AT(cl,14,Dispatch)(cl,1,1,1);
+            AT(cl,15,Copy)(cl,readback,i*256,out,i*256,256);
+            CHECK(!AT(cl,9,NoArg)(cl));void *items[]={cl};
+            AT(cq,10,Execute)(cq,1,items);
+            CHECK(!AT(cq,14,QueueFence)(cq,fence,i+1));
+        }
+        CHECK(!AT(fence,9,Event)(fence,7,NULL));
+        CHECK(AT(fence,8,Completed)(fence)==7);
+        D3D12_RANGE full={0,7*256},empty={0,0};uint32_t *mapped=NULL;
+        CHECK(!AT(readback,8,Map)(readback,0,&full,(void **)&mapped)&&mapped);
+        for(unsigned i=0;i<7*64;i++)CHECK(mapped[i]==40u);
+        AT(readback,9,Unmap)(readback,0,&empty);
+        AT(fence,2,Release)(fence);AT(root,2,Release)(root);AT(pso,2,Release)(pso);
+        AT(cl,2,Release)(cl);AT(ca,2,Release)(ca);AT(cq,2,Release)(cq);
+        AT(out,2,Release)(out);AT(readback,2,Release)(readback);
+        CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+        puts("V07 ASYNC COMPUTE RING PASS batches=7 words=448 distinct-addresses=7 fence=7");
+        return 0;
     }
     if(getenv("WORMHOLE_NATIVE_TEST_VA_INDEX")){
         CHECK(!multi&&!jit);

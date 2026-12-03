@@ -22,8 +22,7 @@ fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     if at!=data.len(){return Err("unexpected trailing bytes".into());}
     Ok(parts)
 }
-#[cfg(test)]
-fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
+pub(crate) fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
 fn parse(data:&[u8])->Result<Package,String>{
     if !data.starts_with(b"WHPSO1\0\0"){return Err("invalid package magic".into());}
     let p=split::<5>(&data[8..],MAX_BLOB)?;
@@ -31,6 +30,15 @@ fn parse(data:&[u8])->Result<Package,String>{
     let vs=ash::util::read_spv(&mut Cursor::new(p[3])).map_err(|e|e.to_string())?;
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
     Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps})
+}
+// Single local retail pair. The launcher pins all five byte sequences;
+// the runtime compares the original root and shader bytes, not hash prefixes.
+pub(crate) fn load_retail(path:&Path)->Result<Package,String>{
+    if !path.is_absolute() || !fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid retail package path".into());}
+    let mut data=Vec::new();
+    fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut data).map_err(|e|e.to_string())?;
+    if data.len()>MAX_PACKAGE{return Err("retail package budget".into());}
+    parse(&data)
 }
 pub(crate) struct Library{
     packages:Vec<Package>,

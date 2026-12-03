@@ -7,13 +7,118 @@ pub const MAX_TOTAL_RUNS:usize=262144;
 const MAX_RUNS:usize=65536;
 pub fn plane(desc:ImageDesc,layout:u32)->Result<Plane>{
     if !matches!(layout,256|261){return Err("unsupported XG layout".into());}
-    let format=match desc.format{Format::Rgba8=>28,Format::Bgra8=>87,Format::Bc1=>71,Format::Bc3=>77,Format::Depth32=>return Err("XG depth layout unsupported".into())};
+    let format=match desc.format{Format::Rgba8=>28,Format::Bgra8=>87,Format::Bc1=>71,Format::Bc3=>77,Format::R8=>61,Format::Depth32=>return Err("XG depth layout unsupported".into())};
     let d=Desc{dimension:3,alignment:0,width:desc.width as u64,height:desc.height,
         slices:desc.layers as u16,mips:desc.mips as u16,format,samples:1,quality:0,layout,flags:0};
     let p=Plane::compute(&d).map_err(|e|format!("XG plane unsupported HRESULT={e:#x}"))?;
     if p.size==0 || p.size>BUDGET || p.element_bytes()!=desc.format.block().1 ||
         p.array_size()!=desc.layers || p.mip_count()!=desc.mips{return Err("XG plane size or geometry mismatch".into());}
     Ok(p)
+}
+/// Guest backing requirements are independent of Vulkan optimal-image requirements.
+/// This does not authorize an Xbox descriptor or normalize its flags.
+/// Reviewed TuxBox 11a278a color_plane rule allows 0x300000 on layout 0x105.
+/// Bounded typed single-tile resources and the previously qualified full R8 plane.
+pub fn retail_requirements(width:u32,height:u32,format:u32,layout:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+    if (layout,flags)!=(261,0x00300000){return Err("unsupported retail XG profile".into());}
+    if !matches!(alignment,0|4096){return Err("unsupported XG backing alignment".into());}
+    let (p,_,expected)=retail_plane(width,height,format)?;
+    if (p.size,p.alignment)!=(expected,4096){return Err("unexpected retail XG extent".into());}
+    Ok((p.size,p.alignment))
+}
+fn retail_plane(width:u32,height:u32,format:u32)->Result<(Plane,u32,u64)>{
+    let f=crate::retail_format::by_dxgi(format).ok_or("unsupported typed XG format")?;
+    let expected=if (width,height,format)==(256,128,61){32768}else if f.single_tile(width,height){4096}else{return Err("unsupported retail XG dimensions".into());};
+    let d=Desc{dimension:3,alignment:0,width:u64::from(width),height,slices:1,mips:1,format,samples:1,quality:0,layout:261,flags:0};
+    let p=Plane::compute(&d).map_err(|e|format!("typed XG plane HRESULT={e:#x}"))?;
+    if p.size!=expected||p.alignment!=4096||p.element_bytes()!=f.bytes||p.array_size()!=1||p.mip_count()!=1{return Err("typed XG plane mismatch".into());}
+    Ok((p,f.bytes,expected))
+}
+/// The XG 1D export at TuxBox 11a278a993652c6d0b39399531282d10705daddc
+/// explicitly uses the linear plane with height one. Its differential receipt
+/// covers 4,104 layouts and 45,144 sampled element addresses. Only layout
+/// 0x100 uses this adapter. Each row describes one original guest subresource.
+#[derive(Clone,Copy,Debug)]
+pub struct LinearDesc {
+    pub dimension:u32, pub width:u32, pub height:u32, pub layers:u32, pub mips:u32,
+    pub format:u32, pub flags:u32, pub requested:u64,
+}
+pub(crate) struct LinearBacking {
+    pub desc:LinearDesc, pub bytes:u64, pub alignment:u64, pub pitch:u64, pub rows:Vec<(u64,u32)>,
+}
+impl LinearDesc {
+    pub(crate) fn plan(self)->Result<LinearBacking>{
+        let Self{dimension,width,height,layers,mips,format,flags,requested}=self;
+        let f=crate::retail_format::by_dxgi(format).ok_or("linear format")?;
+        if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && format==29)
+            || !matches!(requested,0|256|4096|65536) {
+            return Err("unsupported linear usage or alignment".into());
+        }
+        match dimension {
+            2 if height==1 && (1..=16384).contains(&width) && (1..=3).contains(&layers)
+                && (1..=3).contains(&mips) && width>>(mips-1)!=0=>{},
+            3 if layers==1 && mips==1 && f.small_native(width,height) && flags & 4 == 0=>{},
+            _=>return Err("unsupported linear shape".into()),
+        }
+        // Pinned d3d12/device/placement.rs color_plane adapts only the 1D
+        // geometry to dimension 3, alignment 0. Keep the requested alignment
+        // for D3D placement and preserve the resource flags in both cases.
+        let plane=Plane::compute(&Desc{dimension:3,alignment:if dimension==2{0}else{requested},
+            width:u64::from(width),height,slices:layers as u16,mips:mips as u16,format,
+            samples:1,quality:0,layout:256,flags}).map_err(|_|"linear plane")?;
+        if plane.size==0||plane.size>2*1024*1024||plane.size%256!=0||plane.alignment!=256||plane.element_bytes()!=f.bytes{
+            return Err("linear backing extent".into());
+        }
+        let pitch=(u64::from(width)*u64::from(f.bytes)).next_multiple_of(256);
+        let mut rows=Vec::new();
+        for layer in 0..layers {for mip in 0..mips {
+            let w=width>>mip;
+            let range=plane.mip_range_in_slice(layer,mip).ok_or("linear mip range")?;
+            let offset=plane.element_offset_in_slice(layer,mip,0,0).ok_or("linear address")?;
+            let last=offset.checked_add(u64::from(height-1)*pitch)
+                .and_then(|n|n.checked_add(u64::from(w-1)*u64::from(f.bytes))).ok_or("linear row overflow")?;
+            if range.start!=offset||range.end>plane.size||last.checked_add(u64::from(f.bytes)).is_none_or(|end|end>range.end)||
+                plane.element_offset_in_slice(layer,mip,u64::from(w-1),height-1)!=Some(last){
+                return Err("linear row extent".into());
+            }
+            rows.push((offset,w));
+        }}
+        Ok(LinearBacking{desc:self,bytes:plane.size,alignment:requested.max(plane.alignment),pitch,rows})
+    }
+}
+/// Single-mip 2D array, using the existing XG plane slice addressing.
+pub fn retail_array_requirements(width:u32,height:u32,layers:u32,format:u32,layout:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+    if !(2..=64).contains(&layers){return Err("unsupported XG array layers".into());}
+    let (slice,align)=retail_requirements(width,height,format,layout,flags,alignment)?;
+    let d=Desc{dimension:3,alignment:0,width:u64::from(width),height,slices:layers as u16,mips:1,format,samples:1,quality:0,layout:261,flags:0};
+    let p=Plane::compute(&d).map_err(|e|format!("XG array HRESULT={e:#x}"))?;
+    if p.size!=slice*u64::from(layers)||p.alignment!=align||p.array_size()!=layers{return Err("XG array extent mismatch".into());}
+    Ok((p.size,p.alignment))
+}
+/// True 3D single-mip guest backing, independent of host VkImage memory.
+fn retail_volume_plane(width:u32,height:u32,depth:u32,format:u32)->Result<(Plane,u32)>{
+    let f=crate::retail_format::by_dxgi(format).ok_or("unsupported XG volume format")?;
+    if !f.single_volume_tile(width,height,depth){return Err("unsupported XG volume dimensions".into());}
+    let d=Desc{dimension:3,alignment:0,width:u64::from(width),height,slices:depth as u16,mips:1,format,samples:1,quality:0,layout:261,flags:0};
+    let p=Plane::compute_4k_volume(&d).map_err(|e|format!("XG volume HRESULT={e:#x}"))?;
+    if p.size!=4096||p.alignment!=4096||p.element_bytes()!=f.bytes||p.mip_count()!=1||p.mip_extent(0)!=Some((width,height,depth,false)){
+        return Err("XG volume extent mismatch".into());
+    }
+    Ok((p,f.bytes))
+}
+pub fn retail_volume_requirements(width:u32,height:u32,depth:u32,format:u32,layout:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+    if (layout,flags)!=(261,0x00300000)||!matches!(alignment,0|4096){return Err("unsupported XG volume profile".into());}
+    let (p,_)=retail_volume_plane(width,height,depth,format)?;Ok((p.size,p.alignment))
+}
+pub fn backing_requirements(desc:ImageDesc,layout:u32,requested_alignment:u64)->Result<(u64,u64)>{
+    let p=plane(desc,layout)?;
+    if p.alignment==0 || !p.alignment.is_power_of_two() || p.size%p.alignment!=0{
+        return Err("invalid XG backing requirements".into());
+    }
+    if requested_alignment!=0 && requested_alignment!=p.alignment{
+        return Err("unsupported XG backing alignment".into());
+    }
+    Ok((p.size,p.alignment))
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Run{pub source:u64,pub dest:u64,pub bytes:u64}
@@ -26,8 +131,44 @@ impl CopyPlan{
         let (w,h)=desc.extent(mip)?;
         let (block,elem)=desc.format.block();
         let cols=w.div_ceil(block);let rows=h.div_ceil(block);
-        let row=cols as u64*elem as u64;
         let linear_bytes=desc.bytes(mip)?;
+        Self::from_plane(p,layout,mip,layer,cols,rows,elem,linear_bytes)
+    }
+    pub(crate) fn retail(width:u32,height:u32,dxgi:u32)->Result<Self>{
+        let (p,elem,_)=retail_plane(width,height,dxgi)?;
+        let linear=width.checked_mul(height).and_then(|n|n.checked_mul(elem)).ok_or("typed XG size overflow")?;
+        Self::from_plane(p,261,0,0,width,height,elem,linear)
+    }
+    pub(crate) fn retail_array(width:u32,height:u32,layers:u32,format:u32)->Result<Self>{
+        let (bytes,_)=retail_array_requirements(width,height,layers,format,261,0x00300000,0)?;
+        let f=crate::retail_format::by_dxgi(format).ok_or("array format")?;
+        let d=Desc{dimension:3,alignment:0,width:u64::from(width),height,slices:layers as u16,mips:1,format,samples:1,quality:0,layout:261,flags:0};
+        let p=Plane::compute(&d).map_err(|e|format!("XG array HRESULT={e:#x}"))?;
+        let linear=width.checked_mul(height).and_then(|v|v.checked_mul(f.bytes)).ok_or("array size")?;
+        let mut runs=Vec::new();for layer in 0..layers{
+            let slice=Self::from_plane(p,261,0,layer,width,height,f.bytes,linear)?;
+            if runs.len()+slice.runs.len()>MAX_RUNS{return Err("XG array run budget".into());}
+            runs.extend(slice.runs.into_iter().map(|mut r|{r.dest+=u64::from(linear)*u64::from(layer);r}));
+        }
+        Ok(Self{layout:261,source_bytes:bytes as u32,linear_bytes:linear.checked_mul(layers).ok_or("array size")?,runs})
+    }
+    pub(crate) fn retail_volume(width:u32,height:u32,depth:u32,format:u32)->Result<Self>{
+        let (p,elem)=retail_volume_plane(width,height,depth,format)?;
+        let linear_bytes=width.checked_mul(height).and_then(|v|v.checked_mul(depth)).and_then(|v|v.checked_mul(elem)).ok_or("XG volume size overflow")?;
+        let mut runs=Vec::<Run>::new();let mut touched=[false;4096];let mut dest=0u64;
+        for z in 0..depth{for y in 0..height{for x in 0..width{
+            let source=p.element_offset_in_volume(z,0,u64::from(x),y).ok_or("XG volume address unavailable")?;
+            let bytes=u64::from(elem);let end=source.checked_add(bytes).ok_or("XG volume address overflow")?;
+            if source%bytes!=0||end>p.size||touched[source as usize..end as usize].iter().any(|v|*v){return Err("XG volume addresses overlap or escape tile".into());}
+            touched[source as usize..end as usize].fill(true);
+            if let Some(last)=runs.last_mut(){if last.source+last.bytes==source&&last.dest+last.bytes==dest{last.bytes+=bytes;dest+=bytes;continue;}}
+            runs.push(Run{source,dest,bytes});dest+=bytes;
+        }}}
+        if dest!=u64::from(linear_bytes){return Err("XG volume coverage mismatch".into());}
+        Ok(Self{layout:261,source_bytes:4096,linear_bytes,runs})
+    }
+    fn from_plane(p:Plane,layout:u32,mip:u32,layer:u32,cols:u32,rows:u32,elem:u32,linear_bytes:u32)->Result<Self>{
+        let row=cols as u64*elem as u64;
         let (pw,ph,_,_)=p.mip_extent(mip).ok_or("XG mip out of range")?;
         if pw!=cols || ph!=rows{return Err("XG visible extent mismatch".into());}
         let range=p.mip_range_in_slice(layer,mip).ok_or("XG mip range unavailable")?;
@@ -56,6 +197,14 @@ impl CopyPlan{
         if intervals.windows(2).any(|w|w[0].1>w[1].0){return Err("XG source runs overlap".into());}
         Ok(Self{layout,source_bytes:p.size as u32,linear_bytes,runs})
     }
+    // Reverse the same checked, disjoint runs. Preserve unmapped guest padding.
+    pub fn retile(&self,linear:&[u8],tiled:&mut [u8])->Result<()>{
+        if linear.len()!=self.linear_bytes as usize || tiled.len()!=self.source_bytes as usize{return Err("XG copy buffer length mismatch".into());}
+        for r in &self.runs{
+            let s=r.source as usize;let d=r.dest as usize;let n=r.bytes as usize;
+            tiled[s..s+n].copy_from_slice(&linear[d..d+n]);
+        }Ok(())
+    }
     pub fn copy(&self,source:&[u8],dest:&mut [u8])->Result<()>{
         if source.len()!=self.source_bytes as usize || dest.len()!=self.linear_bytes as usize{return Err("XG copy buffer length mismatch".into());}
         for r in &self.runs{
@@ -67,6 +216,108 @@ impl CopyPlan{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn r8_linear_rows_and_padding(){
+        let d=ImageDesc::with_format(3,2,1,1,Format::R8).unwrap();
+        let p=CopyPlan::build(d,256,0,0).unwrap();
+        assert_eq!(p.linear_bytes,6);
+        assert_eq!(p.runs,[Run{source:0,dest:0,bytes:3},Run{source:256,dest:3,bytes:3}]);
+        let mut tiled=vec![0xa7;p.source_bytes as usize];
+        let data=[1,2,3,4,5,6];p.retile(&data,&mut tiled).unwrap();
+        assert_eq!(&tiled[..4],&[1,2,3,0xa7]);
+        assert_eq!(&tiled[255..260],&[0xa7,4,5,6,0xa7]);
+        let mut result=[0;6];p.copy(&tiled,&mut result).unwrap();assert_eq!(result,data);
+        assert!(p.retile(&data[..5],&mut tiled).is_err());
+    }
+    #[test]fn retail_r8_admission_contract(){
+        for a in [0,4096]{assert_eq!(retail_requirements(256,128,61,261,0x00300000,a).unwrap(),(32768,4096));}
+        for (f,l,a) in [(0,261,0),(0x00300004,261,0),(0x00300000,256,0),(0x00300000,261,65536)]{
+            assert!(retail_requirements(256,128,61,l,f,a).is_err());
+        }
+    }
+    #[test]fn retail_typed_single_tile_matrix(){
+        for f in crate::retail_format::FORMATS {
+            for (w,h) in [(1,1),(3,2)] {
+                for a in [0,4096]{assert_eq!(retail_requirements(w,h,f.dxgi,261,0x00300000,a).unwrap(),(4096,4096));}
+                let plan=CopyPlan::retail(w,h,f.dxgi).unwrap();
+                assert_eq!((plan.source_bytes,plan.linear_bytes),(4096,w*h*f.bytes));
+                let input:Vec<u8>=(0..plan.linear_bytes).map(|i|(i%251) as u8).collect();
+                let mut tile=vec![0xa7;4096];let mut touched=vec![false;4096];
+                plan.retile(&input,&mut tile).unwrap();
+                for run in &plan.runs{touched[run.source as usize..(run.source+run.bytes) as usize].fill(true);}
+                assert_eq!(touched.iter().filter(|v|**v).count(),input.len());
+                assert!(tile.iter().zip(touched).all(|(&b,t)|t||b==0xa7));
+                let mut output=vec![0;input.len()];plan.copy(&tile,&mut output).unwrap();assert_eq!(input,output);
+            }
+        }
+        assert!(CopyPlan::retail(65,1,30).is_err());assert!(CopyPlan::retail(1,1,27).is_err());
+    }
+    #[test]fn retail_array_single_tile_matrix(){
+        for f in crate::retail_format::FORMATS{
+            let p=CopyPlan::retail_array(1,1,6,f.dxgi).unwrap();assert_eq!(p.source_bytes,24576);
+            let input:Vec<u8>=(0..p.linear_bytes).map(|i|(i%251) as u8).collect();let mut tile=vec![0xa7;24576];
+            p.retile(&input,&mut tile).unwrap();for i in 0..6{let n=f.bytes as usize;assert_eq!(&tile[i*4096..i*4096+n],&input[i*n..(i+1)*n]);assert!(tile[i*4096+n..(i+1)*4096].iter().all(|v|*v==0xa7));}
+            let mut out=vec![0;input.len()];p.copy(&tile,&mut out).unwrap();assert_eq!(out,input);
+        }
+        assert!(CopyPlan::retail_array(1,1,0,28).is_err());assert!(CopyPlan::retail_array(1,1,65,28).is_err());
+    }
+    #[test]fn retail_volume_single_tile_matrix(){
+        for f in crate::retail_format::FORMATS{
+            for (w,h,d) in [(1,1,1),(3,2,2)]{
+                for a in [0,4096]{assert_eq!(retail_volume_requirements(w,h,d,f.dxgi,261,0x00300000,a).unwrap(),(4096,4096));}
+                let plan=CopyPlan::retail_volume(w,h,d,f.dxgi).unwrap();
+                assert_eq!(plan.linear_bytes,w*h*d*f.bytes);
+                let input:Vec<u8>=(0..plan.linear_bytes).map(|i|(i%251) as u8).collect();
+                let mut tile=vec![0xa7;4096];let mut mask=[false;4096];
+                plan.retile(&input,&mut tile).unwrap();
+                for r in &plan.runs{mask[r.source as usize..(r.source+r.bytes) as usize].fill(true);}
+                assert_eq!(mask.iter().filter(|v|**v).count(),input.len());
+                assert!(tile.iter().zip(mask).all(|(&b,t)|t||b==0xa7));
+                let mut output=vec![0;input.len()];plan.copy(&tile,&mut output).unwrap();assert_eq!(input,output);
+            }
+        }
+        let p=CopyPlan::retail_volume(1,1,2,28).unwrap();
+        assert_eq!(p.runs,[Run{source:0,dest:0,bytes:4},Run{source:16,dest:4,bytes:4}]);
+        assert!(CopyPlan::retail_volume(1,1,0,28).is_err());
+        assert!(CopyPlan::retail_volume(9,1,1,28).is_err());
+        assert!(retail_volume_requirements(1,1,1,28,261,0x00300000,65536).is_err());
+    }
+    #[test]fn retail_rgba_partial_tile(){
+        for a in [0,4096]{assert_eq!(retail_requirements(1,1,28,261,0x00300000,a).unwrap(),(4096,4096));}
+        for (w,h,f,l,flags,a) in [(65,1,28,261,0x00300000,0),(1,1,27,261,0x00300000,0),
+            (1,1,28,0,0x00300000,0),(1,1,28,261,0x00300000,65536),(1,1,28,261,0,0)]{
+            assert!(retail_requirements(w,h,f,l,flags,a).is_err());
+        }
+        let d=ImageDesc::new(1,1,1,1).unwrap();
+        let plan=CopyPlan::build(d,261,0,0).unwrap();
+        assert_eq!((plan.source_bytes,plan.linear_bytes),(4096,4));
+        assert_eq!(plan.runs,[Run{source:0,dest:0,bytes:4}]);
+        let mut tile=vec![0xa7;4096];let pixel=[0x12,0x34,0x56,0x78];
+        plan.retile(&pixel,&mut tile).unwrap();assert_eq!(&tile[..4],&pixel);
+        assert!(tile[4..].iter().all(|&b|b==0xa7));
+        let mut result=[0;4];plan.copy(&tile,&mut result).unwrap();assert_eq!(result,pixel);
+    }
+    #[test]fn retail_r8_tiled_extent_and_roundtrip(){
+        let d=ImageDesc::with_format(256,128,1,1,Format::R8).unwrap();
+        let p=CopyPlan::build(d,261,0,0).unwrap();
+        assert_eq!(p.linear_bytes,32768);
+        assert_eq!(p.source_bytes,32768);
+        assert_eq!(backing_requirements(d,261,0).unwrap(),(32768,4096));
+        assert_eq!(backing_requirements(d,261,4096).unwrap(),(32768,4096));
+        assert!(backing_requirements(d,261,65536).is_err());
+        assert!(backing_requirements(d,261,3).is_err());
+        let data:Vec<u8>=(0..p.linear_bytes).map(|i|((i*13+i/256*7)&255) as u8).collect();
+        let mut tiled=vec![0xa7;p.source_bytes as usize];
+        let mut touched=vec![false;tiled.len()];
+        p.retile(&data,&mut tiled).unwrap();
+        for r in &p.runs{
+            let s=r.source as usize;let n=r.bytes as usize;
+            assert!(touched[s..s+n].iter().all(|v|!*v));touched[s..s+n].fill(true);
+        }
+        assert_eq!(touched.iter().filter(|v|**v).count(),32768);
+        assert!(tiled.iter().zip(touched).all(|(&b,t)|t||b==0xa7));
+        let mut result=vec![0;p.linear_bytes as usize];p.copy(&tiled,&mut result).unwrap();assert_eq!(result,data);
+        assert!(CopyPlan::build(d,999,0,0).is_err());
+    }
     #[test]fn known_linear_rows(){
         let d=ImageDesc::with_format(3,2,1,1,Format::Bgra8).unwrap();
         let p=CopyPlan::build(d,256,0,0).unwrap();

@@ -169,7 +169,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
         if (xmem&&value.as_deref()!=Some("1"))||(!xmem&&value.is_some()){return Err(format!("MVP invalid {name}").into());}
     }
     for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE",
-        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_XDAT_HELPER"]{
+        "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE","WORMHOLE_NATIVE_XDAT_HELPER"]{
         if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
     }
     for name in ["WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT","WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE",
@@ -259,6 +259,13 @@ pub(crate) struct Context {
 }
 impl Context {
     fn new(requirements:Requirements,persistent_cache:bool)->Result<Self>{
+        Self::new_profile(requirements,persistent_cache,false)
+    }
+    fn new_profile(requirements:Requirements,persistent_cache:bool,raytrace:bool)->Result<Self>{
+        Self::new_profile_retail(requirements,persistent_cache,raytrace,false)
+    }
+    fn new_profile_retail(requirements:Requirements,persistent_cache:bool,raytrace:bool,retail_raster:bool)->Result<Self>{
+        if raytrace&&(!persistent_cache||!requirements.bda){return Err("native AS requires persistent BDA profile".into());}
         let Requirements{mesh:needs_mesh,graphics:needs_graphics_translation,bc:needs_bc,images:needs_images,translated:needs_translated,bda:needs_bda}=requirements;
     let errors = Box::new(AtomicUsize::new(0));
     // The callback's user pointer remains valid until after instance destruction.
@@ -349,6 +356,8 @@ impl Context {
             unsafe{instance.get_physical_device_features2(physical,&mut features);}
             if mesh.mesh_shader!=vk::TRUE{continue;}
         }
+        if raytrace&&!crate::raytrace::available(instance,physical)?{continue;}
+        if retail_raster && (f13.shader_demote_to_helper_invocation!=vk::TRUE || core.depth_clamp!=vk::TRUE || core.robust_buffer_access!=vk::TRUE) {continue;}
         if needs_graphics_translation && f11.shader_draw_parameters!=vk::TRUE {continue;}
         if needs_bc && core.texture_compression_bc!=vk::TRUE {continue;}
         if needs_translated && core.shader_int64!=vk::TRUE {continue;}
@@ -414,19 +423,24 @@ impl Context {
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
         .descriptor_indexing(needs_images).runtime_descriptor_array(needs_images);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
-        .synchronization2(true).dynamic_rendering(true);
-    let core=vk::PhysicalDeviceFeatures::default().shader_int64(needs_translated)
+        .synchronization2(true).dynamic_rendering(true).shader_demote_to_helper_invocation(retail_raster);
+    let cube_array=unsafe{instance.get_physical_device_features(physical)}.image_cube_array==vk::TRUE;
+    println!("V07 CUBE_ARRAY_FEATURE enabled={cube_array}");
+    let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
         .sparse_binding(sparse).sparse_residency_buffer(sparse);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
     if present{extension_names.push(ash::khr::swapchain::NAME.as_ptr());}
+    if raytrace{extension_names.extend([ash::khr::acceleration_structure::NAME.as_ptr(),ash::khr::deferred_host_operations::NAME.as_ptr()]);}
     let mut mesh=vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(needs_mesh);
+    let mut accel=vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default().acceleration_structure(raytrace);
     let mut create = vk::DeviceCreateInfo::default().enabled_features(&core).enabled_extension_names(&extension_names)
         .queue_create_infos(&queues)
         .push_next(&mut f11)
         .push_next(&mut f12)
         .push_next(&mut f13);
     if needs_mesh{create=create.push_next(&mut mesh);}
+    if raytrace{create=create.push_next(&mut accel);}
     let device = unsafe { instance.create_device(physical, &create, None)? };
     let mut device_guard = DeviceGuard { device, semaphore: None, cache: None };
     let device = &device_guard.device;
@@ -458,7 +472,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         Ok(Self{buffers,device_guard,guard,_entry:entry,errors,physical,family,queue,semaphore,requirements,require_cpu,failed:false})
     }
     pub(crate) fn session(mask:u32)->Result<Self>{
@@ -466,11 +480,40 @@ impl Context {
             println!("MVP PROFILE accepted mask={mask} backend=native-vulkan");
             if std::env::var("WORMHOLE_NATIVE_MVP_XMEM").as_deref()==Ok("1"){println!("MVP XMEM PROFILE accepted staged_copy_only=1");}
         }
-        Self::new(Requirements::from_mask(mask)?,true)
+        let retail=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO");
+        let requirements=Requirements::from_mask(mask)?;
+        if retail.as_ref().is_some_and(|p|!Path::new(p).is_absolute()) || (retail.is_some() && !requirements.graphics){return Err("invalid retail graphics profile".into());}
+        Self::new_profile_retail(requirements,true,std::env::var("WORMHOLE_NATIVE_RAYTRACE").as_deref()==Ok("1"),retail.is_some())
     }
     pub(crate) fn supports(&self,plan:&runtime::Plan)->bool{
         Requirements::for_plan(Some(plan),None).mask() & !self.requirements.mask()==0
     }
+    /// The discrete heap policy requires local VRAM plus coherent system
+    /// memory with both cached and uncached host access.
+    pub(crate) fn supports_discrete_heaps(&self) -> bool {
+        let instance = &self.guard.instance;
+        let device = unsafe { instance.get_physical_device_properties(self.physical) };
+        if device.device_type != vk::PhysicalDeviceType::DISCRETE_GPU {
+            return false;
+        }
+        let memory = unsafe { instance.get_physical_device_memory_properties(self.physical) };
+        let mut vram = false;
+        let mut upload = false;
+        let mut readback = false;
+        let host_flags = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
+        for ty in &memory.memory_types[..memory.memory_type_count as usize] {
+            let heap = memory.memory_heaps[ty.heap_index as usize];
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                vram |= ty.property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
+            } else if ty.property_flags.contains(host_flags) {
+                let cached = ty.property_flags.contains(vk::MemoryPropertyFlags::HOST_CACHED);
+                upload |= !cached;
+                readback |= cached;
+            }
+        }
+        vram && upload && readback
+    }
+
     pub(crate) fn timeline(&self)->Result<u64>{
         if self.failed{return Err("context poisoned".into());}
         if self.errors.load(Ordering::Relaxed)!=0{return Err("Vulkan validation errors".into());}
@@ -509,6 +552,26 @@ impl Context {
         }
         result
     }
+    // Only async copies use this entry: no CPU access, destruction, sparse
+    // mutation, or resource allocation is permitted before GPU retirement.
+    pub(crate) fn copy_async_op(&mut self,items:&[[u64;5]])->std::result::Result<u64,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=self.buffers.as_mut().ok_or(Error::Backend)?.copy_many_async(items);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
+    pub(crate) fn compute_async_op(&mut self,items:&[[u64;7]])->std::result::Result<u64,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=self.buffers.as_mut().ok_or(Error::Backend)?.ordered_compute_async(items);
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
     // Only independent metadata operations may use this path. An immutable
     // Store borrow does not itself prove GPU independence: callers must
     // not read mapped memory, submit work or inspect in-flight resources.
@@ -542,6 +605,16 @@ impl Context {
         if count!=0{return Err(format!("{count} Vulkan validation errors").into());}
         Ok(())
     }
+}
+
+/// Runs the first bounded native BLAS build on the same persistent allocator
+/// and queue used by the provider. Not an Xbox guest execution entry point.
+pub fn native_blas_control()->Result<()>{
+    let mut context=Context::new_profile(Requirements{bda:true,..Requirements::default()},true,true)?;
+    context.buffer_op(|store|store.raytrace_control()).map_err(|e|format!("native BLAS control: {e:?}"))?;
+    context.close()?;
+    println!("V07 NATIVE BLAS PASS build=1 compacted_size=1 invalid=4 lifetime=1 validation_errors=0");
+    Ok(())
 }
 
 fn probe_receipt(foundation: Option<(&Path, &[u8])>, recycle:bool, translated:Option<(&Path,u32,bool,u8)>) -> Result<Option<runtime::Receipt>> {
@@ -597,9 +670,30 @@ fn read_command_stream(path:&Path)->Result<Vec<u8>>{
     std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+fn qualify_retail_raster(root:&Path,vs:&Path,ps:&Path)->Result<()> {
+    use std::io::{Cursor,Read};
+    fn bounded(path:&Path)->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty() || bytes.len()>1024*1024{return Err("retail module size limit".into());}
+        Ok(bytes)
+    }
+    let root=bounded(root)?;
+    let vs=ash::util::read_spv(&mut Cursor::new(bounded(vs)?))?;
+    let ps=ash::util::read_spv(&mut Cursor::new(bounded(ps)?))?;
+    // Explicit isolated profile, not a feature change for production sessions.
+    let context=Context::new_profile_retail(Requirements{graphics:true,..Requirements::default()},false,false,true)?;
+    let props=unsafe{context.guard.instance.get_physical_device_properties(context.physical)};
+    println!("V07 RETAIL_DEVICE vendor={:04x} device={:04x}",props.vendor_id,props.device_id);
+    gpu::qualify_retail_raster(&context.guard.instance,context.physical,&context.device_guard.device,context.family,&root,&vs,&ps)?;
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("retail raster Vulkan validation errors".into());}
+    println!("V07_RETAIL_PIPELINE_CONTROL=PASS variants=6 validation_errors=0 draw=0 runtime_admitted=0");
+    Ok(())
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [flag,root,vs,ps] if flag=="--retail-raster-pipelines"=>qualify_retail_raster(Path::new(root),Path::new(vs),Path::new(ps)),
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),
         [flag,module] if flag=="--translated-sampler"=>{
@@ -651,7 +745,7 @@ fn run() -> Result<()> {
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--retail-raster-pipelines ROOT VS PS | --command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 pub fn cli_main() {

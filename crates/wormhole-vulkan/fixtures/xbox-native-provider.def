@@ -8,3 +8,4 @@ EXPORTS
     D3D12XboxCreateDevice             @13
     D3D12XboxGetProcessDebugFlags     @15
     D3D12XboxSetProcessDebugFlags     @16
+    WhNativeBvhPrebuild @4096

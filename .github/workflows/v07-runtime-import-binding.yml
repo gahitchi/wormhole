@@ -1,0 +1,24 @@
+name: Runtime import binding audit
+on:
+  pull_request:
+    branches: [v07/runtime-candidate-integration]
+    paths:
+      - 'tools/native-vulkan/audit_runtime_import_binding.py'
+      - 'tools/native-vulkan/test_audit_runtime_import_binding.py'
+      - '.github/workflows/v07-runtime-import-binding.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          cd tools/native-vulkan
+          python3 -B -m unittest -v test_audit_runtime_import_binding
+          python3 -B audit_runtime_import_binding.py --help
+      - run: echo "Static import classification only; no application execution or provider substitution."

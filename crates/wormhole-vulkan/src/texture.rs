@@ -7,10 +7,10 @@ pub struct Subresource{pub id:u32,pub mip:u32,pub layer:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ImageDesc{pub width:u32,pub height:u32,pub mips:u32,pub layers:u32,pub format:Format}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Format{Rgba8,Bgra8,Bc1,Bc3,Depth32}
-impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),2=>Ok(Self::Bc1),3=>Ok(Self::Bc3),4=>Ok(Self::Depth32),_=>Err("unsupported image format".into())}}}
+pub enum Format{Rgba8,Bgra8,Bc1,Bc3,Depth32,R8}
+impl Format{pub fn parse(n:u32)->Result<Self>{match n{0=>Ok(Self::Rgba8),1=>Ok(Self::Bgra8),2=>Ok(Self::Bc1),3=>Ok(Self::Bc3),4=>Ok(Self::Depth32),5=>Ok(Self::R8),_=>Err("unsupported image format".into())}}}
 impl Format{
-    pub fn block(self)->(u32,u32){match self{Self::Rgba8|Self::Bgra8|Self::Depth32=>(1,4),Self::Bc1=>(4,8),Self::Bc3=>(4,16)}}
+    pub fn block(self)->(u32,u32){match self{Self::Rgba8|Self::Bgra8|Self::Depth32=>(1,4),Self::R8=>(1,1),Self::Bc1=>(4,8),Self::Bc3=>(4,16)}}
     pub fn compressed(self)->bool{matches!(self,Self::Bc1|Self::Bc3)}
 }
 impl ImageDesc{
@@ -129,6 +129,7 @@ fn rgb565(c:u16)->[u8;4]{
     [(r<<3)|(r>>2),(g<<2)|(g>>4),(b<<3)|(b>>2),255]
 }
 pub fn sample_pixel(format:Format,data:&[u8],width:u32,x:u32,y:u32)->[u8;4]{
+    if format==Format::R8{return [data[(y*width+x) as usize],0,0,255];}
     if !format.compressed(){
         let i=((y*width+x)*4) as usize;let mut p:[u8;4]=data[i..i+4].try_into().unwrap();
         if format==Format::Bgra8{p.swap(0,2);}return p;
@@ -158,6 +159,14 @@ pub fn sample_pixel(format:Format,data:&[u8],width:u32,x:u32,y:u32)->[u8;4]{
 #[cfg(test)]
 mod bc_tests{
     use super::*;
+    #[test]fn r8_geometry_and_sampling(){
+        let d=ImageDesc::with_format(256,128,1,1,Format::R8).unwrap();
+        assert_eq!(Format::parse(5).unwrap(),Format::R8);
+        assert_eq!(d.bytes(0).unwrap(),32768);
+        assert_eq!(d.transfer(0,272).unwrap(),(256,272,34800));
+        assert_eq!(sample_pixel(Format::R8,&[7,19,23,255],2,1,1),[255,0,0,255]);
+        assert!(d.transfer(0,255).is_err());
+    }
     #[test]fn block_geometry(){
         let d=ImageDesc::with_format(7,5,3,1,Format::Bc1).unwrap();
         assert_eq!(d.bytes(0).unwrap(),32);assert_eq!(d.bytes(1).unwrap(),8);assert_eq!(d.transfer(0,24).unwrap(),(16,24,40));

@@ -24,6 +24,7 @@ def main():
     p.add_argument("--graphics", type=pathlib.Path, help="Reuse a matching strict/software compiler receipt")
     p.add_argument("--wine", default="wine")
     p.add_argument("--cargo-profile", choices=BUILD_PROFILES, default="release")
+    p.add_argument("--cargo-target", type=pathlib.Path, help="Reuse a trusted local Cargo target directory across qualification attempts")
     p.add_argument("--keep-prefix", action="store_true")
     p.add_argument("--production-xmem", type=pathlib.Path, help="Previously accepted actual XMem binary, local only")
     p.add_argument("--module", type=pathlib.Path, action="append", default=[], help="Private module, metadata only; never executed")
@@ -94,9 +95,10 @@ def main():
     if not a.graphics:
         stage("graphics", python + [tools / "qualify_leonida_graphics.py", "--source", source,
                                     "--out", graphics] + mode)
+    cargo_target = ["--cargo-target", a.cargo_target.resolve()] if a.cargo_target else []
     stage("build", python + [tools / "mvp_runtime.py", "build", "--revision", a.revision,
                              "--source", source, "--graphics", graphics,
-                             "--out", out / "bundle", "--cargo-profile", a.cargo_profile] + mode)
+                             "--out", out / "bundle", "--cargo-profile", a.cargo_profile] + cargo_target + mode)
     stage("launch", python + [tools / "mvp_runtime.py", "launch", "--revision", a.revision,
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)

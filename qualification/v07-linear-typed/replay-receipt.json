@@ -1,0 +1,18 @@
+{
+  "preimages_verified": 12,
+  "postimages_sha256": {
+    "crates/wormhole-vulkan/Cargo.lock": "32d602be76e2cf8ec9ceb63f92a44c0be43f039d52fe22d5d80da1cd7a2c691e",
+    "crates/wormhole-vulkan/Cargo.toml": "de6921570113a67b0c25027574f4bff2744ac322e9e458ef0e0c426540abda5d",
+    "crates/wormhole-vulkan/fixtures/xbox-retail-device-guest.c": "b363a762603a9f9ba996731aef17ab7982ebac9f47cc21dc3398adc64c7dfd68",
+    "crates/wormhole-vulkan/src/bin/native-host.rs": "e3c28721acfe0191334ab2dca0a5f77568d0ce5fbec36d1413f1f691bd982435",
+    "crates/wormhole-vulkan/src/descriptor.rs": "e445710b8ddd8df8fbb62e7ff6974da72007ffd378982e05ef14432e4002f63a",
+    "crates/wormhole-vulkan/src/persistent.rs": "b032f8098564d3f6dc3ad188d069c09b1e4d450c638c193c44fad024e4a0cc14",
+    "crates/wormhole-vulkan/src/provider.rs": "571c3c89161e9e5f1dd4a5fe63da8cb40169413d04ab02b9c8e54e16b767eb0c",
+    "crates/wormhole-vulkan/src/retail_compute.rs": "1337ae152a16998bd1367b4332b83acbc2a55fd1d41d6a56faddf2c52de8d9aa",
+    "crates/wormhole-vulkan/src/retail_descriptor.rs": "c246a8aaa079baa90baa69f480cd4cdbb85cd41c11ed8697b7d718393687dded",
+    "crates/wormhole-vulkan/src/retail_vk_descriptor.rs": "39ec1bf86e4b92881ea79f986694059fbc0ee5d757cbee57a40f8c84938d98b6",
+    "crates/wormhole-vulkan/src/xg.rs": "01bfe74713bd523ae82c095253d960ec4ae45d494d81331fe753a6a46df9095a",
+    "guest/xbox-native-provider.c": "cb3a4df62040094423971e566b558e26684943e7c3bf96d322a42f3387fc85c0"
+  },
+  "cumulative_patch_sha256": "585ae7489807ddf327c740f0e149b6dd65d30d92724d3057baa1db1d45068276"
+}

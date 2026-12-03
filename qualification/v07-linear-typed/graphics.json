@@ -1,0 +1,10 @@
+{
+  "scope": "synthetic_configured_graphics_state",
+  "checked_bytes": 80,
+  "batches": 2,
+  "draws": 3,
+  "pipeline_variants": 2,
+  "negative_controls": 7,
+  "mutation_rejected": true,
+  "wire_sha256": "3d80533393856d46fc2b6dc4bd9aadd30b643fd6e3598dbbae6a230f7d5bd0ef"
+}

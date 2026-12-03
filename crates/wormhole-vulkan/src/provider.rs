@@ -134,6 +134,16 @@ pub extern "C" fn wh_native_close_v2(id:u64)->i32{
 #[no_mangle]
 pub extern "C" fn wh_native_session_abi_version()->u32{2}
 
+pub fn require_discrete_heaps(id: u64) -> i32 {
+    status(|| {
+        let registry = sessions().lock().map_err(|_| PANIC)?;
+        let session = registry.live.get(&id).ok_or(INVALID)?;
+        if session.failed { return Err(BACKEND); }
+        if !session.context.supports_discrete_heaps() { return Err(UNSUPPORTED); }
+        Ok(())
+    })
+}
+
 // V06C persistent resource ABI. Resource IDs are scoped to a live session.
 fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
     use crate::persistent::Error;
@@ -209,6 +219,63 @@ pub unsafe extern "C" fn wh_native_image_create_format_v2(id:u64,width:u32,heigh
     if out.is_null(){return INVALID;}
     status(||{let image=buffer_call(id,|s|s.image_create(width,height,dxgi))?;unsafe{out.write_unaligned(image)};Ok(())})
 }
+/// # Safety
+/// out points to a writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_create_usage_v2(id:u64,width:u32,height:u32,dxgi:u32,flags:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let image=buffer_call(id,|s|s.image_create_with_usage(width,height,dxgi,flags,None))?;unsafe{out.write_unaligned(image)};Ok(())})
+}
+
+// Typed native MSAA resource operations. No new public PE export.
+pub fn retail_msaa_requirements(id:u64,width:u32,height:u32,format:u32,flags:u32,samples:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.msaa_image_requirements(width,height,format,flags,samples,alignment))?;*out=[size,align];Ok(())})
+}
+pub fn retail_msaa_create(id:u64,width:u32,height:u32,format:u32,flags:u32,samples:u32,alignment:u64,place:Option<(u64,u64)>,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.msaa_image_create(width,height,format,flags,samples,alignment,place))?;Ok(())})
+}
+// Exact small-image RPC variants. No new public PE export.
+pub fn retail_line_requirements(id:u64,width:u32,height:u32,layers:u32,mips:u32,format:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.line_requirements(width,height,layers,mips,format,flags,alignment))?;
+        *out=[size,align];Ok(())})
+}
+pub fn retail_line_create(id:u64,width:u32,height:u32,layers:u32,mips:u32,format:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.line_create(width,height,layers,mips,format,flags,alignment,place))?;Ok(())})
+}
+pub fn retail_small_image_requirements(id:u64,width:u32,height:u32,format:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.small_image_requirements(width,height,format,flags,alignment))?;
+        *out=[size,align];Ok(())})
+}
+pub fn retail_small_image_create(id:u64,width:u32,height:u32,format:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.small_image_create(width,height,format,flags,alignment,place))?;Ok(())})
+}
+// Internal native-host operations. No new public PE export.
+pub fn retail_image_key(
+    session:u64,image:u64,access:u32,out:&mut [u32;8]
+)->i32{
+    status(||{
+        *out=buffer_call(
+            session,|s|s.retail_image_key(image,access)
+        )?;
+        Ok(())
+    })
+}
+
+pub fn retail_native_view(session:u64,image:u64,access:u32,format:u32,mapping:u32,kind:u32,range:Option<(u32,u32)>,mip:(u32,u32),out:&mut [u32;8])->i32{
+    status(||{*out=buffer_call(session,|s|s.retail_native_view(image,access,format,mapping,kind,range,mip))?;Ok(())})
+}
+
+pub fn resolve_retail_image(
+    session:u64,key:&[u32;8],access:u32,out:&mut u64
+)->i32{
+    status(||{
+        *out=buffer_call(
+            session,|s|s.resolve_retail_image(key,access)
+        )?;
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub extern "C" fn wh_native_image_destroy_v2(id:u64,image:u64)->i32{
     status(||buffer_call(id,|s|s.image_destroy(image)))
@@ -240,6 +307,67 @@ pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const
             .map_err(|e|match e{crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
         unsafe{out.write_unaligned(handle)};Ok(())
     })
+}
+// New opcode is opt-in and does not change the existing graphics ABI.
+pub fn retail_xg_requirements(id:u64,width:u32,height:u32,format:u32,layout:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{*out=metadata_call(id,|_|crate::xg::retail_requirements(width,height,format,layout,flags,alignment)
+        .map(|(bytes,align)|[bytes,align]).map_err(|_|crate::persistent::Error::Invalid))?;Ok(())})
+}
+pub fn retail_volume_requirements(id:u64,width:u32,height:u32,depth:u32,format:u32,layout:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{*out=metadata_call(id,|_|crate::xg::retail_volume_requirements(width,height,depth,format,layout,flags,alignment)
+        .map(|(bytes,align)|[bytes,align]).map_err(|_|crate::persistent::Error::Invalid))?;Ok(())})
+}
+pub fn retail_array_requirements(id:u64,width:u32,height:u32,layers:u32,format:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.array_requirements(width,height,layers,format,flags,alignment))?;*out=[size,align];Ok(())})
+}
+pub fn retail_array_create(id:u64,width:u32,height:u32,layers:u32,format:u32,flags:u32,alignment:u64,place:Option<(u64,u64)>,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.array_create(width,height,layers,format,flags,alignment,place))?;Ok(())})
+}
+pub fn retail_xg_array_requirements(id:u64,width:u32,height:u32,layers:u32,format:u32,layout:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
+    status(||{*out=metadata_call(id,|_|crate::xg::retail_array_requirements(width,height,layers,format,layout,flags,alignment).map(|(bytes,align)|[bytes,align]).map_err(|_|crate::persistent::Error::Invalid))?;Ok(())})
+}
+pub fn retail_linear_requirements(id:u64,desc:crate::xg::LinearDesc,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.linear_requirements(desc))?;*out=[size,align];Ok(())})
+}
+pub fn retail_linear_create(id:u64,desc:crate::xg::LinearDesc,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.linear_create(desc))?;Ok(())})
+}
+pub fn retail_xg_line_transfer(id:u64,image:u64,bytes:&[u8],download:bool)->std::result::Result<Vec<u8>,i32>{
+    let mut out=Vec::new();
+    let rc=status(||{out=buffer_call(id,|s|s.xg_line_transfer(image,bytes,download))?;Ok(())});
+    if rc==0{Ok(out)}else{Err(rc)}
+}
+pub fn retail_xg_array_create(id:u64,width:u32,height:u32,layers:u32,format:u32,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.retail_array_create(width,height,layers,format))?;Ok(())})
+}
+pub fn retail_volume_create(id:u64,width:u32,height:u32,depth:u32,format:u32,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.retail_volume_create(width,height,depth,format))?;Ok(())})
+}
+pub fn retail_xg_upload(id:u64,image:u64,data:&[u8])->i32{
+    if !(4096..=64*32768).contains(&data.len())||data.len()%4096!=0{return INVALID;}
+    status(||buffer_call(id,|s|s.retail_xg_upload(image,data)))
+}
+pub fn retail_xg_read(id:u64,image:u64,original:&[u8],out:&mut [u8])->i32{
+    if !(4096..=64*32768).contains(&out.len())||out.len()%4096!=0||!(original.len()==out.len()||(original.is_empty()&&out.len()==32768)){return INVALID;}
+    status(||{let bytes=buffer_call(id,|s|s.retail_xg_read(image,original))?;
+        if bytes.len()!=out.len(){return Err(INVALID);}out.copy_from_slice(&bytes);Ok(())})
+}
+pub fn retail_image_masks(id:u64,pipeline:u64,out:&mut [u32;2])->i32{
+    status(||{*out=metadata_call(id,|s|s.image_binding_masks(pipeline))?;Ok(())})
+}
+pub fn retail_capture_images(id:u64,pipeline:u64,table:&[crate::descriptor::Key],out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.capture_image_table(pipeline,table))?;Ok(())})
+}
+pub fn retail_release_images(id:u64,snapshot:u64)->i32{
+    status(||buffer_call(id,|s|s.release_image_table(snapshot)))
+}
+pub fn retail_compute_create(id:u64,data:&[u8],out:&mut u64)->i32{
+    if !(10..=2*1024*1024+8).contains(&data.len()){return INVALID;}
+    status(||{*out=buffer_call(id,|s|s.retail_compute_create(data))?;Ok(())})
+}
+pub fn retail_graphics_create(id:u64,data:&[u8],color:u32,dsv:u32,out:&mut u64)->i32{
+    if !(15..=3*1024*1024+12).contains(&data.len()){return INVALID;}
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create(data,color,dsv))?;Ok(())})
 }
 #[no_mangle]
 pub extern "C" fn wh_native_graphics_destroy_v2(id:u64,pipeline:u64)->i32{
@@ -277,7 +405,16 @@ pub unsafe extern "C" fn wh_native_buffer_copy_async_v2(id:u64,input:*const u8,l
     status(||{
         let items:Vec<[u64;5]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(40).map(|record|
             std::array::from_fn(|i|u64::from_le_bytes(record[i*8..i*8+8].try_into().unwrap()))).collect();
-        let ticket=buffer_call(id,|s|s.copy_many_async(&items))?;
+        // Do not route async copies through the full-drain buffer_call.
+        use crate::persistent::Error;
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let ticket=match session.context.copy_async_op(&items){
+            Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
+            Err(Error::Limit)=>return Err(SIZE),
+            Err(Error::Backend)=>{session.failed=true;return Err(BACKEND);}
+        };
         unsafe{out.write_unaligned(ticket)};Ok(())
     })
 }
@@ -341,6 +478,28 @@ pub unsafe extern "C" fn wh_native_ordered_batch_v2(id:u64,input:*const u8,len:u
     })
 }
 
+/// # Safety
+/// input points to immutable little-endian 56-byte tagged records and out
+/// points to a writable u64. No output is published on failure.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
+    if input.is_null()||out.is_null()||len==0||len%56!=0||len>6464*56{return INVALID;}
+    status(||{
+        use crate::persistent::Error;
+        let items:Vec<[u64;7]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(56)
+            .map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
+        let mut registry=sessions().lock().map_err(|_|PANIC)?;
+        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        let ticket=match session.context.compute_async_op(&items){
+            Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
+            Err(Error::Limit)=>return Err(SIZE),
+            Err(Error::Backend)=>{session.failed=true;return Err(BACKEND);}
+        };
+        unsafe{out.write_unaligned(ticket)};Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:usize,out:*mut u8)->i32{
     if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}
@@ -350,6 +509,11 @@ pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:u
         for (i,v) in layout.iter().enumerate(){unsafe{std::ptr::copy_nonoverlapping(v.to_le_bytes().as_ptr(),out.add(i*4),4);}}
         Ok(())
     })
+}
+
+pub fn retail_root_profile(id:u64,input:&[u8],out:&mut [u32;32])->i32{
+    if input.is_empty()||input.len()>1024*1024{return INVALID;}
+    status(||{*out=metadata_call(id,|s|s.retail_root_profile(input))?;Ok(())})
 }
 
 #[no_mangle]
@@ -405,6 +569,14 @@ pub unsafe extern "C" fn wh_native_image_requirements_v2(id:u64,width:u32,height
     status(||{let (size,alignment)=metadata_call(id,|s|s.image_requirements(width,height,format))?;
         unsafe{out.write_unaligned(size);out.add(1).write_unaligned(alignment);}Ok(())})
 }
+/// # Safety
+/// out points to two writable u64s.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_requirements_usage_v2(id:u64,width:u32,height:u32,format:u32,flags:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let (size,alignment)=metadata_call(id,|s|s.image_requirements_with_usage(width,height,format,Some(flags)))?;
+        unsafe{out.write_unaligned(size);out.add(1).write_unaligned(alignment);}Ok(())})
+}
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_heap_create_v2(id:u64,bytes:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -420,6 +592,13 @@ pub unsafe extern "C" fn wh_native_image_placed_create_v2(id:u64,heap:u64,offset
     status(||{let h=buffer_call(id,|s|s.image_placed_create(heap,offset,width,height,format))?;unsafe{out.write_unaligned(h)};Ok(())})
 }
 
+/// # Safety
+/// out points to a writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_image_placed_usage_v2(id:u64,heap:u64,offset:u64,width:u32,height:u32,format:u32,flags:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.image_create_with_usage(width,height,format,flags,Some((heap,offset))))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_tile_view_create_v2(id:u64,pool:u64,offset:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -432,4 +611,25 @@ pub unsafe extern "C" fn wh_native_sparse_regions_v2(id:u64,buffer:u64,input:*co
         let regions:Vec<[u64;4]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(32).map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
         buffer_call(id,|s|s.sparse_tile_regions(buffer,&regions))
     })
+}
+
+/// Driver-reported static triangle BLAS requirements, no resource creation.
+/// Safety: out points to two writable u64 words.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_bvh_prebuild_v2(id:u64,count:u32,stride:u64,flags:u32,opaque:u32,out:*mut u64)->i32{
+    if out.is_null()||opaque>1{return INVALID;}
+    status(||{let sizes=metadata_call(id,|s|s.raytrace_guest_prebuild(count,stride,flags,opaque==1))?;
+        unsafe{out.write_unaligned(sizes.result);out.add(1).write_unaligned(sizes.scratch);}Ok(())})
+}
+
+/// Allocate a real native query pool; no query result is implied.
+/// Safety: out points to one writable u64.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_query_heap_create_v2(id:u64,kind:u32,count:u32,node:u32,out:*mut u64)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{let h=buffer_call(id,|s|s.query_heap_create(kind,count,node))?;unsafe{out.write_unaligned(h)};Ok(())})
+}
+#[no_mangle]
+pub extern "C" fn wh_native_query_heap_destroy_v2(id:u64,heap:u64)->i32{
+    status(||buffer_call(id,|s|s.query_heap_destroy(heap)))
 }
