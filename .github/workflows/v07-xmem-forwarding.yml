@@ -30,6 +30,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends wine wine64 gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+          # Distribution Wine packages may expose wineserver only under /usr/lib/wine.
+          if command -v wineserver >/dev/null; then
+            server="$(command -v wineserver)"
+          elif [[ -x /usr/lib/wine/wineserver64 ]]; then
+            server=/usr/lib/wine/wineserver64
+          elif [[ -x /usr/lib/wine/wineserver ]]; then
+            server=/usr/lib/wine/wineserver
+          else
+            echo "Wine server executable not installed" >&2
+            exit 1
+          fi
+          printf 'WH_WINESERVER=%s\n' "$server" >> "$GITHUB_ENV"
+          wine --version
       - name: Build full synthetic original and bridge
         run: |
           python3 -B tools/native-vulkan/qualify_synthetic_xmem_bridge.py \
@@ -49,7 +62,7 @@ jobs:
           probe_rc=${PIPESTATUS[0]}
           timeout 60s wine synthetic-call.exe 2>&1 | tee "$RUNNER_TEMP/synthetic-call.log"
           call_rc=${PIPESTATUS[0]}
-          timeout 45s wineserver -w
+          timeout 45s "$WH_WINESERVER" -w
           wait_rc=$?
           set -e
           test "$probe_rc" -eq 0
