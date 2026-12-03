@@ -463,17 +463,25 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
         call(11,&data).unwrap();
         let mut data=wide(&[uniforms,256]);data.extend([3.0f32;4].into_iter().chain([7.0;4]).flat_map(f32::to_le_bytes));
         call(11,&data).unwrap();
+        let heap=u64_at(&call(25,&wide(&[131072])).unwrap(),0);
+        let placed=u64_at(&call(27,&wide(&[heap,65536,1024])).unwrap(),0);
+        call(16,&wide(&[uniforms,256,placed,256,32])).unwrap();
+        // Closing the public heap handle retains its placed allocation.
+        call(26,&wide(&[heap])).unwrap();
         let mut table=pipeline.clone();table.extend(&keys[1]);table.extend([0;32]);table.extend(&keys[0]);table.extend(cbv(uniforms,0,32));
         assert!(call(80,&table).is_err());
         let first=u64_at(&call(83,&table).unwrap(),0);
         table[8..40].copy_from_slice(&keys[3]);table[72..104].copy_from_slice(&keys[2]);
-        table[104..136].copy_from_slice(&cbv(uniforms,256,32));
+        table[104..136].copy_from_slice(&cbv(placed,256,32));
         let second=u64_at(&call(83,&table).unwrap(),0);
         for bad in [cbv(uniforms,1,32),cbv(uniforms,0,0),cbv(uniforms,1024,32),cbv(u64::MAX,0,32),cbv(uniforms,0,65552)]{
             table[104..136].copy_from_slice(&bad);assert!(call(83,&table).is_err());
         }
         assert!(call(83,&table[..104]).is_err());assert!(call(37,&pipeline).is_err());
+        table[104..136].copy_from_slice(&cbv(placed,256,32));
+        table[128..132].fill(0);assert!(call(83,&table).is_err());
         assert!(call(15,&wide(&[uniforms])).is_err());
+        assert!(call(28,&wide(&[placed])).is_err());
         assert!(call(22,&wide(&[images[0]])).is_err());
         let dispatch_row=|id,x|wide(&[79,id,x,2,1,0,0]);
         assert!(call(40,&dispatch_row(first,8)).is_err());
@@ -492,10 +500,13 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);vec2 uv=(vec2(x)+vec2(0.5))/
         for snapshot in [first,second]{
             call(81,&wide(&[snapshot])).unwrap();assert!(call(40,&dispatch_row(snapshot,8)).is_err());
         }
-        for id in images{call(22,&wide(&[id])).unwrap();}
+        call(15,&wide(&[uniforms])).unwrap();
+        call(28,&wide(&[placed])).unwrap();
+        table[104..136].copy_from_slice(&cbv(placed,256,32));assert!(call(83,&table).is_err());
         table[104..136].copy_from_slice(&cbv(uniforms,0,32));assert!(call(83,&table).is_err());
-        call(15,&wide(&[uniforms])).unwrap();call(37,&pipeline).unwrap();call(15,&wide(&[buffer])).unwrap();call(2,&[]).unwrap();
-        println!("V07 MIXED_UNIFORM_WIRE PASS bytes=512 snapshots=2");
+        for id in images{call(22,&wide(&[id])).unwrap();}
+        call(37,&pipeline).unwrap();call(15,&wide(&[buffer])).unwrap();call(2,&[]).unwrap();
+        println!("V07 MIXED_UNIFORM_WIRE PASS bytes=512 snapshots=2 backing=direct,placed");
     }
     #[test]fn scratch_retention_bound(){
         let mut buffer=vec![7;4096];let cap=buffer.capacity();
