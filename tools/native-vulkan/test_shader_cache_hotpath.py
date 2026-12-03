@@ -248,6 +248,31 @@ class ReusableCompilerSource(unittest.TestCase):
         self.assertFalse((target / "tools/marked.cmd").stat().st_mode & 0o111)
         pinned.verify_source_export(target, pinned.source_inventory(self.repo, None), None)
 
+    def test_cold_export_reuses_one_exact_inventory(self):
+        with patch.object(pinned, "source_inventory", wraps=pinned.source_inventory) as inventory:
+            target, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertFalse(reused)
+            self.assertEqual(inventory.call_count, 1)
+            second, reused = pinned.reusable_export(self.repo, self.cache)
+            self.assertTrue(reused)
+            self.assertEqual(second, target)
+            self.assertEqual(inventory.call_count, 2)
+
+    def test_multichunk_verification_preserves_git_blob_identity(self):
+        target = self.root / "large-export"
+        target.mkdir()
+        data = bytes(range(256)) * 8193
+        file = target / "LICENSE"
+        file.write_bytes(data)
+        oid = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+        self.assertEqual(pinned.sha(file), hashlib.sha256(data).hexdigest())
+        pinned.verify_source_export(target, {"LICENSE": oid}, None)
+        with file.open("r+b") as stream:
+            stream.seek(1024*1024+1)
+            stream.write(b"X")
+        with self.assertRaisesRegex(RuntimeError, "blob mismatch"):
+            pinned.verify_source_export(target, {"LICENSE": oid}, None)
+
     def test_exact_pinned_source_reused_without_reexport(self):
         with patch.object(pinned, "export", wraps=pinned.export) as export:
             target, reused = pinned.reusable_export(self.repo, self.cache)
