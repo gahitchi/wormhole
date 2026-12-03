@@ -79,5 +79,7 @@
   "vulkan_validation_errors": 0,
   "g_mapping_verified": true,
   "t_mapping_verified": true,
-  "evidence": "User-reported terminal output; raw logs and receipts remain local. The slot 71 rejection HRESULT in the actual game was not present in the pasted tail. Do not equate synthetic ERROR_NOT_FOUND with the title rejection."
+  "evidence": "User-reported terminal output and follow-up diagnostic; raw logs and receipts remain local. Actual game slot 71 rejection confirmed as HRESULT 0x80070490. No accepted title DWORD writes.",
+  "title_dword_rejection_hresult": "0x80070490",
+  "title_dword_rejection_win32": "ERROR_NOT_FOUND"
 }
