@@ -8,6 +8,7 @@ pub mod provider;
 mod persistent;
 mod raytrace;
 mod programs;
+pub use programs::audit_raster_inventory;
 mod retail_compute;
 pub use retail_compute::audit_compute_inventory;
 pub mod containers;
