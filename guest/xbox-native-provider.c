@@ -695,6 +695,9 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
+    if(typed_mixed_enabled()&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+       desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL))
+        return state==D3D12_RESOURCE_STATE_DEPTH_WRITE||state==D3D12_RESOURCE_STATE_DEPTH_READ;
     if(typed_tiled_shape(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         return (state&~shader)==0;
@@ -2614,6 +2617,20 @@ static void WINAPI clear_rtv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,const FL
     for(unsigned i=0;i<4;i++){uint32_t bits;memcpy(&bits,&color[i],4);if(!(color[i]>=0&&color[i]<=1)){l->error=E_INVALIDARG;return;}words[i+2]=bits;}
     image_record(l,*slot,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
+static void WINAPI clear_dsv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,D3D12_CLEAR_FLAGS flags,FLOAT depth,UINT8 stencil,UINT count,const RECT *rects){
+    if(!typed_mixed_enabled()||!graphics_recording(l)){l->error=E_NOTIMPL;return;}
+    Descriptor *slot=descriptor_span(l->obj.parent,D3D12_DESCRIPTOR_HEAP_TYPE_DSV,handle.ptr,1);
+    Resource *r=slot?slot->resource:NULL;
+    if(!r||slot->kind!=VIEW_DSV||slot->data.dsv.Flags||!retail_depth_desc(&r->desc)||count||rects||!(depth>=0&&depth<=1)){
+        l->error=E_INVALIDARG;return;
+    }
+    DXGI_FORMAT fmt=retail_depth_format(r->desc.Format);
+    UINT expected=fmt==DXGI_FORMAT_D32_FLOAT_S8X24_UINT||fmt==DXGI_FORMAT_D24_UNORM_S8_UINT?3:1;
+    if((UINT)flags!=expected||(expected==1&&stencil)){l->error=E_NOTIMPL;return;}
+    uint32_t bits;memcpy(&bits,&depth,4);
+    uint64_t words[6]={11,r->id,expected,bits,stencil,0};
+    image_record(l,r,NULL,words,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_DEPTH_WRITE);
+}
 static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *barriers){
     if(!count)return;
     if(!barriers||count>64){l->error=E_INVALIDARG;return;}
@@ -2906,9 +2923,38 @@ static HRESULT mixed_color_attachment(Device *d,Resource *r){
     }
     return S_OK;
 }
+static HRESULT mixed_depth_attachment(Device *d,Resource *r){
+    if(!r||!child(&r->obj,d,RES)||!retail_depth_desc(&r->desc)||r->xg_addressed||r->backing||
+       r->reserved||r->mapped||!resource_resident(r))return E_INVALIDARG;
+    if(!r->attachment_addressed)return S_OK;
+    AcquireSRWLockShared(&d->addressed_lock);
+    int unique=typed_unique_address_locked(d,r);ReleaseSRWLockShared(&d->addressed_lock);
+    if(!unique)return E_INVALIDARG;
+    uint64_t end=r->guest_va+r->attachment_bytes;
+    for(uint64_t at=r->guest_va;at<end;){
+        MEMORY_BASIC_INFORMATION m;
+        if(!VirtualQuery((void *)(uintptr_t)at,&m,sizeof(m))||m.State!=MEM_RESERVE||
+           (uintptr_t)m.AllocationBase!=r->guest_va)return E_INVALIDARG;
+        uint64_t base=(uintptr_t)m.BaseAddress;
+        if(base>at||m.RegionSize<=at-base||m.RegionSize>UINT64_MAX-base)return E_INVALIDARG;
+        at=base+m.RegionSize;
+    }
+    return S_OK;
+}
 static HRESULT mixed_image_preflight(Device *d,const ImageOp *op){
     unsigned kind=(unsigned)op->words[0];
     if(!kind)return S_OK;
+    if(kind==11){
+        Resource *r=op->image;
+        if(op->buffer||op->pipeline||!r||op->words[1]!=r->id||
+           op->before!=D3D12_RESOURCE_STATE_DEPTH_WRITE||op->after!=op->before||
+           op->words[3]>UINT32_MAX||op->words[4]>255||op->words[5])return E_INVALIDARG;
+        HRESULT hr=mixed_depth_attachment(d,r);if(FAILED(hr))return hr;
+        DXGI_FORMAT fmt=retail_depth_format(r->desc.Format);
+        UINT expected=fmt==DXGI_FORMAT_D32_FLOAT_S8X24_UINT||fmt==DXGI_FORMAT_D24_UNORM_S8_UINT?3:1;
+        uint32_t bits=(uint32_t)op->words[3];float depth;memcpy(&depth,&bits,4);
+        return op->words[2]==expected&&(expected==3||!op->words[4])&&depth>=0&&depth<=1?S_OK:E_INVALIDARG;
+    }
     if(kind==1){
         if(op->buffer||op->pipeline||!op->image||op->words[1]!=op->image->id||
            op->before!=D3D12_RESOURCE_STATE_RENDER_TARGET||op->after!=op->before)return E_INVALIDARG;
@@ -3087,7 +3133,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
         }
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
-        unsigned synchronized=0,texture_uploads=0,texture_writes=0,buffer_uploads=0,buffer_writes=0,draws=0,clears=0,resolves=0;
+        unsigned synchronized=0,texture_uploads=0,texture_writes=0,buffer_uploads=0,buffer_writes=0,draws=0,clears=0,resolves=0,depth_clears=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
             if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
@@ -3098,7 +3144,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 continue;
             }else if(mixed_external&&op>=128&&op<192){
                 ImageOp *image=&l->images[op-128];
-                mixed_image_execute(d,image);draws+=image->words[0]==6;clears+=image->words[0]==1;resolves+=image->words[0]==7;continue;
+                mixed_image_execute(d,image);draws+=image->words[0]==6;clears+=image->words[0]==1;resolves+=image->words[0]==7;depth_clears+=image->words[0]==11;continue;
             }else{
                 if(op<64||op>=128)fatal("addressed CBV dispatch order");
                 ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
@@ -3136,6 +3182,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(addressed_texture)fprintf(stderr,"V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=%u writebacks=%u dispatches=%llu\n",texture_uploads,texture_writes,(unsigned long long)total_dispatch);
         if(draws)fprintf(stderr,"V07 TYPED_MIXED_RASTER draws=%u\n",draws);
         if(clears||resolves)fprintf(stderr,"V07 TYPED_MIXED_ATTACHMENTS clears=%u resolves=%u\n",clears,resolves);
+        if(depth_clears)fprintf(stderr,"V07 TYPED_MIXED_DEPTH clears=%u\n",depth_clears);
         if(external_copy)fprintf(stderr,"V07 TYPED_MIXED_BUFFER_SYNC uploads=%u writebacks=%u\n",buffer_uploads,buffer_writes);
         if(mixed_external)fprintf(stderr,"V07 TYPED_MIXED_EXTERNAL dispatches=%llu copies=%llu images=%llu barriers=%llu\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,(unsigned long long)total_barriers);
         return;
@@ -4605,6 +4652,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
     SLOT(retail_list6_vt,44,bind_graphics_srv);
+    SLOT(retail_list6_vt,51,clear_dsv);
     SLOT(retail_list6_vt,131,retail_cache_barrier);
     SLOT(retail_list6_vt,132,retail_cache_barrier);
     memcpy(retail_device_vt,retail_device_missing,sizeof(retail_device_vt));
