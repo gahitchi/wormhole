@@ -18,6 +18,7 @@ pub mod shader;
 pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
+pub mod retail_descriptor;
 pub mod commands;
 pub mod texture;
 pub mod xg;
