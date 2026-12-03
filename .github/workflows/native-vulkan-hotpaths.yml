@@ -1,13 +1,13 @@
 name: Native Vulkan hotpaths
 on:
   push:
-    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release]
+    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release, perf/native-vulkan-runtime-policy]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-hotpaths.yml'
   pull_request:
-    branches: [mvp/v07-initialization, perf/native-vulkan-graphics-state]
+    branches: [mvp/v07-initialization, perf/native-vulkan-graphics-state, perf/native-vulkan-heap-capacity]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
