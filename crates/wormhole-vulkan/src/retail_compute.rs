@@ -267,6 +267,12 @@ impl Library{
         if matches.next().is_some(){return None;}
         static_sampler_info(words,limits)
     }
+    pub(crate) fn typed_plan(&self,index:usize)->Option<&rd::Plan>{
+        let entry=self.entries.get(index)?;
+        let plan=self.plan(index)?;
+        (plan.requirements().iter().any(|r|matches!(r.shape,rd::Shape::Image{..}))
+            &&Self::float_images(&entry.words)).then_some(plan)
+    }
     #[cfg(test)]
     pub(crate) fn image_plan(&self,index:usize)->Option<&rd::Plan>{
         let entry=self.entries.get(index)?;
