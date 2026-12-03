@@ -2877,8 +2877,8 @@ static HRESULT sync_xg_texture(Resource *r,int download){
 }
 /* Mixed external submissions use the same validated image transfer
  * engine as the copy-only path. Preflight every row before any GPU work.
- * Native-only buffer copies are admitted; external buffer copies, draws
- * and legacy inline dispatches remain outside this bounded profile. */
+ * Addressed buffer copies use the existing bounded staging projections.
+ * Draws and legacy inline dispatches remain outside this profile. */
 static HRESULT mixed_image_preflight(Device *d,const ImageOp *op){
     unsigned kind=(unsigned)op->words[0];
     if(!kind)return S_OK;
@@ -2907,12 +2907,63 @@ static void mixed_image_execute(Device *d,const ImageOp *op){
     if(wh_rpc_call(&d->rpc,21,wire,sizeof(wire),NULL,0))fatal("mixed native image operation failed");
     if(op->image->xg_addressed&&kind!=2&&kind!=8&&FAILED(sync_xg_texture(op->image,1)))fatal("mixed image writeback failed");
 }
+/* Validate the full projected interval before touching either shadow.
+ * Disallow overlapping physical source/destination even with different
+ * guest virtual addresses. CPU access and remapping must be serialized
+ * by the caller over execution, as with the existing copy-only path. */
+static HRESULT mixed_copy_preflight(const Copy *c){
+    Resource *r[2]={c->src,c->dst};uint64_t off[2]={c->so,c->doff};
+    WhBacking lease[2]={0};WhBackingRun runs[2][WH_MAX_RUNS];uint32_t count[2]={0,0};
+    HRESULT hr=S_OK;
+    for(unsigned i=0;i<2;i++){
+        Resource *v=r[i];
+        if(!v||v->reserved||v->mapped||!resource_resident(v)||v->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+           !range(v,off[i],c->n)||off[i]%4||c->n%4||(!v->retail_addressed&&v->backing)){hr=E_INVALIDARG;break;}
+        if(!v->retail_addressed)continue;
+        if(!typed_address_enabled()||!v->backing||c->n>(WH_MAX_RUNS-1)*WH_PAGE){hr=E_NOTIMPL;break;}
+        count[i]=WH_MAX_RUNS;
+        hr=i?writable_projection(v,off[i],c->n,&lease[i],runs[i],&count[i]):
+             project_virtual(v,off[i],c->n,&lease[i],runs[i],&count[i]);
+        if(FAILED(hr))break;
+        if(!count[i]||count[i]>WH_MAX_RUNS){hr=E_INVALIDARG;break;}
+        uint64_t covered=0;
+        for(uint32_t a=0;a<count[i]&&SUCCEEDED(hr);a++){
+            WhBackingRun x=runs[i][a];
+            // Conservative access profile, consistent with texture projections.
+            if(!x.bytes||x.bytes>c->n-covered||x.bytes>UINT64_MAX-x.address||!writable_run(x.address,x.bytes)){hr=E_ACCESSDENIED;break;}
+            covered+=x.bytes;
+            for(uint32_t b=0;b<a;b++){
+                WhBackingRun y=runs[i][b];
+                if(x.address<y.address+y.bytes&&y.address<x.address+x.bytes){hr=E_INVALIDARG;break;}
+            }
+        }
+        if(SUCCEEDED(hr)&&covered!=c->n)hr=E_INVALIDARG;
+        if(FAILED(hr))break;
+    }
+    if(SUCCEEDED(hr)){
+        if(r[0]==r[1]&&off[0]<off[1]+c->n&&off[1]<off[0]+c->n)hr=E_INVALIDARG;
+        for(uint32_t a=0;a<count[0]&&SUCCEEDED(hr);a++)for(uint32_t b=0;b<count[1];b++){
+            WhBackingRun x=runs[0][a],y=runs[1][b];
+            if(x.address<y.address+y.bytes&&y.address<x.address+x.bytes){hr=E_INVALIDARG;break;}
+        }
+    }
+    for(unsigned i=0;i<2;i++)wh_backing_release(&lease[i]);
+    return hr;
+}
+static void mixed_copy_execute(Device *d,const Copy *c){
+    if(FAILED(mixed_copy_preflight(c)))fatal("mixed buffer projection changed");
+    if(c->src->retail_addressed&&FAILED(upload_virtual(c->src,c->so,c->n)))fatal("mixed addressed source upload failed");
+    uint8_t wire[40];wh_put64(wire,c->src->id);wh_put64(wire+8,c->so);
+    wh_put64(wire+16,c->dst->id);wh_put64(wire+24,c->doff);wh_put64(wire+32,c->n);
+    if(wh_rpc_call(&d->rpc,16,wire,sizeof(wire),NULL,0))fatal("mixed native buffer copy failed");
+    if(c->dst->retail_addressed&&FAILED(download_virtual(c->dst,c->doff,c->n)))fatal("mixed addressed destination writeback failed");
+}
 static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,typed_count=0;
-    int addressed_cbv=0,addressed_texture=0;
+    int addressed_cbv=0,addressed_texture=0,external_copy=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;
@@ -2922,7 +2973,15 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(c->typed){typed_count++;for(unsigned k=0;k<32;k++){Resource *r=c->typed->owners[k];if(r&&r->retail_addressed)addressed_cbv=1;if(r&&r->xg_addressed)addressed_texture=1;}}
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
-        for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)fatal("XMem mixed copy unsupported");
+        for(unsigned j=0;j<l->count;j++){
+            Copy *c=&l->copies[j];
+            if(c->src->backing||c->dst->backing){
+                if(!typed_mixed_enabled()||!typed_address_enabled()||
+                   (c->src->backing&&!c->src->retail_addressed)||(c->dst->backing&&!c->dst->retail_addressed))
+                    fatal("XMem mixed copy unsupported");
+                external_copy=1;
+            }
+        }
     }
     // Import selected CBV intervals and supported complete textures at
     // point of use; publish UAV texels before the next ordered dispatch.
@@ -2933,7 +2992,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external_image=1;
     }
     int mixed_external=typed_mixed_enabled()&&typed_count&&
-        (addressed_cbv||addressed_texture||external_image)&&(total_copy||total_image);
+        (addressed_cbv||addressed_texture||external_image||external_copy)&&(total_copy||total_image);
+    if(external_copy&&!mixed_external)fatal("external buffer copy outside typed mixed profile");
     if(addressed_cbv||addressed_texture||mixed_external){
         if(typed_count!=total_dispatch||((total_copy||total_image)&&!mixed_external))fatal("addressed CBV mixed submission unsupported");
         if(mixed_external){
@@ -2942,24 +3002,19 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 for(unsigned j=0;j<l->image_count;j++)if(FAILED(mixed_image_preflight(d,&l->images[j])))fatal("mixed image preflight rejected");
                 for(unsigned j=0;j<l->count;j++){
                     Copy *c=&l->copies[j];
-                    if(c->src->reserved||c->dst->reserved||c->src->mapped||c->dst->mapped||
-                       !resource_resident(c->src)||!resource_resident(c->dst)||
-                       c->src->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||c->dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
-                       !range(c->src,c->so,c->n)||!range(c->dst,c->doff,c->n)||c->so%4||c->doff%4||c->n%4||
-                       (c->src==c->dst&&c->so<c->doff+c->n&&c->doff<c->so+c->n))fatal("mixed buffer copy preflight rejected");
+                    if(FAILED(mixed_copy_preflight(c)))fatal("mixed buffer copy preflight rejected");
                 }
             }
         }
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
-        unsigned synchronized=0,texture_uploads=0,texture_writes=0;
+        unsigned synchronized=0,texture_uploads=0,texture_writes=0,buffer_uploads=0,buffer_writes=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
             if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
             else if(mixed_external&&op<64){
                 Copy *c=&l->copies[op];
-                wh_put64(wire,16);wh_put64(wire+8,c->src->id);wh_put64(wire+16,c->so);
-                wh_put64(wire+24,c->dst->id);wh_put64(wire+32,c->doff);wh_put64(wire+40,c->n);
-                if(wh_rpc_call(&d->rpc,40,wire,sizeof(wire),NULL,0))fatal("mixed native buffer copy failed");
+                mixed_copy_execute(d,c);
+                buffer_uploads+=c->src->retail_addressed!=0;buffer_writes+=c->dst->retail_addressed!=0;
                 continue;
             }else if(mixed_external&&op>=128&&op<192){
                 mixed_image_execute(d,&l->images[op-128]);continue;
@@ -2998,6 +3053,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         queue->ticket=0;
         if(addressed_cbv)fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);
         if(addressed_texture)fprintf(stderr,"V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=%u writebacks=%u dispatches=%llu\n",texture_uploads,texture_writes,(unsigned long long)total_dispatch);
+        if(external_copy)fprintf(stderr,"V07 TYPED_MIXED_BUFFER_SYNC uploads=%u writebacks=%u\n",buffer_uploads,buffer_writes);
         if(mixed_external)fprintf(stderr,"V07 TYPED_MIXED_EXTERNAL dispatches=%llu copies=%llu images=%llu barriers=%llu\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,(unsigned long long)total_barriers);
         return;
     }
