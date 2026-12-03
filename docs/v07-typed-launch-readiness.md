@@ -163,3 +163,9 @@ python3 tools/native-vulkan/qualify_typed_hardware.py \
 ```
 
 This runs 18 public fixture modes, with no title or proprietary assets. It requires Wine, glslc, a working X11/Xwayland DISPLAY, an appropriate Vulkan ICD and validation layer. It uses a new isolated Wine prefix and exact GPU identity checks, rejects CPU substitution, and retains per-fixture host/guest logs and an aggregate receipt. It does not execute the game, validate actual XMem or authorize title launch. Hardware execution has not yet been performed. Existing legacy launch authorization constants are unchanged.
+
+## Combined typed XMem software control
+
+The new public synthetic XMem DLL is separate from the accepted runtime binary. The mixed-buffer fixture reserves distinct guest addresses and maps them to committed process backing pages through the real short-access export contract. It exercises typed descriptors, addressed buffer copies, image uploads/writeback and compute together. The test deliberately aliases two projected images to require rejection, checks guard pages and the existing partial-write/padding controls, then remaps the same guest addresses to new backing before the second submission while protecting the retired pages. It requires balanced acquisitions/releases and eight write notifications with exact per-resource byte totals. The fake DLL is excluded from production packaging and is never used with the title. Qualification is pending; actual runtime XMem behavior and combined hardware execution remain separate acceptance gates.
+
+The raster-audit implementation at `f99d08c` failed Rust compilation on error conversion and digest formatting. Both were corrected at `47a1a69`; require successful regression on a later exact revision before acceptance.
