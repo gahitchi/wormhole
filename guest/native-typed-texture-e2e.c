@@ -22,14 +22,15 @@ int main(void){
     CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC=1"));
     CHECK(!_putenv("WORMHOLE_NATIVE_XG_CONTROL=1"));
     const char *mode=getenv("WH_PUBLIC_TEXTURE_MODE");
-    const int mixed=mode&&!strcmp(mode,"mixed");
+    const int external_buffer=mode&&!strcmp(mode,"mixed-buffer");
+    const int mixed=external_buffer||(mode&&!strcmp(mode,"mixed"));
     if(mixed)CHECK(!_putenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED=1"));
     const int tiled=mode&&(!strcmp(mode,"tiled-plane")||!strcmp(mode,"tiled-array"));
     const int array=tiled&&!strcmp(mode,"tiled-array");
     const int raw=tiled||(mode&&(!strcmp(mode,"raw-line")||!strcmp(mode,"raw-plane")));
     const int plane=tiled||(raw&&!strcmp(mode,"raw-plane"));
-    BYTE *memory[3];Resource *images[2]={0};
-    for(unsigned i=0;i<3;i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
+    BYTE *memory[4]={0};Resource *images[2]={0};
+    for(unsigned i=0;i<(external_buffer?4u:3u);i++){memory[i]=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(memory[i]);}
     uint64_t extent[2],align;
     for(unsigned i=0;i<2;i++){
         D3D12_RESOURCE_DESC shape={.Dimension=(!i&&plane)?D3D12_RESOURCE_DIMENSION_TEXTURE2D:D3D12_RESOURCE_DIMENSION_TEXTURE1D,
@@ -47,6 +48,21 @@ int main(void){
         .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     Resource *cb=NULL;
     CHECK(SUCCEEDED(retail_address_buffer(&d,(uintptr_t)memory[2],&shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&cb)));
+    Resource *external=NULL;
+    if(external_buffer){
+        D3D12_RESOURCE_DESC ext_shape=shape;ext_shape.Width=8192;
+        CHECK(SUCCEEDED(retail_address_buffer(&d,(uintptr_t)memory[3],&ext_shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&external)));
+        DWORD protection;CHECK(VirtualProtect(memory[3]+4096,4096,PAGE_NOACCESS,&protection));
+        // Rejected preflights must not upload, copy, or modify either shadow.
+        Copy bad={external,external,128,144,32};CHECK(FAILED(mixed_copy_preflight(&bad)));
+        bad=(Copy){external,cb,4096,256,32};CHECK(FAILED(mixed_copy_preflight(&bad)));
+        bad=(Copy){cb,external,256,4096,32};CHECK(FAILED(mixed_copy_preflight(&bad)));
+        bad=(Copy){external,cb,128,256,32};CHECK(SUCCEEDED(mixed_copy_preflight(&bad)));
+        Resource *alias=NULL;ext_shape.Width=32;
+        CHECK(SUCCEEDED(retail_address_buffer(&d,(uintptr_t)memory[3]+144,&ext_shape,D3D12_RESOURCE_STATE_COMMON,NULL,&IID_ID3D12Resource,(void **)&alias)));
+        bad=(Copy){external,alias,128,0,32};CHECK(FAILED(mixed_copy_preflight(&bad)));
+        release(&alias->obj);
+    }
     uint32_t records[32]={0};Heap heap={0};heap.obj=(Obj){.refs=1,.kind=HEAP,.parent=&d};
     heap.base=(uintptr_t)records;heap.desc.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     heap.desc.Flags=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;heap.desc.NumDescriptors=4;
@@ -122,6 +138,7 @@ int main(void){
         transition(&list,1,&tr);
         CHECK(SUCCEEDED(list.error)&&list.image_count==3);
     }
+    if(external_buffer)copy_buffer(&list,cb,256,external,128,32);
     dispatch_compute(&list,4,1,1);CHECK(SUCCEEDED(list.error)&&list.dispatch_count==1);
     if(mixed){
         retail_cache_barrier(&list,0,0,0,0);
@@ -133,8 +150,11 @@ int main(void){
         copy_texture(&list,&footprint,0,0,0,&sub,NULL);
         tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_SOURCE;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         transition(&list,1,&tr);
-        copy_buffer(&list,&staging[2],512,&staging[1],0,128);
-        CHECK(SUCCEEDED(list.error)&&list.image_count==6&&list.count==1&&list.barrier_count==1);
+        if(external_buffer){
+            copy_buffer(&list,external,512,&staging[1],0,128);
+            copy_buffer(&list,&staging[2],512,external,512,128);
+        }else copy_buffer(&list,&staging[2],512,&staging[1],0,128);
+        CHECK(SUCCEEDED(list.error)&&list.image_count==6&&list.count==(external_buffer?3u:1u)&&list.barrier_count==1);
     }
     if(raw)CHECK(!memcmp(records+16,raw_words,32)&&images[0]->typed_registered);
     list.phase=CLOSED;
@@ -161,7 +181,11 @@ int main(void){
             memcpy(memory[0],seed,sizeof(seed));
             wh_put64(b,staging[0].id);wh_put64(b+8,0);memcpy(b+16,input,sizeof(input));CALL(11,b,16+sizeof(input),NULL,0);
         }else memcpy(memory[0],input,sizeof(input));
-        memcpy(memory[1],initial,sizeof(initial));memcpy(memory[2]+256,params,sizeof(params));
+        memcpy(memory[1],initial,sizeof(initial));
+        if(external_buffer){
+            memset(memory[3],0x6d,4096);memcpy(memory[3]+128,params,sizeof(params));
+            memset(memory[2],0x7b,1024); // Incorrect stale CBV unless copy is published first.
+        }else memcpy(memory[2]+256,params,sizeof(params));
         if(mixed)execute_now(&q,1,submitted);else execute_ordered(&q,1,submitted);
         memcpy(output,memory[1],sizeof(output));
         for(unsigned j=0;j<32;j++){
@@ -180,6 +204,13 @@ int main(void){
                 for(unsigned j=0;j<32;j++)CHECK(source[j]==input[j]+(j<16?0:1000));
                 wh_put64(b,staging[2].id);wh_put64(b+8,512);wh_put32(b+16,sizeof(copied));CALL(12,b,20,copied,sizeof(copied));
                 CHECK(!memcmp(copied,output,sizeof(copied)));
+                if(external_buffer){
+                    CHECK(!memcmp(memory[2]+256,params,sizeof(params)));
+                    CHECK(!memcmp(memory[3]+512,output,sizeof(output)));
+                    CHECK(!memcmp(memory[3]+128,params,sizeof(params)));
+                    for(unsigned k=0;k<1024;k++)if(k<256||k>=288)CHECK(memory[2][k]==0x7b);
+                    for(unsigned k=0;k<4096;k++)if((k<128||k>=160)&&(k<512||k>=640))CHECK(memory[3][k]==0x6d);
+                }
             }else CHECK(!memcmp(memory[0],input,sizeof(input)));
             for(uint64_t j=128;j<extent[0];j++)CHECK(memory[0][j]==0xa5);
         }
@@ -189,11 +220,13 @@ int main(void){
     if(mixed)for(unsigned i=0;i<3;i++){CHECK(staging[i].obj.refs==1);wh_put64(b,staging[i].id);CALL(i==1?28:15,b,8,NULL,0);}
     CHECK(images[0]->obj.refs==1&&images[1]->obj.refs==1&&cb->obj.refs==1);
     release(&images[0]->obj);release(&images[1]->obj);release(&cb->obj);
-    for(unsigned i=0;i<3;i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
+    if(external_buffer){CHECK(external->obj.refs==1);release(&external->obj);}
+    for(unsigned i=0;i<(external_buffer?4u:3u);i++)CHECK(VirtualFree(memory[i],0,MEM_RELEASE));
     wh_put64(b,pipeline.id);CALL(37,b,8,NULL,0);
     CHECK(!d.typed_resources&&!d.addressed_buffers&&!d.addressed_attachments);
     CALL(2,NULL,0,NULL,0);wh_rpc_disconnect(&d.rpc);free(root);
-    if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
+    if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
+    else if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
     if(tiled)printf("V07 RAW_TILED_SRV_E2E PASS shape=%s bytes=256 alias_rejected=1 layer_range=%s\n",array?"array":"plane",array?"1:2":"0:1");
     else if(raw)printf("V07 RAW_LINEAR_SRV_E2E PASS dimension=%s bytes=256 copied=1 malformed_rejected=1 unowned_rejected=1\n",plane?"2D":"1D");
     puts("V07 TYPED_TEXTURE_E2E PASS bytes=256 dispatches=2 partial_write=1 padding=1 rejected=2");return 0;
