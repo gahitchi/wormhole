@@ -114,6 +114,14 @@ int main(void){
     CHECK(!AT(l,9,NoArg)(l));void *lists[]={l};AT(q,10,Execute)(q,1,lists);
     CHECK(!AT(a,8,NoArg)(a)&&!AT(l,10,ResetList)(l,a,NULL));
     record_draw(l,root,pso,h,(RECT){4,0,8,8},blue);
+    const char *reuse=getenv("WORMHOLE_NATIVE_TEST_DRAW_REUSE");
+    int test_reuse=reuse&&strcmp(reuse,"1")==0;
+    if(test_reuse){
+        /* Exact repeated state, then changed scissor and push constants.
+           Final readback detects accidental reuse of either changed value. */
+        record_draw(l,root,pso,h,(RECT){4,0,8,8},blue);
+        record_draw(l,root,pso,h,(RECT){0,0,4,8},red);
+    }
     AT(root,2,Release)(root);AT(pso,2,Release)(pso);AT(dh,2,Release)(dh);
     D3D12_RESOURCE_BARRIER barrier={0};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;barrier.Transition.pResource=(ID3D12Resource *)image;barrier.Transition.Subresource=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     AT(l,26,Barrier)(l,1,&barrier);
@@ -128,7 +136,8 @@ int main(void){
         for(unsigned x=8*bytes;x<256;x++)CHECK(!mapped[y*256+x]);
     }
     AT(buffer,9,Unmap)(buffer,0,&empty);AT(l,2,Release)(l);AT(a,2,Release)(a);AT(q,2,Release)(q);AT(image,2,Release)(image);AT(buffer,2,Release)(buffer);CHECK(AT(d,2,Release)(d)==0);FreeLibrary(m);
+    if(test_reuse)puts("V06 DRAW STATE REUSE PASS repeated=1 changed_scissor=1 changed_push=1 pixels=64");
     if(f)printf("V06 RTV FORMAT PASS format=%s pixels=64\n",f);
     puts("V06I XBOX PSO REUSE PASS distinct_handles=1 original_released=1");
-    puts("V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1");return 0;
+    printf("V06I XBOX PSO PASS draws=%d pixels=64 unknown_shader_rejected=1\n",test_reuse?4:2);return 0;
 }
