@@ -1,0 +1,26 @@
+{
+  "scope": "physical_consolidated_launch_qualification",
+  "revision": "ae8cef80e0ed9d11c6cb3a41f1685509acda9064",
+  "passed": true,
+  "software": false,
+  "device": "10de:28e1",
+  "cargo_profile": "native-tuned",
+  "capacity_profile": {
+    "WORMHOLE_NATIVE_MVP_CAPACITY": "1",
+    "WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB": "256",
+    "WORMHOLE_NATIVE_PHYSICAL_BUDGET_MIB": "192",
+    "WORMHOLE_NATIVE_GPU_ARENA_MIB": "96",
+    "WORMHOLE_NATIVE_LIVE_BUDGET_RESERVE_MIB": "512"
+  },
+  "dynamic_present": true,
+  "title_execution_authorized": false,
+  "title_execution_verified": false,
+  "actual_xmem_loaded": true,
+  "actual_xmem_transfer_verified": false,
+  "receipt_sha256": "3d603b0612b76ed7c3fe169bdab6c77c08c52de67464c5ca548fcab28a14300e",
+  "supervision_sha256": "dcd33a1a44832f9b302eefc7d62701cc93d898158de6974a2ed1b0c6bfc738f1",
+  "production_probe_sha256": "b663f19ae4861ac2422f2f69b0236f78c28eb288f61b761729e4c695cbe3b19c",
+  "summary_sha256": "6bb5a2f66c8d804455a0ba05c21791e125bd0368c125300e24f71ab88895e7dd",
+  "bundle_manifest_sha256": "9a11ec1ee40f3f505af7bce933c1ae43efe302ab40fb9eaf64a95b30fd624eb6",
+  "evidence": "User-reported local terminal output; raw receipts retained locally. Retail pool reset control and title execution remain pending."
+}
