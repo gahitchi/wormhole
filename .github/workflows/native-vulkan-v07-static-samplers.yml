@@ -82,6 +82,7 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/wine-typed" WINEDEBUG=-all WINEARCH=win64 WINEDLLOVERRIDES='mscoree=d;mshtml=d'
           python3 guest/run-typed-guest-e2e.py "$RUNNER_TEMP/e2e-target/release/native-host" "$RUNNER_TEMP/typed-guest-e2e.exe" "$RUNNER_TEMP/typed-e2e" | tee "$RUNNER_TEMP/typed-e2e.log"
           grep -F 'V07 GUEST_HOST_VULKAN_E2E PASS bytes=256 software_only=1' "$RUNNER_TEMP/typed-e2e.log"
+          grep -F 'V07 GUEST_ADDRESS_CBV_VULKAN PASS bytes=512 fresh_per_submit=1' "$RUNNER_TEMP/typed-e2e.log"
       - name: Retain guest ABI control evidence
         if: always()
         uses: actions/upload-artifact@v4
