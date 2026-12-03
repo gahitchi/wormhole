@@ -359,15 +359,38 @@ static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type)
 }
 typedef HRESULT (WINAPI *FixtureVirtualAllocate)(uint64_t *);
 typedef HRESULT (WINAPI *FixtureVirtualFree)(void);
+typedef void *(WINAPI *FullVirtualAllocate)(void *,SIZE_T,DWORD,uint64_t,DWORD);
+typedef BOOL (WINAPI *FullVirtualFree)(void *,SIZE_T,DWORD);
+typedef HRESULT (WINAPI *FullVirtualEnable)(void);
+static HRESULT control_virtual_allocate(FixtureVirtualAllocate fixture,FullVirtualAllocate full,uint64_t *base){
+    if(!full)return fixture(base);
+    void *p=full(NULL,65536,0x20401000u,0x283,0x42404u);
+    if(!p){DWORD e=GetLastError();return e?HRESULT_FROM_WIN32(e):E_FAIL;}
+    *base=(uintptr_t)p;return S_OK;
+}
+static HRESULT control_virtual_free(FixtureVirtualFree fixture,FullVirtualFree full,uint64_t base){
+    if(!full)return fixture();
+    if(full((void *)(uintptr_t)base,0,MEM_RELEASE))return S_OK;
+    DWORD e=GetLastError();return e?HRESULT_FROM_WIN32(e):E_FAIL;
+}
 static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
     FixtureConfigure configure=(FixtureConfigure)(Slot)GetProcAddress(xm,"fixture_configure");
     FixtureVirtualAllocate allocate=(FixtureVirtualAllocate)(Slot)GetProcAddress(xm,"fixture_virtual_allocate");
     FixtureVirtualFree free_owned=(FixtureVirtualFree)(Slot)GetProcAddress(xm,"fixture_virtual_free");
-    CHECK(allocate&&free_owned);
-    if(getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!configure);
-    else{CHECK(configure);configure(9);}
-    uint64_t base=0;CHECK(allocate(&base)==S_OK&&base);
+    FullVirtualAllocate full_alloc=NULL;FullVirtualFree full_free=NULL;
+    if(getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL")){
+        FullVirtualEnable enable=(FullVirtualEnable)(Slot)GetProcAddress(xm,"WormholeEnableCooperativeVirtualMemoryV1");
+        full_alloc=(FullVirtualAllocate)(Slot)GetProcAddress(xm,"XMemVirtualAlloc");
+        full_free=(FullVirtualFree)(Slot)GetProcAddress(xm,"WormholeVirtualFreeV1");
+        CHECK(!configure&&!allocate&&!free_owned&&enable&&full_alloc&&full_free);
+        CHECK(enable()==S_OK);
+    }else{
+        CHECK(allocate&&free_owned);
+        if(getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!configure);
+        else{CHECK(configure);configure(9);}
+    }
+    uint64_t base=0;CHECK(control_virtual_allocate(allocate,full_alloc,&base)==S_OK&&base);
     unsigned char *mem=(unsigned char *)(uintptr_t)base;memset(mem,0xa7,65536);
     void *unowned=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);CHECK(unowned);
     void *alloc=NULL,*list=NULL,*second_alloc=NULL,*second_list=NULL;
@@ -387,7 +410,7 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
     dw(second_list,base+8,0x87654321,0,0);
     dw(second_list,base+65532,0,0,0);
     CHECK(METHOD(second_list,9,NoArg)(second_list)==S_OK);
-    CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+    CHECK(control_virtual_free(free_owned,full_free,base)==HRESULT_FROM_WIN32(ERROR_BUSY));
     for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
     CHECK(mem[65532]==0xa7);
     void *recordings[2]={list,second_list};
@@ -397,15 +420,15 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
     for(unsigned i=0;i<16;i++)if(i<4||i>=12)CHECK(mem[i]==0xa7);
     CHECK(!METHOD(second_list,2,Release)(second_list));
     CHECK(!METHOD(second_alloc,2,Release)(second_alloc));
-    CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+    CHECK(control_virtual_free(free_owned,full_free,base)==HRESULT_FROM_WIN32(ERROR_BUSY));
     CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
-    CHECK(free_owned()==S_OK);
+    CHECK(control_virtual_free(free_owned,full_free,base)==S_OK);
     MEMORY_BASIC_INFORMATION m={0};
     CHECK(VirtualQuery(mem,&m,sizeof(m))==sizeof(m)&&m.State==MEM_FREE);
     if(type==D3D12_COMMAND_LIST_TYPE_COMPUTE){
         /* Deferred snapshot must retain the mirror and allocator even
          * after the caller releases the original command list. */
-        CHECK(allocate(&base)==S_OK&&base);
+        CHECK(control_virtual_allocate(allocate,full_alloc,&base)==S_OK&&base);
         mem=(unsigned char *)(uintptr_t)base;memset(mem,0xa7,16);
         alloc=NULL;list=NULL;void *fence=NULL,*signaler=NULL;
         D3D12_COMMAND_QUEUE_DESC qd={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
@@ -421,7 +444,7 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
         METHOD(queue,10,Execute)(queue,1,&list);
         CHECK(METHOD(alloc,8,NoArg)(alloc)==E_FAIL);
         CHECK(!METHOD(list,2,Release)(list));
-        CHECK(free_owned()==HRESULT_FROM_WIN32(ERROR_BUSY));
+        CHECK(control_virtual_free(free_owned,full_free,base)==HRESULT_FROM_WIN32(ERROR_BUSY));
         for(unsigned i=0;i<16;i++)CHECK(mem[i]==0xa7);
         CHECK(METHOD(signaler,14,QueueFence)(signaler,fence,1)==S_OK);
         memcpy(values,mem+4,8);CHECK(values[0]==0x55667788&&values[1]==0xabcdef01);
@@ -429,7 +452,7 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
         CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
         CHECK(!METHOD(alloc,2,Release)(alloc));
         CHECK(!METHOD(signaler,2,Release)(signaler));CHECK(!METHOD(fence,2,Release)(fence));
-        CHECK(free_owned()==S_OK);
+        CHECK(control_virtual_free(free_owned,full_free,base)==S_OK);
         puts("V07 VIRTUAL DWORD DEFERRED PASS list_released=1 busy=1 ordered=3 guards=1 released=1");
     }
     FreeLibrary(xm);
@@ -460,7 +483,7 @@ static int base_control(Factory create){
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
         CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type,0));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
-        if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
+        if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL")||getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));

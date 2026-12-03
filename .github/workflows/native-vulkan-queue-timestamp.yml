@@ -65,6 +65,7 @@ jobs:
           python3 tools/native-vulkan/check_provider_imports.py "$RUNNER_TEMP/d3d12_xs.dll"
           python3 -m unittest discover -s tools/native-vulkan -p test_mvp_imports.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_plan_xmem_bridge.py
+          python3 -B -m unittest discover -s tools/native-vulkan -p test_cooperative_xmem_bridge.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_observe_v07_timestamp.py
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-typed-compute-guest.c" -luuid -o "$RUNNER_TEMP/xbox-typed-compute-guest.exe"
@@ -116,6 +117,12 @@ jobs:
           timeout 30s wine "$RUNNER_TEMP/virtual-memory-delegate-test.exe" 2>&1 | tee "$RUNNER_TEMP/virtual-memory-delegate.log"
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 VIRTUAL DELEGATE PASS actual_call=1 mismatch=1 failure=1 extent=1 busy=1 stale=1")==1' "$RUNNER_TEMP/virtual-memory-delegate.log"
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared crates/wormhole-vulkan/fixtures/xmem-actual-virtual-bridge.c -o "$RUNNER_TEMP/xmem-actual-virtual-bridge.dll"
+          mkdir "$RUNNER_TEMP/full-xmem-probe"
+          printf 'LIBRARY wh_actual_xmem\nEXPORTS\n XMemVirtualAlloc @35\n WhSyntheticOther @1\n' > "$RUNNER_TEMP/full-xmem-probe/actual.def"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared crates/wormhole-vulkan/fixtures/xmem-cooperative-fake.c "$RUNNER_TEMP/full-xmem-probe/actual.def" -o "$RUNNER_TEMP/full-xmem-probe/wh_actual_xmem.dll"
+          PYTHONPATH=tools/native-vulkan python3 -B -c 'import pathlib,sys; from build_cooperative_xmem_bridge import compile_bridge; compile_bridge(pathlib.Path(sys.argv[1]),{"XMemVirtualAlloc":35,"WhSyntheticOther":1},"x86_64-w64-mingw32-gcc")' "$RUNNER_TEMP/full-xmem-probe"
+          (cd "$RUNNER_TEMP/full-xmem-probe"; WINEDLLOVERRIDES='xmem=n;wh_actual_xmem=n;mscoree=d;mshtml=d' timeout 30s wine bridge-probe.exe) 2>&1 | tee "$RUNNER_TEMP/full-xmem-probe.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 COOPERATIVE XMEM PROBE PASS original=2 forwarded=1 passive=1 active=1 guards=1 released=1")==1' "$RUNNER_TEMP/full-xmem-probe.log"
           timeout 45s wineserver -w
       - name: Execute production typed compute command list under Wine
         run: |
@@ -180,6 +187,7 @@ jobs:
             ${{ runner.temp }}/virtual-owned-memory.log
             ${{ runner.temp }}/virtual-memory-route.log
             ${{ runner.temp }}/virtual-memory-delegate.log
+            ${{ runner.temp }}/full-xmem-probe.log
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
             ${{ runner.temp }}/typed-guest/*.log
