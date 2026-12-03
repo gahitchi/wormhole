@@ -113,6 +113,9 @@ jobs:
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/virtual-memory-route-test.c -o "$RUNNER_TEMP/virtual-memory-route-test.exe"
           timeout 30s wine "$RUNNER_TEMP/virtual-memory-route-test.exe" 2>&1 | tee "$RUNNER_TEMP/virtual-memory-route.log"
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 VIRTUAL ROUTE PASS profile=1 busy=4 invalid_release=1 partial=2 forwarded=3 stale=1")==1' "$RUNNER_TEMP/virtual-memory-route.log"
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/virtual-memory-extended-test.c -o "$RUNNER_TEMP/virtual-memory-extended-test.exe"
+          timeout 30s wine "$RUNNER_TEMP/virtual-memory-extended-test.exe" 2>&1 | tee "$RUNNER_TEMP/virtual-memory-extended.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 EXTENDED MEMORY ROUTE PASS busy=5 process=3 delegated=3 mapped=1 guards=1 retired=1")==1' "$RUNNER_TEMP/virtual-memory-extended.log"
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/virtual-memory-delegate-test.c -o "$RUNNER_TEMP/virtual-memory-delegate-test.exe"
           timeout 30s wine "$RUNNER_TEMP/virtual-memory-delegate-test.exe" 2>&1 | tee "$RUNNER_TEMP/virtual-memory-delegate.log"
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 VIRTUAL DELEGATE PASS actual_call=1 mismatch=1 failure=1 extent=1 busy=1 stale=1")==1' "$RUNNER_TEMP/virtual-memory-delegate.log"
@@ -191,6 +194,7 @@ jobs:
             ${{ runner.temp }}/frame-submission.log
             ${{ runner.temp }}/virtual-owned-memory.log
             ${{ runner.temp }}/virtual-memory-route.log
+            ${{ runner.temp }}/virtual-memory-extended.log
             ${{ runner.temp }}/virtual-memory-delegate.log
             ${{ runner.temp }}/full-xmem-probe.log
             ${{ runner.temp }}/import-xmem-probe.log

@@ -38,7 +38,9 @@
     "import-thunks-probe.log": "b669419063eb080e76d41054b88bcdbccb367cf3cf0a86055ae117387b7fab8e",
     "qualification.log": "ba8ad54816d90aff2153b762e7c628b1e504bd36fadb119281426ff02ae75282",
     "result/guest.log": "99792f297ad63e5e5811d17ab45c1ac057374ae01047c4a180338b058a438414",
-    "result/host.log": "405244db9f9fc84a32afcbee82cb9a9fec66c6f5b04e4e7df0cc18ecd0a35874"
+    "result/host.log": "405244db9f9fc84a32afcbee82cb9a9fec66c6f5b04e4e7df0cc18ecd0a35874",
+    "forwarder/d3d12_xs.dll": "ee4a27d029b7a59ac094d1bf468a1f89247f8e96586041845407dae85e0cff13",
+    "forwarder/control.exe": "16ef1935d27092091b14f61c8ea7c3282ecb844c7830db87bea2fe26adc0c2d0"
   },
-  "evidence": "User-reported local terminal output; selected graphics provider and GPU control executable digests not printed. HTTP export resolution only, not hook invocation."
+  "evidence": "User-reported local terminal output. Eleven initial artifacts were reverified locally; two additional GPU fixture binary hashes were supplied in the follow-up from the same directory. HTTP export resolution only, not hook invocation. No raw binaries or logs published."
 }

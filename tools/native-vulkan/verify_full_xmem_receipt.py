@@ -16,6 +16,7 @@ FILES={
     "forwarder/xmem.dll","forwarder/wh_actual_xmem.dll","forwarder/tuxbox_xhttp.dll",
     "forwarder/bridge.def","forwarder/bridge-original-exports.h","forwarder/bridge-probe.exe",
     "forwarder-probe.log","import-thunks-probe.log","qualification.log","result/guest.log","result/host.log",
+    "forwarder/d3d12_xs.dll","forwarder/control.exe",
 }
 
 def digest(p):
@@ -58,11 +59,11 @@ def verify(root):
         raise ValueError("bridge export contract changed")
     if targets!={n:"wh_actual_xmem."+n for n in mapping if n!="XMemVirtualAlloc"}:
         raise ValueError("bridge forwarding contract changed")
-    # Guest and host logs are bound by the exact published digest. This is
-    # not a new execution, nor a check of the unrecorded GPU fixture hashes.
+    # Bind the original logs and subsequently recorded fixture binary identities.
+    # This is not a new execution or independent build provenance proof.
     return {"scope":"isolated_hardware_receipt_reverified",
         "guest_revision":EXPECTED_REV,"transport":"forwarder","exports":len(expected),
-        "verified_artifacts":len(FILES),"gpu_fixture_binary_identity_recorded":False,
+        "verified_artifacts":len(FILES),"gpu_fixture_binary_identity_recorded":True,
         "production_authorized":False,"mutation_coverage_verified":False}
 
 def main():
