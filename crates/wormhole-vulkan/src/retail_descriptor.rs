@@ -77,6 +77,7 @@ impl Snapshot {
     }
 }
 impl Plan {
+    pub fn requirements(&self) -> &[Requirement] { &self.requirements }
     pub fn new(mut requirements: Vec<Requirement>) -> Result<Self, Error> {
         if requirements.is_empty() || requirements.len() > 32 { return Err(Error::Limit); }
         let mut keys = BTreeSet::new();
