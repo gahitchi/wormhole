@@ -1,0 +1,74 @@
+name: V07 XMem forwarding compatibility
+on:
+  push:
+    branches: [audit/native-vulkan-v07]
+    paths:
+      - 'guest/xmem-cooperative-bridge.c'
+      - 'guest/virtual-*.h'
+      - 'tools/native-vulkan/*xmem_bridge.py'
+      - 'tools/native-vulkan/check_mvp_exports.py'
+      - 'tools/native-vulkan/audit_mvp_imports.py'
+      - 'tools/native-vulkan/qualify_synthetic_xmem_bridge.py'
+      - 'crates/wormhole-vulkan/fixtures/xmem-cooperative-*.c'
+      - 'crates/wormhole-vulkan/fixtures/xmem-synthetic-forwarding-call.c'
+      - '.github/workflows/v07-xmem-forwarding.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  forwarding:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [forwarder, import-thunks]
+        internal: [xmem, wh_actual_xmem]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Wine and PE toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends wine wine64 gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64
+      - name: Build full synthetic original and bridge
+        run: |
+          python3 -B tools/native-vulkan/qualify_synthetic_xmem_bridge.py \
+            --mode "${{ matrix.mode }}" --internal-name "${{ matrix.internal }}" \
+            --out "$RUNNER_TEMP/bridge"
+      - name: Probe loader resolution, lease lifecycle and forwarded ABI calls
+        env:
+          WINEARCH: win64
+          WINEDEBUG: '-all'
+          WINEDLLOVERRIDES: 'xmem=n;wh_actual_xmem=n;mscoree=d;mshtml=d'
+        run: |
+          export WINEPREFIX="$RUNNER_TEMP/prefix"
+          timeout 90s wineboot -u
+          cd "$RUNNER_TEMP/bridge"
+          set +e
+          timeout 60s wine bridge-probe.exe 2>&1 | tee "$RUNNER_TEMP/bridge-probe.log"
+          probe_rc=${PIPESTATUS[0]}
+          timeout 60s wine synthetic-call.exe 2>&1 | tee "$RUNNER_TEMP/synthetic-call.log"
+          call_rc=${PIPESTATUS[0]}
+          timeout 45s wineserver -w
+          wait_rc=$?
+          set -e
+          test "$probe_rc" -eq 0
+          test "$call_rc" -eq 0
+          test "$wait_rc" -eq 0
+          python3 - <<'PY'
+          import os,pathlib
+          p=pathlib.Path(os.environ["RUNNER_TEMP"])
+          assert (p/"bridge-probe.log").read_text().splitlines().count("V07 COOPERATIVE XMEM PROBE PASS original=53 forwarded=52 passive=1 active=1 guards=1 released=1")==1
+          assert (p/"synthetic-call.log").read_text().splitlines().count("V07 FULL SYNTHETIC XMEM CALL PASS symbols=52 args=6")==1
+          PY
+      - name: Retain isolated loader evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xmem-${{ matrix.mode }}-${{ matrix.internal }}
+          path: |
+            ${{ runner.temp }}/bridge-probe.log
+            ${{ runner.temp }}/synthetic-call.log
+            ${{ runner.temp }}/bridge/bridge.def
+            ${{ runner.temp }}/bridge/bridge-import.def
+          if-no-files-found: warn
