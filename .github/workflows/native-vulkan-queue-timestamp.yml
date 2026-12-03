@@ -14,7 +14,7 @@ jobs:
       - name: Install software Vulkan and cross compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers gcc-mingw-w64-x86-64 glslc
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers vulkan-validationlayers gcc-mingw-w64-x86-64 glslc spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
       - name: Conversion and wire regression
         run: |
@@ -61,6 +61,7 @@ jobs:
           python3 -m unittest discover -s tools/native-vulkan -p test_mvp_imports.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_observe_v07_timestamp.py
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-typed-compute-guest.c" -luuid -o "$RUNNER_TEMP/xbox-typed-compute-guest.exe"
       - name: Execute production DLL through base Xbox ABI under Wine
         run: |
           sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1
@@ -81,6 +82,20 @@ jobs:
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-xmem" --marker "V07 PRODUCTION XMEM TIMESTAMP PASS scatter=2 dependent_copy=1 guards=2 leases=balanced" --guest-marker "V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=8 copies=1" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED written=8 resolved=8"
           grep -Fq 'V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2' "$RUNNER_TEMP/timestamp-xmem/guest.log"
           timeout 45s wineserver -w
+      - name: Execute production typed compute command list under Wine
+        run: |
+          set -euo pipefail
+          mapfile -t icds < <(find /usr/share/vulkan/icd.d -maxdepth 1 -name 'lvp_icd*.json' -print)
+          test "${#icds[@]}" -eq 1
+          export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1
+          export WINEPREFIX="$RUNNER_TEMP/timestamp-base-prefix" WINEARCH=win64 WINEDEBUG=-all
+          export WINEDLLOVERRIDES='d3d12_xs=n;mscoree=d;mshtml=d'
+          export WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_DESCRIPTOR_HEAPS=1
+          python3 tools/native-vulkan/prepare_public_typed_compute.py "$RUNNER_TEMP/public-typed"
+          export WORMHOLE_NATIVE_RETAIL_COMPUTE="$RUNNER_TEMP/public-typed/public.pkg"
+          export WORMHOLE_NATIVE_RETAIL_BINDINGS="$RUNNER_TEMP/public-typed/public.json"
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-typed-compute-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/typed-guest" --marker "V07 PRODUCTION TYPED COMPUTE PASS dispatches=2 exact_floats=128 snapshot_overwrite=1" --guest-marker "V07 RETAIL_TYPED_DISPATCH_COMPLETED count=2" --host-marker "V07 IMAGE_TABLE_DISPATCH_COMPLETED count=2"
+          timeout 45s wineserver -w
       - name: Retain software evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -95,4 +110,5 @@ jobs:
             ${{ runner.temp }}/timestamp-xmem/*.log
             ${{ runner.temp }}/typed-compute-*.log
             ${{ runner.temp }}/retail-line.log
+            ${{ runner.temp }}/typed-guest/*.log
           if-no-files-found: warn

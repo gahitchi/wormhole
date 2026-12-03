@@ -35,20 +35,20 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
+struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
 /* Serializes scheduler entry points. Native RPC already serializes the
  * host session; no lock is held while waiting for an unknown future signal. */
 static SRWLOCK scheduler_lock=SRWLOCK_INIT;
-enum { VIEW_EMPTY, VIEW_CBV, VIEW_SRV, VIEW_UAV, VIEW_SAMPLER, VIEW_RTV, VIEW_DSV };
+enum { VIEW_EMPTY, VIEW_CBV, VIEW_SRV, VIEW_UAV, VIEW_SAMPLER, VIEW_RTV, VIEW_DSV, VIEW_NATIVE_SRV, VIEW_NATIVE_UAV };
 typedef struct {
     Resource *resource; unsigned kind;
     union { D3D12_CONSTANT_BUFFER_VIEW_DESC cbv; D3D12_SHADER_RESOURCE_VIEW_DESC srv;
-        D3D12_UNORDERED_ACCESS_VIEW_DESC uav; D3D12_SAMPLER_DESC sampler; D3D12_DEPTH_STENCIL_VIEW_DESC dsv; } data;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav; D3D12_SAMPLER_DESC sampler; D3D12_DEPTH_STENCIL_VIEW_DESC dsv; uint32_t native_key[8]; } data;
 } Descriptor;
 typedef void *(WINAPI *DescriptorAllocate)(SIZE_T,uint64_t);
 typedef void (WINAPI *DescriptorFree)(void *,uint64_t);
@@ -66,7 +66,8 @@ typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
 #define WH_TIMESTAMP_OPS 63u
 typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
-typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; } ComputeDispatch;
+typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask; Resource *images[32]; UINT groups[3]; } TypedDispatch;
+typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; TypedDispatch *typed; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
  * Empty bounds route commands through the vtable. Keep guest writes away
  * from the allocator and the provider's recorded operations. */
@@ -243,6 +244,39 @@ static int image_dimension(D3D12_RESOURCE_DIMENSION dimension){
     return dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D||dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D;
 }
 static ULONG WINAPI release(Obj *o);
+/* Native view owners are borrowed registry entries; retain under the same
+ * lock used by final Release. No registry ref/cycle or recycled host ID. */
+static HRESULT register_native_view_owner(Device *d,Resource *r){
+    if(r->backing||r->xg_addressed||r->attachment_addressed||r->retail_addressed)return S_OK;
+    AcquireSRWLockExclusive(&d->addressed_lock);
+    if(!r->view_registered){r->view_next=d->native_views;d->native_views=r;r->view_registered=1;}
+    ReleaseSRWLockExclusive(&d->addressed_lock);return S_OK;
+}
+static Resource *retain_native_view_owner(Device *d,uint64_t id){
+    Resource *found=NULL;
+    AcquireSRWLockShared(&d->addressed_lock);
+    for(Resource *r=d->native_views;r;r=r->view_next)if(r->id==id){
+        LONG refs=InterlockedCompareExchange(&r->obj.refs,0,0);
+        while(refs>0&&refs<LONG_MAX){
+            LONG old=InterlockedCompareExchange(&r->obj.refs,refs+1,refs);
+            if(old==refs){found=r;break;}refs=old;
+        }
+        break;
+    }
+    ReleaseSRWLockShared(&d->addressed_lock);
+    return found;
+}
+static void typed_retain(TypedDispatch *t){if(t&&InterlockedIncrement(&t->refs)<=1)fatal("invalid typed snapshot reference");}
+static void typed_release(TypedDispatch *t){
+    if(!t)return;
+    LONG refs=InterlockedDecrement(&t->refs);
+    if(refs<0)fatal("typed snapshot reference underflow");if(refs)return;
+    /* Host descriptor sets/pins must retire before their guest images and
+     * pipeline are released. Typed submission is always synchronous. */
+    if(t->id){uint8_t b[8];wh_put64(b,t->id);if(wh_rpc_call(&t->device->rpc,81,b,8,NULL,0))fatal("typed descriptor snapshot release failed");}
+    for(unsigned i=0;i<32;i++)if(t->images[i])release(&t->images[i]->obj);
+    free(t);
+}
 static void clear_args(RootArgs *a){for(unsigned i=0;i<32;i++)if(a->views[i])release(&a->views[i]->obj);if(a->table_backing)release(&a->table_backing->obj);memset(a,0,sizeof(*a));}
 static void clear_list(List *l){
     for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
@@ -254,7 +288,7 @@ static void clear_list(List *l){
     if(l->compute_root)release(&l->compute_root->obj);l->compute_root=NULL;
     if(l->uav)release(&l->uav->obj);l->uav=NULL;
     clear_args(&l->args);
-    for(unsigned i=0;i<l->dispatch_count;i++){release(&l->dispatches[i].pipeline->obj);if(l->dispatches[i].uav)release(&l->dispatches[i].uav->obj);clear_args(&l->dispatches[i].args);}
+    for(unsigned i=0;i<l->dispatch_count;i++){typed_release(l->dispatches[i].typed);release(&l->dispatches[i].pipeline->obj);if(l->dispatches[i].uav)release(&l->dispatches[i].uav->obj);clear_args(&l->dispatches[i].args);}
     for(unsigned i=0;i<l->timestamp_count;i++){
         TimestampOp *op=&l->timestamps[i];release(&op->heap->obj);
         if(op->dst)release(&op->dst->obj);
@@ -309,8 +343,13 @@ static ULONG WINAPI release(Obj *o){
     LONG n=InterlockedDecrement(&o->refs);if(n<0)fatal("reference count underflow");if(n)return (ULONG)n;
     Device *parent=o->parent;
     switch(o->kind){
-    case DEV:{Device *d=(Device *)o;if(d->va_index.count||d->addressed_buffers||d->addressed_attachments)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
-    case RES:{Resource *r=(Resource *)o;if(r->retail_addressed||r->attachment_addressed||r->xg_addressed){
+    case DEV:{Device *d=(Device *)o;if(d->va_index.count||d->addressed_buffers||d->addressed_attachments||d->native_views)fatal("live VA resources at device destruction");wh_va_clear(&d->va_index);if(wh_rpc_call(&d->rpc,2,NULL,0,NULL,0))fatal("native session close failed");wh_rpc_disconnect(&d->rpc);if(d->xmem){unsubscribe_backing(d);FreeLibrary(d->xmem);}break;}
+    case RES:{Resource *r=(Resource *)o;if(r->view_registered){
+        AcquireSRWLockExclusive(&parent->addressed_lock);Resource **link=&parent->native_views;
+        while(*link&&*link!=r)link=&(*link)->view_next;
+        if(*link!=r)fatal("native view owner missing");*link=r->view_next;
+        ReleaseSRWLockExclusive(&parent->addressed_lock);
+    }if(r->retail_addressed||r->attachment_addressed||r->xg_addressed){
         AcquireSRWLockExclusive(&parent->addressed_lock);Resource **link=(r->attachment_addressed||r->xg_addressed)?&parent->addressed_attachments:&parent->addressed_buffers;
         while(*link&&*link!=r)link=&(*link)->addressed_next;
         if(*link!=r)fatal("addressed buffer missing");*link=r->addressed_next;ReleaseSRWLockExclusive(&parent->addressed_lock);
@@ -1509,7 +1548,8 @@ static HRESULT create_root_impl(Device *d,UINT node,const void *data,SIZE_T n,co
     int graphics=n==92&&!memcmp(b+20,header,sizeof(header))&&!memcmp(b+44,body,sizeof(body));
     int legacy=n==88&&!memcmp(b+20,cs_header,sizeof(cs_header))&&!memcmp(b+44,cs_body,sizeof(cs_body));
     int inline_abi=!graphics&&d->inline_roots;
-    int retain=!graphics&&retail&&(inline_abi||!legacy);
+    int typed_profile=d->compute_enabled&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")&&(retail||d->descriptor_heaps);
+    int retain=!graphics&&(retail||typed_profile)&&(inline_abi||!legacy);
     if(!graphics&&!retain&&(!d->compute_enabled||(!legacy&&!inline_abi)))return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
     Root *r=calloc(1,sizeof(*r)+n);if(!r)return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);
     if(inline_abi||retain){
@@ -1699,7 +1739,7 @@ static HRESULT WINAPI create_compute_pipeline(Device *d,const D3D12_COMPUTE_PIPE
         }
     }
     if(!child(r?&r->obj:NULL,d,ROOT)||!r->compute||!p->CS.pShaderBytecode||!p->CS.BytecodeLength||p->CS.BytecodeLength>1048576||!r->len||r->len>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
-    int retail_compute=r->metadata_only&&d->obj.vt==retail_device_vt&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE");
+    int retail_compute=r->metadata_only&&(d->obj.vt==retail_device_vt||d->descriptor_heaps)&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE");
     if(r->metadata_only&&!retail_compute)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     size_t n=8+r->len+p->CS.BytecodeLength;uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));
     if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
@@ -2084,8 +2124,17 @@ static int buffer_view_range(Resource *r,uint64_t first,UINT count,UINT stride,i
     if(!element||first>UINT64_MAX/element)return 0;
     return range(r,first*element,(uint64_t)count*element);
 }
+static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI_FORMAT format,UINT mapping,UINT kind,UINT base,UINT count,UINT mip,UINT levels,uint32_t record[8]);
 static void WINAPI create_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *slot=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,handle.ptr,1);
+    if(slot&&child(r?&r->obj:NULL,d,RES)&&texture_float_plane(&r->desc)&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")&&
+       desc&&desc->ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2D&&desc->Format==r->desc.Format&&
+       desc->Shader4ComponentMapping==D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING&&!desc->Texture2D.MostDetailedMip&&
+       (desc->Texture2D.MipLevels==1||desc->Texture2D.MipLevels==UINT32_MAX)&&!desc->Texture2D.PlaneSlice&&desc->Texture2D.ResourceMinLODClamp==0){
+        Descriptor v={.resource=r,.kind=VIEW_NATIVE_SRV};
+        if(FAILED(retail_native_image_record(d,r,1,desc->Format,desc->Shader4ComponentMapping,9,0,1,0,1,v.data.native_key)))fatal("native typed SRV creation failed");
+        store_descriptor(slot,v);return;
+    }
     if(!slot||!child(r?&r->obj:NULL,d,RES)||!desc||desc->ViewDimension!=D3D12_SRV_DIMENSION_BUFFER||
        desc->Shader4ComponentMapping!=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING||
        (desc->Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_NONE&&desc->Buffer.Flags!=D3D12_BUFFER_SRV_FLAG_RAW)||
@@ -2094,6 +2143,12 @@ static void WINAPI create_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_
 }
 static void WINAPI create_uav(Device *d,Resource *r,Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *slot=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,handle.ptr,1);
+    if(slot&&child(r?&r->obj:NULL,d,RES)&&texture_float_plane(&r->desc)&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")&&
+       !counter&&desc&&desc->ViewDimension==D3D12_UAV_DIMENSION_TEXTURE2D&&desc->Format==r->desc.Format&&!desc->Texture2D.MipSlice&&!desc->Texture2D.PlaneSlice){
+        Descriptor v={.resource=r,.kind=VIEW_NATIVE_UAV};
+        if(FAILED(retail_native_image_record(d,r,2,desc->Format,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,9,0,1,0,1,v.data.native_key)))fatal("native typed UAV creation failed");
+        store_descriptor(slot,v);return;
+    }
     if(!slot||!child(r?&r->obj:NULL,d,RES)||counter||!desc||desc->ViewDimension!=D3D12_UAV_DIMENSION_BUFFER||
        r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS||desc->Buffer.CounterOffsetInBytes||
        (desc->Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE&&desc->Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_RAW)||
@@ -2251,6 +2306,7 @@ static void WINAPI bind_descriptor_heaps(List *l,UINT n,Heap *const *heaps){
         }
         next[h->desc.Type]=h;
     }
+    if(next[0]!=l->bound_heaps[0]&&l->compute_root&&l->compute_root->metadata_only)l->args.table_handle=0;
     if(next[0]!=l->bound_heaps[0]&&l->compute_root&&l->compute_root->inline_abi){
         for(unsigned i=0;i<l->compute_root->layout[0];i++){
             uint32_t p=l->compute_root->layout[2+i];if((p>>16)==0)l->args.mask&=~(1u<<((p>>8)&255));
@@ -2277,7 +2333,7 @@ static void WINAPI bind_root(List *l,Root *r){
 }
 static void WINAPI bind_compute_root(List *l,Root *r){
     if(!state_recording(l,1))return;
-    if(!child(r?&r->obj:NULL,l->obj.parent,ROOT)||r->metadata_only||!r->compute){l->error=E_INVALIDARG;return;}
+    if(!child(r?&r->obj:NULL,l->obj.parent,ROOT)||!r->compute||(r->metadata_only&&!getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE"))){l->error=E_INVALIDARG;return;}
     if(l->compute_root==r)return;
     addref(&r->obj);if(l->compute_root)release(&l->compute_root->obj);l->compute_root=r;if(l->uav)release(&l->uav->obj);l->uav=NULL;clear_args(&l->args);
 }
@@ -2288,6 +2344,13 @@ static int inline_param(List *l,UINT index,unsigned kind,unsigned *start,unsigne
     return (p>>16)==kind&&*start>=4&&*count&&*start+*count<=r->layout[1];
 }
 static void WINAPI bind_compute_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_HANDLE handle){
+    if(l->compute_root&&l->compute_root->metadata_only&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")){
+        if(!state_recording(l,1))return;
+        Heap *h=l->bound_heaps[0];uint64_t base=h?gpu_handle(h):0;
+        if(index||!base||handle.ptr<base||(handle.ptr-base)%WH_DESCRIPTOR_STRIDE||
+           (handle.ptr-base)/WH_DESCRIPTOR_STRIDE>=h->desc.NumDescriptors){l->error=E_INVALIDARG;return;}
+        l->args.table_handle=handle.ptr;return;
+    }
     if(!l->obj.parent->buffer_tables){unimplemented_table(l,index,handle);return;}
     if(!state_recording(l,1))return;
     unsigned start=0,count=0;Heap *h=l->bound_heaps[0];
@@ -2422,9 +2485,59 @@ static int reserve_dispatch(List *l){
     if(!next)return 0;
     l->dispatches=next;l->dispatch_capacity=capacity;return 1;
 }
+/* Materialize only the slots requested by the compiler-correlated host
+ * plan. Raw retail records may be copied inline; exact host key lookup
+ * authenticates their resource/view identity. Base heaps use typed slots.
+ * Descriptor writes/recording obey external synchronization. */
+static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch **out){
+    *out=NULL;Device *d=l->obj.parent;Heap *h=l->bound_heaps[0];
+    if(!x||!y||!z||x>65535||y>65535||z>65535||!root_equal(l->pipeline->root,l->compute_root)||!h||!l->args.table_handle)return E_INVALIDARG;
+    uint64_t base=gpu_handle(h),handle=l->args.table_handle;
+    if(!base||handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
+    uint8_t input[8+32*32]={0},masks[8],result[8];
+    wh_put64(input,l->pipeline->id);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,79,input,8,masks,sizeof(masks)));
+    if(FAILED(hr))return hr;
+    uint32_t reads=wh_get32(masks),writes=wh_get32(masks+4),active=reads|writes;
+    if(!active||(reads&writes))return E_NOTIMPL;
+    unsigned slots=0;for(uint32_t n=active;n;n>>=1)slots++;
+    uint64_t first=(handle-base)/WH_DESCRIPTOR_STRIDE;
+    if(first>=h->desc.NumDescriptors||slots>h->desc.NumDescriptors-first)return E_INVALIDARG;
+    TypedDispatch *t=calloc(1,sizeof(*t));if(!t)return E_OUTOFMEMORY;
+    t->refs=1;t->device=d;t->read_mask=reads;t->write_mask=writes;t->groups[0]=x;t->groups[1]=y;t->groups[2]=z;
+    AcquireSRWLockShared(&d->heap_lock);
+    if(h->free_arena)memcpy(input+8,(const void *)(uintptr_t)handle,slots*WH_DESCRIPTOR_STRIDE);
+    else for(unsigned k=0;k<slots;k++)if(active&(1u<<k)){
+        Descriptor *v=&h->slots[first+k];
+        if(v->kind!=((writes&(1u<<k))?VIEW_NATIVE_UAV:VIEW_NATIVE_SRV)){hr=E_INVALIDARG;break;}
+        memcpy(input+8+k*32,v->data.native_key,32);
+    }
+    ReleaseSRWLockShared(&d->heap_lock);
+    for(unsigned k=0;SUCCEEDED(hr)&&k<slots;k++)if(active&(1u<<k)){
+        Resource *r=retain_native_view_owner(d,wh_get32(input+8+k*32));
+        if(!r){hr=E_INVALIDARG;break;}
+        t->images[k]=r;
+        if(!image_dimension(r->desc.Dimension)||r->mapped||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed||!resource_resident(r))hr=E_NOTIMPL;
+    }
+    if(SUCCEEDED(hr)){
+        hr=status(wh_rpc_call(&d->rpc,80,input,8+slots*32,result,8));
+        if(SUCCEEDED(hr)){t->id=wh_get64(result);if(!t->id)hr=E_FAIL;}
+    }
+    if(FAILED(hr)){typed_release(t);return hr;}
+    *out=t;return S_OK;
+}
 static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
     if(!state_recording(l,1))return;
-    if(l->pipeline&&l->pipeline->retail_compute){fprintf(stderr,"V07 RETAIL_COMPUTE_DISPATCH_PENDING x=%u y=%u z=%u\n",x,y,z);l->error=E_NOTIMPL;return;}
+    if(l->pipeline&&l->pipeline->retail_compute){
+        if(l->dispatch_count>=64||l->ordered_count>=sizeof(l->ordered)){l->error=E_INVALIDARG;return;}
+        if(!reserve_dispatch(l)){l->error=E_OUTOFMEMORY;return;}
+        TypedDispatch *typed=NULL;HRESULT hr=capture_typed_dispatch(l,x,y,z,&typed);
+        if(FAILED(hr)){l->error=hr;return;}
+        l->ordered[l->ordered_count++]=(uint8_t)(64+l->dispatch_count);
+        addref(&l->pipeline->obj);
+        l->dispatches[l->dispatch_count++]=(ComputeDispatch){.pipeline=l->pipeline,.typed=typed};
+        fprintf(stderr,"V07 RETAIL_TYPED_DISPATCH_RECORDED groups=%u,%u,%u\n",x,y,z);return;
+    }
     if(x!=1||y!=1||z!=1||!l->pipeline||!l->pipeline->compute||!root_equal(l->pipeline->root,l->compute_root)){l->error=E_NOTIMPL;return;}
     if(l->dispatch_count==64||l->ordered_count>=192){l->error=E_INVALIDARG;return;}
     if(l->compute_root->inline_abi){
@@ -2623,8 +2736,27 @@ static void WINAPI resolve_subresource(List *l,Resource *dst,UINT dst_sub,Resour
 }
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
-    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
-        ImageOp *op=&lists[i]->images[j];size_t k=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
+        List *l=lists[i];unsigned index=l->ordered[j];
+        if(index>=64&&index<128){
+            if(index-64>=l->dispatch_count)fatal("invalid compute operation order");
+            TypedDispatch *t=l->dispatches[index-64].typed;
+            if(t)for(unsigned slot=0;slot<32;slot++)if(t->images[slot]){
+                Resource *r=t->images[slot];size_t k=0;while(k<used&&resources[k]!=r)k++;
+                if(k==used){if(used==256)fatal("too many typed image resources");resources[used]=r;states[used++]=r->state;}
+                if(r->mapped||!resource_resident(r)||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed)
+                    fatal("typed compute resource ownership changed");
+                if(t->write_mask&(1u<<slot)){
+                    if(states[k]!=D3D12_RESOURCE_STATE_UNORDERED_ACCESS)fatal("typed compute UAV state mismatch");
+                }else if(!(states[k]&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)||
+                    (states[k]&~(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)))
+                    fatal("typed compute SRV state mismatch");
+            }
+            continue;
+        }
+        if(index<128||index>=192)continue;
+        if(index-128>=l->image_count)fatal("invalid image operation order");
+        ImageOp *op=&l->images[index-128];size_t k=0;
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
         if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
@@ -2839,7 +2971,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
-    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,total_barriers=0,total_timestamps=0;
+    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
     int timestamp_backing=0,external_copy=0;
     size_t resolved_queries=0;
     for(UINT i=0;i<count;i++){
@@ -2857,6 +2989,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
+            if(c->typed){typed_count++;continue;}
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)external_copy=1;
@@ -2875,7 +3008,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // synchronous submission. External consumers and images are not yet
     // admitted; they require point-of-use synchronization instead.
     if(timestamp_backing){
-        if(total_image)fatal("external timestamp image submission unsupported");
+        if(total_image||typed_count)fatal("external timestamp image submission unsupported");
         for(UINT i=0;i<count;i++){
             List *l=lists[i];
             for(unsigned j=0;j<l->count;j++){
@@ -2932,8 +3065,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // Mixed operations travel as one ordered wire packet. The host
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
-    int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!total_barriers&&!total_timestamps;
-    if(kinds>1||inline_count||asynchronous||total_barriers||total_timestamps){
+    int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
+    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
@@ -2953,7 +3086,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 kind=l->timestamps[index].dst?WIRE_TIMESTAMP_RESOLVE:WIRE_TIMESTAMP_WRITE;
             }else kind=op==ORDER_GLOBAL_BARRIER?WIRE_GLOBAL_BARRIER:op>=128?21:op>=64?38:16;
             if(kind==21&&!l->images[op-128].words[0])continue;
-            if(kind==38&&l->dispatches[op-64].pipeline->root->inline_abi)kind=42;
+            if(kind==38&&l->dispatches[op-64].typed)kind=79;
+            else if(kind==38&&l->dispatches[op-64].pipeline->root->inline_abi)kind=42;
             if(kind!=previous){groups++;previous=kind;}
             uint8_t *p=packet+n*56;wh_put64(p,kind);p+=8;
             if(kind==WIRE_GLOBAL_BARRIER){n++;continue;}
@@ -2961,6 +3095,9 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 TimestampOp *c=&l->timestamps[op-ORDER_TIMESTAMP_FIRST];
                 wh_put64(p,c->heap->id);wh_put64(p+8,c->first);
                 if(c->dst){wh_put64(p+16,c->count);wh_put64(p+24,c->dst->id);wh_put64(p+32,c->offset);}
+            }else if(kind==79){
+                TypedDispatch *t=l->dispatches[op-64].typed;
+                wh_put64(p,t->id);for(unsigned k=0;k<3;k++)wh_put64(p+8+8*k,t->groups[k]);
             }else if(kind==42){
                 ComputeDispatch *c=&l->dispatches[op-64];wh_put64(p,c->pipeline->id);
                 for(unsigned k=0;k<32;k++){
@@ -2981,6 +3118,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         int32_t rc=n?wh_rpc_call(&d->rpc,asynchronous?59:40,packet,n*56,asynchronous?reply:NULL,asynchronous?sizeof(reply):0):0;
         if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
+        if(typed_count)printf("V07 RETAIL_TYPED_DISPATCH_COMPLETED count=%llu\n",(unsigned long long)typed_count);
         if(timestamp_backing){
             unsigned written=0;
             for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
@@ -3290,7 +3428,7 @@ static List *snapshot_list(List *l){
         ComputeDispatch *c=&s->dispatches[i];
         addref(&c->pipeline->obj);
         if(c->uav)addref(&c->uav->obj);
-        retain_args(&c->args);
+        retain_args(&c->args);typed_retain(c->typed);
     }
     return s;
 }
@@ -4287,7 +4425,10 @@ static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI
     uint8_t input[40];wh_put64(input,r->id);wh_put32(input+8,access);wh_put32(input+12,(UINT)format);wh_put32(input+16,mapping);wh_put32(input+20,kind);wh_put32(input+24,base);wh_put32(input+28,count);
     wh_put32(input+32,mip);wh_put32(input+36,levels);
     HRESULT hr=status(wh_rpc_call(&d->rpc,61,input,(kind==8||kind==12)?40:32,(uint8_t *)record,32));
-    if(SUCCEEDED(hr)){fprintf(stderr,"V07 NATIVE_VIEW_CREATED format=%u kind=%u access=%u samples=%u execution_qualified=0\n",(UINT)format,kind,access,r->desc.SampleDesc.Count);fflush(stderr);}
+    if(SUCCEEDED(hr)){
+        hr=register_native_view_owner(d,r);
+        fprintf(stderr,"V07 NATIVE_VIEW_CREATED format=%u kind=%u access=%u samples=%u execution_qualified=0\n",(UINT)format,kind,access,r->desc.SampleDesc.Count);fflush(stderr);
+    }
     return hr;
 }
 static int retail_full_mip(UINT first,UINT levels,FLOAT lod){return !first&&(levels==1||levels==UINT32_MAX)&&lod==0.0f;}
