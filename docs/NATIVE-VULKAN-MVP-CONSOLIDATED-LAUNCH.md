@@ -63,6 +63,25 @@ tests check that the combined supervisor receives the exact flags,
 that the synthetic provider is separated from the sealed bundle and
 that missing native markers reject a receipt. They do not execute Vulkan.
 
+## Consolidated optimized candidate
+
+Use `--cargo-profile native-tuned` on the same local qualification
+command to select thin LTO and one codegen unit. Standard release is
+still the default. The profile is recorded in the sealed build inventory,
+bundle manifest, integrated receipt and qualification summary; the
+legacy accepted manifests remain readable. Ambient Cargo profile and
+Rust flag overrides are filtered, but the local Cargo configuration
+and toolchain must still be trusted. The profile comparison CI builds
+both profiles from the same source and compares synthetic workloads
+on software Vulkan; it does not establish hardware or gameplay speed.
+
+The optimized branch runs the complete tuned hotpath fixture suite,
+portable repository audit, and the optional full translated MVP gate
+when the authorized exact compiler is configured. None of these
+automatically admits a new revision to the existing V07 title
+observation path. Its reviewed exact-revision receipt checks remain
+unchanged.
+
 ## Acceptance
 
 Require the exact current revision's successful portable readiness and
