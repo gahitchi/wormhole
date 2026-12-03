@@ -72,6 +72,8 @@ def compare(baseline, candidate, shaders, wire, out, pairs):
     finally:
         write_json(out / "receipt.json", report)
         print("profile comparison status=" + report["status"])
+        for field, ratio in report.get("candidate_to_baseline", {}).items():
+            print(f"PROFILE RATIO metric={field} candidate_to_baseline={ratio:.6f}")
 
 
 def main():
