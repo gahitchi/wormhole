@@ -16,7 +16,7 @@ def words(*v):
 def main():
     host, guest, work = map(lambda x: Path(x).resolve(), sys.argv[1:4])
     mode = sys.argv[4] if len(sys.argv)==5 else ""
-    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa"): raise ValueError("unknown fixture mode")
+    if len(sys.argv)>5 or mode not in ("","texture","raw-line","raw-plane","tiled-plane","tiled-array","mixed","mixed-buffer","mixed-raster","mixed-present","mixed-msaa","mixed-depth"): raise ValueError("unknown fixture mode")
     texture = bool(mode)
     tiled = mode.startswith("tiled-")
     raw = mode.startswith("raw-")
@@ -153,6 +153,12 @@ void main(){out_color=color;}
                     assert guest_text.count("V07 TYPED_MIXED_RASTER draws=1")==2
                     assert host_text.count("V07 RETAIL_DRAW_COMPLETED count=1")==2
                     print("V07 MIXED_RASTER_VULKAN PASS bytes=64 draws=2 submissions=2")
+                if mode=="mixed-depth":
+                    assert "V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil" in guest_text
+                    assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=9 barriers=1")==2
+                    assert guest_text.count("V07 TYPED_MIXED_DEPTH clears=1")==2
+                    assert host_text.count("V07 DEPTH_CLEAR_COMPLETED count=1")==2
+                    print("V07 MIXED_DEPTH_VULKAN PASS clears=2 aspects=depth,stencil")
                 if mode=="mixed-msaa":
                     assert "V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3" in guest_text
                     assert guest_text.count("V07 TYPED_MIXED_EXTERNAL dispatches=1 copies=1 images=13 barriers=1")==2
