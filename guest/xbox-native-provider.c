@@ -1960,7 +1960,9 @@ static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src
        (dst->backing&&!dst->retail_addressed&&(!l->obj.parent->xmem_writeback||dst->state!=D3D12_RESOURCE_STATE_COPY_DEST||!backing_live(dst)))||!backing_live(src)||(!dst->retail_addressed&&dst->heap.Type!=D3D12_HEAP_TYPE_READBACK&&!dst->placed&&!dst->reserved)||(!src->retail_addressed&&src->heap.Type!=D3D12_HEAP_TYPE_UPLOAD&&!src->placed&&!src->reserved)||
        !range(dst,doff,n)||!range(src,so,n)||doff%4||so%4||n%4||l->count==64){l->error=E_INVALIDARG;return;}
     if((src->retail_addressed||dst->retail_addressed)&&n>(WH_MAX_RUNS-1)*WH_PAGE){l->error=E_NOTIMPL;return;}
-    if(mixed&&((src->backing&&!src->retail_addressed)||(dst->backing&&!dst->retail_addressed)||src->reserved||dst->reserved)){l->error=E_NOTIMPL;return;}
+    if(mixed&&(src->reserved||dst->reserved||
+        (((src->backing&&!src->retail_addressed)||(dst->backing&&!dst->retail_addressed))&&
+        (!l->obj.parent->xmem_access||!l->obj.parent->xmem_writeback)))){l->error=E_NOTIMPL;return;}
     if(!resource_resident(src)||!resource_resident(dst)||!sparse_range(src,so,n)||!sparse_range(dst,doff,n)){l->error=E_INVALIDARG;return;}
     if(l->ordered_count>=192){l->error=E_INVALIDARG;return;}l->ordered[l->ordered_count++]=(uint8_t)l->count;
     addref(&src->obj);addref(&dst->obj);l->copies[l->count++]=(Copy){src,dst,so,doff,n};
@@ -2741,10 +2743,12 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     uint8_t *packet=calloc(capacity,56);
     if(!packet)fatal("timestamp segment allocation");
     size_t rows=0;unsigned writes=0,external_copies=0;
+    /* Construct and validate the entire wire sequence before any upload,
+     * download or native submit. Packet bytes are reused for execution. */
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
         List *l=lists[i];unsigned op=l->ordered[j];
-        uint8_t *p=packet+rows*56;
-        memset(p,0,56);
+        if(rows>=capacity)fatal("invalid timestamp segment count");
+        uint8_t *p=packet+rows++*56;
         if(op>=ORDER_TIMESTAMP_FIRST){
             unsigned index=op-ORDER_TIMESTAMP_FIRST;
             if(index>=l->timestamp_count)fatal("invalid timestamp segment index");
@@ -2754,37 +2758,52 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             if(c->dst){
                 wh_put64(p+24,c->count);wh_put64(p+32,c->dst->id);wh_put64(p+40,c->offset);
             }
-            rows++;
+        }else if(op==ORDER_GLOBAL_BARRIER)wh_put64(p,WIRE_GLOBAL_BARRIER);
+        else if(op<64&&op<l->count){
+            Copy *c=&l->copies[op];
+            wh_put64(p,16);wh_put64(p+8,c->src->id);wh_put64(p+16,c->so);
+            wh_put64(p+24,c->dst->id);wh_put64(p+32,c->doff);wh_put64(p+40,c->n);
+        }else fatal("unsupported timestamp segment operation");
+    }
+    if(rows!=capacity||wh_rpc_call(&d->rpc,86,packet,rows*56,NULL,0))
+        fatal("native timestamp whole-sequence preflight failed");
+    /* Wait before first CPU upload, even if the first segment is empty.
+     * Each synchronous segment subsequently retires before publication. */
+    if(queue->ticket){
+        uint8_t ticket[8];wh_put64(ticket,queue->ticket);
+        if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("timestamp dependency queue wait failed");
+    }
+    size_t first=0,index=0,pending=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++,index++){
+        List *l=lists[i];unsigned op=l->ordered[j];
+        if(op>=ORDER_TIMESTAMP_FIRST){
+            TimestampOp *c=&l->timestamps[op-ORDER_TIMESTAMP_FIRST];
+            pending++;
             if(c->dst&&c->dst->backing){
-                flush_timestamp_rows(d,packet,&rows);
+                flush_timestamp_rows(d,packet+first*56,&pending);first=index+1;
                 if(FAILED(download_virtual(c->dst,c->offset,(uint64_t)c->count*8)))
                     fatal("dependent timestamp writeback failed");
                 writes+=c->count;
             }
-        }else if(op==ORDER_GLOBAL_BARRIER){
-            wh_put64(p,WIRE_GLOBAL_BARRIER);rows++;
-        }else if(op<64&&op<l->count){
+        }else if(op<64){
             Copy *c=&l->copies[op];
             int external=c->src->backing||c->dst->backing;
             if(external){
-                flush_timestamp_rows(d,packet,&rows);
+                flush_timestamp_rows(d,packet+first*56,&pending);first=index;
                 if(c->src->backing&&FAILED(upload_virtual(c->src,c->so,c->n)))
                     fatal("dependent timestamp source upload failed");
-                p=packet;memset(p,0,56);
             }
-            wh_put64(p,16);wh_put64(p+8,c->src->id);wh_put64(p+16,c->so);
-            wh_put64(p+24,c->dst->id);wh_put64(p+32,c->doff);wh_put64(p+40,c->n);
-            rows++;
+            pending++;
             if(external){
-                flush_timestamp_rows(d,packet,&rows);
+                flush_timestamp_rows(d,packet+first*56,&pending);first=index+1;
                 if(c->dst->backing&&FAILED(download_virtual(c->dst,c->doff,c->n)))
                     fatal("dependent timestamp copy writeback failed");
                 if(!backing_live(c->src)||!backing_live(c->dst))fatal("dependent timestamp backing retired");
                 external_copies++;
             }
-        }else fatal("unsupported timestamp segment operation");
+        }else pending++;
     }
-    flush_timestamp_rows(d,packet,&rows);free(packet);
+    flush_timestamp_rows(d,packet+first*56,&pending);free(packet);
     queue->ticket=0;
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
 }

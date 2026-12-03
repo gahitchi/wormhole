@@ -153,6 +153,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
         },
         81 if b.len()==8=>result(p::retail_release_images(id,u64_at(b,0)),vec![]),
+        86 if !b.is_empty()&&b.len()%56==0&&b.len()<=6464*56=>result(p::preflight_timestamp_copies(id,b),vec![]),
         85 if b.is_empty()=>{
             let mut sample=[0u64;3];let code=p::queue_clock_calibration(id,&mut sample);
             result(code,sample.into_iter().flat_map(u64::to_le_bytes).collect())
@@ -356,7 +357,18 @@ mod transport_tests{
         assert_eq!(call(40,&wire(&[resolve(heap,0,1,buf,0)])),Err(INVALID));
         assert_eq!(call(12,&read(buf)).unwrap(),vec![0xa7;64]);
         let copy=[16,src,0,buf,32,16,0];
-        call(40,&wire(&[query(heap,0),copy,query(heap,1),resolve(heap,0,2,buf,0)])).unwrap();
+        let seq=[query(heap,0),copy,query(heap,1),resolve(heap,0,2,buf,0)];
+        let before=call(4,&[]).unwrap();
+        assert_eq!(call(86,&wire(&seq)),Ok(vec![]));
+        assert_eq!(call(4,&[]).unwrap(),before);
+        assert_eq!(call(12,&read(buf)).unwrap(),vec![0xa7;64]);
+        assert_eq!(call(40,&wire(&[resolve(heap,0,1,buf,0)])),Err(INVALID));
+        assert_eq!(call(86,&wire(&[query(heap,0),resolve(heap,0,2,buf,0)])),Err(INVALID));
+        assert_eq!(call(86,&wire(&[query(heap,0),resolve(heap,0,1,buf,0),[16,src,0,buf,64,8,0]])),Err(INVALID));
+        assert_eq!(call(86,&wire(&[query(heap,0),[38,1,2,0,0,0,0]])),Err(INVALID));
+        assert_eq!(call(86,&[0;55]),Err(INVALID));
+        assert_eq!(call(4,&[]).unwrap(),before);
+        call(40,&wire(&seq)).unwrap();
         let first=call(12,&read(buf)).unwrap();
         assert_eq!(&first[16..32],&[0xa7;16]);assert_eq!(&first[32..48],&[0x5a;16]);
         assert_eq!(&first[48..],&[0xa7;16]);
@@ -371,7 +383,7 @@ mod transport_tests{
         assert_eq!(call(40,&wire(&[query(heap,0)])),Err(INVALID));
         call(15,&src.to_le_bytes()).unwrap();call(15,&buf.to_le_bytes()).unwrap();
         call(2,&[]).unwrap();
-        println!("V07 ORDERED_TIMESTAMP_WIRE PASS mixed_copy=1 reuse=1 invalid_rejected=8");
+        println!("V07 ORDERED_TIMESTAMP_WIRE PASS mixed_copy=1 reuse=1 invalid_rejected=8 preflight=1 side_effect_free=1");
     }
     #[test]
     #[ignore="requires Vulkan 1.3 and the validation layer"]

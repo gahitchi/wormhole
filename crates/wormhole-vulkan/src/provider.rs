@@ -167,16 +167,22 @@ fn metadata_call<T>(id:u64,f:impl FnOnce(&crate::persistent::Store)->std::result
         Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
     }
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
     status(||{let buffer=buffer_call(id,|s|s.create(size))?;unsafe{out.write_unaligned(buffer)};Ok(())})
 }
+/// # Safety
+/// data points to n initialized readable bytes that remain immutable for this call.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_write_v2(id:u64,buffer:u64,offset:u64,data:*const u8,n:usize)->i32{
     if data.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
     status(||buffer_call(id,|s|s.write(buffer,offset,unsafe{slice::from_raw_parts(data,n)})))
 }
+/// # Safety
+/// out points to n exclusively writable bytes for this call.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_read_v2(id:u64,buffer:u64,offset:u64,out:*mut u8,n:usize)->i32{
     if out.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
@@ -210,10 +216,14 @@ pub unsafe extern "C" fn wh_native_buffer_copy_many_v2(id:u64,input:*const u8,le
     })
 }
 
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_create_v2(id:u64,width:u32,height:u32,out:*mut u64)->i32{
     unsafe{wh_native_image_create_format_v2(id,width,height,28,out)}
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_create_format_v2(id:u64,width:u32,height:u32,dxgi:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -282,6 +292,8 @@ pub extern "C" fn wh_native_image_destroy_v2(id:u64,image:u64)->i32{
 }
 /// # Safety
 /// input is a valid readable byte region containing 48-byte little-endian records.
+/// # Safety
+/// input points to len initialized immutable bytes, containing 48-byte little-endian image records.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_batch_v2(id:u64,input:*const u8,len:usize)->i32{
     if input.is_null()||len==0||len%48!=0||len>256*48{return INVALID;}
@@ -292,10 +304,14 @@ pub unsafe extern "C" fn wh_native_image_batch_v2(id:u64,input:*const u8,len:usi
     })
 }
 
+/// # Safety
+/// input points to len initialized immutable bytes; out points to a disjoint writable u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_graphics_create_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
     unsafe{wh_native_graphics_create_format_v2(id,input,len,28,out)}
 }
+/// # Safety
+/// input points to len initialized immutable bytes; out points to a disjoint writable u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const u8,len:usize,dxgi:u32,out:*mut u64)->i32{
     if input.is_null()||out.is_null()||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
@@ -374,6 +390,8 @@ pub extern "C" fn wh_native_graphics_destroy_v2(id:u64,pipeline:u64)->i32{
     status(||buffer_call(id,|s|s.graphics_destroy(pipeline)))
 }
 
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_heap_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -383,6 +401,8 @@ pub unsafe extern "C" fn wh_native_heap_create_v2(id:u64,size:u64,out:*mut u64)-
 pub extern "C" fn wh_native_heap_destroy_v2(id:u64,heap:u64)->i32{
     status(||buffer_call(id,|s|s.heap_destroy(heap)))
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_placed_create_v2(id:u64,heap:u64,offset:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -393,6 +413,8 @@ pub extern "C" fn wh_native_placed_destroy_v2(id:u64,resource:u64)->i32{
     status(||buffer_call(id,|s|s.placed_destroy(resource)))
 }
 
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_committed_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -433,6 +455,8 @@ pub extern "C" fn wh_native_present_v2(id:u64,image:u64,token:u64)->i32{
     status(||buffer_call(id,|s|s.present(image,token)))
 }
 
+/// # Safety
+/// input points to len initialized immutable bytes; out points to a disjoint writable u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_compute_create_v2(id:u64,input:*const u8,len:usize,out:*mut u64)->i32{
     if input.is_null()||out.is_null()||!(10..=2*1024*1024+8).contains(&len){return INVALID;}
@@ -454,6 +478,8 @@ pub extern "C" fn wh_native_compute_dispatch_v2(id:u64,pipeline:u64,buffer:u64,o
     status(||buffer_call(id,|s|s.compute_dispatch(pipeline,buffer,offset)))
 }
 
+/// # Safety
+/// input points to len initialized immutable bytes, containing 24-byte little-endian compute records.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_compute_batch_v2(id:u64,input:*const u8,len:usize)->i32{
     if input.is_null()||len==0||len%24!=0||len>64*24{return INVALID;}
@@ -466,6 +492,22 @@ pub unsafe extern "C" fn wh_native_compute_batch_v2(id:u64,input:*const u8,len:u
     })
 }
 
+fn decode_ordered_records(input:&[u8])->std::result::Result<Vec<[u64;7]>,i32>{
+    if input.is_empty()||input.len()%56!=0||input.len()>6464*56{return Err(INVALID);}
+    let mut items=Vec::new();
+    items.try_reserve_exact(input.len()/56).map_err(|_|SIZE)?;
+    for row in input.chunks_exact(56){
+        items.push(std::array::from_fn(|i|u64::from_le_bytes(row[i*8..i*8+8].try_into().unwrap())));
+    }
+    Ok(items)
+}
+pub fn preflight_timestamp_copies(id:u64,input:&[u8])->i32{
+    status(||{
+        let items=decode_ordered_records(input)?;
+        metadata_call(id,|s|s.preflight_timestamp_copies(&items))
+    })
+}
+
 /// # Safety
 /// input points to immutable little-endian 56-byte tagged records for len bytes.
 #[no_mangle]
@@ -473,7 +515,7 @@ pub unsafe extern "C" fn wh_native_ordered_batch_v2(id:u64,input:*const u8,len:u
     if input.is_null()||len==0||len%56!=0||len>6464*56{return INVALID;}
     status(||{
         let input=unsafe{slice::from_raw_parts(input,len)};
-        let items:Vec<[u64;7]>=input.chunks_exact(56).map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
+        let items=decode_ordered_records(input)?;
         buffer_call(id,|s|s.ordered_batch(&items))
     })
 }
@@ -486,8 +528,7 @@ pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const 
     if input.is_null()||out.is_null()||len==0||len%56!=0||len>6464*56{return INVALID;}
     status(||{
         use crate::persistent::Error;
-        let items:Vec<[u64;7]>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(56)
-            .map(|p|std::array::from_fn(|i|u64::from_le_bytes(p[i*8..i*8+8].try_into().unwrap()))).collect();
+        let items=decode_ordered_records(unsafe{slice::from_raw_parts(input,len)})?;
         let mut registry=sessions().lock().map_err(|_|PANIC)?;
         let session=registry.live.get_mut(&id).ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
@@ -500,6 +541,8 @@ pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const 
     })
 }
 
+/// # Safety
+/// input points to len initialized immutable bytes; out points to a disjoint, exclusively writable 256-byte layout buffer.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:usize,out:*mut u8)->i32{
     if input.is_null()||out.is_null()||len==0||len>1024*1024{return INVALID;}
@@ -516,6 +559,8 @@ pub fn retail_root_profile(id:u64,input:&[u8],out:&mut [u32;32])->i32{
     status(||{*out=metadata_call(id,|s|s.retail_root_profile(input))?;Ok(())})
 }
 
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_table_snapshot_v2(id:u64,backing:u64,offset:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -523,6 +568,8 @@ pub unsafe extern "C" fn wh_native_table_snapshot_v2(id:u64,backing:u64,offset:u
 }
 
 // Explicit host-side reserved-buffer profile. No Xbox slot mapping yet.
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_sparse_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -538,6 +585,8 @@ pub extern "C" fn wh_native_sparse_destroy_v2(id:u64,buffer:u64)->i32{
     status(||buffer_call(id,|s|s.sparse_destroy(buffer)))
 }
 
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_tile_pool_create_v2(id:u64,compatible:u64,bytes:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -557,12 +606,16 @@ pub extern "C" fn wh_native_sparse_tile_batch_v2(id:u64,buffer:u64,offset:u64,po
     status(||buffer_call(id,|s|s.sparse_tile_batch(buffer,offset,pool,index,count)))
 }
 
+/// # Safety
+/// input points to len initialized immutable bytes containing little-endian u64 resource IDs.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_residency_v2(id:u64,make:u32,input:*const u8,len:usize)->i32{
     if make>1||input.is_null()||len==0||len%8!=0||len>64*8{return INVALID;}
     status(||{let ids:Vec<u64>=unsafe{slice::from_raw_parts(input,len)}.chunks_exact(8).map(|p|u64::from_le_bytes(p.try_into().unwrap())).collect();
         buffer_call(id,|s|s.buffer_residency(&ids,make==1))})
 }
+/// # Safety
+/// out points to writable storage for two consecutive u64 words.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_requirements_v2(id:u64,width:u32,height:u32,format:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -577,6 +630,8 @@ pub unsafe extern "C" fn wh_native_image_requirements_usage_v2(id:u64,width:u32,
     status(||{let (size,alignment)=metadata_call(id,|s|s.image_requirements_with_usage(width,height,format,Some(flags)))?;
         unsafe{out.write_unaligned(size);out.add(1).write_unaligned(alignment);}Ok(())})
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_heap_create_v2(id:u64,bytes:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -586,6 +641,8 @@ pub unsafe extern "C" fn wh_native_image_heap_create_v2(id:u64,bytes:u64,out:*mu
 pub extern "C" fn wh_native_image_heap_destroy_v2(id:u64,heap:u64)->i32{
     status(||buffer_call(id,|s|s.image_heap_destroy(heap)))
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_image_placed_create_v2(id:u64,heap:u64,offset:u64,width:u32,height:u32,format:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
@@ -599,11 +656,15 @@ pub unsafe extern "C" fn wh_native_image_placed_usage_v2(id:u64,heap:u64,offset:
     if out.is_null(){return INVALID;}
     status(||{let h=buffer_call(id,|s|s.image_create_with_usage(width,height,format,flags,Some((heap,offset))))?;unsafe{out.write_unaligned(h)};Ok(())})
 }
+/// # Safety
+/// out points to writable storage for one u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_tile_view_create_v2(id:u64,pool:u64,offset:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
     status(||{let h=buffer_call(id,|s|s.tile_view_create(pool,offset,size))?;unsafe{out.write_unaligned(h)};Ok(())})
 }
+/// # Safety
+/// input points to len initialized immutable bytes containing 32-byte little-endian region records.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_sparse_regions_v2(id:u64,buffer:u64,input:*const u8,len:usize)->i32{
     if input.is_null()||len==0||len%32!=0||len>64*32{return INVALID;}
@@ -614,7 +675,8 @@ pub unsafe extern "C" fn wh_native_sparse_regions_v2(id:u64,buffer:u64,input:*co
 }
 
 /// Driver-reported static triangle BLAS requirements, no resource creation.
-/// Safety: out points to two writable u64 words.
+/// # Safety
+/// out points to two writable u64 words.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_bvh_prebuild_v2(id:u64,count:u32,stride:u64,flags:u32,opaque:u32,out:*mut u64)->i32{
     if out.is_null()||opaque>1{return INVALID;}
@@ -641,7 +703,8 @@ pub fn queue_timestamp_frequency(id:u64,out:&mut u64)->i32{
 }
 
 /// Allocate a real native query pool; no query result is implied.
-/// Safety: out points to one writable u64.
+/// # Safety
+/// out points to one writable u64.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_query_heap_create_v2(id:u64,kind:u32,count:u32,node:u32,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}

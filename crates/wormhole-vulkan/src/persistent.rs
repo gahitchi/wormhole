@@ -2567,6 +2567,50 @@ impl Store{
         for (i,a) in args.iter().enumerate(){if a[0]!=43||a[4..].iter().any(|&v|v!=0)||(!used[i]&&a[1..4]!=[0;3]){return Err(Error::Invalid);}}
         Ok((arena.backing.address,push))
     }
+    fn plan_timestamp(&self,row:&[u64;7],writes:&mut std::collections::BTreeSet<(u64,u32)>,resolved:&mut usize)->Result<TimestampCommand>{
+        let heap=self.query_pools.get(&row[1]).filter(|p|p.timestamp).ok_or(Error::Invalid)?;
+        let first=u32::try_from(row[2]).map_err(|_|Error::Invalid)?;
+        if first>=heap.count{return Err(Error::Invalid);}
+        match row[0]{
+            83=>{
+                if row[3..]!=[0;4]{return Err(Error::Invalid);}
+                writes.insert((row[1],first));
+                Ok(TimestampCommand::Write{pool:heap.handle,index:first})
+            },
+            84=>{
+                let count=u32::try_from(row[3]).map_err(|_|Error::Invalid)?;
+                let end=first.checked_add(count).filter(|&n|n<=heap.count).ok_or(Error::Invalid)?;
+                if count==0||row[5]%8!=0||row[6]!=0{return Err(Error::Invalid);}
+                *resolved=resolved.checked_add(count as usize).ok_or(Error::Limit)?;
+                if *resolved>65536{return Err(Error::Limit);}
+                if (first..end).any(|i|!heap.written[i as usize]&&!writes.contains(&(row[1],i))){return Err(Error::Invalid);}
+                let (buffer,offset)=self.transfer_range(row[4],row[5],u64::from(count)*8)?;
+                if offset%8!=0{return Err(Error::Invalid);}
+                Ok(TimestampCommand::Resolve{pool:heap.handle,first,count,buffer,offset})
+            },
+            _=>Err(Error::Invalid)
+        }
+    }
+    /// Read-only admission for the complete timestamp/copy sequence before
+    /// any segment publishes backing bytes. No GPU work, timeline advance,
+    /// or query-written state is produced. Caller serializes later execution.
+    pub(crate) fn preflight_timestamp_copies(&self,items:&[[u64;7]])->Result<()>{
+        if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
+        let mut writes=std::collections::BTreeSet::new();
+        let mut resolved=0usize;let mut copies=0usize;
+        for row in items{
+            match row[0]{
+                83|84=>{self.plan_timestamp(row,&mut writes,&mut resolved)?;},
+                60 if row[1..]==[0;6]=>{},
+                16 if row[6]==0=>{
+                    copies+=1;if copies>4096{return Err(Error::Limit);}
+                    self.plan_copy(row[1..6].try_into().map_err(|_|Error::Invalid)?)?;
+                },
+                _=>return Err(Error::Invalid)
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
         self.ordered_batch_inner(items,false).map(|_|())
     }
@@ -2589,6 +2633,7 @@ impl Store{
             Image(Vec<ImageCommand>),
         }
         let mut plans=Vec::new();
+        plans.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
         let mut table_uploads=BTreeMap::new();
         let mut initialized=ImageWrites::default();
         let mut timestamp_writes=std::collections::BTreeSet::<(u64,u32)>::new();
@@ -2633,26 +2678,7 @@ impl Store{
                 83|84=>{
                     if asynchronous{return Err(Error::Invalid);}
                     for row in group{
-                        let heap=self.query_pools.get(&row[1]).filter(|p|p.timestamp).ok_or(Error::Invalid)?;
-                        let first=u32::try_from(row[2]).map_err(|_|Error::Invalid)?;
-                        if first>=heap.count{return Err(Error::Invalid);}
-                        if kind==83{
-                            if row[3..]!=[0;4]{return Err(Error::Invalid);}
-                            plans.push(Plan::Timestamp(TimestampCommand::Write{pool:heap.handle,index:first}));
-                            timestamp_writes.insert((row[1],first));
-                        }else{
-                            let count=u32::try_from(row[3]).map_err(|_|Error::Invalid)?;
-                            let end=first.checked_add(count).filter(|&n|n<=heap.count).ok_or(Error::Invalid)?;
-                            if count==0||row[5]%8!=0||row[6]!=0{return Err(Error::Invalid);}
-                            resolved_queries=resolved_queries.checked_add(count as usize).ok_or(Error::Limit)?;
-                            if resolved_queries>65536{return Err(Error::Limit);}
-                            if (first..end).any(|i|!heap.written[i as usize]&&!timestamp_writes.contains(&(row[1],i))){
-                                return Err(Error::Invalid);
-                            }
-                            let (buffer,offset)=self.transfer_range(row[4],row[5],u64::from(count)*8)?;
-                            if offset%8!=0{return Err(Error::Invalid);}
-                            plans.push(Plan::Timestamp(TimestampCommand::Resolve{pool:heap.handle,first,count,buffer,offset}));
-                        }
+                        plans.push(Plan::Timestamp(self.plan_timestamp(row,&mut timestamp_writes,&mut resolved_queries)?));
                     }
                 },
                 60=>{

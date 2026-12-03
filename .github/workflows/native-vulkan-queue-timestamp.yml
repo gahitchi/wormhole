@@ -62,6 +62,11 @@ jobs:
           timeout 90s wineboot -u
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-base" --marker "V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED"
           timeout 45s wineserver -w
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared crates/wormhole-vulkan/fixtures/xmem-backing-fake.c -o "$RUNNER_TEMP/xmem.dll"
+          export WORMHOLE_TEST_TIMESTAMP_XMEM=1 WORMHOLE_NATIVE_XMEM_ACCESS=1 WORMHOLE_NATIVE_XMEM_WRITEBACK=1
+          export WINEDLLOVERRIDES='d3d12_xs=n;xmem=n;mscoree=d;mshtml=d'
+          python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-xmem" --marker "V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2" --guest-marker "V07 PRODUCTION XMEM TIMESTAMP PASS scatter=2 dependent_copy=1 guards=2 leases=balanced" --host-marker "V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=8 copies=1"
+          timeout 45s wineserver -w
       - name: Retain software evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -73,4 +78,5 @@ jobs:
             ${{ runner.temp }}/ordered-timestamp.log
             ${{ runner.temp }}/calibration.log
             ${{ runner.temp }}/timestamp-base/*.log
+            ${{ runner.temp }}/timestamp-xmem/*.log
           if-no-files-found: warn

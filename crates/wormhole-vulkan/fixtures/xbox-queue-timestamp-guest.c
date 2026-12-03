@@ -171,6 +171,59 @@ static int external_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     printf("V07 GUEST_EXTERNAL_TIMESTAMP PASS type=%u queries=4 destinations=2 guards=1 native_copies=2 dependent_copies=2\n",(unsigned)type);
     return 0;
 }
+/* Synthetic scattered backing, no private runtime or title files.
+ * Distinct source/destination mirrors refer to the same guest range. */
+typedef HRESULT (WINAPI *RegisterPages)(void *,uint64_t,UINT,SIZE_T *);
+typedef void (WINAPI *UnregisterPages)(void *,SIZE_T);
+typedef void (WINAPI *FixtureConfigure)(unsigned);
+typedef void *(WINAPI *FixturePages)(void);
+typedef unsigned (WINAPI *FixtureCounter)(void);
+typedef void (WINAPI *FixtureFree)(void);
+static int base_xmem_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    FixtureConfigure configure=(FixtureConfigure)(Slot)GetProcAddress(xm,"fixture_configure");
+    FixturePages pages=(FixturePages)(Slot)GetProcAddress(xm,"fixture_pages");
+    FixtureCounter acquired=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_acquired");
+    FixtureCounter released=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_released");
+    FixtureCounter notes=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_notes");
+    FixtureCounter note_bytes=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_note_bytes");
+    FixtureCounter invalid=(FixtureCounter)(Slot)GetProcAddress(xm,"fixture_note_invalid");
+    FixtureFree free_pages=(FixtureFree)(Slot)GetProcAddress(xm,"fixture_free_pages");
+    CHECK(configure&&pages&&acquired&&released&&notes&&note_bytes&&invalid&&free_pages);
+    unsigned char *mem=pages();CHECK(mem);configure(7);
+    memset(mem,0xa7,3*65536);
+    SIZE_T pool=0;CHECK(METHOD(dev,74,RegisterPages)(dev,0x10000,2,&pool)==S_OK&&pool);
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=64,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    void *src=NULL,*dst=NULL,*readback=NULL,*heap=NULL,*alloc=NULL,*list=NULL;
+    CHECK(METHOD(dev,44,CreateAddressed)(dev,0x1ffe0,&rd,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&src)==S_OK);
+    CHECK(METHOD(dev,44,CreateAddressed)(dev,0x1ffe0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_READBACK,.CreationNodeMask=1,.VisibleNodeMask=1};
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback)==S_OK);
+    D3D12_QUERY_HEAP_DESC hd={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=8};
+    CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
+    UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    for(UINT i=0;i<8;i++)METHOD(list,29,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,i);
+    METHOD(list,30,ResolveCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0,8,dst,0);
+    METHOD(list,15,Copy)(list,readback,0,src,0,64);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    void *mapped=NULL;D3D12_RANGE full={0,64},empty={0,0};
+    CHECK(METHOD(readback,8,Map)(readback,0,&full,&mapped)==S_OK&&mapped);
+    CHECK(!memcmp(mapped,mem+65536-32,32)&&!memcmp((unsigned char *)mapped+32,mem+2*65536,32));
+    UINT64 ticks[8];memcpy(ticks,mapped,64);for(unsigned i=0;i<8;i++)CHECK(ticks[i]!=UINT64_C(0xa7a7a7a7a7a7a7a7));
+    CHECK(mem[65536-33]==0xa7&&mem[2*65536+32]==0xa7);
+    METHOD(readback,9,Unmap)(readback,0,&empty);
+    CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(heap,2,Release)(heap));
+    CHECK(!METHOD(src,2,Release)(src));CHECK(!METHOD(dst,2,Release)(dst));
+    CHECK(!METHOD(readback,2,Release)(readback));CHECK(!METHOD(alloc,2,Release)(alloc));
+    METHOD(dev,75,UnregisterPages)(dev,pool);
+    CHECK(acquired()==released()&&notes()==2&&note_bytes()==64&&invalid()==0);
+    free_pages();FreeLibrary(xm);
+    puts("V07 PRODUCTION XMEM TIMESTAMP PASS scatter=2 dependent_copy=1 guards=2 leases=balanced");
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -194,6 +247,7 @@ static int base_control(Factory create){
         if(calibrated==S_OK)CHECK(cpu>=(UINT64)before.QuadPart&&cpu<=(UINT64)after.QuadPart);
         else CHECK(calibrated==E_NOTIMPL&&gpu==UINT64_MAX&&cpu==UINT64_MAX);
         CHECK(!query_control(dev,q,type));CHECK(!address_control(dev,q,type));
+        if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
