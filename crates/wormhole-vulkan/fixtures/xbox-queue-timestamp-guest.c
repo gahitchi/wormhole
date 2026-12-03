@@ -25,6 +25,9 @@ typedef HRESULT (WINAPI *CreateAddressed)(void *,UINT64,const D3D12_RESOURCE_DES
 typedef HRESULT (WINAPI *CreateMemoryHeap)(void *,const D3D12_HEAP_DESC *,const GUID *,void **);
 typedef HRESULT (WINAPI *CreatePlaced)(void *,void *,UINT64,const D3D12_RESOURCE_DESC *,D3D12_RESOURCE_STATES,const D3D12_CLEAR_VALUE *,const GUID *,void **);
 typedef HRESULT (WINAPI *NoArg)(void *);
+typedef void (WINAPI *RegisterAlloc)(void *,uintptr_t,uintptr_t);
+static volatile LONG callback_invocations;
+static void WINAPI unexpected_alloc_callback(void){InterlockedIncrement(&callback_invocations);}
 typedef HRESULT (WINAPI *ResetList)(void *,void *,void *);
 typedef void (WINAPI *QueryCmd)(void *,void *,D3D12_QUERY_TYPE,UINT);
 typedef void (WINAPI *ResolveCmd)(void *,void *,D3D12_QUERY_TYPE,UINT,UINT,void *,UINT64);
@@ -44,6 +47,9 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     UINT ld[4]={type,0,1,0};
     CHECK(METHOD(dev,39,CreateHeap)(dev,&hd,&IID_ID3D12QueryHeap,&heap)==S_OK);
     CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    unsigned callback_context=0x1234;
+    METHOD(alloc,9,RegisterAlloc)(alloc,(uintptr_t)&unexpected_alloc_callback,(uintptr_t)&callback_context);
+    CHECK(METHOD(alloc,8,NoArg)(alloc)==S_OK);
     CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
     CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
     METHOD(list,28,QueryCmd)(list,heap,D3D12_QUERY_TYPE_TIMESTAMP,0);
@@ -71,6 +77,8 @@ static int query_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(callback_invocations==0&&callback_context==0x1234);
+    printf("V07 ALLOCATOR CALLBACK NATIVE PASS type=%u invoked=0\n",(unsigned)type);
     printf("V07 GUEST_TIMESTAMP_QUERY PASS type=%u invalid=3 retained=4\n",(unsigned)type);
     return 0;
 }

@@ -63,6 +63,7 @@ jobs:
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-typed-compute-guest.c" -luuid -o "$RUNNER_TEMP/xbox-typed-compute-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/cpu-clzero-test.c" -o "$RUNNER_TEMP/cpu-clzero-test.exe"
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/allocator-callback-test.c" -o "$RUNNER_TEMP/allocator-callback-test.exe"
       - name: Execute production DLL through base Xbox ABI under Wine
         run: |
           sudo apt-get install -y --no-install-recommends wine wine64 libvulkan1
@@ -77,6 +78,8 @@ jobs:
           timeout 90s wineboot -u
           timeout 30s wine "$RUNNER_TEMP/cpu-clzero-test.exe" 2>&1 | tee "$RUNNER_TEMP/cpu-clzero.log"
           grep -Eq 'V07 CPU_CLZERO PASS native=[01] aligned_line=64 guards=1 flags=1 rejected=3' "$RUNNER_TEMP/cpu-clzero.log"
+          timeout 30s wine "$RUNNER_TEMP/allocator-callback-test.exe" 2>&1 | tee "$RUNNER_TEMP/allocator-callback.log"
+          grep -Fq 'V07 ALLOCATOR CALLBACK STATE PASS retained=1 replacement=1 invalid=3 packet_rejected=2 invoked=0' "$RUNNER_TEMP/allocator-callback.log"
           python3 tools/native-vulkan/test_pe_rpc.py --host crates/wormhole-vulkan/target/debug/native-host --guest "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe" --shaders "$RUNNER_TEMP/timestamp-shaders" --out "$RUNNER_TEMP/timestamp-base" --marker "V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2" --host-marker "V07 ORDERED_TIMESTAMP_COMPLETED"
           timeout 45s wineserver -w
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -shared crates/wormhole-vulkan/fixtures/xmem-backing-fake.c -o "$RUNNER_TEMP/xmem.dll"
@@ -140,6 +143,7 @@ jobs:
             ${{ runner.temp }}/ordered-timestamp.log
             ${{ runner.temp }}/calibration.log
             ${{ runner.temp }}/cpu-clzero.log
+            ${{ runner.temp }}/allocator-callback.log
             ${{ runner.temp }}/timestamp-base/*.log
             ${{ runner.temp }}/timestamp-xmem/*.log
             ${{ runner.temp }}/typed-compute-*.log

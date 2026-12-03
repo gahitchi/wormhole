@@ -11,6 +11,7 @@
 #include "clock-calibration.h"
 #include "timestamp-writeback.h"
 #include "cpu-clzero.h"
+#include "allocator-callback.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -40,7 +41,7 @@ struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOC
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
-typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; } Allocator;
+typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; WhAllocatorCallback command_memory; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
 /* Serializes scheduler entry points. Native RPC already serializes the
  * host session; no lock is held while waiting for an unknown future signal. */
@@ -239,11 +240,6 @@ static void retail_missing(const char *interface_name,unsigned slot,const void *
     report_missing_caller(interface_name,slot,caller);
     fprintf(stderr,"WORMHOLE_NATIVE_UNSUPPORTED interface=%s slot=%u\n",interface_name,slot);
     fatal("unsupported retail Xbox ABI method");
-}
-/* Exact interface and slot are observed. Method signature is not known.
- * No object/argument dereference and no fabricated result. */
-static void WINAPI missing_allocator_9(void){
-    retail_missing("Allocator",9,__builtin_return_address(0));
 }
 #define RETAIL_STUB(n) \
     static void WINAPI retail_dev_##n(void){retail_missing("XboxDevice11",n,__builtin_return_address(0));} \
@@ -1134,6 +1130,21 @@ static HRESULT WINAPI reset_allocator(Allocator *a){
     if(a->recording||InterlockedCompareExchange(&a->deferred,0,0)||a->generation==UINT64_MAX)return E_FAIL;
     a->generation++;return S_OK;
 }
+/* Slot 9 registers an opaque allocation callback/context. This provider
+ * owns translated command storage; never invoke an unqualified callback.
+ * Reject guest packet storage instead of silently losing commands. */
+static void WINAPI register_allocator_callback(Allocator *a,uintptr_t callback,uintptr_t context){
+    if(!a||a->obj.vt!=alloc_vt||a->obj.kind!=ALLOC||!a->obj.parent||
+       a->obj.parent->obj.vt!=retail_device_vt||
+       !wh_allocator_callback_set(&a->command_memory,callback,context,
+           a->recording||InterlockedCompareExchange(&a->deferred,0,0))){
+        report_missing_caller("Allocator",9,__builtin_return_address(0));
+        fatal("unsupported allocator callback registration");
+    }
+    static volatile LONG reports;
+    if(InterlockedIncrement(&reports)<=32)
+        fprintf(stderr,"V07 ALLOCATOR_CALLBACK_REGISTERED type=%u storage=native\n",(unsigned)a->type);
+}
 static int child(const Obj *o,const Device *d,unsigned kind){return o&&o->kind==kind&&o->parent==d;}
 static int resource_resident(const Resource *r){return !r->pageable||r->residency!=0;}
 static HRESULT change_residency(Device *d,UINT count,Obj *const *objects,int make){
@@ -2007,6 +2018,7 @@ static HRESULT WINAPI create_list(Device *d,const uint32_t *desc,Allocator *a,vo
 static D3D12_COMMAND_LIST_TYPE WINAPI list_type(List *l){return l->allocator->type;}
 static HRESULT WINAPI reset_list(List *l,Allocator *a,void *initial){
     if(initial)return E_NOTIMPL;
+    if(!wh_allocator_native_storage(&l->allocator->command_memory,l->write_cursor,l->packet_end))return E_NOTIMPL;
     if(!child(a?&a->obj:NULL,l->obj.parent,ALLOC)||a->recording||l->phase==OPEN||a->type!=l->allocator->type)return E_INVALIDARG;
     addref(&a->obj);clear_list(l);release(&l->allocator->obj);
     l->allocator=a;l->generation=a->generation;l->phase=OPEN;l->error=S_OK;a->recording=1;return S_OK;
@@ -2014,6 +2026,7 @@ static HRESULT WINAPI reset_list(List *l,Allocator *a,void *initial){
 static HRESULT WINAPI close_list(List *l){
     if(l->phase==CLOSED)return E_FAIL;
     if(l->phase==OPEN)l->allocator->recording=0;
+    if(!wh_allocator_native_storage(&l->allocator->command_memory,l->write_cursor,l->packet_end))l->error=E_NOTIMPL;
     if(l->pool_list && l->phase==FRESH && SUCCEEDED(l->error) &&
        getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
         unsigned compute=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE;
@@ -3226,6 +3239,8 @@ static void execute_now(Queue *queue,UINT count,List *const *lists){
         List *l=lists[i];
         if(!child(l?&l->obj:NULL,q->parent,LIST)||l->phase!=CLOSED||FAILED(l->error)||
            l->generation!=l->allocator->generation||l->allocator->type!=queue->type)fatal("unclosed, invalid or stale list");
+        if(!wh_allocator_native_storage(&l->allocator->command_memory,l->write_cursor,l->packet_end))
+            fatal("guest command packet storage unsupported");
         for(unsigned j=0;j<l->count;j++){
             Copy *c=&l->copies[j];
             if(c->src->mapped||c->dst->mapped||!resource_resident(c->src)||!resource_resident(c->dst))fatal("mapped or nonresident resource in queue submission");
@@ -3580,6 +3595,8 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
             if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
                 l->generation!=l->allocator->generation||l->allocator->type!=q->type)
                 fatal("invalid deferred command list");
+            if(!wh_allocator_native_storage(&l->allocator->command_memory,l->write_cursor,l->packet_end))
+                fatal("guest command packet storage unsupported");
             /* XMem backing can be invalidated independently of COM refs.
              * A deferred resolve cannot pin mapping identity across a wait. */
             for(unsigned j=0;j<l->timestamp_count;j++)
@@ -4639,7 +4656,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(dev_vt,26,custom_heap_properties);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
-    SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,missing_allocator_9);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
+    SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
     SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,72,timestamp_at);
