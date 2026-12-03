@@ -1,7 +1,7 @@
 name: Native Vulkan MVP Consolidation
 on:
   push:
-    branches: [experimental/native-vulkan]
+    branches: [experimental/native-vulkan, perf/native-vulkan-consolidated-release]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/mvp_runtime.py'
@@ -21,7 +21,7 @@ on:
       - 'tools/native-vulkan/install_ci_wsi_layer.sh'
       - '.github/workflows/native-vulkan-mvp.yml'
   pull_request:
-    branches: [experimental/native-vulkan, mvp/production-orchestration]
+    branches: [experimental/native-vulkan, mvp/production-orchestration, perf/native-vulkan-graphics-state]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -43,13 +43,15 @@ jobs:
           python3 -m unittest discover -s tools/native-vulkan -p 'test_*.py'
           python3 -m compileall -q tools/native-vulkan
       - name: Record hosted compiler blocker
-        if: github.base_ref == 'mvp/production-orchestration' && vars.WORMHOLE_LEONIDA_SOURCE_URL == ''
+        if: (github.base_ref == 'mvp/production-orchestration' || github.base_ref == 'perf/native-vulkan-graphics-state' || github.ref_name == 'perf/native-vulkan-consolidated-release') && vars.WORMHOLE_LEONIDA_SOURCE_URL == ''
         run: echo "::notice::Full translated GPU gate remains unqualified here; use the exact local compiler or configure an authorized source."
   consolidated:
     # Do not repeatedly attempt an already blocked anonymous fetch on
     # the Step 4 PR. Manual and original branch gates remain available.
-    if: github.base_ref != 'mvp/production-orchestration' || vars.WORMHOLE_LEONIDA_SOURCE_URL != ''
+    if: (github.base_ref != 'mvp/production-orchestration' && github.base_ref != 'perf/native-vulkan-graphics-state' && github.ref_name != 'perf/native-vulkan-consolidated-release') || vars.WORMHOLE_LEONIDA_SOURCE_URL != ''
     needs: portable-readiness
+    env:
+      MVP_CARGO_PROFILE: ${{ (github.base_ref == 'perf/native-vulkan-graphics-state' || github.ref_name == 'perf/native-vulkan-consolidated-release') && 'native-tuned' || 'release' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps:
@@ -72,7 +74,7 @@ jobs:
           key: ${{ runner.os }}-native-vulkan-rust1851-${{ hashFiles('crates/wormhole-vulkan/Cargo.lock') }}
       - name: Build release native host independently of compiler access
         run: |
-          cargo +1.85.1 build --locked --release --bin native-host --manifest-path crates/wormhole-vulkan/Cargo.toml --target-dir "$RUNNER_TEMP/mvp-release-target"
+          cargo +1.85.1 build --locked --profile "$MVP_CARGO_PROFILE" --bin native-host --manifest-path crates/wormhole-vulkan/Cargo.toml --target-dir "$RUNNER_TEMP/mvp-release-target"
       - name: Fetch exact authorized compiler revision
         env:
           WORMHOLE_LEONIDA_SOURCE_URL: ${{ vars.WORMHOLE_LEONIDA_SOURCE_URL }}
@@ -81,7 +83,7 @@ jobs:
       - name: Prepare translated graphics and release runtime bundle
         run: |
           python3 tools/native-vulkan/qualify_leonida_graphics.py --source "$RUNNER_TEMP/leonida" --out "$RUNNER_TEMP/mvp-graphics" --software
-          python3 tools/native-vulkan/mvp_runtime.py build --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --graphics "$RUNNER_TEMP/mvp-graphics" --out "$RUNNER_TEMP/mvp-bundle" --cargo-target "$RUNNER_TEMP/mvp-release-target" --software
+          python3 tools/native-vulkan/mvp_runtime.py build --revision "$GITHUB_SHA" --source "$RUNNER_TEMP/leonida" --graphics "$RUNNER_TEMP/mvp-graphics" --out "$RUNNER_TEMP/mvp-bundle" --cargo-target "$RUNNER_TEMP/mvp-release-target" --cargo-profile "$MVP_CARGO_PROFILE" --software
           cp "$RUNNER_TEMP/mvp-bundle/manifest.json" "$RUNNER_TEMP/mvp-manifest.json"
       - name: Install independently qualified WSI validation layer
         run: bash tools/native-vulkan/install_ci_wsi_layer.sh "$RUNNER_TEMP/mvp-wsi"

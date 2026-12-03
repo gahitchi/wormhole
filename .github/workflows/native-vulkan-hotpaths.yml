@@ -1,13 +1,13 @@
 name: Native Vulkan hotpaths
 on:
   push:
-    branches: [perf/native-vulkan-hotpaths]
+    branches: [perf/native-vulkan-hotpaths, perf/native-vulkan-consolidated-release]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
       - '.github/workflows/native-vulkan-hotpaths.yml'
   pull_request:
-    branches: [mvp/v07-initialization]
+    branches: [mvp/v07-initialization, perf/native-vulkan-graphics-state]
     paths:
       - 'crates/wormhole-vulkan/**'
       - 'tools/native-vulkan/**'
@@ -87,11 +87,11 @@ jobs:
           test "${#icds[@]}" -eq 1
           export VK_DRIVER_FILES="${icds[0]}" WORMHOLE_REQUIRE_CPU=1 WORMHOLE_NATIVE_GRAPHICS=1
           export VK_LAYER_ENABLES=VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT
-          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1
+          export WORMHOLE_NATIVE_TEST_PSO_LIFETIME=1 WORMHOLE_NATIVE_TEST_DRAW_REUSE=1
           export WINEPREFIX="$RUNNER_TEMP/hotpaths-prefix" WINEARCH=win64 WINEDEBUG=-all
           export WINEDLLOVERRIDES='mscoree=d;mshtml=d;d3d12_xs_native=n'
           trap 'wineserver -k 2>/dev/null || true' EXIT
-          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-pso-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-graphics" --marker "V06I XBOX PSO PASS draws=2 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --host-marker "V06I PIPELINE_REUSE"
+          python3 ../../tools/native-vulkan/test_pe_rpc.py --host target/native-tuned/native-host --guest "$out/xbox-pso-guest.exe" --shaders "$out" --out "$RUNNER_TEMP/hotpaths-graphics" --marker "V06I XBOX PSO PASS draws=4 pixels=64 unknown_shader_rejected=1" --guest-marker "V06I XBOX PSO FORMAT LIFETIME PASS" --guest-marker "V06 DRAW STATE REUSE PASS repeated=1 changed_scissor=1 changed_push=1 pixels=64" --host-marker "V06I PIPELINE_REUSE"
           test "$(grep -c 'V06I PIPELINE_CREATE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 3
           test "$(grep -c 'V06I PIPELINE_REUSE' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 1
           test "$(grep -c 'V06I PIPELINE_CREATE .*live=2$' "$RUNNER_TEMP/hotpaths-graphics/host.log")" -eq 2

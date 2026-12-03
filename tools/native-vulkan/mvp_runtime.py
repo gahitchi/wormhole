@@ -23,6 +23,7 @@ from qualify_leonida_compiler import PIN, TREE, TRANSLATOR, git
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 FORMAT = "wormhole-native-mvp-v1"
+BUILD_PROFILES = ("release", "native-tuned")
 BRIDGES = ("compile_runtime_compute.py", "compile_rdna2.py", "binary_input.py",
            "qualify_leonida_compiler.py", "test_pe_rpc.py")
 FILES = frozenset(("native-host", "d3d12_xs_native.dll", "xbox-compute-guest.exe",
@@ -104,6 +105,12 @@ def verify_bundle(bundle, revision, software):
     require(observed == FILES | {"manifest.json"}, "unexpected bundle file inventory")
     for name in sorted(FILES):
         require(sha(bundle / name) == manifest["files"][name], "bundle hash mismatch: " + name)
+    # Legacy accepted manifests did not have this top-level field.
+    # A new explicit profile must match the sealed build inventory.
+    if "cargo_profile" in manifest:
+        profile = build_profile(manifest["cargo_profile"])
+        inventory = json.loads((bundle / "build-inventory.json").read_text())
+        require(inventory.get("cargo_profile") == profile, "Cargo build profile mismatch")
     require(os.access(bundle / "native-host", os.X_OK), "native host not executable")
     return manifest
 
@@ -143,8 +150,28 @@ def environment(base, out, bundle, source, software, device):
         env["WORMHOLE_REQUIRE_DEVICE_ID"] = device.lower()
     return env
 
+def build_profile(profile):
+    require(profile in BUILD_PROFILES, "unsupported Cargo build profile")
+    return profile
+
+def native_build_command(profile):
+    return ["cargo", "+1.85.1", "build", "--locked", "--profile",
+            build_profile(profile), "--bin", "native-host"]
+
+def native_build_environment(base, target):
+    blocked = {"RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC",
+               "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_TARGET",
+               "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTC",
+               "CARGO_BUILD_RUSTC_WRAPPER", "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER"}
+    env = {k: v for k, v in base.items()
+           if k not in blocked and not k.startswith("CARGO_PROFILE_")
+           and not (k.startswith("CARGO_TARGET_") and k.endswith("_RUSTFLAGS"))}
+    env["CARGO_TARGET_DIR"] = str(target)
+    return env
+
 def build(a):
     check_revision(a.revision)
+    profile = build_profile(getattr(a, "cargo_profile", "release"))
     source = a.source.resolve()
     compiler_identity(source)
     out = a.out.resolve()
@@ -157,12 +184,8 @@ def build(a):
         stage = tmp / "bundle"
         stage.mkdir(mode=0o700)
         target = a.cargo_target.resolve() if a.cargo_target else tmp / "target"
-        build_env = {k: v for k, v in os.environ.items()
-                     if k not in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "RUSTC",
-                                  "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_TARGET")}
-        build_env["CARGO_TARGET_DIR"] = str(target)
-        run(["cargo", "+1.85.1", "build", "--locked", "--release", "--bin", "native-host"],
-            cwd=crate, env=build_env)
+        build_env = native_build_environment(os.environ, target)
+        run(native_build_command(profile), cwd=crate, env=build_env)
         commands = {"cargo": ["cargo", "+1.85.1", "--version"],
                     "rustc": ["rustc", "+1.85.1", "--version"],
                     "mingw": ["x86_64-w64-mingw32-gcc", "--version"],
@@ -170,9 +193,9 @@ def build(a):
         inventory = {name: subprocess.check_output(args, text=True, timeout=30, env=build_env).splitlines()[0]
                      for name, args in commands.items()}
         inventory["python"] = sys.version
-        inventory["cargo_profile"] = "release"
+        inventory["cargo_profile"] = profile
         (stage / "build-inventory.json").write_text(json.dumps(inventory, indent=2) + "\n")
-        copy_file(target / "release/native-host", stage / "native-host")
+        copy_file(target / profile / "native-host", stage / "native-host")
         cc = "x86_64-w64-mingw32-gcc"
         run([cc, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-misleading-indentation",
              "-shared", fixture / "xbox-native-provider.c", fixture / "rpc-client.c",
@@ -216,7 +239,7 @@ def build(a):
         manifest = {"format": FORMAT, "backend": "native-vulkan", "revision": a.revision,
                     "software": a.software, "title_execution_authorized": False,
                     "compiler": {"commit": PIN, "tree": TREE, "translator": TRANSLATOR},
-                    "profile": PROFILE, "files": {n: sha(stage / n) for n in sorted(FILES)}}
+                    "profile": PROFILE, "cargo_profile": profile, "files": {n: sha(stage / n) for n in sorted(FILES)}}
         (stage / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         verify_bundle(stage, a.revision, a.software)
         require(not out.exists(), "bundle output appeared during build")
@@ -228,7 +251,8 @@ def launch(a):
     require(out != bundle and bundle not in out.parents and out not in bundle.parents,
             "receipt must be separate from bundle")
     check_revision(a.revision)
-    verify_bundle(bundle, a.revision, a.software)
+    manifest = verify_bundle(bundle, a.revision, a.software)
+    profile = manifest.get("cargo_profile", "release")
     compiler_identity(source)
     env = environment(os.environ, out, bundle, source, a.software, a.device)
     # Capacity overrides are receipt-scoped, not changes to sealed binaries.
@@ -306,6 +330,7 @@ def launch(a):
                "capacity_profile": capacity,
                "dynamic_present": a.dynamic_present, "revision": a.revision,
                "backend": "native-vulkan", "software": a.software, "device": a.device,
+               "cargo_profile": profile,
                "title_execution_authorized": False, "title_execution_verified": False,
                "manifest_sha256": sha(bundle / "manifest.json"),
                "logs": {n: sha(out / "execution" / n) for n in ("host.log", "guest.log")},
@@ -320,6 +345,7 @@ def main():
     b = sub.add_parser("build")
     b.add_argument("--graphics", type=pathlib.Path, required=True)
     b.add_argument("--cargo-target", type=pathlib.Path)
+    b.add_argument("--cargo-profile", choices=BUILD_PROFILES, default="release")
     b.add_argument("--software", action="store_true")
     l = sub.add_parser("launch")
     l.add_argument("--bundle", type=pathlib.Path, required=True)

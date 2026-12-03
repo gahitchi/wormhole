@@ -1,9 +1,9 @@
 name: Wormhole software audit
 on:
   push:
-    branches: [perf/native-vulkan-software-audit, perf/native-vulkan-compute-cache-lookup]
+    branches: [perf/native-vulkan-software-audit, perf/native-vulkan-compute-cache-lookup, perf/native-vulkan-consolidated-release]
   pull_request:
-    branches: [perf/native-vulkan-arena-fast-recycle, perf/native-vulkan-software-audit]
+    branches: [perf/native-vulkan-arena-fast-recycle, perf/native-vulkan-software-audit, perf/native-vulkan-graphics-state]
   workflow_dispatch:
 permissions:
   contents: read

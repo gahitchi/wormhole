@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 
-from mvp_runtime import ROOT, compiler_identity, check_revision, capacity_profile
+from mvp_runtime import ROOT, BUILD_PROFILES, compiler_identity, check_revision, capacity_profile
 from launch_supervisor import atomic_json, digest
 from production_launch import verify_plan
 
@@ -23,6 +23,7 @@ def main():
     p.add_argument("--out", type=pathlib.Path, required=True)
     p.add_argument("--graphics", type=pathlib.Path, help="Reuse a matching strict/software compiler receipt")
     p.add_argument("--wine", default="wine")
+    p.add_argument("--cargo-profile", choices=BUILD_PROFILES, default="release")
     p.add_argument("--keep-prefix", action="store_true")
     p.add_argument("--production-xmem", type=pathlib.Path, help="Previously accepted actual XMem binary, local only")
     p.add_argument("--module", type=pathlib.Path, action="append", default=[], help="Private module, metadata only; never executed")
@@ -95,7 +96,7 @@ def main():
                                     "--out", graphics] + mode)
     stage("build", python + [tools / "mvp_runtime.py", "build", "--revision", a.revision,
                              "--source", source, "--graphics", graphics,
-                             "--out", out / "bundle"] + mode)
+                             "--out", out / "bundle", "--cargo-profile", a.cargo_profile] + mode)
     stage("launch", python + [tools / "mvp_runtime.py", "launch", "--revision", a.revision,
                               "--source", source, "--bundle", out / "bundle",
                               "--out", out / "execution", "--wine", a.wine] + selector)
@@ -104,6 +105,7 @@ def main():
     supervision_path=out/"execution/execution/supervision.json"
     supervision=json.loads(supervision_path.read_text())
     if (receipt.get("passed") is not True or receipt.get("revision")!=a.revision
+            or receipt.get("cargo_profile")!=a.cargo_profile
             or receipt.get("capacity_profile")!=capacity or receipt.get("dynamic_present") is not a.dynamic_present
             or bool(receipt.get("synthetic_xmem_sha256"))!=a.xmem_fixture
             or receipt.get("supervision_sha256")!=digest(supervision_path)
@@ -152,6 +154,7 @@ def main():
              "scope":"consolidated_launch_qualification" if production_receipt else
                      ("synthetic_consolidated_mvp_xmem_local" if a.xmem_fixture else "synthetic_consolidated_mvp_local"),
              "revision":a.revision,"software":a.software,"device":a.device,
+             "cargo_profile":a.cargo_profile,
              "capacity_profile":capacity,"dynamic_present":a.dynamic_present,
              "title_execution_verified":False,"title_execution_authorized":False,
              "receipt_sha256":digest(receipt_path),
