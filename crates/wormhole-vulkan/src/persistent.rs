@@ -158,7 +158,7 @@ enum ImageCommand{
     Resolve(vk::Image,vk::Image,u32,u32,bool),
     DepthClear{image:vk::Image,view:vk::ImageView,width:u32,height:u32,aspects:vk::ImageAspectFlags,depth:f32,stencil:u32,old:bool},
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
-    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,bool)}
+    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,bool,Option<(vk::Image,vk::ImageView)> )}
 type NativeCopy=(vk::Buffer,vk::Buffer,vk::BufferCopy);
 // Union of half-open ranges; adjacent ranges are merged too. Queries need
 // only the last range whose start precedes the requested end.
@@ -2053,7 +2053,10 @@ impl Store{
     fn plan_images(&self,items:&[[u64;6]],initialized:&mut ImageWrites)->Result<Vec<ImageCommand>>{
         if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
         let mut native=Vec::with_capacity(items.len());
-        for &[op,id,a,b,c,e] in items{
+        for &[op,encoded,a,b,c,e] in items{
+            // New operation 12 packs two bounded 32-bit image IDs. Other
+            // operations retain their original full-width resource IDs.
+            let (id,depth_id)=if op==12{(encoded&0xffff_ffff,Some(encoded>>32))}else{(encoded,None)};
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
             if img.dimension.is_line() {
                 match op {
@@ -2172,11 +2175,23 @@ impl Store{
                     for (i,v) in color.iter().enumerate(){push[i*4..i*4+4].copy_from_slice(&v.to_ne_bytes());}
                     native.push(ImageCommand::Draw(img.handle,img.view,img.width,img.height,pipeline.pipeline,pipeline.layout,push,rect));
                 },
-                6=>{
-                    // [6, image, retail PSO, root buffer, byte offset, first<<32|count]
+                6|12=>{
+                    // [6/12, color or depth<<32|color, PSO, root buffer, offset, first<<32|count]
                     if !self.bda || !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let key=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
-                    if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
+                    if key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
+                    let depth=if let Some(did)=depth_id{
+                        if did==0||did==id||!matches!(key.depth_stencil,20|0x10014)||
+                            !(img.initialized||initialized.whole.contains(&id)){return Err(Error::Invalid);}
+                        let ds=self.images.get(&did).ok_or(Error::Invalid)?;
+                        if ds.format!=vk::Format::D32_SFLOAT_S8_UINT||ds.width!=img.width||ds.height!=img.height||
+                            ds.samples!=1||ds.dimension!=Plane||ds.depth!=1||
+                            !ds.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)||
+                            !(ds.initialized||initialized.whole.contains(&did)){return Err(Error::Invalid);}
+                        Some((ds.handle,ds.view))
+                    }else{
+                        if key.depth_stencil!=0{return Err(Error::Invalid);}None
+                    };
                     let count=e as u32;let first=(e>>32) as u32;
                     if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
                     let (size,physical_size)=if let Some(p)=self.placed.get(&b){
@@ -2197,7 +2212,7 @@ impl Store{
                     let old=img.initialized||initialized.whole.contains(&id);
                     // Do not invent a clear color for an undefined target.
                     // The title determines coverage; unrendered texels remain undefined.
-                    native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,count,first,old));
+                    native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,count,first,old,depth));
                     initialized.whole.insert(id);
                 },
                 _=>return Err(Error::Invalid)
@@ -2308,9 +2323,20 @@ impl Store{
                             vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,&push,None,None);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::RetailDraw(image,view,width,height,pipeline,layout,set,count,first,old)=>{
+                    ImageCommand::RetailDraw(image,view,width,height,pipeline,layout,set,count,first,old,depth)=>{
+                        let ds_barrier=|ds,old,new|{
+                            let range=vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH|vk::ImageAspectFlags::STENCIL).level_count(1).layer_count(1);
+                            let barriers=[vk::ImageMemoryBarrier2::default().image(ds).subresource_range(range).old_layout(old).new_layout(new)
+                                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                                .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                                .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));
+                        };
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                        crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,count,first,old);
+                        if let Some((ds,_))=depth{ds_barrier(ds,vk::ImageLayout::GENERAL,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);}
+                        crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,count,first,old,depth.map(|(_,v)|v));
+                        if let Some((ds,_))=depth{ds_barrier(ds,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);}
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
@@ -2325,13 +2351,14 @@ impl Store{
     // Provenance is conservative: full overwrite/clear invalidates a prior
     // retail draw, image copies propagate it. This is not a pixel-correctness proof.
     fn update_retail_provenance(&mut self,items:impl Iterator<Item=[u64;6]>)->Result<()> {
-        for [op,id,a,_,_,_] in items {
+        for [op,encoded,a,_,_,_] in items {
+            let id=if op==12{encoded&0xffff_ffff}else{encoded};
             if op==8{
                 let image=self.images.get(&id).ok_or(Error::Backend)?;
                 let f=crate::retail_format::by_vk(image.format).ok_or(Error::Backend)?;
                 println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
             }
-            let flag=match op{1|3|4|9|10|11=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6=>true,_=>continue};
+            let flag=match op{1|3|4|9|10|11=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6|12=>true,_=>continue};
             self.images.get_mut(&id).ok_or(Error::Backend)?.retail_drawn=flag;
         }Ok(())
     }
@@ -2341,7 +2368,7 @@ impl Store{
         raster.reset_draw_pool().map_err(|_|Error::Backend)
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
-        let draws=items.iter().filter(|r|r[0]==6).count();
+        let draws=items.iter().filter(|r|matches!(r[0],6|12)).count();
         if draws!=0{self.prepare_retail_draw_batch()?;}
         let mut initialized=ImageWrites::default();
         let native=self.plan_images(items,&mut initialized)?;
