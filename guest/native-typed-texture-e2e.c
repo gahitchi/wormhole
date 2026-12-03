@@ -10,7 +10,26 @@ int main(void){
     CHECK(wh_rpc_connect(&d.rpc));uint8_t b[544]={0},reply[8];
     const char *test_mode=getenv("WH_PUBLIC_TEXTURE_MODE");
     const int present=test_mode&&!strcmp(test_mode,"mixed-present");
-    const int depth_draw=test_mode&&!strcmp(test_mode,"mixed-depth-draw");
+    unsigned depth_profile=0;
+    if(test_mode){
+        if(!strcmp(test_mode,"mixed-depth-draw"))depth_profile=1;
+        else if(!strcmp(test_mode,"mixed-depth-lequal"))depth_profile=2;
+        else if(!strcmp(test_mode,"mixed-depth-greater"))depth_profile=3;
+        else if(!strcmp(test_mode,"mixed-depth-gequal"))depth_profile=4;
+        else if(!strcmp(test_mode,"mixed-depth-less-read"))depth_profile=5;
+        else if(!strcmp(test_mode,"mixed-depth-greater-read"))depth_profile=6;
+    }
+    const int depth_draw=depth_profile!=0;
+    if(depth_draw){
+        D3D12_DEPTH_STENCIL_DESC ds={0};ds.DepthEnable=TRUE;
+        const D3D12_COMPARISON_FUNC funcs[]={D3D12_COMPARISON_FUNC_LESS,D3D12_COMPARISON_FUNC_LESS_EQUAL,
+            D3D12_COMPARISON_FUNC_GREATER,D3D12_COMPARISON_FUNC_GREATER_EQUAL,D3D12_COMPARISON_FUNC_LESS,D3D12_COMPARISON_FUNC_GREATER};
+        for(unsigned i=0;i<6;i++){
+            ds.DepthFunc=funcs[i];ds.DepthWriteMask=i<4?D3D12_DEPTH_WRITE_MASK_ALL:D3D12_DEPTH_WRITE_MASK_ZERO;
+            CHECK(retail_depth_profile(&ds,DXGI_FORMAT_D32_FLOAT_S8X24_UINT)==i+1);
+        }
+        ds.StencilEnable=TRUE;CHECK(!retail_depth_profile(&ds,DXGI_FORMAT_D32_FLOAT_S8X24_UINT));
+    }
     const int raster=present||depth_draw||(test_mode&&!strcmp(test_mode,"mixed-raster"));
     const int depth=test_mode&&!strcmp(test_mode,"mixed-depth");
     const int msaa=test_mode&&!strcmp(test_mode,"mixed-msaa");
@@ -380,7 +399,8 @@ int main(void){
             uint8_t rgba[16];for(unsigned y=0;y<2;y++){
                 wh_put64(b,staging[2].id);wh_put64(b+8,y*256);wh_put32(b+16,sizeof(rgba));CALL(12,b,20,rgba,sizeof(rgba));
                 for(unsigned x=0;x<4;x++){
-                    CHECK(rgba[4*x]==(depth_draw?255:pass?0:255)&&rgba[4*x+1]==(pass?255:0)&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
+                    unsigned green=depth_draw&&depth_profile!=1&&depth_profile!=3?255:pass?255:0;
+                    CHECK(rgba[4*x]==(depth_draw?255:pass?0:255)&&rgba[4*x+1]==green&&rgba[4*x+2]==0&&rgba[4*x+3]==255);
                 }
             }
             if(present){
@@ -441,7 +461,8 @@ int main(void){
     if(depth)puts("V07 MIXED_DEPTH_E2E PASS clears=2 rejected=4 aspects=depth,stencil");
     if(msaa)puts("V07 MIXED_MSAA_E2E PASS samples=4 bytes=64 resolves=2 rejected=3");
     if(present)puts("V07 MIXED_PRESENT_E2E PASS native=2 external=2 bytes=128 rejected=2");
-    if(depth_draw)puts("V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1");
+    if(depth_profile==1)puts("V07 MIXED_DEPTH_DRAW_E2E PASS bytes=64 draws=4 submissions=2 depth_write=1 less_rejection=1");
+    else if(depth_draw)printf("V07 MIXED_DEPTH_PROFILE_E2E PASS profile=%u bytes=64 draws=4 submissions=2\n",depth_profile);
     else if(raster)puts("V07 MIXED_RASTER_E2E PASS bytes=64 draws=2 submissions=2 invalid_range_rejected=1");
     else if(external_buffer)puts("V07 MIXED_BUFFER_E2E PASS bytes=256 submissions=2 buffer_copies=3 rejected=4 guard_page=1");
     else if(mixed)puts("V07 MIXED_EXTERNAL_E2E PASS bytes=256 submissions=2 transitions=4 image_copies=2 buffer_copies=1 barrier=1");
