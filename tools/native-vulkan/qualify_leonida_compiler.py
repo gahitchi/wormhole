@@ -32,10 +32,14 @@ def require(condition, msg):
 
 
 def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest=hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024*1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
-def export(repo, target, *, deadline=None):
+def export(repo, target, *, deadline=None, _snapshot=None):
     """Materialize exact Git blobs, not archive or checkout filtered bytes.
 
     Attributes such as export-subst, export-ignore and EOL conversions
@@ -43,8 +47,13 @@ def export(repo, target, *, deadline=None):
     Preflight sizes using batch-check, then fetch unfiltered blob bytes
     in one bounded batch. Preserve executable modes from the pinned tree.
     """
-    modes = {}
-    inventory = source_inventory(repo, deadline, modes=modes)
+    if _snapshot is None:
+        modes = {}
+        inventory = source_inventory(repo, deadline, modes=modes)
+    else:
+        # Internal snapshot obtained from the exact pinned Git tree by
+        # reusable_export in this same invocation.
+        inventory, modes = _snapshot
     names = list(inventory)
     request = "".join(inventory[name] + "\n" for name in names).encode("ascii")
 
@@ -80,7 +89,9 @@ def export(repo, target, *, deadline=None):
         at += size
         require(len(raw) == size and data[at:at+1] == b"\n", "truncated compiler blob batch")
         at += 1
-        oid = hashlib.sha1(b"blob " + str(size).encode() + b"\0" + raw).hexdigest()
+        digest = hashlib.sha1(b"blob " + str(size).encode() + b"\0")
+        digest.update(raw)
+        oid = digest.hexdigest()
         require(oid == inventory[name], "compiler blob mismatch: " + name)
         dest = target / name
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -146,10 +157,17 @@ def verify_source_export(target, inventory, deadline):
                     and info.st_nlink == 1, "unexpected compiler file")
             total += info.st_size
             require(total <= 64 * 1024 * 1024, "compiler export size limit")
+            digest = hashlib.sha1(b"blob " + str(info.st_size).encode() + b"\0")
+            remaining = info.st_size
             with p.open("rb") as stream:
-                raw = stream.read(info.st_size + 1)
-            require(len(raw) == info.st_size, "compiler file size changed")
-            blob = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+                while remaining:
+                    require(deadline is None or time.monotonic() < deadline, "compiler verification deadline exceeded")
+                    raw = stream.read(min(remaining, 1024*1024))
+                    require(bool(raw), "compiler file size changed")
+                    digest.update(raw)
+                    remaining -= len(raw)
+                require(not stream.read(1), "compiler file size changed")
+            blob = digest.hexdigest()
             require(blob == inventory[relative], "compiler blob mismatch: " + relative)
             observed.add(relative)
     require(observed == set(inventory), "compiler export inventory mismatch")
@@ -191,7 +209,8 @@ def reusable_export(repo, cache, *, deadline=None):
                 and info.st_nlink == 1 and not info.st_mode & 0o077, "invalid compiler cache lock")
         # Git objects are immutable inputs to this operation; inventory
         # construction does not need the publication lock.
-        inventory = source_inventory(repo, deadline)
+        modes = {}
+        inventory = source_inventory(repo, deadline, modes=modes)
         acquire_cache_lock(stream, fcntl.LOCK_SH, deadline)
         if os.path.lexists(target):
             verify_source_export(target, inventory, deadline)
@@ -205,7 +224,7 @@ def reusable_export(repo, cache, *, deadline=None):
             return target, True
         with tempfile.TemporaryDirectory(prefix=".compiler-export-", dir=cache) as tmp:
             stage = pathlib.Path(tmp) / "source"
-            export(repo, stage, deadline=deadline)
+            export(repo, stage, deadline=deadline, _snapshot=(inventory, modes))
             verify_source_export(stage, inventory, deadline)
             stage.rename(target)
         return target, False
