@@ -250,6 +250,7 @@ static ULONG WINAPI release(Obj *o);
  * resurrection while a last Release is unregistering the owner. */
 static int typed_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_GUEST");return v&&strcmp(v,"1")==0;}
 static int typed_address_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_ADDRESS_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
+static int typed_mixed_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_MIXED");return typed_enabled()&&v&&strcmp(v,"1")==0;}
 static int typed_texture_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_RETAIL_TYPED_TEXTURE_SYNC");return typed_enabled()&&v&&strcmp(v,"1")==0;}
 static size_t retail_xg_bytes(const D3D12_RESOURCE_DESC *d);
 static int typed_tiled_shape(const D3D12_RESOURCE_DESC *d){
@@ -2219,7 +2220,13 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
     }
     int direct=l->allocator->type==D3D12_COMMAND_LIST_TYPE_DIRECT;
     int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7;
-    if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
+    const UINT compute_states=D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    int compute=typed_mixed_enabled()&&l->obj.parent->compute_enabled&&l->obj.vt==retail_list6_vt&&
+        l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&
+        !(before&~compute_states)&&!(after&~compute_states)&&
+        (words[0]==0||words[0]==2||words[0]==4||words[0]==5||words[0]==8||words[0]==9||words[0]==10);
+    if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
     l->ordered[l->ordered_count++]=(uint8_t)(128+l->image_count);
     ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;memcpy(op->words,words,48);op->before=before;op->after=after;
     addref(&image->obj);if(buffer)addref(&buffer->obj);return 1;
@@ -2806,7 +2813,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         ImageOp *op=&l->images[order-128];size_t k=0;
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
-        if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
+        if(states[k]!=op->before||op->image->mapped||!resource_resident(op->image)||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
         if(op->words[0]==6){
             Resource *r=op->buffer;
             if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||!backing_live(r)||
@@ -2868,6 +2875,38 @@ static HRESULT sync_xg_texture(Resource *r,int download){
     if(SUCCEEDED(hr)&&!download)hr=status(wh_rpc_call(&r->obj.parent->rpc,line?77:69,packet,bytes+8,NULL,0));
     free(packet);return hr;
 }
+/* Mixed external submissions use the same validated image transfer
+ * engine as the copy-only path. Preflight every row before any GPU work.
+ * Native-only buffer copies are admitted; external buffer copies, draws
+ * and legacy inline dispatches remain outside this bounded profile. */
+static HRESULT mixed_image_preflight(Device *d,const ImageOp *op){
+    unsigned kind=(unsigned)op->words[0];
+    if(!kind)return S_OK;
+    if(kind!=2&&kind!=4&&kind!=5&&kind!=8&&kind!=9&&kind!=10)return E_NOTIMPL;
+    Resource *a=op->image,*b=op->buffer;
+    if(!b||a==b||a->attachment_addressed||b->attachment_addressed||a->backing||b->backing||
+       a->retail_addressed||b->retail_addressed||a->reserved||b->reserved)return E_NOTIMPL;
+    if(b->xg_addressed&&kind!=5&&kind!=10)return E_INVALIDARG;
+    TypedSnapshot projected={0};projected.device=d;
+    if(a->xg_addressed){
+        projected.owners[0]=a;
+        if(kind==2||kind==8)projected.masks[0]|=1;
+        else projected.masks[1]|=1;
+    }
+    if(b->xg_addressed){projected.owners[1]=b;projected.masks[0]|=2;}
+    return typed_texture_preflight(&projected);
+}
+static void mixed_image_execute(Device *d,const ImageOp *op){
+    unsigned kind=(unsigned)op->words[0];if(!kind)return;
+    if(FAILED(mixed_image_preflight(d,op)))fatal("mixed image projection changed");
+    // Import destination contents too: partial subresource writes must
+    // preserve texels not touched by this transfer.
+    if(op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,0)))fatal("mixed image import failed");
+    if(op->buffer->xg_addressed&&FAILED(sync_xg_texture(op->buffer,0)))fatal("mixed source image import failed");
+    uint8_t wire[48];for(unsigned k=0;k<6;k++)wh_put64(wire+8*k,op->words[k]);
+    if(wh_rpc_call(&d->rpc,21,wire,sizeof(wire),NULL,0))fatal("mixed native image operation failed");
+    if(op->image->xg_addressed&&kind!=2&&kind!=8&&FAILED(sync_xg_texture(op->image,1)))fatal("mixed image writeback failed");
+}
 static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
@@ -2888,14 +2927,43 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // Import selected CBV intervals and supported complete textures at
     // point of use; publish UAV texels before the next ordered dispatch.
     // The operation is synchronous, not a persistent alias.
-    if(addressed_cbv||addressed_texture){
-        if(total_copy||total_image||typed_count!=total_dispatch)fatal("addressed CBV mixed submission unsupported");
+    int external_image=0;
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
+        ImageOp *op=&lists[i]->images[j];
+        if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external_image=1;
+    }
+    int mixed_external=typed_mixed_enabled()&&typed_count&&
+        (addressed_cbv||addressed_texture||external_image)&&(total_copy||total_image);
+    if(addressed_cbv||addressed_texture||mixed_external){
+        if(typed_count!=total_dispatch||((total_copy||total_image)&&!mixed_external))fatal("addressed CBV mixed submission unsupported");
+        if(mixed_external){
+            for(UINT i=0;i<count;i++){
+                List *l=lists[i];
+                for(unsigned j=0;j<l->image_count;j++)if(FAILED(mixed_image_preflight(d,&l->images[j])))fatal("mixed image preflight rejected");
+                for(unsigned j=0;j<l->count;j++){
+                    Copy *c=&l->copies[j];
+                    if(c->src->reserved||c->dst->reserved||c->src->mapped||c->dst->mapped||
+                       !resource_resident(c->src)||!resource_resident(c->dst)||
+                       c->src->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||c->dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+                       !range(c->src,c->so,c->n)||!range(c->dst,c->doff,c->n)||c->so%4||c->doff%4||c->n%4||
+                       (c->src==c->dst&&c->so<c->doff+c->n&&c->doff<c->so+c->n))fatal("mixed buffer copy preflight rejected");
+                }
+            }
+        }
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("addressed CBV queue wait failed");}
         unsigned synchronized=0,texture_uploads=0,texture_writes=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];uint8_t wire[56]={0};
             if(op==ORDER_GLOBAL_BARRIER){wh_put64(wire,WIRE_GLOBAL_BARRIER);}
-            else{
+            else if(mixed_external&&op<64){
+                Copy *c=&l->copies[op];
+                wh_put64(wire,16);wh_put64(wire+8,c->src->id);wh_put64(wire+16,c->so);
+                wh_put64(wire+24,c->dst->id);wh_put64(wire+32,c->doff);wh_put64(wire+40,c->n);
+                if(wh_rpc_call(&d->rpc,40,wire,sizeof(wire),NULL,0))fatal("mixed native buffer copy failed");
+                continue;
+            }else if(mixed_external&&op>=128&&op<192){
+                mixed_image_execute(d,&l->images[op-128]);continue;
+            }else{
                 if(op<64||op>=128)fatal("addressed CBV dispatch order");
                 ComputeDispatch *c=&l->dispatches[op-64];TypedSnapshot *t=c->typed;
                 if(!t)fatal("missing typed snapshot");
@@ -2930,6 +2998,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         queue->ticket=0;
         if(addressed_cbv)fprintf(stderr,"V07 TYPED_ADDRESS_CBV_SYNC count=%u dispatches=%llu\n",synchronized,(unsigned long long)total_dispatch);
         if(addressed_texture)fprintf(stderr,"V07 TYPED_ADDRESS_TEXTURE_SYNC uploads=%u writebacks=%u dispatches=%llu\n",texture_uploads,texture_writes,(unsigned long long)total_dispatch);
+        if(mixed_external)fprintf(stderr,"V07 TYPED_MIXED_EXTERNAL dispatches=%llu copies=%llu images=%llu barriers=%llu\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,(unsigned long long)total_barriers);
         return;
     }
     // External memory cannot be treated as a coherent native alias. In the
