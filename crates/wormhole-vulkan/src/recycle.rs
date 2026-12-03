@@ -55,6 +55,17 @@ impl Arena {
         self.pending.insert((last_use,id),a);
         Ok(())
     }
+    // Fast path for a caller that has already observed completion and does
+    // not have a separate resource-destruction callback (shared backing).
+    // If a deferred range is present, do not bypass its release callback.
+    pub(crate) fn release_completed(&mut self,id:u64,completed:u64)->Result<()>{
+        if completed<self.completed{return Err("completion counter regressed".into());}
+        if !self.pending.is_empty(){return Err("deferred retirement requires collection".into());}
+        let a=self.live.remove(&id).ok_or("stale or retired allocation")?;
+        self.completed=completed;
+        self.coalesce(a.offset,a.size);
+        Ok(())
+    }
     // Caller supplies a trusted completion counter for this arena's single queue,
     // and destroys the bound resource inside release before returning the range.
     pub fn collect(&mut self,completed:u64,mut release:impl FnMut(Allocation))->Result<usize>{
@@ -111,6 +122,48 @@ mod tests{
         assert_eq!(new.offset,descriptor.offset);
         assert_ne!(new.id,descriptor.id);
         assert!(!a.idle_except(reserved));
+    }
+    #[test]fn completed_release_matches_deferred_oracle(){
+        let mut fast=Arena::new(32768).unwrap();
+        let mut baseline=Arena::new(32768).unwrap();
+        let mut live=Vec::new();let mut seed=39u32;
+        for tick in 1..=8192u64{
+            seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            if !live.is_empty()&&seed%3==0{
+                let index=seed as usize%live.len();
+                let a:Allocation=live.swap_remove(index);
+                fast.release_completed(a.id,tick).unwrap();
+                baseline.retire(a.id,tick).unwrap();
+                baseline.collect(tick,|_|{}).unwrap();
+                assert!(fast.resolve(a.id).is_err());
+                assert!(fast.release_completed(a.id,tick).is_err());
+            }else{
+                let size=1+(seed>>16) as u64%512;
+                let align=1u64<<((seed>>8)%10);
+                let a=fast.allocate(size,align).ok();
+                let b=baseline.allocate(size,align).ok();
+                assert_eq!(a,b);
+                if let Some(a)=a{live.push(a);}
+            }
+            assert_eq!(fast.free,baseline.free);
+            assert_eq!(fast.by_size,baseline.by_size);
+            assert_eq!(fast.live,baseline.live);
+            assert_eq!(fast.completed,baseline.completed);
+        }
+    }
+    #[test]fn completed_release_rejects_pending_and_regressed_timeline(){
+        let mut a=Arena::new(128).unwrap();
+        let x=a.allocate(64,1).unwrap();
+        let y=a.allocate(64,1).unwrap();
+        a.retire(x.id,3).unwrap();
+        assert!(a.release_completed(y.id,3).is_err());
+        assert_eq!(a.resolve(y.id).unwrap(),y);
+        assert!(a.allocate(1,1).is_err());
+        assert_eq!(a.collect(3,|r|assert_eq!(r,x)).unwrap(),1);
+        assert!(a.release_completed(y.id,2).is_err());
+        assert_eq!(a.resolve(y.id).unwrap(),y);
+        a.release_completed(y.id,3).unwrap();
+        assert_eq!(a.allocate(128,1).unwrap().offset,0);
     }
     #[test]fn best_fit_preserves_large_extent(){
         let mut a=Arena::new(1024).unwrap();
