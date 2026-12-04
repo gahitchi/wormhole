@@ -472,6 +472,9 @@ pub fn retail_xg_read(id:u64,image:u64,original:&[u8],out:&mut [u8])->i32{
 pub fn retail_image_masks(id:u64,pipeline:u64,out:&mut [u32;2])->i32{
     status(||{*out=metadata_call(id,|s|s.image_binding_masks(pipeline))?;Ok(())})
 }
+pub fn retail_dispatch_profile(id:u64,pipeline:u64,out:&mut [u32;5])->i32{
+    status(||{*out=metadata_call(id,|s|s.typed_dispatch_profile(pipeline))?;Ok(())})
+}
 pub fn retail_typed_masks(id:u64,pipeline:u64,out:&mut [u32;3])->i32{
     status(||{*out=metadata_call(id,|s|s.typed_binding_masks(pipeline))?;Ok(())})
 }

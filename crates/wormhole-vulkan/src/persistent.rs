@@ -2476,6 +2476,24 @@ impl Store{
         if uniform!=0{return Err(Error::Invalid);}
         Ok([read,write])
     }
+    /// Explicit versioned dispatch requirements: the three physical table
+    /// masks followed by the low/high words of the inline initialization mask.
+    /// No guest value is accepted as evidence that a shader consumes it.
+    pub(crate) fn typed_dispatch_profile(&self,pipeline:u64)->Result<[u32;5]>{
+        let masks=self.typed_binding_masks(pipeline)?;
+        let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
+        let mut inline=0u32;
+        for r in plan.requirements(){
+            if let crate::retail_descriptor::Source::RootConstant{root_parameter}=r.source{
+                // Current independently admitted profile is one DWORD at
+                // parameter 1; its packed constant ordinal is zero.
+                if root_parameter!=1||inline!=0{return Err(Error::Invalid);}
+                inline=1;
+            }
+        }
+        Ok([masks[0],masks[1],masks[2],inline,0])
+    }
     pub(crate) fn typed_binding_masks(&self,pipeline:u64)->Result<[u32;3]>{
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
@@ -2503,7 +2521,9 @@ impl Store{
     pub(crate) fn capture_image_table_constants(&mut self,pipeline:u64,table:&[crate::descriptor::Key],
         mask:u64,words:&[u32;64])->Result<u64>{
         use crate::retail_descriptor::Source;
-        if !self.bda||mask!=1||words[1..].iter().any(|&v|v!=0){return Err(Error::Invalid);}
+        let profile=self.typed_dispatch_profile(pipeline)?;
+        let required=u64::from(profile[3])|(u64::from(profile[4])<<32);
+        if !self.bda||required!=1||mask!=required||words[1..].iter().any(|&v|v!=0){return Err(Error::Invalid);}
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
         if plan.requirements().iter().filter(|r|matches!(r.source,Source::RootConstant{..})).count()!=1{
@@ -5601,6 +5621,7 @@ void main(){imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(params.value));}
             s.retail_compute=Some(library);
             let pipe=s.retail_compute_create(&request)?;
             assert_eq!(s.typed_binding_masks(pipe)?,[0,1,0]);
+            assert_eq!(s.typed_dispatch_profile(pipe)?,[0,1,0,1,0]);
             let a=s.image_create_with_usage(4,2,2,5,None)?;
             let b=s.image_create_with_usage(4,2,2,5,None)?;
             let staging=s.create(256)?;

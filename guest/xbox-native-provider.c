@@ -3300,10 +3300,12 @@ static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch
     if(!x||!y||!z||x>65535||y>65535||z>65535||!root_equal(l->pipeline->root,l->compute_root)||!h||!l->args.table_handle)return E_INVALIDARG;
     uint64_t base=gpu_handle(h),handle=l->args.table_handle;
     if(!base||handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
-    uint8_t input[8+32*32]={0},masks[12],result[8];
+    uint8_t input[8+32*32]={0},masks[20],result[8];
     wh_put64(input,l->pipeline->id);
-    HRESULT hr=status(wh_rpc_call(&d->rpc,87,input,8,masks,sizeof(masks)));
+    HRESULT hr=status(wh_rpc_call(&d->rpc,115,input,8,masks,sizeof(masks)));
     if(FAILED(hr))return hr;
+    uint64_t required_constants=wh_get64(masks+12);
+    if(l->args.retail_mask!=required_constants)return E_INVALIDARG;
     uint32_t reads=wh_get32(masks),writes=wh_get32(masks+4),uniforms=wh_get32(masks+8),active=reads|writes|uniforms;
     if(!active||(reads&writes)||((reads|writes)&uniforms))return E_NOTIMPL;
     /* Xbox physical CBV records require separate guest-address/backing
@@ -3340,7 +3342,7 @@ static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch
         if(!image_dimension(r->desc.Dimension)||r->mapped||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed||!resource_resident(r))hr=E_NOTIMPL;
     }
     if(SUCCEEDED(hr)){
-        if(l->args.retail_mask){
+        if(required_constants){
             uint8_t packet[272+32*32]={0};
             wh_put64(packet,l->pipeline->id);wh_put64(packet+8,l->args.retail_mask);
             for(unsigned k=0;k<64;k++)wh_put32(packet+16+4*k,l->args.retail_values[k]);
