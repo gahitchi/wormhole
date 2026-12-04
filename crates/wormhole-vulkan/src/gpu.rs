@@ -2163,6 +2163,7 @@ pub(crate) struct RetailRaster{
     plan:Vec<crate::rootsig::DescriptorBinding>,limits:vk::PhysicalDeviceLimits,
     set_index:u32,register:u32,
     pipelines:BTreeMap<RetailRasterKey,vk::Pipeline>,alignment:u64,max_range:u64,draw_pool:vk::DescriptorPool,
+    pub(crate) input_spec:Option<crate::vertex_input::Spec>,pub(crate) input_layout:Option<crate::vertex_input::Layout>,
 }
 impl RetailRaster{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
@@ -2170,13 +2171,17 @@ impl RetailRaster{
         Self::new_with_keys(instance,physical,d,cache,root,vs,ps,&keys)
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
+        Self::new_with_input(instance,physical,d,cache,root,vs,ps,keys,None)
+    }
+    pub(crate) fn new_with_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],input:Option<crate::vertex_input::Spec>)->Result<Self>{
         let signature=crate::containers::root_signature(root)?;
+        if input.is_some()&&signature.flags&1==0{return Err("root does not allow input assembly".into());}
         if signature.parameters.is_empty(){
             if !signature.explicit_graphics_flags()||!signature.static_samplers.is_empty()||
                 !raster_inventory(vs,0)?.bindings.is_empty()||!raster_inventory(ps,4)?.bindings.is_empty(){
                 return Err("descriptor-free raster root mismatch".into());
             }
-            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,vec![],0,0);
+            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,vec![],0,0,input);
         }
         if signature.parameters.len()>1||signature.parameters.first().is_some_and(|p|matches!(p.binding,crate::rootsig::Binding::Address{kind:2,..})){
             use crate::rootsig::Binding;
@@ -2188,7 +2193,7 @@ impl RetailRaster{
             let plan=crate::rootsig::descriptor_plan(&signature,&uses)?;
             let first=plan.first().ok_or("empty multi-root raster plan")?;
             let (set_index,register)=(first.set,first.binding);
-            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register);
+            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input);
         }
         let (set_index,register,visibility)=retail_root(root)?;
         let coordinate=Some((set_index,register));
@@ -2204,12 +2209,15 @@ impl RetailRaster{
         if binding.source!=(BindingLocation::Address{parameter:0,flags:0}){
             return Err("retail draw requires root SRV address".into());
         }
-        Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register)
+        Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input)
     }
     fn new_with_plan(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,
-        vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32)->Result<Self>{
-        for key in keys{crate::stage_interface::link_raster_attachment(vs,ps,key.color)?;}
+        vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32,input_spec:Option<crate::vertex_input::Spec>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_properties(physical)};
+        let input_layout=input_spec.as_ref().map(|spec|crate::vertex_input::Layout::new(&spec.bindings,&spec.attributes,&props.limits,|format|
+            unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))).transpose()?;
+        let topology=input_spec.as_ref().map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+        for key in keys{crate::stage_interface::link_raster_vertex_attachment(vs,ps,key.color,input_layout.as_ref())?;}
         let layout_bindings=crate::retail_vk_descriptor::graphics_layout_bindings(&plan,&props.limits)?;
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
         unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
@@ -2230,7 +2238,7 @@ impl RetailRaster{
         let mut pipelines=BTreeMap::new();
         for &key in keys{
             if pipelines.contains_key(&key){continue;}
-            let pipeline=Self::create_variant(instance,physical,d,r.cache,layout,&stages,key)?;
+            let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,layout,&stages,key,input_layout.as_ref(),topology)?;
             r.pipelines.push(pipeline);pipelines.insert(key,pipeline);
         }
         let mut counts=BTreeMap::<i32,u32>::new();
@@ -2246,10 +2254,7 @@ impl RetailRaster{
         // Transfer the long-lived Vulkan objects out of the temporary scope.
         r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
         Ok(Self{device:d.clone(),layout,layouts,plan,limits:props.limits,set_index,register,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
-            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool})
-    }
-    fn create_variant(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey)->Result<vk::Pipeline>{
-        Self::create_variant_with_input(instance,physical,d,cache,layout,stages,key,None,vk::PrimitiveTopology::TRIANGLE_LIST)
+            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool,input_spec,input_layout})
     }
     fn create_variant_with_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey,
         input:Option<&crate::vertex_input::Layout>,topology:vk::PrimitiveTopology)->Result<vk::Pipeline>{
@@ -2277,7 +2282,7 @@ impl RetailRaster{
         Ok(pipeline)
     }
     pub(crate) fn ensure_variant(&mut self,instance:&Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],key:RetailRasterKey)->Result<()>{
-        crate::stage_interface::link_raster_attachment(vs,ps,key.color)?;
+        crate::stage_interface::link_raster_vertex_attachment(vs,ps,key.color,self.input_layout.as_ref())?;
         if self.pipelines.contains_key(&key){return Ok(());}
         if self.pipelines.len()>=256{return Err("retail state variant limit".into());}
         let d=&self.device;
@@ -2287,7 +2292,8 @@ impl RetailRaster{
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
-        let pipeline=Self::create_variant(instance,physical,d,r.cache,self.layout,&stages,key)?;
+        let topology=self.input_spec.as_ref().map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,self.layout,&stages,key,self.input_layout.as_ref(),topology)?;
         self.pipelines.insert(key,pipeline);Ok(())
     }
     // Store drains its timeline before calling this. The descriptor sets
@@ -2332,6 +2338,26 @@ impl RetailRaster{
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
             if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,set_index,sets,&[]);}
             d.cmd_draw(cb,count,1,first,0);d.cmd_end_rendering(cb);
+        }
+    }
+    pub(crate) fn record_input_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
+        pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],
+        buffers:&[(u32,vk::Buffer,u64)],index:Option<(vk::Buffer,u64,vk::IndexType,i32)>,
+        count:u32,instances:u32,first:u32,initialized:bool){
+        let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+        let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
+        let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(if initialized{vk::AttachmentLoadOp::LOAD}else{vk::AttachmentLoadOp::DONT_CARE}).store_op(vk::AttachmentStoreOp::STORE)];
+        unsafe{
+            d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments));
+            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
+            d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
+            if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,0,sets,&[]);}
+            for &(slot,buffer,offset) in buffers{d.cmd_bind_vertex_buffers(cb,slot,&[buffer],&[offset]);}
+            if let Some((buffer,offset,ty,base))=index{
+                d.cmd_bind_index_buffer(cb,buffer,offset,ty);d.cmd_draw_indexed(cb,count,instances,first,base,0);
+            }else{d.cmd_draw(cb,count,instances,first,0);}
+            d.cmd_end_rendering(cb);
         }
     }
     // The caller must retain the actual STORAGE_BUFFER allocation until this
