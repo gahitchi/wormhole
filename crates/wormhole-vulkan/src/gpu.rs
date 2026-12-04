@@ -2169,6 +2169,8 @@ pub(crate) struct RetailRaster{
     pub(crate) input_spec:Option<crate::vertex_input::Spec>,pub(crate) input_layout:Option<crate::vertex_input::Layout>,
     pub(crate) depth_state:Option<crate::graphics_state::DepthStencil>,
     pub(crate) extra_colors:Vec<RetailRasterKey>,
+    pub(crate) sampled_shapes:BTreeMap<(u32,u32),crate::shader_reflection::ImageShape>,
+    pub(crate) static_samplers:BTreeMap<usize,crate::retail_compute::NativeSampler>,
 }
 impl RetailRaster{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
@@ -2187,6 +2189,48 @@ impl RetailRaster{
     pub(crate) fn new_general(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],input:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<RetailRasterKey>)->Result<Self>{
         let signature=crate::containers::root_signature(root)?;
         if input.is_some()&&signature.flags&1==0{return Err("root does not allow input assembly".into());}
+        use crate::rootsig::Binding;
+        // The general table route preserves the translator's explicit
+        // space/register == set/binding convention. Cross-class collisions
+        // are rejected by reflection and the root plan; no ordinal guessing.
+        if !signature.static_samplers.is_empty()||signature.parameters.iter().any(|p|matches!(p.binding,Binding::Table(_))){
+            use crate::rootsig::{DescriptorKind,DescriptorUse,BindingLocation};
+            let mut uses=Vec::new();let mut shapes=BTreeMap::new();
+            for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
+                for b in raster_inventory(words,model)?.bindings{
+                    if b.count!=1||!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
+                        return Err("unsupported graphics table descriptor class or array".into());
+                    }
+                    if let Some(shape)=b.image{
+                        if shape.dim!=1||shape.depth!=0||shape.arrayed||shape.multisampled||shape.format!=0||shape.sampled_type!=1{
+                            return Err("graphics sampled image requires float 2D single-sample profile".into());
+                        }
+                        if shapes.insert((b.set,b.binding),shape).is_some_and(|old|old!=shape){return Err("graphics image shape mismatch across stages".into());}
+                    }
+                    uses.push(DescriptorUse{stage,kind:b.kind,space:b.set,register:b.binding,set:b.set,binding:b.binding});
+                }
+            }
+            let plan=crate::rootsig::descriptor_plan(&signature,&uses)?;
+            let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+            let mut samplers=BTreeMap::new();
+            for binding in &plan{
+                match binding.source{
+                    BindingLocation::StaticSampler{index}=>{
+                        if !samplers.contains_key(&index){
+                            let words=*signature.static_samplers.get(index).ok_or("missing static sampler")?;
+                            samplers.insert(index,crate::retail_compute::NativeSampler::graphics(d,words,&limits)?);
+                        }
+                    },
+                    BindingLocation::Table{flags:0,..} if binding.kind!=DescriptorKind::Sampler=>{},
+                    BindingLocation::Address{flags:0,..}=>{},
+                    _=>return Err("unsupported graphics descriptor source or flags".into()),
+                }
+            }
+            let (set,register)=plan.first().map_or((0,0),|b|(b.set,b.binding));
+            let mut raster=Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set,register,input,depth_state,extra_colors)?;
+            raster.sampled_shapes=shapes;raster.static_samplers=samplers;
+            return Ok(raster);
+        }
         if signature.parameters.is_empty(){
             if !signature.explicit_graphics_flags()||!signature.static_samplers.is_empty()||
                 !raster_inventory(vs,0)?.bindings.is_empty()||!raster_inventory(ps,4)?.bindings.is_empty(){
@@ -2265,7 +2309,7 @@ impl RetailRaster{
         // Transfer the long-lived Vulkan objects out of the temporary scope.
         r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
         Ok(Self{device:d.clone(),layout,layouts,plan,limits:props.limits,set_index,register,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
-            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool,input_spec,input_layout,depth_state,extra_colors})
+            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool,input_spec,input_layout,depth_state,extra_colors,sampled_shapes:BTreeMap::new(),static_samplers:BTreeMap::new()})
     }
     fn link_colors(vs:&[u32],ps:&[u32],key:RetailRasterKey,extra:&[RetailRasterKey],input:Option<&crate::vertex_input::Layout>)->Result<()>{
         let formats:Vec<_>=std::iter::once(key.color).chain(extra.iter().map(|k|k.color)).collect();
@@ -2342,11 +2386,15 @@ impl RetailRaster{
             buffer,offset,bytes:range,buffer_bytes:size,usage:vk::BufferUsageFlags::STORAGE_BUFFER}))?;
         Ok((pipeline,layout,sets[self.set_index as usize],self.set_index))
     }
-    pub(crate) fn draw_snapshot_views(&self,key:RetailRasterKey,resolve:impl FnMut(&crate::rootsig::DescriptorBinding)
+    pub(crate) fn draw_snapshot_views(&self,key:RetailRasterKey,mut resolve:impl FnMut(&crate::rootsig::DescriptorBinding)
         ->Option<crate::retail_vk_descriptor::GraphicsView>)->Result<(vk::Pipeline,vk::PipelineLayout,Vec<vk::DescriptorSet>)>{
         let pipeline=*self.pipelines.get(&key).ok_or("unknown retail raster key")?;
         let sets=if self.plan.is_empty(){vec![]}else{
-            unsafe{crate::retail_vk_descriptor::graphics_snapshot(&self.device,self.draw_pool,&self.layouts,&self.plan,&self.limits,resolve)?}
+            unsafe{crate::retail_vk_descriptor::graphics_snapshot(&self.device,self.draw_pool,&self.layouts,&self.plan,&self.limits,|binding|{
+                if let crate::rootsig::BindingLocation::StaticSampler{index}=binding.source{
+                    self.static_samplers.get(&index).map(|s|crate::retail_vk_descriptor::GraphicsView::Sampler(s.handle))
+                }else{resolve(binding)}
+            })?}
         };
         Ok((pipeline,self.layout,sets))
     }
