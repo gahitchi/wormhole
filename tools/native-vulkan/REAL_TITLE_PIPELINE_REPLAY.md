@@ -199,3 +199,16 @@ runtime admission are added by this census.
 ## Captured corpus: instruction boundaries and launch metadata
 
 All 30 incomplete programs have unique gap alignments, with 38 distinct omitted-word prefixes. The corpus now reports adjacent mnemonics and tests literal source selectors against the public RDNA2 encoding model. A separate LLVM disassembly must consume the entire proposed extended instruction, reproduce every byte, and agree on the mnemonic before a literal extension is counted as independently confirmed. Direct branch targets are reported without asserting that skipped bytes are unreachable from every entry point. The diagnostic helper also tests whether a dimension record starting 20 bytes before the executable agrees with PSV0, preserving both values and the original strict admission policy. No runtime code, shader substitution, or title-specific whitelist is added.
+
+## Physical metadata result and parser correction
+
+All 42 original compute containers corroborate the dimension triplet at
+code-20 against PSV0 (35 groups of 8x8x1, seven of 16x16x1). The extractor now
+selects a matching independently validated triplet for each variant, retains
+the legacy matching form, rejects absent/conflicting PSV0 in strict compute
+mode, and identifies the chosen source. The raw instruction gap probe had a
+stale variable name after the previous refactor; this is corrected and the
+embedded subprocess now has a CI plumbing regression gate. The earlier 14
+exact instruction decodes remain the latest successful decoder evidence.
+The host JIT's explicit wave64/64x1x1/LDS0 runtime gate is unchanged; correct
+workgroup dimensions alone do not establish native shader execution.

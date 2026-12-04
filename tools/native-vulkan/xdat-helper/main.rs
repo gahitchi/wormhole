@@ -32,15 +32,28 @@ fn inspect_record(b:&[u8])->Result<(u64,usize,Option<[u32;3]>),String>{
     let code=u64_at(desc,0)?;let size=u64_at(desc,8)?;
     if code<at.checked_add(descriptor_len).and_then(|n|n.checked_add(16)).ok_or("descriptor overflow")?||size==0||size%4!=0{return Err("invalid FSSM code region".into());}
     range(image,code-16,size.checked_add(16).ok_or("code overflow")?)?;
-    // Independently inspect a possible shifted dimension record. The
-    // first word may lie in the descriptor tail; it is only a hypothesis
-    // until the original PSV0 and native layout semantics corroborate it.
+    // Layout-6 slot-11 captures show XYZ at code-20, not code-12.
+    // Read the three words independently of the upstream preamble view.
+    // A shifted record is accepted only with matching explicit PSV0.
     let candidate=if layout==6&&index==11&&code>=20{
         let prefix=range(image,code-20,12)?;
         let dims=[u32_at(prefix,0)?,u32_at(prefix,4)?,u32_at(prefix,8)?];
         Some(dims)
     }else{None};
     Ok((layout,index,candidate))
+}
+fn valid_threads(t:[u32;3])->bool{
+    t.iter().all(|&n|n>0)&&t.into_iter().try_fold(1u32,|a,n|a.checked_mul(n)).is_some_and(|n|n<=1024)
+}
+/// Prefer independent agreement with explicit PSV0. Keep support for the
+/// previously qualified legacy preamble form, and never invent dimensions.
+fn choose_threads(legacy:Option<[u32;3]>,shifted:Option<[u32;3]>,psv:Option<[u32;3]>)->(Option<[u32;3]>,&'static str){
+    match psv{
+        Some(t) if valid_threads(t)&&shifted==Some(t)=>(Some(t),"code_minus_20_psv0"),
+        Some(t) if valid_threads(t)&&legacy==Some(t)=>(Some(t),"legacy_preamble_psv0"),
+        Some(_)=>(None,"unresolved"),
+        None=>(None,"unresolved"),
+    }
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args=std::env::args_os().skip(1);
@@ -71,11 +84,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if used>MAX_OUTPUT||p.isa.is_empty()||!p.isa_data.starts_with(&p.isa){return Err("decoded code budget or identity".into());}
         let threads=if stage==5&&layout==6&&slot==11{
             let [_,x,y,z]=p.preamble;
-            if x==0||y==0||z==0||x.checked_mul(y).and_then(|n|n.checked_mul(z)).filter(|&n|n<=1024).is_none(){
-                if !diagnostic{return Err("invalid compute preamble dimensions".into());}
-                issues.push("invalid_compute_preamble_dimensions");
-                None
-            }else{Some([x,y,z])}
+            valid_threads([x,y,z]).then_some([x,y,z])
         }else{None};
         let lds=fssm::compute_lds_bytes(b);
         results.push((p,layout,slot,threads,lds,shifted));
@@ -89,38 +98,45 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         let body=range(&bytes,c.offset as u64,c.size as u64)?;
         if stage==5{
             psv_threads=tuxbox_dxbc::compute_threads(body);
-            match psv_threads{
-                None=>{
-                    if !diagnostic{return Err("invalid compute PSV0".into());}
-                    issues.push("invalid_compute_psv0");
-                }
-                Some(t) if results.iter().any(|r|r.3!=Some(t))=>{
-                    if !diagnostic{return Err("conflicting PSV0 and FSSM workgroup dimensions".into());}
-                    issues.push("conflicting_psv0_fssm_dimensions");
-                }
-                Some(_)=>{}
+            if psv_threads.is_none_or(|t|!valid_threads(t)){
+                psv_threads=None;
+                if !diagnostic{return Err("invalid compute PSV0".into());}
+                issues.push("invalid_compute_psv0");
             }
         }
     }
-    // All parsing happens before output publication. CLI wrapper uses a
-    // private temporary directory and atomically renames the final package.
-    fs::create_dir(&out)?;
+    // Resolve the original metadata for every variant before publishing any
+    // bytes. Shifted-only records without corroborating PSV0 are rejected.
+    let mut resolved=Vec::with_capacity(results.len());
+    for (_,layout,slot,legacy,_,shifted) in &results{
+        let selected=if stage==5&&*layout==6&&*slot==11{
+            choose_threads(*legacy,*shifted,psv_threads)
+        }else{(None,"not_compute_layout6")};
+        if stage==5&&selected.0.is_none(){
+            if !diagnostic{return Err("unresolved compute launch dimensions".into());}
+            issues.push("compute_fssm_threads_unverified");
+        }
+        resolved.push(selected);
+    }
     if diagnostic&&stage==5&&psv_threads.is_none(){issues.push("compute_psv0_threads_unverified");}
-    if diagnostic&&stage==5&&results.iter().any(|r|r.3.is_none()){issues.push("compute_fssm_threads_unverified");}
+    // All parsing happens before output publication.
+    fs::create_dir(&out)?;
     issues.sort_unstable();issues.dedup();
     let t=psv_threads.map(|t|format!("{t:?}")).unwrap_or_else(||"null".into());
     let issues_json=issues.iter().map(|s|format!("\"{s}\"")).collect::<Vec<_>>().join(",");
     let mut manifest=format!("{{\"stage\":{stage},\"diagnostic_only\":{diagnostic},\"psv_threads\":{t},\"metadata_issues\":[{issues_json}],\"variants\":[");
-    for (i,(p,layout,slot,threads,lds,shifted)) in results.iter().enumerate(){
+    for (i,(p,layout,slot,legacy,lds,shifted)) in results.iter().enumerate(){
+        let (threads,thread_source)=resolved[i];
         fs::write(out.join(format!("{i}.isa.bin")),&p.isa)?;
         fs::write(out.join(format!("{i}.data.bin")),&p.isa_data)?;
         let t=threads.map(|t|format!("{t:?}")).unwrap_or_else(||"null".into());
         let l=lds.map(|n|n.to_string()).unwrap_or_else(||"null".into());
-        let shifted=if diagnostic{*shifted}else{None};
+        let legacy_json=legacy.map(|d|format!("{d:?}")).unwrap_or_else(||"null".into());
+        let shifted=*shifted;
         let shifted_json=shifted.map(|d|format!("{d:?}")).unwrap_or_else(||"null".into());
-        let shifted_match=diagnostic&&shifted.is_some()&&shifted==psv_threads;
+        let shifted_match=shifted.is_some()&&shifted==psv_threads;
         if i!=0{manifest.push(',');}
-        manifest.push_str(&format!("{{\"index\":{i},\"layout\":{layout},\"slot\":{slot},\"preamble\":{:?},\"threads\":{t},\"lds_bytes\":{l},\"shifted_dimensions\":{shifted_json},\"shifted_matches_psv\":{shifted_match},\"isa_bytes\":{},\"data_bytes\":{}}}",p.preamble,p.isa.len(),p.isa_data.len()));
+        manifest.push_str(&format!("{{\"index\":{i},\"layout\":{layout},\"slot\":{slot},\"preamble\":{:?},\"threads\":{t},\"thread_source\":\"{thread_source}\",\"legacy_dimensions\":{legacy_json},\"lds_bytes\":{l},\"shifted_dimensions\":{shifted_json},\"shifted_matches_psv\":{shifted_match},\"isa_bytes\":{},\"data_bytes\":{}}}",p.preamble,p.isa.len(),p.isa_data.len()));
     }
     manifest.push_str("]}\n");fs::write(out.join("manifest.json"),manifest)?;
     println!("V06 XDAT EXTRACT PASS variants={}",results.len());

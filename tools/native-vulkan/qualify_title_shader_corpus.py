@@ -191,7 +191,8 @@ def variants(role,blob,temp,args):
                                     helper_sha256=binary_hash,diagnostic_only=manifest.get("diagnostic_only",False),
                                     metadata_issues=manifest.get("metadata_issues",[]),psv_threads=manifest.get("psv_threads"),
                                     fssm_threads=v.get("threads"),preamble=v.get("preamble"),lds_bytes=v.get("lds_bytes"),
-                                    shifted_dimensions=v.get("shifted_dimensions"),shifted_matches_psv=v.get("shifted_matches_psv",False))))
+                                    shifted_dimensions=v.get("shifted_dimensions"),shifted_matches_psv=v.get("shifted_matches_psv",False),
+                                    thread_source=v.get("thread_source"),legacy_dimensions=v.get("legacy_dimensions"))))
         return out
     native=[p[tag] for tag in (b"FSPX",b"ACCC") if tag in p and p[tag].startswith(b"FSPX")]
     require(len(native)==1,"no unique supported native code section")
@@ -309,7 +310,7 @@ if exact:pathlib.Path(sys.argv[5]).write_text(listing)
 # Byte offsets/counts are evidence; no original instruction bytes are printed.
 print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,
                       first_mismatch_offset=None if actual==raw else prefix,
-                      instructions=len(enc),gap_inventory=gap_inventory(raw,segments) if not exact else
+                      instructions=len(matches),gap_inventory=gap_inventory(raw,segments) if not exact else
                       dict(status="complete",gaps=[]))))"""
 
 def probe(upstream,code,mcpu,wave,work):
@@ -318,7 +319,13 @@ def probe(upstream,code,mcpu,wave,work):
     proc=subprocess.run([sys.executable,"-I","-B","-c",PROBE,str(upstream/"tools"),str(src),
                          mcpu,str(wave),str(listing)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
     if proc.returncode:
-        return dict(exact=False,failure="decoder_process_rejected"),None
+        # Do not expose instruction bytes or full tracebacks in receipts.
+        stderr=proc.stderr.decode("utf-8",errors="replace")
+        match=re.search(r"(?m)^(\w+(?:Error|Exception)):",stderr)
+        undefined=re.search(r"name '([A-Za-z_][A-Za-z0-9_]*)' is not defined",stderr)
+        return dict(exact=False,failure="decoder_process_rejected",decoder_exit=proc.returncode,
+                    decoder_exception=match.group(1) if match else None,
+                    undefined_name=undefined.group(1) if undefined else None),None
     report=json.loads(proc.stdout)
     if report["exact"]:
         require(listing.is_file(),"decoder exact result omitted listing")
@@ -502,7 +509,8 @@ def main():
             if row["role"]=="cs":
                 profile=json.dumps(dict(preamble=attempt.get("preamble"),psv_threads=attempt.get("psv_threads"),
                     fssm_threads=attempt.get("fssm_threads"),lds_bytes=attempt.get("lds_bytes"),
-                    shifted_dimensions=attempt.get("shifted_dimensions"),shifted_matches_psv=attempt.get("shifted_matches_psv",False)),sort_keys=True)
+                    shifted_dimensions=attempt.get("shifted_dimensions"),shifted_matches_psv=attempt.get("shifted_matches_psv",False),
+                    thread_source=attempt.get("thread_source"),legacy_dimensions=attempt.get("legacy_dimensions")),sort_keys=True)
                 if profile not in profiles:
                     profiles.add(profile);metadata[profile]+=1
                     dimensions[str(attempt.get("psv_threads"))]+=1
@@ -526,5 +534,31 @@ def main():
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
     return 0 if not a.diagnose_metadata and all(not r.get("failure") and any(a.get("exact") for a in r["attempts"]) for r in rows) and len(rows)==len(corpus) else 1
 
+def self_test_probe():
+    # Process/receipt plumbing only, not a shader decoder or rendering test.
+    # Exercise both JSON paths so errors in the embedded Python subprocess
+    # cannot be hidden behind a passing py_compile of the outer file.
+    with tempfile.TemporaryDirectory() as name:
+        t=Path(name);up=t/"upstream";tools=up/"tools";tools.mkdir(parents=True)
+        stub=tools/"rdna2_decode.py"
+        stub.write_text("def disasm_bytes(raw, **kw):\n"
+                        "    return ('s_nop 0 ; encoding: [0x00,0x00,0x80,0xbf]\\n', int(len(raw)!=4))\n")
+        d=t/"exact";d.mkdir()
+        report,listing=probe(up,bytes.fromhex("000080bf"),"gfx1013",32,d)
+        require(report.get("exact") and report.get("instructions")==1 and listing is not None,"exact probe plumbing")
+        d=t/"gap";d.mkdir()
+        report,listing=probe(up,bytes.fromhex("000080bf12345678"),"gfx1013",32,d)
+        require(report.get("failure")=="invalid_instruction" and report.get("gap_inventory",{}).get("status")=="unique_alignment"
+                and report["gap_inventory"]["gaps"][0]["offset"]==4 and listing is None,"gap probe plumbing")
+        stub.write_text("def disasm_bytes(raw, **kw):\n    return missing_name\n")
+        d=t/"error";d.mkdir()
+        report,listing=probe(up,bytes.fromhex("000080bf"),"gfx1013",32,d)
+        require(report.get("decoder_exception")=="NameError" and report.get("undefined_name")=="missing_name"
+                and listing is None,"subprocess error plumbing")
+    print("V07 CORPUS_PROBE_PLUMBING PASS exact=1 gap=1 error=1")
+
 if __name__=="__main__":
-    raise SystemExit(main())
+    if sys.argv[1:]==["--self-test"]:
+        self_test_probe()
+    else:
+        raise SystemExit(main())
