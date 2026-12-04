@@ -9,8 +9,9 @@ import argparse
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
+import shutil
 import subprocess
 import sys
 
@@ -48,6 +49,30 @@ def modules(checkout):
     sys.path.insert(0,str(checkout/"tools/native-vulkan"))
     import observe_v07_slot71 as old
     return old
+
+def replace_graphics(records,hashes,auto,expected,bundle,old):
+    # The previous observer verified the original sealed bundle. This is a
+    # separately qualified PE provider, not a byte-identical bundle member.
+    name="d3d12_xs.dll"
+    matches=[i for i,r in enumerate(records) if r["name"].casefold()==name]
+    require(len(matches)==1,"missing or duplicate original graphics provider")
+    index=matches[0]
+    row=records[index]
+    require(row["name"]==name and row["kind"]=="provider","invalid original graphics record")
+    manifest=load(bundle/"manifest.json")
+    original=verified(Path(row["source"]),hashes[name])
+    require(hashes[name]==manifest["files"]["d3d12_xs_native.dll"],
+            "original graphics provider does not match verified bundle")
+    candidate=verified(auto/"guest"/name,expected["guest/"+name])
+    abi=manifest.get("provider_abi",old.production.overlay.LEGACY_ABI)
+    check=old.production.overlay.native_exports
+    require(check(original,abi=abi)==check(candidate,abi=abi),
+            "candidate graphics export ABI mismatch")
+    st=candidate.stat()
+    result=[dict(r) for r in records]
+    result[index]=dict(row,source=str(candidate),device=st.st_dev,inode=st.st_ino,
+                       size=st.st_size,mtime_ns=st.st_mtime_ns)
+    return result,dict(hashes,**{name:expected["guest/"+name]})
 
 def replace_xmem(records,hashes,auto,expected):
     result=[dict(r) for r in records]
@@ -88,8 +113,14 @@ def inputs(a,old):
         require(guest.count(marker)==1,"missing GPU qualification marker")
     cfg,records,hashes,bundle,compiler=old.verified_inputs(
         a.run,a.baseline,a.control,SUMMARY,MANIFEST)
-    require(q["sha256"]["guest/d3d12_xs.dll"]==hashes["d3d12_xs.dll"],
-            "graphics provider differs from accepted title inputs")
+    # Pin the independently tested newer guest to the same host revision.
+    full=load(RECEIPTS/"2b3c4bc-full-xmem-hardware.json")
+    require(full["passed"] is True and full["production_authorized"] is False
+            and full["guest_revision"]=="2b3c4bc04cfb97472f0705bb87989a9ff2293576"
+            and full["native_host_revision"]==q["native_host_revision"]==old.REVISION
+            and full["sha256"]["forwarder/d3d12_xs.dll"]==q["sha256"]["guest/d3d12_xs.dll"],
+            "candidate graphics provenance mismatch")
+    records,hashes=replace_graphics(records,hashes,a.auto,q["sha256"],bundle,old)
     require(hashes["xmem.dll"]==q["sha256"]["guest/wh_actual_xmem.dll"],
             "actual XMem differs from accepted title inputs")
     records,hashes=replace_xmem(records,dict(hashes),a.auto,q["sha256"])
@@ -118,18 +149,54 @@ def worker(a,old):
     old.runtime.configure(env,True)
     old.observation.diagnostic_environment(out,env,True)
     env["TUXBOX_WINE_PACKAGE_DRIVE"]=str(stage)
+    # Re-run the previously qualified retail control against precisely the
+    # substituted graphics DLL and private runtime before touching the title.
+    control_dir=out/"retail-input"
+    control_dir.mkdir(mode=0o700,exist_ok=False)
+    shutil.copyfile(a.control/"retail-device.exe",control_dir/"retail-device.exe")
+    shutil.copyfile(stage/"d3d12_xs.dll",control_dir/"d3d12_xs.dll")
+    def check_retail():
+        verified(control_dir/"retail-device.exe",old.CONTROL)
+        verified(control_dir/"d3d12_xs.dll",hashes["d3d12_xs.dll"])
+    control_env=dict(env,WORMHOLE_NATIVE_XG_CONTROL="1",
+        WORMHOLE_RETAIL_CONTROL_XMEM="Z:"+str(PureWindowsPath(stage/"xmem.dll")))
+    for name in ("WORMHOLE_WINE_VM_ACTIVATE","WORMHOLE_NATIVE_RETAIL_PSO",
+                 "WORMHOLE_NATIVE_RETAIL_COMPUTE","WORMHOLE_NATIVE_COMPILER_TIMINGS",
+                 "WORMHOLE_NATIVE_PIPELINE_TIMINGS"):
+        control_env.pop(name,None)
+    control_env["WINEDLLOVERRIDES"]+=";mscoree=d;mshtml=d"
+    host_markers=[old.GPU,old.BACKEND]
+    for alignment in (0,4096):
+        for direction in ("UPLOAD","READBACK"):
+            host_markers.append(f"V07 MVP_LINEAR_1D_{direction} format=29 requested={alignment} storage=1024")
     try:
+        check_retail()
+        retail=old.sup.run_peer(bundle/"native-host",control_dir/"retail-device.exe",bundle,
+            out/"retail-control",control_env,str(wine),str(server),
+            marker="V07 retail addressed raw SRV and UAV passed",
+            guest_markers=("V07_MVP_LINEAR_1D_CONTROL=PASS requested=0,4096 payload_each=1024",
+                "V07_LINEAR_1D_ADDRESS_SRV=PASS kind=8 bytes=32 requested=0,4096",
+                "V07_STRUCTURED_SRV_CONTROL=PASS slots=70,18 stride=2048,12 records=1,3"),
+            host_markers=host_markers,guard=old.sample,timeout=180)
+        require(retail["passed"] is True,"retail provider regression failed")
+        check_retail()
+        old.observation.check_stage(stage,records,hashes)
         old.sup.run_peer(bundle/"native-host",stage/cfg["entry"],bundle,out/"execution",env,
             str(wine),str(server),marker=None,observe=True,guard=old.sample,
             host_markers=(old.GPU,old.BACKEND),timeout=min(a.timeout,cfg["timeout"]))
     finally:
         old.observation.check_stage(stage,records,hashes)
         inputs(a,old)
+        check_retail()
 
 def summary(out,old,rc):
     result=dict(scope="bounded_private_wine_initialization_observation",
                 namespace_exit=rc,title_started=False,gameplay_verified=False,
                 production_authorized=False)
+    retail=out/"retail-control/supervision.json"
+    if retail.is_file():
+        r=load(retail)
+        result["retail_control"]={k:r.get(k) for k in ("passed","phase","guest_exit","host_exit","failure")}
     d=out/"execution"
     if (d/"supervision.json").is_file():
         s=load(d/"supervision.json")
@@ -199,7 +266,7 @@ def main():
     rc=None
     try:
         with (a.out/"namespace.log").open("wb") as log:
-            rc=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=a.timeout+300).returncode
+            rc=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,timeout=a.timeout+600).returncode
     finally:
         summary(a.out,old,rc)
     raise SystemExit(rc)
