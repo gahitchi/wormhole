@@ -2682,7 +2682,14 @@ impl Store{
         if extra.is_empty()||extra.len()>7||extra.iter().any(|k|k.depth_stencil!=0||k.formats().is_err()){return Err(Error::Invalid);}
         self.retail_graphics_create_request(data,key,input.map(crate::vertex_input::InputRequest::Named),depth,extra)
     }
+    pub(crate) fn retail_graphics_create_profile(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::NamedSpec>,depth:Option<crate::graphics_state::DepthStencil>,extra:Vec<crate::gpu::RetailRasterKey>,profile:crate::graphics_state::RasterProfile)->Result<u64>{
+        if extra.len()>7||extra.iter().any(|k|k.depth_stencil!=0||k.formats().is_err()){return Err(Error::Invalid);}
+        self.retail_graphics_create_request_profile(data,key,input.map(crate::vertex_input::InputRequest::Named),depth,extra,profile)
+    }
     fn retail_graphics_create_request(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::InputRequest>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<crate::gpu::RetailRasterKey>)->Result<u64>{
+        self.retail_graphics_create_request_profile(data,key,input,depth_state,extra_colors,Default::default())
+    }
+    fn retail_graphics_create_request_profile(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::InputRequest>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<crate::gpu::RetailRasterKey>,profile:crate::graphics_state::RasterProfile)->Result<u64>{
         if !self.graphics || key.formats().is_err(){return Err(Error::Invalid);}
         let color=key.color;let depth_stencil=key.depth_stencil;
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
@@ -2696,7 +2703,7 @@ impl Store{
         // path never clones shader blobs or invokes the compiler again.
         let normalized=if let Some(p)=existing{normalize(p)?}else{None};
         let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|
-            (existing.is_some()&&matches(p)&&r.input_spec==normalized&&r.depth_state==depth_state&&r.extra_colors==extra_colors).then_some(i)){
+            (existing.is_some()&&matches(p)&&r.input_spec==normalized&&r.depth_state==depth_state&&r.extra_colors==extra_colors&&r.profile==profile).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2733,7 +2740,7 @@ impl Store{
             self.reserve_raster_family(bytes)?;
             let index=self.retail_next_family;
             let next=index.checked_add(1).ok_or(Error::Limit)?;
-            let raster=crate::gpu::RetailRaster::new_general(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key],input,depth_state,extra_colors)
+            let raster=crate::gpu::RetailRaster::new_profile(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key],input,depth_state,extra_colors,profile)
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
             self.retail_rasters.insert(index,(package,raster));
             self.retail_next_family=next;self.retail_bytes+=bytes;
@@ -2788,7 +2795,8 @@ impl Store{
         for p in parts{request.extend(p);}
         let depth_state=raster.depth_state;
         let extra_colors=raster.extra_colors.clone();
-        self.retail_graphics_create_request(&request,key,Some(crate::vertex_input::InputRequest::Explicit(spec)),depth_state,extra_colors)
+        let profile=raster.profile;
+        self.retail_graphics_create_request_profile(&request,key,Some(crate::vertex_input::InputRequest::Explicit(spec)),depth_state,extra_colors,profile)
     }
     /// Resolve guest logical extent separately from native backing extent.
     /// Placed buffers may share one VkBuffer (including an arena offset).
@@ -2877,7 +2885,7 @@ impl Store{
         let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
         let layout=raster.input_layout.as_ref();
         let img=self.images.get(&request.image).ok_or(Error::Invalid)?;
-        if img.dimension!=Plane||img.depth!=1||img.samples!=1||(key.depth_stencil!=0)!=depth.is_some()||
+        if img.dimension!=Plane||img.depth!=1||img.samples!=raster.profile.samples()||(key.depth_stencil!=0)!=depth.is_some()||
             key.formats().map_err(|_|Error::Invalid)?.0!=img.format||
             !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
         // Render target identity is immutable during submission. Require a
@@ -3049,7 +3057,7 @@ impl Store{
         if !self.graphics||!depth.is_finite()||!(0.0..=1.0).contains(&depth)||stencil>255{return Err(Error::Invalid);}
         self.drain()?;
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
-        if img.dimension!=Plane||img.depth!=1||img.samples!=1||!img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
+        if img.dimension!=Plane||img.depth!=1||!img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
         let (image,view,width,height,old,aspects)=(img.handle,img.view,img.width,img.height,img.initialized,Self::depth_aspects(img.format));
         if !aspects.contains(vk::ImageAspectFlags::STENCIL)&&stencil!=0{return Err(Error::Invalid);}
         self.submit(|d,cb|{
