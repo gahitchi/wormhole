@@ -75,7 +75,7 @@ typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT form
 typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
-typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; } InputSnapshot;
+typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; } InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
 #define WH_DEPTH_CLEAR_OP UINT64_C(4097)
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; GraphicsArgs graphics; InputSnapshot *input; } ImageOp;
@@ -3326,21 +3326,21 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
 static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance,int indexed){
     Pipeline *p=l->pipeline;Resource *target=l->target;
     D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
-    if(!input_enabled(l->obj.parent)||!p||(!p->input&&!p->depth_active&&!p->extra_count)||!target||!root_equal(p->root,l->root)||
+    if(!input_enabled(l->obj.parent)||!p||!p->retail_raster||!target||!root_equal(p->root,l->root)||
        !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=1||p->format!=target->desc.Format||p->extra_count!=l->extra_count||
        (p->depth_active?!native_depth_owned(l->depth_target)||retail_depth_format(l->depth_target->desc.Format)!=p->depth_format:l->depth_target!=NULL)||
        (l->topology!=4&&(l->topology!=5||!p->input))||(!p->input&&indexed)||
        !l->has_viewport||!l->has_scissor||(!indexed&&base)||
-       v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)target->desc.Width||v.Height!=(float)target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
-       r.left!=0||r.top!=0||r.right!=(LONG)target->desc.Width||r.bottom!=(LONG)target->desc.Height||
+       !isfinite(v.TopLeftX)||!isfinite(v.TopLeftY)||!isfinite(v.Width)||!isfinite(v.Height)||v.Width<=0||v.Height<=0||
+       !isfinite(v.MinDepth)||!isfinite(v.MaxDepth)||v.MinDepth<0||v.MaxDepth>1||v.MinDepth>v.MaxDepth||r.left>r.right||r.top>r.bottom||
        l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return;}
     for(UINT i=0;i<l->extra_count;i++){
         Resource *t=l->extra_targets[i];
         if(!barrier_image_owned(t)||t->desc.Format!=p->extra_formats[i]){l->error=E_INVALIDARG;return;}
     }
     InputSnapshot *s=calloc(1,sizeof(*s));if(!s){l->error=E_OUTOFMEMORY;return;}
-    s->refs=1;s->device=l->obj.parent;
+    s->refs=1;s->device=l->obj.parent;s->viewport=v;s->scissor=r;
     s->extra_count=l->extra_count;for(UINT i=0;i<s->extra_count;i++){s->extra[i]=l->extra_targets[i];addref(&s->extra[i]->obj);}
     s->depth=l->depth_target;s->stencil_ref=l->stencil_ref;if(s->depth)addref(&s->depth->obj);
     WhInputDraw *d=&s->draw;d->image=target->id;d->pipeline=p->id;d->count=count;d->instances=instances;d->first=first;d->base_vertex=base;d->first_instance=start_instance;
@@ -3367,7 +3367,7 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
         if(!input_buffer(b)||offset>=b->desc.Width)goto invalid;
         d->roots[d->root_count++]=(WhInputRoot){i,b->id,offset};
     }
-    uint8_t wire[WH_INPUT_DRAW_MAX];if(!wh_ia_draw_profile(d,wire,sizeof(wire),p->depth_active||p->extra_count))goto invalid;
+    uint8_t wire[WH_INPUT_DRAW_MAX];if(!wh_ia_draw_profile(d,wire,sizeof(wire),1))goto invalid;
     if(p->input){
         wh_put32(specialization+12,d->view_count);
         l->error=status(wh_rpc_call(&s->device->rpc,103,specialization,16+8*d->view_count,reply,8));
@@ -3393,7 +3393,7 @@ void WINAPI WhNativeInputDrawIndexed(List *l,UINT count,UINT instances,UINT firs
 static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT instance){
     if(!graphics_recording(l))return;
     if(l->target&&l->target->desc.SampleDesc.Count!=1){l->error=E_NOTIMPL;return;}
-    if(l->pipeline&&(l->pipeline->input||l->pipeline->depth_active||l->pipeline->extra_count)){record_input_draw(l,vertices,instances,first,0,instance,0);return;}
+    if(l->pipeline&&l->pipeline->retail_raster&&input_enabled(l->obj.parent)&&(l->pipeline->depth_format==DXGI_FORMAT_UNKNOWN||l->pipeline->depth_active)){record_input_draw(l,vertices,instances,first,0,instance,0);return;}
     if(l->pipeline&&l->pipeline->retail_raster){
         D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
         // Narrow first draw profile: one full-target viewport/scissor, no
@@ -3734,7 +3734,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         }
         if(op->words[0]==WH_INPUT_IMAGE_OP){
             InputSnapshot *s=op->input;
-            if(!s||!op->pipeline||(!op->pipeline->input&&!op->pipeline->depth_active&&!op->pipeline->extra_count)||
+            if(!s||!op->pipeline||!op->pipeline->retail_raster||
                s->draw.pipeline!=(s->variant?s->variant:op->pipeline->id)||
                s->draw.image!=op->image->id||!barrier_image_owned(op->image))fatal("invalid input draw snapshot");
             if(s->extra_count!=op->pipeline->extra_count)fatal("MRT snapshot count mismatch");
@@ -4224,11 +4224,16 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                     uint8_t clear_wire[16];wh_put64(clear_wire,image_op->image->id);wh_put32(clear_wire+8,(UINT)image_op->words[2]);wh_put32(clear_wire+12,(UINT)image_op->words[3]);
                     if(wh_rpc_call(&d->rpc,105,clear_wire,16,NULL,0))fatal("native depth clear failed");
                 }else{
-                    uint8_t draw_wire[72+WH_INPUT_DRAW_MAX]={0};size_t prefix=input->extra_count?16+8*input->extra_count:input->depth?16:0;
+                    uint8_t draw_wire[112+WH_INPUT_DRAW_MAX]={0};size_t prefix=56+8*input->extra_count;
                     if(input->depth){wh_put64(draw_wire,input->depth->id);wh_put32(draw_wire+8,input->stencil_ref);}
-                    if(input->extra_count){wh_put32(draw_wire+12,input->extra_count);for(UINT i=0;i<input->extra_count;i++)wh_put64(draw_wire+16+8*i,input->extra[i]->id);}
-                    size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,input->depth!=NULL||input->extra_count);
-                    if(!draw_bytes||wh_rpc_call(&d->rpc,input->extra_count?108:input->depth?106:WH_INPUT_DRAW_RPC,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
+                    wh_put32(draw_wire+12,input->extra_count);
+                    FLOAT viewport[6]={input->viewport.TopLeftX,input->viewport.TopLeftY,input->viewport.Width,input->viewport.Height,input->viewport.MinDepth,input->viewport.MaxDepth};
+                    for(UINT i=0;i<6;i++){uint32_t bits;memcpy(&bits,&viewport[i],4);wh_put32(draw_wire+16+4*i,bits);}
+                    LONG scissor[4]={input->scissor.left,input->scissor.top,input->scissor.right,input->scissor.bottom};
+                    for(UINT i=0;i<4;i++)wh_put32(draw_wire+40+4*i,(UINT)scissor[i]);
+                    for(UINT i=0;i<input->extra_count;i++)wh_put64(draw_wire+56+8*i,input->extra[i]->id);
+                    size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,1);
+                    if(!draw_bytes||wh_rpc_call(&d->rpc,109,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
                 }
                 continue;
             }
