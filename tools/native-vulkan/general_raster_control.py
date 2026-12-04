@@ -324,6 +324,10 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 table_blobs=[table_root.read_bytes(),vs.read_bytes(),table_ps.read_bytes()]
                 table_shaders=struct.pack("<3I",*(len(b) for b in table_blobs))+b"".join(table_blobs)
                 tp=handle(102,state+struct.pack("<I",len(named))+named+table_shaders)
+                plan=call(111,struct.pack("<Q",tp))
+                words=struct.unpack("<513I",plan)
+                if words[:9]!=(2,0,7,2,32,0,9,0,32) or any(words[9:]):
+                    raise RuntimeError("guest graphics table plan mismatch")
                 # Two RGBA8 images, one initialized sampled source and
                 # another uninitialized candidate. Source is distinct from RT.
                 tex=handle(20,struct.pack("<4I",8,8,28,1))
@@ -352,7 +356,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 table_draw(rows,expected=-1)
                 call(24,struct.pack("<Q",tp))
                 call(22,struct.pack("<Q",uninit))
-                call(13,struct.pack("<Q",uniform))
+                call(15,struct.pack("<Q",uniform))
                 print("P1 GRAPHICS_TABLE PASS draws=2 pixels=128 negatives=7",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
