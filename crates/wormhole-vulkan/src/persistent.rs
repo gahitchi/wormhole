@@ -1663,7 +1663,7 @@ impl Store{
         let limit=if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048};
         let limit=if dimension==Plane {limit.min(self.max_image_dimension)} else {limit};
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
-        let (format,texel)=if features==vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST {
+        let (format,texel)=if general_plane.is_none()&&features==vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST {
             self.color_format(dxgi)?
         }else{self.image_format(dxgi,features)?};
         let limits=match unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,image_type,vk::ImageTiling::OPTIMAL,usage,create_flags)}{
