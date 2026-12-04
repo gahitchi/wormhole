@@ -92,3 +92,20 @@ launch. Supply repeated `--expect-sha` values from prior title receipts and
 The scanner maps the files read-only, checks complete DXBC lengths and hashes,
 and accepts only the requested SHA-256 identities with explicit stage tags.
 It does not publish or retain extracted raw bytes in the output report.
+
+## Addressed attachment execution
+
+Earlier title observations recorded addressed single-sample color and 4x MSAA
+color/depth resources. These resources have native Vulkan image handles, but
+previous draw admission rejected the addressed flag unconditionally. The new
+candidate claims an exclusive, live guest address interval before native use,
+revalidates it before submission, and prevents later overlapping addressed
+allocations until the resource's final release. Nonexecuting legacy reservations
+retain their prior behavior. A projected/CPU-backed image, invalid mapping or
+alias is not silently treated as a native image. This is native-only ownership,
+not an implementation of console image metadata or alias synchronization.
+
+The title log markers ADDRESSED_ATTACHMENT_EXECUTION_OWNED and
+ADDRESSED_ATTACHMENT_EXECUTION_REJECT distinguish
+ownership admission from actual completed draws and presents. This is a
+candidate until exercised by the original title and validated on hardware.

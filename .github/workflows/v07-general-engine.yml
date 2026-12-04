@@ -22,6 +22,7 @@ on:
       - v07/general-engine-nonuniform-indexing
       - v07/general-engine-graphics-buffer-uav
       - v07/real-title-pipeline-replay
+      - v07/real-title-addressed-execution
   workflow_dispatch:
 permissions:
   contents: read

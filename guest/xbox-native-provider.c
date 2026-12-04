@@ -44,7 +44,7 @@ typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
 struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,async_ordered,compute_enabled,xmem_writeback,xmem_access,inline_roots,input_assembly; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
-struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; WhVirtualDwordLease virtual_dword; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
+struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,attachment_execution,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; WhVirtualDwordLease virtual_dword; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
 typedef struct { Obj obj; uint64_t generation; int recording; volatile LONG deferred; D3D12_COMMAND_LIST_TYPE type; WhAllocatorCallback command_memory; } Allocator;
 struct Queue { Obj obj; D3D12_COMMAND_LIST_TYPE type; uint64_t ticket; DeferredOp *head,*tail; Queue *blocked_next; };
@@ -2475,12 +2475,46 @@ static HRESULT WINAPI retail_pool_reset_139(List *l,Allocator *a,uintptr_t arg3,
  * words[0]==0 is a guest state transition; words[1]==WIRE_GLOBAL_BARRIER
  * additionally requires a real Vulkan memory dependency at this position.
  * Native layouts remain tracked independently and transition at use. */
-static int barrier_image_owned(const Resource *r){
+/* The title can allocate real native images at guest virtual addresses.
+ * Address identity is not a GPU pointer. A legacy metadata-only address
+ * reservation is insufficient for execution: claim the whole native extent
+ * exclusively before the first recorded use. Never promote an alias or a
+ * projected XG/CPU-backed resource. All future addressed allocations consult
+ * the same lock and the permanent execution claim until final Release. */
+static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t *checked);
+static int addressed_attachment_execution(Resource *r){
+    if(!r->attachment_addressed)return 1;
+    if(!r->guest_va||!r->attachment_bytes||r->attachment_bytes>UINT64_MAX-r->guest_va||
+       r->backing||r->retail_addressed||r->xg_addressed||
+       (!retail_attachment_desc(&r->desc)&&!retail_addressed_color_desc(&r->desc)))return 0;
+    uint64_t checked=r->guest_va;
+    if(retail_mapping_error(r->guest_va,r->attachment_bytes,&checked))return 0;
+    const uint64_t end=r->guest_va+r->attachment_bytes;
+    Device *d=r->obj.parent;
+    int ok=1,found=0;
+    AcquireSRWLockExclusive(&d->addressed_lock);
+    for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
+        if(p==r){found=1;continue;}
+        const uint64_t bytes=p->xg_addressed?p->xg_bytes:p->attachment_bytes;
+        if(bytes&&r->guest_va<p->guest_va+bytes&&p->guest_va<end){ok=0;break;}
+    }
+    if(ok)for(Resource *p=d->addressed_buffers;p;p=p->addressed_next){
+        if(r->guest_va<p->guest_va+p->desc.Width&&p->guest_va<end){ok=0;break;}
+    }
+    const int first=ok&&found&&!r->attachment_execution;
+    if(ok&&found)r->attachment_execution=1;
+    ReleaseSRWLockExclusive(&d->addressed_lock);
+    if(first)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_OWNED format=%u samples=%u bytes=%llu\\n",
+        (unsigned)r->desc.Format,r->desc.SampleDesc.Count,(unsigned long long)r->attachment_bytes);
+    if(!ok||!found)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_REJECT reason=alias_or_unregistered format=%u samples=%u\\n",
+        (unsigned)r->desc.Format,r->desc.SampleDesc.Count);
+    return ok&&found;
+}
+static int barrier_image_owned(Resource *r){
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
-        (texture_desc(&r->desc)||retail_msaa_desc(&r->desc))&&r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&
-        !r->reserved&&!r->mapped&&
-        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&
-        resource_resident(r);
+        (texture_desc(&r->desc)||retail_msaa_desc(&r->desc)||retail_native_color_desc(&r->desc))&&
+        r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&!r->reserved&&!r->mapped&&
+        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&resource_resident(r)&&addressed_attachment_execution(r);
 }
 /* Guest legacy-state projection for native-owned single-subresource images.
  * A full native dependency is deliberately stronger than the guest's
@@ -2759,6 +2793,8 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         (words[0]==0||words[0]==2||words[0]==4||words[0]==5)&&
         !((before|after)&~compute_states);
     if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
+    if(words[0]&&((image->attachment_addressed&&!addressed_attachment_execution(image))||
+        (buffer&&buffer->attachment_addressed&&!addressed_attachment_execution(buffer)))){l->error=E_INVALIDARG;return 0;}
     l->ordered[l->ordered_count++]=(uint8_t)(128+l->image_count);
     ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;op->input=NULL;memset(&op->graphics,0,sizeof(op->graphics));memcpy(op->words,words,48);op->before=before;op->after=after;
     addref(&image->obj);if(buffer)addref(&buffer->obj);return 1;
@@ -3301,9 +3337,9 @@ static void WINAPI scissors(List *l,UINT n,const RECT *r){
     if(!graphics_recording(l))return;
     if(n!=1||!r){l->error=E_NOTIMPL;return;}l->scissor=*r;l->has_scissor=1;
 }
-static int native_depth_owned(const Resource *r){
+static int native_depth_owned(Resource *r){
     return r&&r->id&&retail_depth_desc(&r->desc)&&!r->reserved&&!r->mapped&&
-        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&resource_resident(r);
+        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&resource_resident(r)&&addressed_attachment_execution(r);
 }
 static Resource *input_dsv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *s=descriptor_span(l->obj.parent,D3D12_DESCRIPTOR_HEAP_TYPE_DSV,handle.ptr,1);
@@ -3844,6 +3880,8 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         if(!op->words[0]&&op->words[1]==WIRE_GLOBAL_BARRIER&&!enhanced_metadata(op))
             fatal("slot 146 resource ownership changed");
         if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
+        if(op->words[0]&&((op->image->attachment_addressed&&!addressed_attachment_execution(op->image))||
+            (op->buffer&&op->buffer->attachment_addressed&&!addressed_attachment_execution(op->buffer))))fatal("addressed attachment execution ownership changed");
         if(op->words[0]==6){
             Resource *r=op->buffer;
             if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||!backing_live(r)||
@@ -5083,7 +5121,7 @@ static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t
 static int linear_overlap(Device *d,uint64_t address,uint64_t bytes,int linear){
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
         uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
-        if((linear||(r->attachment_addressed&&(((unsigned)r->desc.Flags&WH_DEPTH_OPAQUE_HINT)||retail_addressed_color_desc(&r->desc)))||
+        if((linear||r->attachment_execution||(r->attachment_addressed&&(((unsigned)r->desc.Flags&WH_DEPTH_OPAQUE_HINT)||retail_addressed_color_desc(&r->desc)))||
             retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc)||typed_mip_plane(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
     }
     if(linear)for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
