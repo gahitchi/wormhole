@@ -2242,9 +2242,9 @@ impl RetailRaster{
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
         let signature=crate::containers::root_signature(root)?;
-        if signature.parameters.len()>1{
+        if signature.parameters.len()>1||signature.parameters.first().is_some_and(|p|matches!(p.binding,crate::rootsig::Binding::Address{kind:2,..})){
             use crate::rootsig::Binding;
-            if signature.flags!=0||!signature.static_samplers.is_empty()||
+            if signature.flags!=0||!signature.static_samplers.is_empty()||signature.parameters.len()>32||
                 signature.parameters.iter().any(|p|!matches!(p.binding,Binding::Address{kind:2|3,flags:0,..})){
                 return Err("unsupported multi-root raster signature".into());
             }
@@ -2347,6 +2347,7 @@ impl RetailRaster{
     }
     // Store drains its timeline before calling this. The descriptor sets
     // remain alive through all submitted draws, including an error/timeout.
+    pub(crate) fn root_bindings(&self)->&[crate::rootsig::DescriptorBinding]{&self.plan}
     pub(crate) fn reset_draw_pool(&self)->Result<()> {
         unsafe{self.device.reset_descriptor_pool(self.draw_pool,vk::DescriptorPoolResetFlags::empty())?;}Ok(())
     }
@@ -2359,7 +2360,7 @@ impl RetailRaster{
             buffer,offset,bytes:range,buffer_bytes:size,usage:vk::BufferUsageFlags::STORAGE_BUFFER}))?;
         Ok((pipeline,layout,sets[self.set_index as usize],self.set_index))
     }
-    fn draw_snapshot_views(&self,key:RetailRasterKey,resolve:impl FnMut(&crate::rootsig::DescriptorBinding)
+    pub(crate) fn draw_snapshot_views(&self,key:RetailRasterKey,resolve:impl FnMut(&crate::rootsig::DescriptorBinding)
         ->Option<crate::retail_vk_descriptor::GraphicsView>)->Result<(vk::Pipeline,vk::PipelineLayout,Vec<vk::DescriptorSet>)>{
         let pipeline=*self.pipelines.get(&key).ok_or("unknown retail raster key")?;
         let sets=unsafe{crate::retail_vk_descriptor::graphics_snapshot(&self.device,self.draw_pool,&self.layouts,&self.plan,&self.limits,resolve)?};
@@ -2368,7 +2369,7 @@ impl RetailRaster{
     pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,set_index:u32,count:u32,first:u32,initialized:bool){
         Self::record_draw_sets(d,cb,view,width,height,pipeline,layout,&[set],set_index,count,first,initialized);
     }
-    fn record_draw_sets(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
+    pub(crate) fn record_draw_sets(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
         pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],set_index:u32,count:u32,first:u32,initialized:bool){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         // DXC used no invert-y switch. Negative viewport converts D3D clip Y.
