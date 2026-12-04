@@ -212,3 +212,18 @@ embedded subprocess now has a CI plumbing regression gate. The earlier 14
 exact instruction decodes remain the latest successful decoder evidence.
 The host JIT's explicit wave64/64x1x1/LDS0 runtime gate is unchanged; correct
 workgroup dimensions alone do not establish native shader execution.
+
+## Strict independent decoder candidate
+
+The corrected strict FSSM helper has been qualified on all 44 captured stage
+containers, including 42 corroborated compute workgroup triplets. The prior
+instruction probe reports 36 of 38 missing-word gaps immediately following
+v_nop_e64. This is not sufficient evidence to classify the missing words as
+literal operands or padding. An optional independent LLVM decoder path now
+accepts only whole streams with exact original encoding coverage and uniquely
+aligned agreement with every accepted pinned-decoder instruction, including
+its mnemonic. A complete independently decoded listing can be used for
+offline graphics translation only; it is not runtime admission. Separate
+metrics preserve the pinned exact-decoding baseline. Gap span validation
+and non-sensitive operand-selector summaries expose the actual boundary
+failure without altering executable bytes or treating unknown words as NOPs.

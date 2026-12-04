@@ -252,27 +252,76 @@ def independent_extension(span,mnemonic,wave):
     if mnemonic=="unknown" or not re.search(pattern,p.stdout):return "mnemonic_mismatch"
     return "exact_single_instruction"
 
-def gap_inventory(raw,segments):
-    # Find unique instruction-aligned placements. Earliest and latest
-    # monotone matches bound all possible placements; if they differ we
-    # cannot attribute an omitted word to an exact source offset.
+def placements(raw,segments):
     if not segments or any(not s or len(s)%4 for s in segments):
-        return dict(status="unavailable",gaps=[])
+        return "unavailable",[]
     first=[];at=0
     for s in segments:
         pos=raw.find(s,at)
         while pos>=0 and pos%4:
             pos=raw.find(s,pos+1)
-        if pos<0:return dict(status="encoding_not_subsequence",gaps=[])
+        if pos<0:return "encoding_not_subsequence",[]
         first.append(pos);at=pos+len(s)
     last=[];end=len(raw)
     for s in reversed(segments):
         pos=raw.rfind(s,0,end)
         while pos>=0 and pos%4:
             pos=raw.rfind(s,0,pos+len(s)-1)
-        if pos<0:return dict(status="encoding_not_subsequence",gaps=[])
+        if pos<0:return "encoding_not_subsequence",[]
         last.append(pos);end=pos
-    if first!=last[::-1]:return dict(status="ambiguous_alignment",gaps=[])
+    if first!=last[::-1]:return "ambiguous_alignment",[]
+    return "unique_alignment",first
+
+def llvm_records(code,wave):
+    # Independent decoder; only a complete original byte sequence is
+    # accepted. Never repair the input or reinterpret unknown bytes as NOPs.
+    llvm=shutil.which("llvm-mc")
+    if not llvm:return "unavailable",[]
+    try:
+        p=subprocess.run([llvm,"--disassemble","--show-encoding","--triple=amdgcn-amd-amdhsa",
+                          "--mcpu=gfx1030","--mattr=+wavefrontsize"+wave],
+                         input=" ".join(f"0x{x:02x}" for x in code)+"\n",text=True,
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10)
+    except (OSError,subprocess.TimeoutExpired):return "tool_error",[]
+    if p.returncode or p.stderr.strip():return "decoder_rejected",[]
+    rows=[];at=0
+    for line in p.stdout.splitlines():
+        if not line.strip() or line.strip()==".text":continue
+        m=re.search(r"encoding:\s*\[([^]]+)\]",line)
+        if not m:return "non_instruction_output",[]
+        tokens=[x.strip() for x in m.group(1).split(",")]
+        if len(tokens) not in (4,8,12,16) or any(not re.fullmatch(r"0x[0-9a-fA-F]{2}",x) for x in tokens):
+            return "invalid_encoding",[]
+        binary=bytes(int(x,16) for x in tokens)
+        mnemonic=re.search(r"\b(?:s_|v_|buffer_|tbuffer_|flat_|global_|scratch_|image_|ds_|exp\b)[a-z0-9_]*",line[:m.start()])
+        if not mnemonic or code[at:at+len(binary)]!=binary:return "encoding_mismatch",[]
+        rows.append((at,binary,mnemonic.group(),line.strip()))
+        at+=len(binary)
+    if at!=len(code) or not rows:return "incomplete_extent",[]
+    return "exact",rows
+
+def canonical(name):
+    return re.sub(r"_(?:e32|e64)$","",name)
+
+def independent_full(raw,segments,mnemonics,wave):
+    status,rows=llvm_records(raw,wave)
+    if status!="exact":return dict(status=status),None
+    # Preserve the accepted original instruction identities. A known
+    # segment may be the prefix of a longer, independently decoded
+    # instruction; it must not start inside another instruction.
+    aligned,positions=placements(raw,segments)
+    if aligned!="unique_alignment":return dict(status=aligned),None
+    by_offset={row[0]:row for row in rows}
+    for pos,segment,mnemonic in zip(positions,segments,mnemonics):
+        row=by_offset.get(pos)
+        if row is None or not row[1].startswith(segment) or canonical(row[2])!=canonical(mnemonic):
+            return dict(status="pinned_instruction_conflict"),None
+    return dict(status="exact_agreement",instructions=len(rows),
+                encoded_bytes=len(raw)), "\n".join(row[3] for row in rows)+"\n"
+
+def gap_inventory(raw,segments):
+    status,first=placements(raw,segments)
+    if status!="unique_alignment":return dict(status=status,gaps=[])
     gaps=[];at=0
     for i,(pos,s) in enumerate(zip(first+[len(raw)],segments+[b""])):
         if pos>at:
@@ -282,6 +331,22 @@ def gap_inventory(raw,segments):
                        previous=mnemonics[i-1] if i else "entry",
                        following=mnemonics[i] if i<len(mnemonics) else "end",
                        classification="unresolved")
+            if i:
+                prior=segments[i-1]
+                entry["previous_bytes"]=len(prior)
+                entry["previous_word_class"]=f"{int.from_bytes(prior[:4],'little')>>20:03x}"
+                if len(prior)==8 and mnemonics[i-1]=="v_nop_e64":
+                    w=int.from_bytes(prior[4:],"little")
+                    entry["nop_source_selectors"]=[(w>>(9*j))&511 for j in range(3)]
+                    entry["nop_literal_selector_present"]=255 in entry["nop_source_selectors"]
+                # Ask an independent decoder about the entire adjacent span.
+                # No presumed VOP3 extension length is selected.
+                if sys.argv[6]=="1" and pos-at<=12 and len(prior)+pos-at<=16:
+                    status,rows=llvm_records(raw[first[i-1]:pos],sys.argv[4])
+                    entry["independent_gap_span"]=status
+                    if status=="exact":
+                        entry["independent_gap_instruction_count"]=len(rows)
+                        entry["independent_gap_mnemonics"]=[row[2] for row in rows]
             if i and len(segments[i-1])==4:
                 prior=int.from_bytes(segments[i-1],"little")
                 if pos-at==4:
@@ -307,17 +372,22 @@ for a,b in zip(actual,raw):
 n=invalid if isinstance(invalid,int) else len(invalid)
 exact=not invalid and bool(listing.strip()) and actual==raw
 if exact:pathlib.Path(sys.argv[5]).write_text(listing)
+independent=dict(status="not_requested")
+if not exact and sys.argv[6]=="1":
+    independent,recovered=independent_full(raw,segments,mnemonics,sys.argv[4])
+    if recovered is not None:pathlib.Path(sys.argv[5]+".llvm").write_text(recovered)
 # Byte offsets/counts are evidence; no original instruction bytes are printed.
 print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,
                       first_mismatch_offset=None if actual==raw else prefix,
-                      instructions=len(matches),gap_inventory=gap_inventory(raw,segments) if not exact else
+                      instructions=len(matches),independent_decode=independent,
+                      gap_inventory=gap_inventory(raw,segments) if not exact else
                       dict(status="complete",gaps=[]))))"""
 
-def probe(upstream,code,mcpu,wave,work):
+def probe(upstream,code,mcpu,wave,work,*,independent=False):
     src=work/"code.bin";src.write_bytes(code)
     listing=work/"exact.s"
     proc=subprocess.run([sys.executable,"-I","-B","-c",PROBE,str(upstream/"tools"),str(src),
-                         mcpu,str(wave),str(listing)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+                         mcpu,str(wave),str(listing),str(int(independent))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
     if proc.returncode:
         # Do not expose instruction bytes or full tracebacks in receipts.
         stderr=proc.stderr.decode("utf-8",errors="replace")
@@ -331,6 +401,10 @@ def probe(upstream,code,mcpu,wave,work):
         require(listing.is_file(),"decoder exact result omitted listing")
         return report,listing
     report["failure"]="invalid_instruction" if report["invalid_count"] else "encoding_coverage_mismatch"
+    if report.get("independent_decode",{}).get("status")=="exact_agreement":
+        recovered=listing.with_suffix(listing.suffix+".llvm")
+        require(recovered.is_file(),"independent decoder omitted exact listing")
+        return report,recovered
     return report,None
 
 def translate(upstream,role,blob,listing,wave,work):
@@ -377,6 +451,7 @@ def main():
     p.add_argument("--scan-pe-dir",type=Path,action="append",default=[],help="scan top-level EXE/DLL files in an explicitly selected local game directory")
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
+    p.add_argument("--independent-llvm",action="store_true",help="attempt strict independent decoding of incomplete streams and adjacent spans; never replace source bytes")
     p.add_argument("--diagnose-metadata",action="store_true",help="use diagnostic helper to extract structurally verified code despite unresolved compute launch metadata")
     p.add_argument("--summary-only",action="store_true",help="print aggregate original-data evidence; detailed local receipt remains private")
     p.add_argument("--limit",type=int,default=128)
@@ -468,11 +543,12 @@ def main():
                             d=target/f"{meta['variant']}-{mcpu}-{wave}";d.mkdir()
                             attempt=dict(**meta,isa_sha256=digest(code),wave=wave,wave_explicit=w is not None,mcpu=mcpu)
                             try:
-                                result,listing=probe(upstream,code,mcpu,wave,d)
+                                result,listing=probe(upstream,code,mcpu,wave,d,independent=a.independent_llvm)
                                 attempt.update(result)
                                 if listing and a.translate and role in ("vs","ps"):
                                     try:
                                         attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
+                                        attempt["translation"]["decoder_path"]="pinned" if result.get("exact") else "independent_exact"
                                     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
                                         attempt["translation"]=dict(translated=False,failure="translator_error",error_type=type(exc).__name__)
                             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
@@ -493,10 +569,14 @@ def main():
     # Do not count the same original program twice merely because both
     # speculative wave sizes produced identical observations.
     gaps=Counter();alignments=Counter();metadata=Counter();dimensions=Counter();contexts=Counter();classes=Counter();independent=Counter();shifted_matches=Counter()
+    independent_status=Counter();gap_spans=Counter();nop_selectors=Counter();gap_offsets=Counter()
     for row in rows:
-        observed=set();profiles=set()
+        observed=set();profiles=set();independent_observed=set()
         for attempt in row["attempts"]:
             inv=attempt.get("gap_inventory",{})
+            independent_key=(attempt.get("isa_sha256"),attempt.get("independent_decode",{}).get("status","not_requested"))
+            if independent_key not in independent_observed:
+                independent_observed.add(independent_key);independent_status[independent_key[1]]+=1
             key=json.dumps([attempt.get("isa_sha256"),inv],sort_keys=True)
             if key not in observed:
                 observed.add(key)
@@ -506,6 +586,9 @@ def main():
                     contexts[gap.get("previous","unknown")+" -> "+gap.get("following","unknown")]+=1
                     classes[gap.get("classification","unresolved")]+=1
                     if "independent_extension" in gap:independent[gap["independent_extension"]]+=1
+                    if "independent_gap_span" in gap:gap_spans[gap["independent_gap_span"]]+=1
+                    if "nop_literal_selector_present" in gap:nop_selectors[str(gap["nop_literal_selector_present"])]+=1
+                    gap_offsets[str(gap["offset"])]+=1
             if row["role"]=="cs":
                 profile=json.dumps(dict(preamble=attempt.get("preamble"),psv_threads=attempt.get("psv_threads"),
                     fssm_threads=attempt.get("fssm_threads"),lds_bytes=attempt.get("lds_bytes"),
@@ -521,7 +604,9 @@ def main():
                 compute_metadata_profiles=[dict(**json.loads(k),programs=v) for k,v in sorted(metadata.items())],
                 compute_psv_dimensions=dict(dimensions),gap_neighbor_mnemonics=dict(contexts),
                 gap_classifications=dict(classes),independent_literal_checks=dict(independent),
-                shifted_dimension_matches=dict(shifted_matches))
+                shifted_dimension_matches=dict(shifted_matches),independent_decoder_status=dict(independent_status),
+                independently_recovered_shaders=sum(not any(a.get("exact") for a in r["attempts"]) and any(a.get("independent_decode",{}).get("status")=="exact_agreement" for a in r["attempts"]) for r in rows),
+                independent_gap_spans=dict(gap_spans),nop_literal_selectors=dict(nop_selectors),gap_offsets=dict(gap_offsets))
     report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
