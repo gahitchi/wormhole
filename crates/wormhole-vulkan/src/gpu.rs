@@ -2168,6 +2168,7 @@ pub(crate) struct RetailRaster{
     pipelines:BTreeMap<RetailRasterKey,vk::Pipeline>,alignment:u64,max_range:u64,draw_pool:vk::DescriptorPool,
     pub(crate) input_spec:Option<crate::vertex_input::Spec>,pub(crate) input_layout:Option<crate::vertex_input::Layout>,
     pub(crate) depth_state:Option<crate::graphics_state::DepthStencil>,
+    pub(crate) extra_colors:Vec<RetailRasterKey>,
 }
 impl RetailRaster{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
@@ -2181,6 +2182,9 @@ impl RetailRaster{
         Self::new_with_state(instance,physical,d,cache,root,vs,ps,keys,input,None)
     }
     pub(crate) fn new_with_state(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],input:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>)->Result<Self>{
+        Self::new_general(instance,physical,d,cache,root,vs,ps,keys,input,depth_state,vec![])
+    }
+    pub(crate) fn new_general(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],input:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<RetailRasterKey>)->Result<Self>{
         let signature=crate::containers::root_signature(root)?;
         if input.is_some()&&signature.flags&1==0{return Err("root does not allow input assembly".into());}
         if signature.parameters.is_empty(){
@@ -2188,7 +2192,7 @@ impl RetailRaster{
                 !raster_inventory(vs,0)?.bindings.is_empty()||!raster_inventory(ps,4)?.bindings.is_empty(){
                 return Err("descriptor-free raster root mismatch".into());
             }
-            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,vec![],0,0,input,depth_state);
+            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,vec![],0,0,input,depth_state,extra_colors);
         }
         if signature.parameters.len()>1||signature.parameters.first().is_some_and(|p|matches!(p.binding,crate::rootsig::Binding::Address{kind:2,..})){
             use crate::rootsig::Binding;
@@ -2200,7 +2204,7 @@ impl RetailRaster{
             let plan=crate::rootsig::descriptor_plan(&signature,&uses)?;
             let first=plan.first().ok_or("empty multi-root raster plan")?;
             let (set_index,register)=(first.set,first.binding);
-            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input,depth_state);
+            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input,depth_state,extra_colors);
         }
         let (set_index,register,visibility)=retail_root(root)?;
         let coordinate=Some((set_index,register));
@@ -2216,15 +2220,15 @@ impl RetailRaster{
         if binding.source!=(BindingLocation::Address{parameter:0,flags:0}){
             return Err("retail draw requires root SRV address".into());
         }
-        Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input,depth_state)
+        Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,plan,set_index,register,input,depth_state,extra_colors)
     }
     fn new_with_plan(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,
-        vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32,input_spec:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>)->Result<Self>{
+        vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32,input_spec:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<RetailRasterKey>)->Result<Self>{
         let props=unsafe{instance.get_physical_device_properties(physical)};
         let input_layout=input_spec.as_ref().map(|spec|crate::vertex_input::Layout::new(&spec.bindings,&spec.attributes,&props.limits,|format|
             unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))).transpose()?;
         let topology=input_spec.as_ref().map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
-        for key in keys{crate::stage_interface::link_raster_vertex_attachment(vs,ps,key.color,input_layout.as_ref())?;}
+        for key in keys{Self::link_colors(vs,ps,*key,&extra_colors,input_layout.as_ref())?;}
         let layout_bindings=crate::retail_vk_descriptor::graphics_layout_bindings(&plan,&props.limits)?;
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
         unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
@@ -2245,7 +2249,7 @@ impl RetailRaster{
         let mut pipelines=BTreeMap::new();
         for &key in keys{
             if pipelines.contains_key(&key){continue;}
-            let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,layout,&stages,key,input_layout.as_ref(),topology,depth_state)?;
+            let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,layout,&stages,key,input_layout.as_ref(),topology,depth_state,&extra_colors)?;
             r.pipelines.push(pipeline);pipelines.insert(key,pipeline);
         }
         let mut counts=BTreeMap::<i32,u32>::new();
@@ -2261,10 +2265,14 @@ impl RetailRaster{
         // Transfer the long-lived Vulkan objects out of the temporary scope.
         r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
         Ok(Self{device:d.clone(),layout,layouts,plan,limits:props.limits,set_index,register,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
-            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool,input_spec,input_layout,depth_state})
+            max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool,input_spec,input_layout,depth_state,extra_colors})
+    }
+    fn link_colors(vs:&[u32],ps:&[u32],key:RetailRasterKey,extra:&[RetailRasterKey],input:Option<&crate::vertex_input::Layout>)->Result<()>{
+        let formats:Vec<_>=std::iter::once(key.color).chain(extra.iter().map(|k|k.color)).collect();
+        crate::stage_interface::link_raster_attachments(vs,ps,&formats,input)
     }
     fn create_variant_with_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey,
-        input:Option<&crate::vertex_input::Layout>,topology:vk::PrimitiveTopology,depth_state:Option<crate::graphics_state::DepthStencil>)->Result<vk::Pipeline>{
+        input:Option<&crate::vertex_input::Layout>,topology:vk::PrimitiveTopology,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:&[RetailRasterKey])->Result<vk::Pipeline>{
         use crate::graphics_state::{DepthStencil,StencilFace,Raster,PipelineDesc,PipelineFeatures};
         let (color_format,depth_format)=key.formats()?;
         let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
@@ -2277,20 +2285,32 @@ impl RetailRaster{
         let depth=depth_state.unwrap_or(DepthStencil{depth_test:false,depth_write:false,depth_compare:8,stencil_test:false,
             front:face,back:face,read_mask:255,write_mask:255});
         let stencil_format=if matches!(depth_format,vk::Format::D32_SFLOAT_S8_UINT|vk::Format::D24_UNORM_S8_UINT){depth_format}else{vk::Format::UNDEFINED};
-        let targets=[key.target()?];let mask=[u32::MAX];let formats=[color_format];
+        let caps=unsafe{instance.get_physical_device_properties(physical)}.limits;
+        if extra_colors.len()>=8||1+extra_colors.len()>caps.max_color_attachments as usize{return Err("color attachment count exceeds device".into());}
+        let mut targets=vec![key.target()?];let mask=[u32::MAX];let mut formats=vec![color_format];
+        for &extra in extra_colors{
+            if extra.depth_stencil!=0||extra.depth_clip!=key.depth_clip{return Err("invalid auxiliary color state".into());}
+            let (format,_)=extra.formats()?;
+            let required=vk::FormatFeatureFlags::COLOR_ATTACHMENT|if extra.blend.is_some(){vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND}else{vk::FormatFeatureFlags::empty()};
+            if !features(format).contains(required){return Err("auxiliary color format features".into());}
+            targets.push(extra.target()?);formats.push(format);
+        }
+        let independent=targets.windows(2).any(|p|p[0]!=p[1]);
+        let independent_enabled=unsafe{instance.get_physical_device_features(physical)}.independent_blend==vk::TRUE;
+        if independent&&!independent_enabled{return Err("independent blending unavailable".into());}
         let bindings=input.map_or(&[][..],|v|v.bindings.as_slice());
         let attributes=input.map_or(&[][..],|v|v.attributes.as_slice());
         let request=PipelineDesc{stages,bindings,attributes,
             topology,primitive_restart:false,raster,depth,
-            blend:&targets,independent_blend:false,logic:None,samples:vk::SampleCountFlags::TYPE_1,
+            blend:&targets,independent_blend:independent,logic:None,samples:vk::SampleCountFlags::TYPE_1,
             sample_mask:&mask,alpha_to_coverage:false,color:&formats,depth_format,stencil_format,layout};
-        let pipeline=unsafe{request.create(d,cache,PipelineFeatures{depth_clamp:true,..Default::default()})}?;
+        let pipeline=unsafe{request.create(d,cache,PipelineFeatures{depth_clamp:true,independent_blend:independent_enabled,..Default::default()})}?;
         println!("V07 RETAIL_DEPTH_PROFILE depth_clip={} depth_clamp={}",u32::from(key.depth_clip),u32::from(!key.depth_clip));
         println!("V07 RETAIL_PIPELINE_CREATED color={} dsv={} mask={} blend={}",key.color,key.depth_stencil,key.mask,key.blend.is_some());
         Ok(pipeline)
     }
     pub(crate) fn ensure_variant(&mut self,instance:&Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],key:RetailRasterKey)->Result<()>{
-        crate::stage_interface::link_raster_vertex_attachment(vs,ps,key.color,self.input_layout.as_ref())?;
+        Self::link_colors(vs,ps,key,&self.extra_colors,self.input_layout.as_ref())?;
         if self.pipelines.contains_key(&key){return Ok(());}
         if self.pipelines.len()>=256{return Err("retail state variant limit".into());}
         let d=&self.device;
@@ -2301,7 +2321,7 @@ impl RetailRaster{
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
         let topology=self.input_spec.as_ref().map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,self.layout,&stages,key,self.input_layout.as_ref(),topology,self.depth_state)?;
+        let pipeline=Self::create_variant_with_input(instance,physical,d,r.cache,self.layout,&stages,key,self.input_layout.as_ref(),topology,self.depth_state,&self.extra_colors)?;
         self.pipelines.insert(key,pipeline);Ok(())
     }
     // Store drains its timeline before calling this. The descriptor sets
@@ -2352,15 +2372,15 @@ impl RetailRaster{
             d.cmd_draw(cb,count,instances,first,0);d.cmd_end_rendering(cb);
         }
     }
-    pub(crate) fn record_input_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
+    pub(crate) fn record_input_draw(d:&Device,cb:vk::CommandBuffer,colors:&[(vk::ImageView,bool)],width:u32,height:u32,
         pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],
         buffers:&[(u32,vk::Buffer,u64)],index:Option<(vk::Buffer,u64,vk::IndexType,i32)>,
-        count:u32,instances:u32,first:u32,first_instance:u32,initialized:bool,
+        count:u32,instances:u32,first:u32,first_instance:u32,
         depth:Option<(vk::ImageView,bool,Option<u32>)>){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
-        let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .load_op(if initialized{vk::AttachmentLoadOp::LOAD}else{vk::AttachmentLoadOp::DONT_CARE}).store_op(vk::AttachmentStoreOp::STORE)];
+        let attachments:Vec<_>=colors.iter().map(|&(view,initialized)|vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .load_op(if initialized{vk::AttachmentLoadOp::LOAD}else{vk::AttachmentLoadOp::DONT_CARE}).store_op(vk::AttachmentStoreOp::STORE)).collect();
         unsafe{
             let depth_attachment=depth.map(|(view,_,_)|vk::RenderingAttachmentInfo::default().image_view(view)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::LOAD).store_op(vk::AttachmentStoreOp::STORE));
@@ -2582,7 +2602,7 @@ pub(crate) fn qualify_vertex_input(instance:&Instance,physical:vk::PhysicalDevic
     let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
         vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
     let pipeline=RetailRaster::create_variant_with_input(instance,physical,d,r.cache,layout,&stages,
-        RetailRasterKey::legacy(28,0),Some(&input),crate::vertex_input::topology(4)?,None)?;
+        RetailRasterKey::legacy(28,0),Some(&input),crate::vertex_input::topology(4)?,None,&[])?;
     r.pipelines.push(pipeline);
     let v=r.staging_usage(60,vk::BufferUsageFlags::VERTEX_BUFFER)?;
     let i=r.staging_usage(24,vk::BufferUsageFlags::VERTEX_BUFFER)?;
