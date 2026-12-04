@@ -646,6 +646,30 @@ static int retail_xg_desc(const D3D12_RESOURCE_DESC *d){
     const char *control=getenv("WORMHOLE_NATIVE_XG_CONTROL");
     return (getenv("WORMHOLE_NATIVE_RETAIL_PSO")||(control&&!strcmp(control,"1")))&&(retail_linear_desc(d)||retail_xg_bytes(d)!=0);
 }
+/* Layout 258 is a guest microtile layout, not UNKNOWN or linear.
+ * Query the pinned XG implementation without admitting any resource
+ * creation or reuse of the old 4 KiB upload/readback contract. */
+static int retail_microtile_query_desc(const D3D12_RESOURCE_DESC *d){
+    return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d->Width&&d->Width<=16384&&
+        d->Height&&d->Height<=16384&&d->DepthOrArraySize==1&&d->MipLevels==1&&
+        d->Format==DXGI_FORMAT_R32_UINT&&d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&
+        (UINT)d->Layout==258&&(UINT)d->Flags==0x00300004u&&(!d->Alignment||d->Alignment==256);
+}
+static HRESULT retail_microtile_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
+    if(!retail_microtile_query_desc(desc))return E_NOTIMPL;
+    uint8_t b[28],result[16];
+    wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
+    wh_put32(b+8,(UINT)desc->Format);wh_put32(b+12,(UINT)desc->Layout);
+    wh_put32(b+16,(UINT)desc->Flags);wh_put64(b+20,desc->Alignment);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,68,b,sizeof(b),result,sizeof(result)));
+    if(FAILED(hr))return hr;
+    uint64_t expected=((desc->Width+7)/8)*(((uint64_t)desc->Height+7)/8)*256;
+    *size=wh_get64(result);*alignment=wh_get64(result+8);
+    if(*size!=expected||*alignment!=256)return E_FAIL;
+    fprintf(stderr,"V07 MICROTILE_ALLOCATION format=42 layout=258 width=%llu height=%u size=%llu alignment=%llu metadata_only=1\n",
+        (unsigned long long)desc->Width,desc->Height,(unsigned long long)*size,(unsigned long long)*alignment);
+    return S_OK;
+}
 static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!retail_xg_desc(desc))return E_NOTIMPL;
     if(retail_linear_desc(desc)){
@@ -865,6 +889,10 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
     for(UINT i=0;i<count;i++){
         uint64_t reserved,alignment=65536;
         if(shader_buffer_desc(d,&descs[i]))reserved=(descs[i].Width+65535)&~UINT64_C(65535);
+        else if(retail_microtile_query_desc(&descs[i])){
+            HRESULT hr=retail_microtile_query(d,&descs[i],&reserved,&alignment);
+            if(FAILED(hr)){allocation_rejected("microtile_requirements",visible,i,&descs[i],hr);return out;}
+        }
         else if(retail_xg_desc(&descs[i])){
             if(FAILED(retail_xg_requirements(d,&descs[i],&reserved,&alignment))){allocation_rejected("xg_requirements",visible,i,&descs[i],0);return out;}
             fprintf(stderr,"V07 RETAIL_XG_ALLOCATION size=%llu alignment=%llu\n",(unsigned long long)reserved,(unsigned long long)alignment);
