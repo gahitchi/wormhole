@@ -3403,7 +3403,35 @@ mod retail_msaa_tests{
 
 #[cfg(test)]
 mod retail_microtile_controls {
-    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn retail_packed_hdr_transfer_vulkan() {
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let format=67;
+            assert!(s.image_create_with_usage(3,2,format,4,None).is_err());
+            assert!(s.image_create_with_usage(3,2,format,1,None).is_err());
+            let image=s.image_create_with_usage(3,2,format,0,None)?;
+            let key=s.retail_native_view(image,1,format,5768,9,None,(0,1))?;
+            assert_eq!((key[1]>>20)&511,132);
+            assert_eq!(key[3]&4095,4|(5<<3)|(6<<6)|(1<<9));
+            assert!(s.retail_native_view(image,2,format,5768,9,None,(0,1)).is_err());
+            // Use independently chosen packed RGB bit patterns, including
+            // different exponent and mantissa combinations.
+            let words=[0u32,0x84020100,0x9a123456,0x12345678,0xffffffff,0x78563412];
+            let linear=words.iter().flat_map(|v|v.to_le_bytes()).collect::<Vec<_>>();
+            let plan=crate::xg::CopyPlan::retail(3,2,format).unwrap();
+            let mut input=vec![0x51;4096];let mut expected=vec![0xa7;4096];
+            plan.retile(&linear,&mut input).unwrap();
+            plan.retile(&linear,&mut expected).unwrap();
+            s.retail_xg_upload(image,&input)?;
+            assert_eq!(s.retail_xg_read(image,&vec![0xa7;4096])?,expected);
+            s.image_destroy(image)?;
+            println!("V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
     #[test]
     #[ignore="requires Vulkan and validation layer"]
     fn retail_microtile_transfer_vulkan() {

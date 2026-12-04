@@ -76,6 +76,10 @@ def hardware_inputs(hardware, checkout, revision):
         require(mt.splitlines().count(marker)==1,"missing microtile hardware marker")
     require("Vulkan validation ERROR" not in mt,"microtile validation failure")
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",mt),"wrong microtile adapter")
+    hdr=hardware/"packed-hdr.log"
+    ht=hdr.read_text(errors="replace")
+    require(ht.splitlines().count("V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6")==1,"missing packed HDR hardware marker")
+    require("Vulkan validation ERROR" not in ht and re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",ht),"packed HDR device or validation failure")
     r=load(hardware/"render/receipt.json")
     expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
         mixed_draws=3,mixed_pixels=192,mixed_missing_rejections=3,
@@ -101,7 +105,7 @@ def hardware_inputs(hardware, checkout, revision):
     require(set(hashes)==expected_paths,"incomplete binary hashes")
     for name,sha in hashes.items():verified(Path(name),sha)
     require(os.access(binaries[0],os.X_OK),"native host is not executable")
-    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,*render_logs,*binaries]
+    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,hdr,*render_logs,*binaries]
     return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
 
 def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence):
@@ -138,7 +142,8 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         old.sup.run_peer(host,fixture,bundle,control,env,str(wine),str(server),
             marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
             guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
-                "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600"),
+                "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600",
+                "V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one"),
             host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
             guard=old.sample,timeout=180)
     except Exception:

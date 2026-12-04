@@ -38,6 +38,8 @@ export CARGO_TARGET_DIR="$out/target"
 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib
 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_microtile_transfer_vulkan -- --ignored --nocapture | tee "$out/microtile.log"
 grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400" "$out/microtile.log"
+cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_hdr_transfer_vulkan -- --ignored --nocapture | tee "$out/packed-hdr.log"
+grep -Fx "V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6" "$out/packed-hdr.log"
 cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin native-host --bin wormhole-vulkan
 mkdir "$out/guest"
 x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$out/guest/d3d12_xs.dll"
