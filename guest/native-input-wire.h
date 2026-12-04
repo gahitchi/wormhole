@@ -101,10 +101,10 @@ static inline size_t wh_ia_spec(const WhInputLayout *layout,uint32_t topology,
 }
 /* Resource IDs must be resolved from retained guest references. Packet
  * validation here is independent of the host's physical resource checks. */
-static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){
+static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty){
     if(!d||!out||!d->image||!d->pipeline||!d->count||!d->instances||
        (uint64_t)d->count*d->instances>1048576||d->first>UINT32_MAX-(d->count-1)||d->first_instance>UINT32_MAX-(d->instances-1)||
-       !d->view_count||d->view_count>32||d->root_count>32)return 0;
+       (!allow_empty&&!d->view_count)||d->view_count>32||d->root_count>32)return 0;
     const WhInputIndex *idx=&d->index;
     if(!idx->format){
         if(idx->resource||idx->offset||idx->bytes||d->base_vertex)return 0;
@@ -140,4 +140,5 @@ static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){
     }
     return at;
 }
+static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){return wh_ia_draw_profile(d,out,cap,0);}
 #endif
