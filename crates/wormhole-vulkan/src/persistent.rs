@@ -3497,6 +3497,62 @@ mod retail_msaa_tests{
 mod retail_microtile_controls {
     #[test]
     #[ignore="requires Vulkan and validation layer"]
+    fn generic_mip_plane_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let mut cases=0;let mut subresources=0;let mut pixels=0u64;
+            for (format,texel,flags) in [(28,4,0),(42,4,4),(61,1,0),(26,4,0),(67,4,0)]{
+                for layout in [256,257,258,261]{
+                    if flags!=0&&layout==261{continue;}
+                    let desc=crate::xg::TypedLayout{width:33,height:19,layers:2,mips:6,format,layout,flags:0x00300000|flags,alignment:0};
+                    let src=s.typed_xg_create(desc,None)?;
+                    let dst=s.typed_xg_create(desc,None)?;
+                    let input=s.create(16384)?;let output=s.create(16384)?;
+                    let srv=s.retail_native_view(src,1,format,5768,13,Some((0,2)),(0,6))?;
+                    let part=s.retail_native_view(src,1,format,5768,13,Some((1,1)),(2,2))?;
+                    assert_ne!(srv,part);assert!(s.resolve_descriptor_view(&srv,1).is_none());
+                    assert!(s.retail_native_view(src,1,format,5768,13,Some((0,2)),(5,2)).is_err());
+                    if flags!=0{assert!(s.retail_native_view(src,2,format,5768,13,Some((0,2)),(2,1)).is_ok());}
+                    // Read before initialization and mixed valid/invalid batch
+                    // must not commit any initialization state.
+                    assert!(s.image_batch(&[[13,src,output,0,256,0]]).is_err());
+                    assert!(s.image_batch(&[[14,src,input,0,256,0],[14,src,input,0,256,12]]).is_err());
+                    assert!(s.image_batch(&[[13,src,output,0,256,0]]).is_err());
+                    let mut expected=Vec::new();
+                    for sub in 0..12u64{
+                        let m=sub%6;let w=(33u32>>m).max(1);let h=(19u32>>m).max(1);
+                        let row=(w*texel) as usize;let pitch=256usize;let size=pitch*h as usize;
+                        let mut data=vec![0x51;size];
+                        for y in 0..h as usize{for x in 0..row{data[y*pitch+x]=((x+37*y+13*sub as usize)%251) as u8;}}
+                        s.write(input,0,&data)?;
+                        s.image_batch(&[[14,src,input,0,pitch as u64,sub]])?;
+                        expected.push((w,h,row,data));pixels+=u64::from(w)*u64::from(h);subresources+=1;
+                    }
+                    s.image_batch(&[[5,dst,src,0,0,0]])?;
+                    // Explicit subresource copy uses the same validated plan.
+                    s.image_batch(&[[15,dst,src,7,7,0]])?;
+                    for (sub,(_,h,row,data)) in expected.into_iter().enumerate(){
+                        let size=256*h as usize;
+                        s.write(output,0,&vec![0xa7;size])?;
+                        s.image_batch(&[[13,dst,output,0,256,sub as u64]])?;
+                        let got=s.read(output,0,size)?;
+                        for y in 0..h as usize{
+                            assert_eq!(&got[y*256..y*256+row],&data[y*256..y*256+row]);
+                            assert!(got[y*256+row..(y+1)*256].iter().all(|&b|b==0xa7));
+                        }
+                    }
+                    s.destroy(input)?;s.destroy(output)?;
+                    s.image_destroy(src)?;s.image_destroy(dst)?;cases+=1;
+                }
+            }
+            assert_eq!(cases,19);assert_eq!(subresources,228);
+            println!("G03 MIP_PLANE_CONTROL PASS cases={cases} subresources={subresources} pixels={pixels}");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
     fn retail_packed_5551_vulkan() {
         let mut context=crate::host::Context::session(2).unwrap();
         context.buffer_op(|s|{

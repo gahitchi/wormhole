@@ -1191,6 +1191,72 @@ static int general_xg_abi_matrix(void *dev){
     printf("G02 GUEST_XG_MATRIX PASS accepted=%u rejected=%u total=%u\n",accepted,rejected,accepted+rejected);
     return 0;
 }
+static int generic_mip_guest_control(void *dev,void *queue){
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=33,.Height=19,
+        .DepthOrArraySize=2,.MipLevels=6,.Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},
+        .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    void *src=NULL,*dst=NULL,*upload=NULL,*readback=NULL,*alloc=NULL,*list=NULL,*heap=NULL;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&src)==S_OK&&src);
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK&&dst);
+    D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=12*8192,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
+        .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    hp.Type=D3D12_HEAP_TYPE_UPLOAD;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&upload)==S_OK);
+    hp.Type=D3D12_HEAP_TYPE_READBACK;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback)==S_OK);
+    D3D12_RANGE empty={0,0},all={0,12*8192};
+    void *mapped=NULL;CHECK(METHOD(upload,8,Map)(upload,0,&empty,&mapped)==S_OK&&mapped);
+    for(UINT sub=0;sub<12;sub++)memset((unsigned char *)mapped+sub*8192,(int)(sub+17),8192);
+    METHOD(upload,9,Unmap)(upload,0,&all);
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    for(UINT sub=0;sub<12;sub++){
+        UINT w=33>>(sub%6),h=19>>(sub%6);if(!w)w=1;if(!h)h=1;
+        D3D12_TEXTURE_COPY_LOCATION a={.pResource=upload,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint={.Offset=sub*8192,.Footprint={.Format=rd.Format,.Width=w,.Height=h,.Depth=1,.RowPitch=256}}};
+        D3D12_TEXTURE_COPY_LOCATION b={.pResource=src,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=sub};
+        METHOD(list,16,BarrierCopyTexture)(list,&b,0,0,0,&a,NULL);
+    }
+    D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    tr.Transition.Subresource=UINT32_MAX;tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+    tr.Transition.pResource=src;METHOD(list,26,BarrierLegacy)(list,1,&tr);
+    for(UINT sub=0;sub<12;sub++){
+        D3D12_TEXTURE_COPY_LOCATION a={.pResource=src,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=sub};
+        D3D12_TEXTURE_COPY_LOCATION b={.pResource=dst,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=sub};
+        METHOD(list,16,BarrierCopyTexture)(list,&b,0,0,0,&a,NULL);
+    }
+    tr.Transition.pResource=dst;METHOD(list,26,BarrierLegacy)(list,1,&tr);
+    for(UINT sub=0;sub<12;sub++){
+        UINT w=33>>(sub%6),h=19>>(sub%6);if(!w)w=1;if(!h)h=1;
+        D3D12_TEXTURE_COPY_LOCATION a={.pResource=dst,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=sub};
+        D3D12_TEXTURE_COPY_LOCATION b={.pResource=readback,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint={.Offset=sub*8192,.Footprint={.Format=rd.Format,.Width=w,.Height=h,.Depth=1,.RowPitch=256}}};
+        METHOD(list,16,BarrierCopyTexture)(list,&b,0,0,0,&a,NULL);
+    }
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(METHOD(readback,8,Map)(readback,0,&all,&mapped)==S_OK&&mapped);
+    for(UINT sub=0;sub<12;sub++){
+        UINT w=33>>(sub%6),h=19>>(sub%6);if(!w)w=1;if(!h)h=1;
+        for(UINT y=0;y<h;y++)for(UINT x=0;x<w*4;x++)CHECK(((unsigned char *)mapped)[sub*8192+y*256+x]==sub+17);
+    }
+    METHOD(readback,9,Unmap)(readback,0,&empty);
+    D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+    CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+    D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+    D3D12_SHADER_RESOURCE_VIEW_DESC view={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2DArray={.MipLevels=6,.ArraySize=2}};
+    METHOD(dev,18,NativeColorSrv)(dev,dst,&view,handle);
+    view.Texture2DArray.MostDetailedMip=2;view.Texture2DArray.MipLevels=2;
+    D3D12_CPU_DESCRIPTOR_HANDLE second={.ptr=handle.ptr+32};
+    METHOD(dev,18,NativeColorSrv)(dev,dst,&view,second);
+    CHECK(memcmp((const void *)handle.ptr,(const void *)second.ptr,32)!=0);
+    CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+    CHECK(!METHOD(src,2,Release)(src));CHECK(!METHOD(dst,2,Release)(dst));CHECK(!METHOD(upload,2,Release)(upload));CHECK(!METHOD(readback,2,Release)(readback));
+    puts("G03 GUEST_MIP_PLANE PASS subresources=12 views=2");
+    return 0;
+}
 static int microtile_execution_control(Factory create){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
@@ -1260,6 +1326,7 @@ static int microtile_execution_control(Factory create){
     }
     CHECK(packed_hdr_address_control(dev)==0);
     CHECK(general_xg_abi_matrix(dev)==0);
+    CHECK(generic_mip_guest_control(dev,queue)==0);
     {
         D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=2560,.Height=1440,
             .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_B5G5R5A1_UNORM,.SampleDesc={1,0},
@@ -1341,11 +1408,12 @@ static int general_xg_control(Factory create){
         CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);
         void *image=NULL;
         D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
-        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(!METHOD(image,2,Release)(image));
         cases++;
     }
     CHECK(!METHOD(dev,2,Release)(dev));
-    printf("V07 GENERAL_XG CONTROL PASS cases=%u layouts=4 formats=4 shapes=2 invalid=32 creation_rejected=32\n",cases);
+    printf("V07 GENERAL_XG CONTROL PASS cases=%u layouts=4 formats=4 shapes=2 invalid=32 creation=32\n",cases);
     return 0;
 }
 int main(void){
