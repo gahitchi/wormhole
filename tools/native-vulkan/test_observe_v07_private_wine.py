@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import tempfile
 import unittest
 
-from observe_v07_private_wine import replace_graphics
+from observe_v07_private_wine import replace_graphics, stage_retail_inputs, verify_retail_inputs, RETAIL_DLLS
 
 class GraphicsReplacement(unittest.TestCase):
     def setUp(self):
@@ -47,5 +47,25 @@ class GraphicsReplacement(unittest.TestCase):
     def test_duplicate(self):
         self.rows.append(dict(self.rows[0]))
         with self.assertRaisesRegex(RuntimeError,"duplicate"):self.run_replace()
+
+class RetailStaging(unittest.TestCase):
+    def test_colocation_and_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            stage=root/"application";stage.mkdir()
+            control=root/"control";control.mkdir()
+            target=root/"retail-input"
+            hashes={}
+            for name in RETAIL_DLLS:
+                p=stage/name;p.write_bytes(name.encode())
+                hashes[name]=hashlib.sha256(p.read_bytes()).hexdigest()
+            exe=control/"retail-device.exe";exe.write_bytes(b"fixture")
+            exe_hash=hashlib.sha256(exe.read_bytes()).hexdigest()
+            stage_retail_inputs(target,stage,control,hashes,exe_hash)
+            self.assertEqual({p.name for p in target.iterdir()},
+                             set(RETAIL_DLLS)|{"retail-device.exe"})
+            (target/"wh_actual_xmem.dll").write_bytes(b"changed")
+            with self.assertRaisesRegex(RuntimeError,"identity mismatch"):
+                verify_retail_inputs(target,hashes,exe_hash)
 
 if __name__=="__main__":unittest.main()

@@ -126,6 +126,23 @@ def inputs(a,old):
     records,hashes=replace_xmem(records,dict(hashes),a.auto,q["sha256"])
     return cfg,records,hashes,bundle,compiler
 
+RETAIL_DLLS=("d3d12_xs.dll","xmem.dll","wh_actual_xmem.dll","tuxbox_xhttp.dll")
+
+def verify_retail_inputs(directory,hashes,control_sha):
+    expected={"retail-device.exe":control_sha,
+              **{name:hashes[name] for name in RETAIL_DLLS}}
+    require({p.name for p in directory.iterdir()}==set(expected),
+            "retail input inventory mismatch")
+    for name,sha in expected.items(): verified(directory/name,sha)
+
+def stage_retail_inputs(directory,stage,control,hashes,control_sha):
+    directory.mkdir(mode=0o700,exist_ok=False)
+    shutil.copyfile(verified(control/"retail-device.exe",control_sha),
+                    directory/"retail-device.exe")
+    for name in RETAIL_DLLS:
+        shutil.copyfile(verified(stage/name,hashes[name]),directory/name)
+    verify_retail_inputs(directory,hashes,control_sha)
+
 def worker(a,old):
     cfg,records,hashes,bundle,compiler=inputs(a,old)
     out=a.out
@@ -152,14 +169,14 @@ def worker(a,old):
     # Re-run the previously qualified retail control against precisely the
     # substituted graphics DLL and private runtime before touching the title.
     control_dir=out/"retail-input"
-    control_dir.mkdir(mode=0o700,exist_ok=False)
-    shutil.copyfile(a.control/"retail-device.exe",control_dir/"retail-device.exe")
-    shutil.copyfile(stage/"d3d12_xs.dll",control_dir/"d3d12_xs.dll")
+    # The PE forwarder resolver uses the application directory. Keep the
+    # complete verified dependency set beside the retail executable, and
+    # have both the fixture and provider resolve the same module instance.
+    stage_retail_inputs(control_dir,stage,a.control,hashes,old.CONTROL)
     def check_retail():
-        verified(control_dir/"retail-device.exe",old.CONTROL)
-        verified(control_dir/"d3d12_xs.dll",hashes["d3d12_xs.dll"])
+        verify_retail_inputs(control_dir,hashes,old.CONTROL)
     control_env=dict(env,WORMHOLE_NATIVE_XG_CONTROL="1",
-        WORMHOLE_RETAIL_CONTROL_XMEM="Z:"+str(PureWindowsPath(stage/"xmem.dll")))
+        WORMHOLE_RETAIL_CONTROL_XMEM="Z:"+str(PureWindowsPath(control_dir/"xmem.dll")))
     for name in ("WORMHOLE_WINE_VM_ACTIVATE","WORMHOLE_NATIVE_RETAIL_PSO",
                  "WORMHOLE_NATIVE_RETAIL_COMPUTE","WORMHOLE_NATIVE_COMPILER_TIMINGS",
                  "WORMHOLE_NATIVE_PIPELINE_TIMINGS"):
