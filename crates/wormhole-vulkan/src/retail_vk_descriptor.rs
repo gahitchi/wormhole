@@ -118,6 +118,103 @@ mod graphics_layout_tests{
     }
 }
 
+/// A resolved native resource. The owner must retain the actual allocation,
+/// view and sampler through every submission referencing the descriptor set.
+#[derive(Clone,Copy,Debug)]
+pub(crate) enum GraphicsView {
+    Buffer { buffer:vk::Buffer, offset:u64, bytes:u64, buffer_bytes:u64, usage:vk::BufferUsageFlags },
+    Image { view:vk::ImageView, layout:vk::ImageLayout, usage:vk::ImageUsageFlags },
+    Sampler(vk::Sampler),
+}
+fn graphics_payload(kind:crate::rootsig::DescriptorKind,view:GraphicsView,l:&vk::PhysicalDeviceLimits)
+    ->std::result::Result<(vk::DescriptorType,Payload),String>{
+    use crate::rootsig::DescriptorKind::*;
+    match (kind,view){
+        (ConstantBuffer|ReadBuffer|WriteBuffer,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes,usage})=>{
+            let (ty,align,max,required)=if kind==ConstantBuffer{
+                (vk::DescriptorType::UNIFORM_BUFFER,l.min_uniform_buffer_offset_alignment.max(1),
+                    u64::from(l.max_uniform_buffer_range),vk::BufferUsageFlags::UNIFORM_BUFFER)
+            }else{
+                (vk::DescriptorType::STORAGE_BUFFER,l.min_storage_buffer_offset_alignment.max(1),
+                    u64::from(l.max_storage_buffer_range),vk::BufferUsageFlags::STORAGE_BUFFER)
+            };
+            if buffer==vk::Buffer::null()||!usage.contains(required)||offset%align!=0||bytes==0||bytes>max||
+                offset.checked_add(bytes).is_none_or(|end|end>buffer_bytes){
+                return Err("invalid graphics buffer descriptor range or usage".into());
+            }
+            Ok((ty,Payload::Buffer(vk::DescriptorBufferInfo::default().buffer(buffer).offset(offset).range(bytes))))
+        },
+        (SampledImage|StorageImage,GraphicsView::Image{view,layout,usage})=>{
+            let (ty,required)=if kind==SampledImage{
+                (vk::DescriptorType::SAMPLED_IMAGE,vk::ImageUsageFlags::SAMPLED)
+            }else{(vk::DescriptorType::STORAGE_IMAGE,vk::ImageUsageFlags::STORAGE)};
+            if view==vk::ImageView::null()||!usage.contains(required)||
+                !(layout==vk::ImageLayout::GENERAL||(kind==SampledImage&&layout==vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)){
+                return Err("invalid graphics image descriptor layout or usage".into());
+            }
+            Ok((ty,Payload::Image(vk::DescriptorImageInfo::default().image_view(view).image_layout(layout))))
+        },
+        (Sampler,GraphicsView::Sampler(sampler)) if sampler!=vk::Sampler::null()=>
+            Ok((vk::DescriptorType::SAMPLER,Payload::Image(vk::DescriptorImageInfo::default().sampler(sampler)))),
+        _=>Err("graphics descriptor kind mismatch".into()),
+    }
+}
+/// Allocate a complete, immutable draw snapshot. The caller owns the pool and
+/// must not reset/destroy it while any referencing submission is pending.
+/// All resources are resolved and checked before any Vulkan allocation.
+pub(crate) unsafe fn graphics_snapshot(device:&Device,pool:vk::DescriptorPool,
+    layouts:&[vk::DescriptorSetLayout],plan:&[crate::rootsig::DescriptorBinding],
+    limits:&vk::PhysicalDeviceLimits,
+    mut resolve:impl FnMut(&crate::rootsig::DescriptorBinding)->Option<GraphicsView>)
+    ->std::result::Result<Vec<vk::DescriptorSet>,Box<dyn std::error::Error>>{
+    if plan.is_empty()||layouts.is_empty(){return Err("empty graphics snapshot".into());}
+    let mut payloads=Vec::with_capacity(plan.len());
+    for b in plan{
+        if b.set as usize>=layouts.len(){return Err("graphics snapshot set outside layout".into());}
+        let view=resolve(b).ok_or("missing graphics descriptor")?;
+        payloads.push(graphics_payload(b.kind,view,limits)?);
+    }
+    let sets=unsafe{device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool).set_layouts(layouts))?};
+    let writes:Vec<_>=plan.iter().zip(&payloads).map(|(b,(ty,p))|{
+        let w=vk::WriteDescriptorSet::default().dst_set(sets[b.set as usize])
+            .dst_binding(b.binding).descriptor_type(*ty);
+        match p{Payload::Buffer(info)=>w.buffer_info(std::slice::from_ref(info)),
+            Payload::Image(info)=>w.image_info(std::slice::from_ref(info))}
+    }).collect();
+    unsafe{device.update_descriptor_sets(&writes,&[])};
+    Ok(sets)
+}
+
+#[cfg(test)]
+mod graphics_payload_tests{
+    use super::*;
+    use ash::vk::Handle;
+    use crate::rootsig::DescriptorKind::*;
+    #[test]fn graphics_buffer_bounds_and_classes(){
+        let l=vk::PhysicalDeviceLimits{min_uniform_buffer_offset_alignment:256,
+            min_storage_buffer_offset_alignment:16,max_uniform_buffer_range:256,max_storage_buffer_range:1024,..Default::default()};
+        let view=|offset,bytes,usage|GraphicsView::Buffer{buffer:vk::Buffer::from_raw(1),offset,bytes,buffer_bytes:1024,usage};
+        let u=vk::BufferUsageFlags::UNIFORM_BUFFER;let s=vk::BufferUsageFlags::STORAGE_BUFFER;
+        assert!(graphics_payload(ConstantBuffer,view(256,128,u),&l).is_ok());
+        assert!(graphics_payload(ReadBuffer,view(16,128,s),&l).is_ok());
+        assert!(graphics_payload(WriteBuffer,view(16,128,s),&l).is_ok());
+        for v in [view(16,128,u),view(256,257,u),view(1024,1,u),view(256,0,u),view(256,128,s)]{
+            assert!(graphics_payload(ConstantBuffer,v,&l).is_err());
+        }
+    }
+    #[test]fn graphics_image_and_sampler_contract(){
+        let l=vk::PhysicalDeviceLimits::default();
+        let image=|layout,usage|GraphicsView::Image{view:vk::ImageView::from_raw(1),layout,usage};
+        let general=vk::ImageLayout::GENERAL;let read=vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL;
+        assert!(graphics_payload(SampledImage,image(read,vk::ImageUsageFlags::SAMPLED),&l).is_ok());
+        assert!(graphics_payload(StorageImage,image(general,vk::ImageUsageFlags::STORAGE),&l).is_ok());
+        assert!(graphics_payload(StorageImage,image(read,vk::ImageUsageFlags::STORAGE),&l).is_err());
+        assert!(graphics_payload(Sampler,GraphicsView::Sampler(vk::Sampler::from_raw(1)),&l).is_ok());
+        assert!(graphics_payload(Sampler,GraphicsView::Sampler(vk::Sampler::null()),&l).is_err());
+    }
+}
+
 /// The native buffer offset is relative to the actual VkBuffer, not its memory
 /// allocation. For a suballocation, base is the offset of the logical resource.
 #[derive(Clone,Copy,Debug)]
