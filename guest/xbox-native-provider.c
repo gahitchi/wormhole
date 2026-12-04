@@ -68,7 +68,8 @@ struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t bas
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
 typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint32_t layout[32]; uint8_t bytes[]; } Root;
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute; } Pipeline;
-typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; } ImageOp;
+typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
+typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; GraphicsArgs graphics; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
 #define WH_TIMESTAMP_OPS 63u
@@ -81,7 +82,7 @@ typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs ar
 typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     uint8_t reserved2[0x540-0x38],pipeline_packets[32];
     unsigned barrier_count; int pool_list;
-    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next;
+    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target; GraphicsArgs graphics; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next;
     /* One ordered, leased CPU counter wait per list in the initial transfer profile. */
     Resource *wait64_resource; uint64_t wait64_offset,wait64_reference; unsigned wait64_position;
 } List;
@@ -316,13 +317,20 @@ static void typed_release(TypedDispatch *t){
     free(t);
 }
 static void clear_args(RootArgs *a){for(unsigned i=0;i<32;i++)if(a->views[i])release(&a->views[i]->obj);if(a->table_backing)release(&a->table_backing->obj);memset(a,0,sizeof(*a));}
+static void clear_graphics_args(GraphicsArgs *a){
+    for(unsigned i=0;i<32;i++)if(a->views[i])release(&a->views[i]->obj);
+    memset(a,0,sizeof(*a));
+}
+static void retain_graphics_args(GraphicsArgs *a){
+    for(unsigned i=0;i<32;i++)if(a->views[i])addref(&a->views[i]->obj);
+}
 static void clear_list(List *l){
     if(l->wait64_resource)release(&l->wait64_resource->obj);
     l->wait64_resource=NULL;l->wait64_offset=0;l->wait64_reference=0;l->wait64_position=0;
     for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
     for(unsigned i=0;i<l->count;i++){release(&l->copies[i].src->obj);release(&l->copies[i].dst->obj);}
     l->count=0;
-    for(unsigned i=0;i<l->image_count;i++){release(&l->images[i].image->obj);if(l->images[i].buffer)release(&l->images[i].buffer->obj);if(l->images[i].pipeline)release(&l->images[i].pipeline->obj);}
+    for(unsigned i=0;i<l->image_count;i++){release(&l->images[i].image->obj);if(l->images[i].buffer)release(&l->images[i].buffer->obj);if(l->images[i].pipeline)release(&l->images[i].pipeline->obj);clear_graphics_args(&l->images[i].graphics);}
     l->image_count=0;
     if(l->root)release(&l->root->obj);if(l->pipeline)release(&l->pipeline->obj);if(l->target)release(&l->target->obj);
     if(l->compute_root)release(&l->compute_root->obj);l->compute_root=NULL;
@@ -337,7 +345,7 @@ static void clear_list(List *l){
     if(l->timestamp_page)release(&l->timestamp_page->obj);
     l->timestamp_page=NULL;l->timestamp_next=0;
     l->dispatch_count=0;l->ordered_count=0;l->barrier_count=0;
-    if(l->graphics_srv)release(&l->graphics_srv->obj);l->graphics_srv=NULL;l->graphics_srv_offset=0;
+    clear_graphics_args(&l->graphics);
     l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
 }
 static void init_obj(Obj *o,Slot *vt,unsigned kind,Device *parent){
@@ -1797,7 +1805,7 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
 /* Select by the implemented binding ABI, not a title hash. The Rust host
  * independently validates the complete root and exact translated program.
  * This classifier authorizes routing only, never shader execution. */
-static int wh_retail_raster_candidate(const Root *r){
+static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
     if((!getenv("WORMHOLE_NATIVE_RETAIL_PSO")&&!getenv("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"))||
         !r||r->len<36||r->len>1048576||memcmp(r->bytes,"DXBC",4))return 0;
     const uint8_t *b=r->bytes,*root=NULL;size_t n=r->len,bytes=0;
@@ -1815,13 +1823,22 @@ static int wh_retail_raster_candidate(const Root *r){
         }
     }
     if(!root||bytes<24)return 0;
-    UINT version=wh_get32(root),p=wh_get32(root+8);
-    if((version!=1&&version!=2)||wh_get32(root+4)!=1||wh_get32(root+12)||wh_get32(root+20)||
-        p<24||p%4||p>bytes-12)return 0;
-    UINT visibility=wh_get32(root+p+4),at=wh_get32(root+p+8),stride=version==2?12:8;
-    if(wh_get32(root+p)!=3||visibility>1||at<24||at%4||at>bytes-stride)return 0;
-    return wh_get32(root+at)<1024&&wh_get32(root+at+4)<32&&(version==1||!wh_get32(root+at+8));
+    UINT version=wh_get32(root),p=wh_get32(root+8),params=wh_get32(root+4);
+    if((version!=1&&version!=2)||!params||params>32||wh_get32(root+12)||wh_get32(root+20)||
+        p<24||p%4||p>bytes||params>(bytes-p)/12)return 0;
+    UINT stride=version==2?12:8;
+    for(UINT i=0;i<params;i++){
+        const uint8_t *header=root+p+12*i;
+        UINT kind=wh_get32(header),visibility=wh_get32(header+4),at=wh_get32(header+8);
+        if((kind!=2&&kind!=3)||(visibility!=0&&visibility!=1&&visibility!=5)||
+            at<24||at%4||at>bytes-stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
+            (version==2&&wh_get32(root+at+8)))return 0;
+        if(kinds)kinds[i]=kind;
+        if(visibility_out)visibility_out[i]=visibility;
+    }
+    return params;
 }
+static int wh_retail_raster_candidate(const Root *r){return wh_retail_raster_roots(r,NULL,NULL)!=0;}
 static int wh_raster_color_format(DXGI_FORMAT format){
     switch((unsigned)format){
     case 2:case 10:case 11:case 13:case 16:case 26:case 28:case 29:case 31:
@@ -2516,7 +2533,7 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         l->phase=OPEN;l->allocator->recording=1;
     }
     int direct=l->allocator->type==D3D12_COMMAND_LIST_TYPE_DIRECT;
-    int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7;
+    int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7&&words[0]!=12;
     /* Compute lists can transfer and transition the same qualified native
      * float planes. No render, depth, graphics resolve or external backing. */
     const UINT compute_states=D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
@@ -2529,7 +2546,7 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         !((before|after)&~compute_states);
     if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
     l->ordered[l->ordered_count++]=(uint8_t)(128+l->image_count);
-    ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;memcpy(op->words,words,48);op->before=before;op->after=after;
+    ImageOp *op=&l->images[l->image_count++];op->image=image;op->buffer=buffer;op->pipeline=NULL;memset(&op->graphics,0,sizeof(op->graphics));memcpy(op->words,words,48);op->before=before;op->after=after;
     addref(&image->obj);if(buffer)addref(&buffer->obj);return 1;
 }
 static int state_recording(List *l,int compute){
@@ -2631,7 +2648,7 @@ static void WINAPI bind_pipeline(List *l,Pipeline *p){
 static void WINAPI bind_root(List *l,Root *r){
     if(!graphics_recording(l))return;
     if(!child(r?&r->obj:NULL,l->obj.parent,ROOT)||((r->metadata_only||r->compute)&&!wh_retail_raster_candidate(r))){l->error=E_INVALIDARG;return;}
-    addref(&r->obj);if(l->root!=r&&l->graphics_srv){release(&l->graphics_srv->obj);l->graphics_srv=NULL;l->graphics_srv_offset=0;}
+    addref(&r->obj);if(l->root!=r)clear_graphics_args(&l->graphics);
     if(l->root)release(&l->root->obj);l->root=r;l->mask=0;
 }
 static void WINAPI bind_compute_root(List *l,Root *r){
@@ -2911,9 +2928,11 @@ static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UIN
     l->timestamps[l->timestamp_count-1].direct_address=1;
     if(external)release(&external->obj);
 }
-static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){
+static void bind_graphics_address(List *l,UINT index,uint64_t address,unsigned kind){
     if(!graphics_recording(l))return;
-    if(!wh_retail_raster_candidate(l->root)||index||!address||address%4){l->error=E_NOTIMPL;return;}
+    unsigned kinds[32];unsigned count=wh_retail_raster_roots(l->root,kinds,NULL);
+    unsigned alignment=kind==2?256:4;
+    if(index>=count||kinds[index]!=kind||!address||address%alignment){l->error=E_NOTIMPL;return;}
     Device *d=l->obj.parent;uint64_t offset=0;
     Resource *r=wh_va_find(&d->va_index,address,4);
     int ambiguous=0;Resource *raw=retain_addressed_buffer(d,address,&offset,&ambiguous);
@@ -2923,9 +2942,14 @@ static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){
        (r->backing&&!r->retail_addressed)||(r->retail_addressed&&r->desc.Width-offset>8u*1024u*1024u)){
         if(r)release(&r->obj);fprintf(stderr,"V07 RETAIL_ROOT_SRV_REJECT reason=range_or_owner\n");l->error=E_NOTIMPL;return;
     }
-    if(l->graphics_srv)release(&l->graphics_srv->obj);l->graphics_srv=r;l->graphics_srv_offset=offset;
-    fprintf(stderr,"V07 RETAIL_ROOT_SRV_BOUND addressed=%d range=%llu\n",r->retail_addressed,(unsigned long long)(r->desc.Width-offset));
+    if(offset%alignment){release(&r->obj);l->error=E_INVALIDARG;return;}
+    if(l->graphics.views[index])release(&l->graphics.views[index]->obj);
+    l->graphics.views[index]=r;l->graphics.offsets[index]=offset;
+    fprintf(stderr,"V07 RETAIL_ROOT_BUFFER_BOUND parameter=%u kind=%u addressed=%d range=%llu\n",index,kind,r->retail_addressed,(unsigned long long)(r->desc.Width-offset));
+    if(kind==3&&count==1)fprintf(stderr,"V07 RETAIL_ROOT_SRV_BOUND addressed=%d range=%llu\n",r->retail_addressed,(unsigned long long)(r->desc.Width-offset));
 }
+static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,3);}
+static void WINAPI bind_graphics_cbv(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,2);}
 static void WINAPI compute_constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!state_recording(l,1))return;
     unsigned start=0,n=0;
@@ -3062,18 +3086,31 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
         D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
         // Narrow first draw profile: one full-target viewport/scissor, no
         // DSV, non-indexed triangles, one instance. Reject rather than substitute.
-        if(!root_equal(l->pipeline->root,l->root)||!l->target||!l->graphics_srv||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
+        unsigned kinds[32];unsigned root_count=wh_retail_raster_roots(l->root,kinds,NULL),bound=0;
+        for(unsigned i=0;i<root_count;i++)if(l->graphics.views[i])bound++;
+        if(!root_equal(l->pipeline->root,l->root)||!l->target||!bound||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
            l->pipeline->format!=l->target->desc.Format||l->topology!=4||!l->has_viewport||!l->has_scissor||
            !vertices||vertices>1048576||first>UINT32_MAX-vertices||instances!=1||instance||
            v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)l->target->desc.Width||v.Height!=(float)l->target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
            r.left!=0||r.top!=0||r.right!=(LONG)l->target->desc.Width||r.bottom!=(LONG)l->target->desc.Height){
-            fprintf(stderr,"V07 RETAIL_DRAW_REJECT vertices=%u instances=%u first=%u instance=%u root=%d target=%d srv=%d dsv=%u topo=%u\n",vertices,instances,first,instance,l->root!=NULL,l->target!=NULL,l->graphics_srv!=NULL,(UINT)l->pipeline->depth_format,l->topology);
+            fprintf(stderr,"V07 RETAIL_DRAW_REJECT vertices=%u instances=%u first=%u instance=%u root=%d target=%d srv=%d dsv=%u topo=%u\n",vertices,instances,first,instance,l->root!=NULL,l->target!=NULL,bound!=0,(UINT)l->pipeline->depth_format,l->topology);
             l->error=E_NOTIMPL;return;
         }
-        uint64_t words[6]={6,l->target->id,l->pipeline->id,l->graphics_srv->id,l->graphics_srv_offset,(uint64_t)vertices|((uint64_t)first<<32)};
-        if(image_record(l,l->target,l->graphics_srv,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
-            addref(&l->pipeline->obj);l->images[l->image_count-1].pipeline=l->pipeline;
-            fprintf(stderr,"V07 RETAIL_DRAW_RECORDED vertices=%u first=%u\n",vertices,first);
+        if(root_count==1&&kinds[0]==3){
+            Resource *srv=l->graphics.views[0];
+            uint64_t words[6]={6,l->target->id,l->pipeline->id,srv->id,l->graphics.offsets[0],(uint64_t)vertices|((uint64_t)first<<32)};
+            if(image_record(l,l->target,srv,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
+                addref(&l->pipeline->obj);l->images[l->image_count-1].pipeline=l->pipeline;
+                fprintf(stderr,"V07 RETAIL_DRAW_RECORDED vertices=%u first=%u\n",vertices,first);
+            }
+        }else{
+            uint64_t words[6]={12,l->target->id,l->pipeline->id,vertices,first,bound};
+            if(image_record(l,l->target,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
+                ImageOp *op=&l->images[l->image_count-1];
+                addref(&l->pipeline->obj);op->pipeline=l->pipeline;
+                op->graphics=l->graphics;retain_graphics_args(&op->graphics);
+                fprintf(stderr,"V07 MULTI_ROOT_DRAW_RECORDED vertices=%u first=%u bindings=%u\n",vertices,first,bound);
+            }
         }return;
     }
     if(vertices!=3||instances!=1||first||instance||!l->pipeline||l->pipeline->compute||!root_equal(l->pipeline->root,l->root)||
@@ -3333,6 +3370,22 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             Resource *r=op->buffer;
             if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||!backing_live(r)||
                (r->state!=D3D12_RESOURCE_STATE_COMMON&&!(r->state&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))fatal("retail graphics SRV state or backing mismatch");
+        }
+        if(op->words[0]==12){
+            unsigned kinds[32],visibility[32];
+            unsigned count=op->pipeline?wh_retail_raster_roots(op->pipeline->root,kinds,visibility):0,bound=0;
+            if(!count)fatal("invalid multi-root draw signature");
+            for(unsigned slot=0;slot<count;slot++){
+                Resource *r=op->graphics.views[slot];if(!r)continue;bound++;
+                UINT state=r->state;
+                UINT required=kinds[slot]==2?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
+                    visibility[slot]==5?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
+                    visibility[slot]==1?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if(r->mapped||!resource_resident(r)||!backing_live(r)||r->reserved||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+                    (state!=D3D12_RESOURCE_STATE_COMMON&&!(state&required)))fatal("multi-root resource state or backing mismatch");
+            }
+            if(bound!=op->words[5])fatal("multi-root binding count mismatch");
         }
         if(op->words[0]==5||op->words[0]==7||op->words[0]==10){
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
@@ -3632,7 +3685,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     int external=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
         ImageOp *op=&lists[i]->images[j];
-        if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
+        if(op->words[0]==12||op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
     }
     if(external){
         if(total_dispatch||total_copy||total_timestamps||enhanced_count)fatal("external texture/root mixed submission unsupported");
@@ -3656,8 +3709,25 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
             if((kind==2||kind==8||kind==9||kind==10)&&op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,0)))fatal("XG source upload failed");
             if((kind==5||kind==10)&&op->buffer->xg_addressed&&FAILED(sync_xg_texture(op->buffer,0)))fatal("XG copy source upload failed");
-            uint8_t wire[48];for(unsigned k=0;k<6;k++)wh_put64(wire+8*k,op->words[k]);
-            if(wh_rpc_call(&d->rpc,21,wire,sizeof(wire),NULL,0))fatal("native external image batch failed");
+            if(kind==12){
+                unsigned kinds[32];unsigned params=wh_retail_raster_roots(op->pipeline->root,kinds,NULL);
+                uint8_t wire[33*48];unsigned rows=0;
+                for(unsigned slot=0;slot<params;slot++){
+                    Resource *r=op->graphics.views[slot];if(!r)continue;
+                    uint64_t offset=op->graphics.offsets[slot],bytes=r->desc.Width-offset;
+                    if(kinds[slot]==2&&bytes>65536)bytes=65536;
+                    if(r->retail_addressed&&FAILED(upload_virtual(r,offset,bytes)))fatal("multi-root backing upload failed");
+                    uint64_t binding[6]={11,op->image->id,op->pipeline->id,slot,r->id,offset};
+                    for(unsigned k=0;k<6;k++)wh_put64(wire+48*rows+8*k,binding[k]);
+                    rows++;
+                }
+                if(rows!=op->words[5])fatal("multi-root wire count mismatch");
+                for(unsigned k=0;k<6;k++)wh_put64(wire+48*rows+8*k,op->words[k]);
+                if(wh_rpc_call(&d->rpc,21,wire,48*(rows+1),NULL,0))fatal("native multi-root draw failed");
+            }else{
+                uint8_t wire[48];for(unsigned k=0;k<6;k++)wh_put64(wire+8*k,op->words[k]);
+                if(wh_rpc_call(&d->rpc,21,wire,sizeof(wire),NULL,0))fatal("native external image batch failed");
+            }
             if((kind==4||kind==5||kind==9||kind==10)&&op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,1)))fatal("XG destination writeback failed");
         }
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];queue->ticket=0;return;
@@ -4016,6 +4086,7 @@ static List *snapshot_list(List *l){
         addref(&s->images[i].image->obj);
         if(s->images[i].buffer)addref(&s->images[i].buffer->obj);
         if(s->images[i].pipeline)addref(&s->images[i].pipeline->obj);
+        retain_graphics_args(&s->images[i].graphics);
     }
     if(s->wait64_resource)addref(&s->wait64_resource->obj);
     if(s->timestamp_page)addref(&s->timestamp_page->obj);
@@ -4027,7 +4098,7 @@ static List *snapshot_list(List *l){
     if(s->compute_root)addref(&s->compute_root->obj);
     if(s->pipeline)addref(&s->pipeline->obj);
     if(s->target)addref(&s->target->obj);
-    if(s->graphics_srv)addref(&s->graphics_srv->obj);
+    retain_graphics_args(&s->graphics);
     if(s->uav)addref(&s->uav->obj);
     retain_args(&s->args);
     for(unsigned i=0;i<s->dispatch_count;i++){
@@ -5271,6 +5342,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
+    SLOT(retail_list6_vt,42,bind_graphics_cbv);
     SLOT(retail_list6_vt,44,bind_graphics_srv);
     SLOT(retail_list6_vt,131,retail_cache_barrier);
     SLOT(retail_list6_vt,132,retail_cache_barrier);
