@@ -55,7 +55,29 @@ pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,Strin
     let output=invoke_graphics_compiler(&script,data)?;
     let package=runtime_graphics_response(&output,parts)?;
     crate::stage_interface::link_root_srv_raster(&package.vs,&package.ps)?;
+    validate_runtime_graphics_spirv(&package.vs)?;
+    validate_runtime_graphics_spirv(&package.ps)?;
     Ok(Some(package))
+}
+fn validate_runtime_graphics_spirv(words:&[u32])->Result<(),String>{
+    use std::{io::Write,process::{Command,Stdio}};
+    // The local translator is not the final authority on its generated
+    // modules. Validate both modules independently before driver admission.
+    let mut child=Command::new("timeout")
+        .args(["--kill-after=5s","30s","spirv-val","--target-env","vulkan1.3","-"])
+        .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit())
+        .spawn().map_err(|e|format!("runtime SPIR-V validator spawn: {e}"))?;
+    let result=(||->Result<(),String>{
+        let mut input=child.stdin.take().ok_or("SPIR-V validator stdin")?;
+        let bytes:Vec<u8>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
+        input.write_all(&bytes).map_err(|e|e.to_string())?;
+        drop(input);
+        let status=child.wait().map_err(|e|e.to_string())?;
+        if !status.success(){return Err(format!("runtime SPIR-V validation failed: {status}"));}
+        Ok(())
+    })();
+    if result.is_err(){drop(child.stdin.take());let _=child.wait();}
+    result
 }
 fn invoke_graphics_compiler(script:&Path,data:&[u8])->Result<Vec<u8>,String>{
     use std::{io::Write,process::{Command,Stdio}};
