@@ -59,3 +59,17 @@ This is an implementation checkpoint, not a declaration of full core closure.
   owned buffers. Aliases, sparse or addressed buffers and opaque compute
   remain conservative. No change to GPU barrier or cross-queue semantics.
 - Added differential interval tests and software Vulkan readback controls.
+
+## Fifth increment
+- Transfer dependencies use VkDeviceMemory identity and physical offsets,
+  including placed heaps, arena allocations, tile views and sparse page
+  ownership. An 8192-span cap falls back to global dependencies. Binding
+  mutation and opaque compute remain conservative; simultaneous sparse
+  aliases are not newly admitted.
+- Coherent direct CPU access can proceed against tracked copies even when
+  BDA is enabled; opaque compute remains a global dependency.
+- Eligible non-BDA buffers retire against their actual last conflicting
+  ticket rather than the newest queue ticket; independent buffers can
+  release immediately. Deferred frees are ordered by ticket, not request.
+- New software Vulkan tests cover shared physical backing coordinates,
+  addressable-session transfer readback and out-of-order resource retirement.

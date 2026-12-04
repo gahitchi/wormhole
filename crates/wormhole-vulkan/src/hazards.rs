@@ -1,17 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Pending single-queue accesses to independently owned buffer ranges.
+//! Pending single-queue accesses to canonical physical memory ranges.
 //! Unknown access (including unreflected device pointers) is a global
 //! dependency. Tickets become complete only from actual semaphore evidence.
 use std::collections::VecDeque;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) struct Access{pub id:u64,pub start:u64,pub end:u64,pub write:bool}
+pub(crate) struct Access{pub backing:u64,pub start:u64,pub end:u64,pub write:bool}
 impl Access{
-    pub(crate) fn new(id:u64,start:u64,bytes:u64,write:bool)->Option<Self>{
-        if bytes==0{return None;}
-        Some(Self{id,start,end:start.checked_add(bytes)?,write})
+    pub(crate) fn new(backing:u64,start:u64,bytes:u64,write:bool)->Option<Self>{
+        if bytes==0||backing==0{return None;}
+        Some(Self{backing,start,end:start.checked_add(bytes)?,write})
     }
     fn conflicts(self,other:Self)->bool{
-        self.id==other.id&&self.start<other.end&&other.start<self.end&&(self.write||other.write)
+        self.backing==other.backing&&self.start<other.end&&other.start<self.end&&(self.write||other.write)
     }
 }
 #[derive(Default)]

@@ -2,6 +2,7 @@
 //! V06C: bounded persistent coherent buffers on one Vulkan device.
 //! The buffer API is independent of the batch-local V04 fixture handles.
 use ash::{vk,Device,Instance};
+use ash::vk::Handle;
 use std::collections::{BTreeMap,VecDeque};
 pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
@@ -1400,16 +1401,58 @@ impl Store{
         Ok(b)
     }
     fn direct_host_buffer(&self,id:u64)->bool{
-        !self.bda&&!self.heaps.contains_key(&id)&&self.live.get(&id).is_some_and(|b|
-            b.arena_slot.is_none()&&b.address==0&&b.mapped.is_some())
+        !self.heaps.contains_key(&id)&&self.live.get(&id).is_some_and(|b|
+            b.arena_slot.is_none()&&b.offset==0&&b.mapped.is_some())
     }
-    // Only independently owned coherent buffers qualify. For all other
-    // ownership classes, keep the full queue drain. No alias inference
-    // from guest handles is permitted.
+    // Use VkDeviceMemory identity, not a guest handle or VkBuffer identity.
+    // Backings cannot be recycled while referenced by an outstanding
+    // submission. All sparse/placed mapping mutations retain their drain.
+    fn physical_accesses(&self,id:u64,offset:u64,bytes:u64,write:bool,out:&mut Vec<crate::hazards::Access>)->Result<bool>{
+        use crate::hazards::Access;
+        const MAX_SPANS:usize=8192;
+        self.transfer_range(id,offset,bytes)?;
+        let mut push=|memory:vk::DeviceMemory,start:u64,bytes:u64|->Result<bool>{
+            if out.len()>=MAX_SPANS{return Ok(false);}
+            out.try_reserve(1).map_err(|_|Error::Limit)?;
+            out.push(Access::new(memory.as_raw(),start,bytes,write).ok_or(Error::Invalid)?);
+            Ok(true)
+        };
+        if let Some(v)=self.tile_views.get(&id){
+            let pool=self.tile_pools.get(&v.pool).ok_or(Error::Backend)?;
+            return push(pool.memory,v.offset.checked_add(offset).ok_or(Error::Backend)?,bytes);
+        }
+        if let Some(b)=self.sparse.get(&id){
+            let end=offset.checked_add(bytes).ok_or(Error::Invalid)?;
+            let mut cursor=offset;
+            while cursor<end{
+                let page=(cursor/PLACEMENT_ALIGN)*PLACEMENT_ALIGN;
+                let within=cursor-page;
+                let count=(end-cursor).min(PLACEMENT_ALIGN-within);
+                let (memory,base)=match *b.pages.get(&page).ok_or(Error::Invalid)?{
+                    SparsePage::Owned(memory)=>(memory,0),
+                    SparsePage::Tile{pool,index}=>{
+                        let p=self.tile_pools.get(&pool).ok_or(Error::Backend)?;
+                        (p.memory,index.checked_mul(PLACEMENT_ALIGN).ok_or(Error::Backend)?)
+                    },
+                };
+                if !push(memory,base.checked_add(within).ok_or(Error::Backend)?,count)?{return Ok(false);}
+                cursor+=count;
+            }
+            return Ok(true);
+        }
+        if let Some(p)=self.placed.get(&id){
+            let b=self.live.get(&p.heap).ok_or(Error::Backend)?;
+            let start=b.offset.checked_add(p.offset).and_then(|v|v.checked_add(offset)).ok_or(Error::Backend)?;
+            return push(b.memory,start,bytes);
+        }
+        let b=self.range(id,offset,bytes)?;
+        push(b.memory,b.offset.checked_add(offset).ok_or(Error::Backend)?,bytes)
+    }
     fn host_access(&mut self,id:u64,offset:u64,bytes:u64,write:bool)->Result<()>{
-        self.range(id,offset,bytes)?.mapping()?;
+        let b=self.range(id,offset,bytes)?;
+        b.mapping()?;
         if !self.direct_host_buffer(id){return self.drain();}
-        let access=crate::hazards::Access::new(id,offset,bytes,write).ok_or(Error::Invalid)?;
+        let access=crate::hazards::Access::new(b.memory.as_raw(),offset,bytes,write).ok_or(Error::Invalid)?;
         if let Some(ticket)=self.pending_access.conflict(access){
             self.wait_through(ticket)?;
         }
@@ -1424,13 +1467,11 @@ impl Store{
         self.read(id,offset,bytes)
     }
     fn copy_accesses(&self,items:&[[u64;5]])->Result<Option<Vec<crate::hazards::Access>>>{
-        use crate::hazards::Access;
-        if items.iter().any(|r|!self.direct_host_buffer(r[0])||!self.direct_host_buffer(r[2])){return Ok(None);}
         let mut accesses=Vec::new();
         accesses.try_reserve_exact(items.len()*2).map_err(|_|Error::Limit)?;
         for &[src,so,dst,doff,size] in items{
-            accesses.push(Access::new(src,so,size,false).ok_or(Error::Invalid)?);
-            accesses.push(Access::new(dst,doff,size,true).ok_or(Error::Invalid)?);
+            if !self.physical_accesses(src,so,size,false,&mut accesses)?||
+               !self.physical_accesses(dst,doff,size,true,&mut accesses)?{return Ok(None);}
         }
         Ok(Some(accesses))
     }
@@ -3517,15 +3558,21 @@ impl Store{
     /// GPU-addressable, aliased or other objects retain their old wait path.
     pub(crate) fn retire_buffer(&mut self,id:u64)->Result<()>{
         if self.heaps.contains_key(&id)||self.blas.contains_key(&id){return Err(Error::Invalid);}
-        if let Some(ticket)=self.progress.pending{
-            if !self.bda&&self.live.get(&id).is_some_and(|b|b.arena_slot.is_none()&&b.address==0){
+        if self.progress.pending.is_some()&&!self.bda&&self.direct_host_buffer(id){
+            let b=self.live.get(&id).ok_or(Error::Backend)?;
+            let access=crate::hazards::Access::new(b.memory.as_raw(),0,b.size,true).ok_or(Error::Backend)?;
+            if let Some(ticket)=self.pending_access.conflict(access){
                 self.retired_buffers.try_reserve(1).map_err(|_|Error::Limit)?;
                 let b=self.live.remove(&id).ok_or(Error::Backend)?;
                 self.residency_refs.remove(&id);
-                self.retired_buffers.push_back((ticket,b));
+                // Resource-specific last-use tickets need not follow destroy order.
+                let at=self.retired_buffers.partition_point(|(n,_)|*n<=ticket);
+                self.retired_buffers.insert(at,(ticket,b));
                 println!("CORE BUFFER_DEFERRED_RETIRE id={id} ticket={ticket}");
                 return Ok(());
             }
+            // An unrelated transfer cannot retain this allocation.
+            return self.destroy(id);
         }
         if !self.live.contains_key(&id)&&!self.evicted.contains_key(&id){return Err(Error::Invalid);}
         self.drain()?;
@@ -4199,5 +4246,69 @@ mod core_hazard_tests{
         context.buffer_op(|s|{s.destroy(src)?;s.destroy(dst)?;s.destroy(other)}).unwrap();
         context.close().unwrap();
         println!("CORE RANGE_HAZARDS PASS independent=3 dependent=2 bytes=128");
+    }
+}
+
+#[cfg(test)]
+mod core_physical_access_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_physical_access_vulkan(){
+        let mut context=crate::host::Context::session(32).unwrap();
+        let (src,dst,heap,a,b)=context.buffer_op(|s|{
+            let src=s.create(128)?;let dst=s.create(128)?;
+            s.write(src,0,&[0x5a;128])?;
+            let heap=s.heap_create(2*PLACEMENT_ALIGN)?;
+            let a=s.placed_create(heap,0,64)?;
+            let b=s.placed_create(heap,PLACEMENT_ALIGN,64)?;
+            let mut spans=Vec::new();
+            assert!(s.physical_accesses(a,0,64,true,&mut spans)?);
+            assert!(s.physical_accesses(b,0,64,false,&mut spans)?);
+            assert_eq!(spans[0].backing,spans[1].backing);
+            assert_eq!(spans[1].start-spans[0].start,PLACEMENT_ALIGN);
+            assert!(spans[0].end<=spans[1].start);
+            Ok((src,dst,heap,a,b))
+        }).unwrap();
+        let ticket=context.copy_async_op(&[[src,0,a,0,64],[src,64,b,0,64],[a,0,dst,0,64]]).unwrap();
+        context.coherent_buffer_op(|s|{
+            s.write_coherent(dst,64,&[0x44;64])?;
+            assert_eq!(s.progress.pending,Some(ticket));
+            assert_eq!(s.read_coherent(dst,0,64)?,vec![0x5a;64]);
+            assert_eq!(s.read_coherent(dst,64,64)?,vec![0x44;64]);
+            assert_eq!(s.progress.completed,Some(ticket));
+            Ok(())
+        }).unwrap();
+        context.buffer_op(|s|{s.placed_destroy(a)?;s.placed_destroy(b)?;s.heap_destroy(heap)?;s.destroy(src)?;s.destroy(dst)}).unwrap();
+        context.close().unwrap();
+        println!("CORE PHYSICAL_ACCESS PASS placed=2 addressable=1 independent=1 bytes=128");
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_resource_retirement_order_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (a,b,c,d,unused)=context.buffer_op(|s|{
+            let a=s.create(64)?;let b=s.create(64)?;
+            let c=s.create(64)?;let d=s.create(64)?;let unused=s.create(64)?;
+            s.write(a,0,&[0x11;64])?;s.write(c,0,&[0x22;64])?;
+            Ok((a,b,c,d,unused))
+        }).unwrap();
+        let first=context.copy_async_op(&[[a,0,b,0,64]]).unwrap();
+        let second=context.copy_async_op(&[[c,0,d,0,64]]).unwrap();
+        context.retire_buffer(c).unwrap();context.retire_buffer(a).unwrap();context.retire_buffer(unused).unwrap();
+        context.metadata_op(|s|{
+            assert_eq!(s.progress.pending,Some(second));
+            assert_eq!(s.retired_buffers.iter().map(|(n,_)|*n).collect::<Vec<_>>(),vec![first,second]);
+            assert_eq!(s.logical,256);
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.wait_ticket(second).unwrap();
+        context.buffer_op(|s|{
+            assert!(s.retired_buffers.is_empty());assert_eq!(s.logical,128);
+            assert_eq!(s.read(b,0,64)?,vec![0x11;64]);assert_eq!(s.read(d,0,64)?,vec![0x22;64]);
+            s.destroy(b)?;s.destroy(d)
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE RESOURCE_RETIRE_ORDER PASS tickets=2 immediate=1 bytes=128");
     }
 }
