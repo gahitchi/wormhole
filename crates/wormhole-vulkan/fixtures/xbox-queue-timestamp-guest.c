@@ -1410,6 +1410,86 @@ static int integer_attachment_guest_control(void *dev,void *queue){
     return 0;
 }
 #endif
+#if defined(WH_ENABLE_FLOAT_ATTACHMENT_CONTROL) && WH_ENABLE_FLOAT_ATTACHMENT_CONTROL == 1
+static int float_attachment_guest_control(void *dev,void *queue){
+    const DXGI_FORMAT formats[]={
+#define WH_FORMAT(dxgi,vk,bytes,gfx,channels,execution,xg,general,clear,storage) (DXGI_FORMAT)((general&&clear)?dxgi:0),
+#include "../../../guest/retail-formats.def"
+#undef WH_FORMAT
+    };
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+    unsigned supported=0,unsupported=0,negative=0,exact=0;
+    for(unsigned f=0;f<sizeof(formats)/sizeof(formats[0]);f++){
+        if(!formats[f])continue;
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=17,.Height=9,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},
+            .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
+        if(formats[f]==DXGI_FORMAT_R32_FLOAT){rd.Width=2560;rd.Height=1440;}
+        D3D12_RESOURCE_ALLOCATION_INFO plain={0},info={0},bad={0};
+        CHECK(query(&plain,dev,1,1,&rd)==&plain);
+        rd.Flags=(D3D12_RESOURCE_FLAGS)0x00c00001u;
+        CHECK(query(&info,dev,1,1,&rd)==&info);
+        if(plain.SizeInBytes==UINT64_MAX){
+            CHECK(formats[f]!=DXGI_FORMAT_R32_FLOAT&&info.SizeInBytes==UINT64_MAX);
+            unsupported++;continue;
+        }
+        CHECK(info.SizeInBytes==plain.SizeInBytes&&info.Alignment==plain.Alignment&&info.Alignment==65536);
+        D3D12_RESOURCE_DESC invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)0x40c00001u;
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);negative++;
+        invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)0x00c00005u;
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);negative++;
+        void *base=VirtualAlloc(NULL,(SIZE_T)(info.SizeInBytes+info.Alignment),MEM_RESERVE,PAGE_NOACCESS);
+        CHECK(base);uintptr_t address=((uintptr_t)base+info.Alignment-1)&~(uintptr_t)(info.Alignment-1);
+        void *image=NULL,*overlap=NULL;
+        CHECK(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(FAILED(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&overlap))&&!overlap);negative++;
+        CHECK(!METHOD(image,2,Release)(image));CHECK(VirtualFree(base,0,MEM_RELEASE));
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+        void *heap=NULL;
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+        D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        METHOD(dev,20,BarrierCreateRtv)(dev,image,NULL,handle);
+        CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));
+        supported++;
+        if(formats[f]==DXGI_FORMAT_R32_FLOAT){
+            rd.Width=8;rd.Height=8;
+            CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+            CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+            handle.ptr=METHOD(heap,9,BarrierCpuHandle)(heap);METHOD(dev,20,BarrierCreateRtv)(dev,image,NULL,handle);
+            D3D12_HEAP_PROPERTIES rb=hp;rb.Type=D3D12_HEAP_TYPE_READBACK;
+            D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=2048,.Height=1,.DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+            void *buf=NULL,*alloc=NULL,*list=NULL;
+            CHECK(METHOD(dev,27,CreateRes)(dev,&rb,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&buf)==S_OK);
+            UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+            CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+            CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+            const FLOAT color[]={0.375f,0,0,1};METHOD(list,52,BarrierClearRtv)(list,handle,color,0,NULL);
+            D3D12_RESOURCE_BARRIER barrier={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            barrier.Transition.pResource=image;barrier.Transition.Subresource=UINT32_MAX;
+            barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            METHOD(list,26,BarrierLegacy)(list,1,&barrier);
+            D3D12_TEXTURE_COPY_LOCATION src={.pResource=image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=0};
+            D3D12_TEXTURE_COPY_LOCATION dst={.pResource=buf,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                .PlacedFootprint={.Offset=0,.Footprint={.Format=rd.Format,.Width=8,.Height=8,.Depth=1,.RowPitch=256}}};
+            METHOD(list,16,BarrierCopyTexture)(list,&dst,0,0,0,&src,NULL);
+            CHECK(METHOD(list,9,NoArg)(list)==S_OK);METHOD(queue,10,Execute)(queue,1,&list);
+            void *mapped=NULL;D3D12_RANGE read={0,2048},written={0,0};
+            CHECK(METHOD(buf,8,Map)(buf,0,&read,&mapped)==S_OK&&mapped);
+            for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++){
+                FLOAT value;memcpy(&value,(unsigned char*)mapped+y*256+x*4,4);CHECK(value==0.375f);
+            }
+            METHOD(buf,9,Unmap)(buf,0,&written);
+            CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+            CHECK(!METHOD(buf,2,Release)(buf));CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));exact=1;
+        }
+    }
+    CHECK(exact&&supported+unsupported==20&&negative==supported*3);
+    printf("V07 GUEST FLOAT_ATTACHMENT PASS supported=%u unsupported=%u negatives=%u exact_r32=1 pixels=64\n",supported,unsupported,negative);
+    return 0;
+}
+#endif
 static int microtile_execution_control(Factory create){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
@@ -1482,6 +1562,9 @@ static int microtile_execution_control(Factory create){
 #endif
 #if defined(WH_ENABLE_INTEGER_ATTACHMENT_CONTROL) && WH_ENABLE_INTEGER_ATTACHMENT_CONTROL == 1
     CHECK(integer_attachment_guest_control(dev,queue)==0);
+#endif
+#if defined(WH_ENABLE_FLOAT_ATTACHMENT_CONTROL) && WH_ENABLE_FLOAT_ATTACHMENT_CONTROL == 1
+    CHECK(float_attachment_guest_control(dev,queue)==0);
 #endif
     CHECK(packed_hdr_address_control(dev)==0);
     CHECK(general_xg_abi_matrix(dev)==0);

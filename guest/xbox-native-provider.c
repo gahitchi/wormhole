@@ -784,6 +784,15 @@ static int texture_integer_clear(DXGI_FORMAT format,FLOAT value){
     const double v=value;
     return v>=lo&&v<=hi&&(double)(int64_t)v==v;
 }
+/* Existing native-opaque color attachment profile, previously limited
+ * to RGBA16 float. Admit the exact observed modifier with RT-only usage
+ * on registered float-clear formats. Never expose guest compression
+ * metadata or silently mask additional flags. */
+static int opaque_float_attachment_profile(DXGI_FORMAT format,unsigned flags){
+    unsigned bytes,components;
+    return flags==0x00c00001u&&retail_format_lookup(format,&bytes,&components,3)&&
+        retail_format_lookup(format,&bytes,&components,4);
+}
 /* General native-owned typed texture contract.
  * Typed format recognition is independent of dimensions. Do not mask
  * unknown Xbox flag bits or reinterpret explicit guest tiled layouts. The
@@ -802,6 +811,7 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
     /* 0x00300000 is the existing no-metadata profile. Normalize only
      * that exact modifier, only on the registry-backed native plane. */
     if((flags&~13u)==0x00300000u)flags&=13u;
+    else if(opaque_float_attachment_profile(d->Format,flags))flags=1;
     if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
         unsigned bits;int sign;
@@ -862,7 +872,8 @@ static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
         d->DepthOrArraySize==1&&d->MipLevels==1&&d->SampleDesc.Count==1&&
         !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
         (!d->Alignment||d->Alignment==65536)&&
-        ((texture_native_plane(d)&&((UINT)d->Flags&~13u)==0x00300000u&&((UINT)d->Flags&1u))||
+        ((texture_native_plane(d)&&(((UINT)d->Flags&~13u)==0x00300000u&&((UINT)d->Flags&1u)))||
+         (texture_native_plane(d)&&opaque_float_attachment_profile(d->Format,(UINT)d->Flags))||
          (d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
          ((d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT||d->Format==DXGI_FORMAT_B5G5R5A1_UNORM)&&(UINT)d->Flags==0x00300005u));
 }
@@ -873,6 +884,7 @@ static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
        desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN)return depth;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if(texture_native_plane(desc)&&((guest&~13u)==0x00300000u))return guest&13u;
+    if(texture_native_plane(desc)&&opaque_float_attachment_profile(desc->Format,guest))return 1;
     if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native
@@ -4596,7 +4608,7 @@ static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t
 static int linear_overlap(Device *d,uint64_t address,uint64_t bytes,int linear){
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
         uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
-        if((linear||(r->attachment_addressed&&((unsigned)r->desc.Flags&WH_DEPTH_OPAQUE_HINT))||
+        if((linear||(r->attachment_addressed&&(((unsigned)r->desc.Flags&WH_DEPTH_OPAQUE_HINT)||retail_addressed_color_desc(&r->desc)))||
             retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc)||typed_mip_plane(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
     }
     if(linear)for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
@@ -4677,7 +4689,7 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     if((!generic&&!retail_attachment_desc(desc))||!retail_attachment_clear(desc,clear))return E_NOTIMPL;
     if(generic){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if(!texture_desc(desc)||!(texture_state(state,1)||(state&&!(state&~shader))||
+        if(!texture_desc(desc)||!(texture_state(state,1)||(state&&!(state&~shader)&&!(desc->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))||
             (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))))return E_NOTIMPL;
     }else if(!retail_attachment_state(desc,state))return E_NOTIMPL;
     uint64_t bytes,align,checked=address;
@@ -4703,7 +4715,7 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     /* Candidate opaque depth ranges must not alias any projected or
      * addressed buffer/image. Native allocations never expose HTILE bytes. */
     const int opaque_depth=retail_depth_desc(desc)&&((unsigned)desc->Flags&WH_DEPTH_OPAQUE_HINT)!=0;
-    if(linear_overlap(d,address,bytes,opaque_depth)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
+    if(linear_overlap(d,address,bytes,opaque_depth||generic)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
         const uint64_t extent=p->attachment_addressed?p->attachment_bytes:(generic&&p->xg_addressed?p->xg_bytes:0);
         if(extent&&address<p->guest_va+extent&&p->guest_va<address+bytes){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}

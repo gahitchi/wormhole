@@ -47,7 +47,7 @@ jobs:
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs-depth-candidate.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/depth-candidate.exe
-          x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/integer-candidate.exe
+          x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1 -DWH_ENABLE_FLOAT_ATTACHMENT_CONTROL=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/integer-candidate.exe
       - name: Software Vulkan raster rendering
         run: |
           cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin wormhole-vulkan

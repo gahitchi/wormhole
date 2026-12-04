@@ -151,7 +151,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     verified(stage/"d3d12_xs.dll",evidence[str(provider)])
     fixture=stage/"control.exe"
     flags=["-DWH_ENABLE_OPAQUE_DEPTH_HINT=1"] if depth_candidate else []
-    if integer_candidate:flags.append("-DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1")
+    if integer_candidate:flags.extend(["-DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1","-DWH_ENABLE_FLOAT_ATTACHMENT_CONTROL=1"])
     subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp","-std=c11","-O2","-Wall","-Wextra","-Werror",*flags,
         "-static-libgcc",str(checkout/"crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c"),"-luuid","-o",str(fixture)],check=True)
     wine=a.runtime/"runtime/bin/wine"
@@ -197,6 +197,9 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         require("V07 GUEST INTEGER_ATTACHMENT PASS formats=2 addressed=2 pixels=128 negatives=4" in (control/"guest.log").read_text(errors="replace"),
                 "integer attachment candidate not qualified")
         print("V07 GUEST INTEGER_ATTACHMENT HARDWARE PASS formats=2 addressed=2 pixels=128 negatives=4",flush=True)
+        floating=re.search(r"^V07 GUEST FLOAT_ATTACHMENT PASS supported=([0-9]+) unsupported=([0-9]+) negatives=([0-9]+) exact_r32=1 pixels=64$", (control/"guest.log").read_text(errors="replace"),re.M)
+        require(floating and int(floating[1])+int(floating[2])==20 and int(floating[1])>=1 and int(floating[3])==3*int(floating[1]),"float attachment candidate not qualified")
+        print(floating[0].replace("PASS","HARDWARE PASS"),flush=True)
     if depth_candidate:
         require("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=16 views=28 addressed=4 negatives=36" in (control/"guest.log").read_text(errors="replace"),
                 "depth attachment candidate not qualified")

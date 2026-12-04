@@ -232,3 +232,13 @@ may fail capability queries), then matching guest clear/readback and
 addressed lifetime controls plus all previous guest controls before
 title observation. Original 18/18 evidence remains historical baseline,
 not certification of the new binary. No general integer draw claim.
+
+## Opaque float attachment extension
+Operator title observation c4d62b8: 18/18 integer formats, 924201 pixels,
+all prior guest controls passed. Title advanced to R32_FLOAT format 41,
+2560x1440, UNKNOWN, flags 0x00c00001. Exact existing RGBA16 float opaque
+attachment modifier is extended to registry-backed float-clear color formats.
+No unknown flag combinations, raw metadata mapping or compression semantics
+are inferred. Native-owned allocations, actual driver requirements, address
+range overlap rejection, RTV creation and exact R32_FLOAT clear/readback are
+checked across the new guest matrix. The host source remains unchanged.
