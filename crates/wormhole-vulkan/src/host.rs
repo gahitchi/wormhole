@@ -453,6 +453,17 @@ impl Context {
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
         .sparse_binding(sparse).sparse_residency_buffer(sparse);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
+    // A8 is optional. The instance targets Vulkan 1.3, so use the KHR
+    // feature/extension pair rather than requiring a Vulkan 1.4 device.
+    let available=unsafe{instance.enumerate_device_extension_properties(physical)?};
+    let mut maintenance5_features=vk::PhysicalDeviceMaintenance5FeaturesKHR::default();
+    let maintenance5=if available.iter().any(|e|unsafe{CStr::from_ptr(e.extension_name.as_ptr())}==ash::khr::maintenance5::NAME){
+        unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut maintenance5_features));}
+        maintenance5_features.maintenance5==vk::TRUE
+    }else{false};
+    let mut maintenance5_enable=vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(maintenance5);
+    if maintenance5{extension_names.push(ash::khr::maintenance5::NAME.as_ptr());}
+    println!("V07 MAINTENANCE5 enabled={maintenance5}");
     if present{extension_names.push(ash::khr::swapchain::NAME.as_ptr());}
     if raytrace{extension_names.extend([ash::khr::acceleration_structure::NAME.as_ptr(),ash::khr::deferred_host_operations::NAME.as_ptr()]);}
     // Optional capability: absence must not prevent title initialization.
@@ -488,6 +499,7 @@ impl Context {
         .push_next(&mut f11)
         .push_next(&mut f12)
         .push_next(&mut f13);
+    if maintenance5{create=create.push_next(&mut maintenance5_enable);}
     if needs_mesh{create=create.push_next(&mut mesh);}
     if raytrace{create=create.push_next(&mut accel);}
     let device = unsafe { instance.create_device(physical, &create, None)? };
@@ -521,7 +533,7 @@ impl Context {
             device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         let calibration=calibration_choice.map(|(khr,domain,bits)|{
             let loader=if khr{CalibrationLoader::Khr(ash::khr::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))}
                 else{CalibrationLoader::Ext(ash::ext::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))};
