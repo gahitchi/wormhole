@@ -2896,7 +2896,7 @@ fn qualify_graphics_heap_mode(instance:&Instance,physical:vk::PhysicalDevice,d:&
         retail_vk_descriptor::{GraphicsHeapLayout,GraphicsView,HeapResolved,HeapSource}};
     use std::{io::Write,process::{Command,Stdio},sync::Arc};
     fn compile(stage:&str,source:&[u8])->Result<Vec<u32>>{
-        let mut child=Command::new("glslc").args([format!("-fshader-stage={stage}"),"-o".into(),"-".into(),"-".into()])
+        let mut child=Command::new("glslc").args([format!("-fshader-stage={stage}"),"--target-env=vulkan1.2".into(),"-o".into(),"-".into(),"-".into()])
             .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
         child.stdin.take().ok_or("missing compiler stdin")?.write_all(source)?;
         let out=child.wait_with_output()?;
@@ -2904,8 +2904,8 @@ fn qualify_graphics_heap_mode(instance:&Instance,physical:vk::PhysicalDevice,d:&
         Ok(ash::util::read_spv(&mut std::io::Cursor::new(out.stdout))?)
     }
     let vs=compile("vertex",if split{br#"#version 450
-layout(set=1,binding=1,std430) readonly buffer Words {uint words[32];} vpc;
-layout(set=1,binding=2,std140) uniform Tail {uvec4 words;} vtail;
+layout(push_constant,std430) uniform Words {uint words[32];} vpc;
+layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} vtail;
 layout(location=0) flat out float alpha;
 void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);
@@ -2914,6 +2914,15 @@ alpha=float(vpc.words[0]+vtail.words.x)/255.0;}
 void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}
 "#})?;
+    let vs=if split{
+        let lowered=crate::shader_reflection::lower_split_vertex_arguments(&vs)?;
+        let mut validator=Command::new("spirv-val").args(["--target-env","vulkan1.2","-"])
+            .stdin(Stdio::piped()).spawn()?;
+        let bytes:Vec<_>=lowered.iter().flat_map(|w|w.to_le_bytes()).collect();
+        validator.stdin.take().ok_or("missing validator stdin")?.write_all(&bytes)?;
+        if !validator.wait()?.success(){return Err("split vertex independent validation failed".into());}
+        lowered
+    }else{vs};
     let source=r#"#version 450
 layout(set=0,binding=16) uniform texture2D images[2];
 layout(set=0,binding=1) uniform sampler samplers[2];
@@ -3044,7 +3053,10 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
         d.unmap_memory(readback.memory);
         if !valid{return Err("graphics heap native readback mismatch".into());}
     }
-    if split{println!("V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1");}
+    if split{
+        println!("V07 GRAPHICS_VERTEX_LOWERING PASS independent_spirv_validation=1 pixel_readback=1");
+        println!("V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1");
+    }
     else{println!("V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2");}
     Ok(())
 }
