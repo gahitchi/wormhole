@@ -38,3 +38,14 @@ This is an implementation checkpoint, not a declaration of full core closure.
   Addressable/aliased resources still use synchronous safe retirement.
 - Added real software Vulkan deferred-retirement and cold/warm driver cache
   controls, plus a CPU cache identity/corruption test. Qualification pending.
+
+## Third increment
+- Both runtime shader compiler paths share a bounded process-local
+  scheduler. Default concurrency 2, configurable 1..8 via
+  WORMHOLE_NATIVE_COMPILER_JOBS, maximum 8 waiting requests and bounded
+  admission wait. Cache hits bypass compilation. Both child outputs are
+  bounded before parsing and the compute path gains an outer watchdog.
+- Added CPU scheduling tests and an independent two-session Vulkan test
+  that holds one session lock while exercising the other.
+- No within-session parallel compilation, independent GPU queues or
+  generic task DAG is claimed.

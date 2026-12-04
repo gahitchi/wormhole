@@ -814,3 +814,38 @@ pub unsafe extern "C" fn wh_native_query_heap_create_v2(id:u64,kind:u32,count:u3
 pub extern "C" fn wh_native_query_heap_destroy_v2(id:u64,heap:u64)->i32{
     status(||buffer_call(id,|s|s.query_heap_destroy(heap)))
 }
+
+#[cfg(test)]
+mod core_session_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_independent_sessions_vulkan(){
+        let path=b"/tmp";
+        let (mut a,mut b)=(0u64,0u64);
+        unsafe{
+            assert_eq!(wh_native_open_v2(path.as_ptr(),path.len(),0,&mut a),0);
+            assert_eq!(wh_native_open_v2(path.as_ptr(),path.len(),0,&mut b),0);
+        }
+        assert_ne!(a,b);
+        let slot=session_slot(a).unwrap();
+        let held=slot.lock().unwrap();
+        let (send,recv)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move||{
+            let mut value=0;
+            let code=unsafe{wh_native_timeline_v2(b,&mut value)};
+            send.send((code,value)).unwrap();
+        });
+        // The second session must complete while the first lock remains
+        // held. Always release and join before asserting the outcome.
+        let result=recv.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);worker.join().unwrap();
+        let (code,value)=result.unwrap();
+        assert_eq!(code,0);assert!(value>0);
+        assert_eq!(wh_native_close_v2(a),0);
+        assert!(slot.lock().unwrap().is_none());
+        let mut value=0;assert_eq!(unsafe{wh_native_timeline_v2(a,&mut value)},INVALID);
+        assert_eq!(wh_native_close_v2(b),0);
+        println!("CORE INDEPENDENT_SESSIONS PASS sessions=2 stale_rejected=1");
+    }
+}

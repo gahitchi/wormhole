@@ -58,6 +58,7 @@ pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,Strin
     // component, not a guest-provided executable or a pretranslated fallback.
     let script=std::path::PathBuf::from(script);
     if !script.is_absolute()||!script.is_file(){return Err("graphics compiler path must be absolute and available".into());}
+    let _permit=crate::compiler_scheduler::acquire()?;
     let output=invoke_graphics_compiler(&script,data)?;
     let package=runtime_graphics_response(&output,parts)?;
     crate::stage_interface::link_root_srv_raster(&package.vs,&package.ps)?;
@@ -86,31 +87,9 @@ fn validate_runtime_graphics_spirv(words:&[u32])->Result<(),String>{
     result
 }
 fn invoke_graphics_compiler(script:&Path,data:&[u8])->Result<Vec<u8>,String>{
-    use std::{io::Write,process::{Command,Stdio}};
-    // GNU timeout bounds both compilation and a non-cooperating protocol
-    // peer. Its process group also covers ordinary compiler descendants.
-    let mut child=Command::new("timeout").args(["--kill-after=5s","180s","python3","-I","-B"])
-        .arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
-        .spawn().map_err(|e|format!("graphics compiler spawn: {e}"))?;
-    let result=(||->Result<Vec<u8>,String>{
-        let mut input=child.stdin.take().ok_or("graphics compiler stdin")?;
-        input.write_all(data).map_err(|e|e.to_string())?;
-        drop(input);
-        let mut output=Vec::new();
-        child.stdout.take().ok_or("graphics compiler stdout")?
-            .take((MAX_PACKAGE+1) as u64).read_to_end(&mut output).map_err(|e|e.to_string())?;
-        if output.len()>MAX_PACKAGE{return Err("graphics compiler output budget".into());}
-        let status=child.wait().map_err(|e|e.to_string())?;
-        if !status.success(){return Err(format!("graphics compiler failed: {status}"));}
-        Ok(output)
-    })();
-    if result.is_err(){
-        // Closing stdout on a size rejection makes a writing compiler fail.
-        // Wait for the timeout supervisor to reap the process group.
-        drop(child.stdin.take());drop(child.stdout.take());
-        let _=child.wait();
-    }
-    result
+    let mut command=std::process::Command::new("timeout");
+    command.args(["--kill-after=5s","180s","python3","-I","-B"]).arg(script);
+    crate::compiler_scheduler::bounded_process(command,data,MAX_PACKAGE)
 }
 // Single local retail pair. The launcher pins all five byte sequences;
 // the runtime compares the original root and shader bytes, not hash prefixes.
@@ -417,15 +396,17 @@ fn runtime_compute_code<'a>(root:&[u8],code:&'a [u8])->Result<(&'a [u8],bool,Opt
     Ok((c.native.code,false,inline))
 }
 fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputePackage,String>{
-    use std::{io::Write,process::{Command,Stdio},path::PathBuf};
+    use std::{process::Command,path::PathBuf};
     let (raw,xdat,inline)=runtime_compute_code(root,code)?;
     let script=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT").ok_or("runtime compiler not configured")?);
     let source=PathBuf::from(std::env::var_os("WORMHOLE_NATIVE_COMPUTE_JIT_SOURCE").ok_or("runtime compiler source not configured")?);
     if !script.is_absolute()||!script.is_file()||!source.is_absolute()||!source.is_dir(){
         return Err("runtime compiler paths must be absolute and available".into());
     }
-    let mut command=Command::new("python3");
-    command.arg("-I").arg("-B").arg(script).arg("--source").arg(source);
+    // The pinned Python compiler has its own 240-second deadline. Keep
+    // a slightly larger host watchdog and an independent output bound.
+    let mut command=Command::new("timeout");
+    command.args(["--kill-after=5s","255s","python3","-I","-B"]).arg(script).arg("--source").arg(source);
     if software{command.arg("--software-integer");}
     if let Some(p)=&inline{
         let mut kinds=vec![b'-';p.user_sgprs as usize];
@@ -441,12 +422,10 @@ fn compile_runtime_compute(root:&[u8],code:&[u8],software:bool)->Result<ComputeP
         if !helper.is_absolute()||!helper.is_file(){return Err("XDAT decoder path must be absolute".into());}
         command.arg("--xdat-helper").arg(helper);
     }
-    let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn().map_err(|e|e.to_string())?;
-    let written=child.stdin.take().ok_or("compiler stdin")?.write_all(raw);
-    if let Err(e)=written{let _=child.kill();let _=child.wait();return Err(e.to_string());}
-    let output=child.wait_with_output().map_err(|e|e.to_string())?;
-    if !output.status.success()||output.stdout.len()<20||output.stdout.len()>MAX_BLOB{return Err("runtime translation rejected".into());}
-    let words=ash::util::read_spv(&mut Cursor::new(output.stdout)).map_err(|e|e.to_string())?;
+    let _permit=crate::compiler_scheduler::acquire()?;
+    let output=crate::compiler_scheduler::bounded_process(command,raw,MAX_BLOB)?;
+    if output.len()<20{return Err("runtime translation rejected".into());}
+    let words=ash::util::read_spv(&mut Cursor::new(output)).map_err(|e|e.to_string())?;
     Ok(ComputePackage{root:root.to_vec(),code:code.to_vec(),words,inline})
 }
 #[cfg(test)]
