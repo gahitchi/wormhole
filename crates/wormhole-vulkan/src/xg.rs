@@ -219,6 +219,14 @@ impl CopyPlan{
         let linear_bytes=desc.bytes(mip)?;
         Self::from_plane(p,layout,mip,layer,cols,rows,elem,linear_bytes)
     }
+    // Bounded addressed microtile execution uses the existing general typed
+    // layout planner, preserving its independent run budget.
+    pub(crate) fn microtile(width:u32,height:u32)->Result<Self>{
+        let d=TypedLayout{width,height,layers:1,mips:1,format:42,layout:258,flags:0x00300004,alignment:0};
+        let (bytes,_)=d.requirements()?;
+        if bytes>4*1024*1024{return Err("microtile transfer extent limit".into());}
+        d.subresource_plan(0,0)
+    }
     pub(crate) fn retail(width:u32,height:u32,dxgi:u32)->Result<Self>{
         let (p,elem,_)=retail_plane(width,height,dxgi)?;
         let linear=width.checked_mul(height).and_then(|n|n.checked_mul(elem)).ok_or("typed XG size overflow")?;
@@ -354,6 +362,25 @@ mod tests{
         assert!(TypedLayout{mips:32,..d}.requirements().is_err());
         assert!(TypedLayout{flags:0x80000000,..d}.requirements().is_err());
         assert!(TypedLayout{layout:0,..d}.requirements().is_err());
+    }
+    #[test]fn retail_microtile_transfer_contract(){
+        for (w,h) in [(9,9),(1280,720)]{
+            let plan=CopyPlan::microtile(w,h).unwrap();
+            assert!(plan.runs.len()<=MAX_TOTAL_RUNS);
+            let mut original=vec![0xa7;plan.source_bytes as usize];
+            let mut expected=original.clone();
+            let linear:Vec<u8>=(0..plan.linear_bytes).map(|i|(i.wrapping_mul(37)%251) as u8).collect();
+            // Independent swizzle-2 address check, including the tile boundary.
+            for y in 0..h{for x in 0..w{
+                let base=((y/8)*w.div_ceil(8)+x/8)*256;
+                let within=((x&3)<<2)|((x&4)<<4)|((y&3)<<4)|((y&4)<<5);
+                let a=(base+within) as usize;let b=((y*w+x)*4) as usize;
+                expected[a..a+4].copy_from_slice(&linear[b..b+4]);
+            }}
+            plan.retile(&linear,&mut original).unwrap();assert_eq!(original,expected);
+            let mut decoded=vec![0;linear.len()];plan.copy(&original,&mut decoded).unwrap();assert_eq!(decoded,linear);
+        }
+        assert!(CopyPlan::microtile(4096,4096).is_err());
     }
     #[test]fn retail_microtile_metadata_contract(){
         for (w,h,size) in [(1,1,256),(8,8,256),(9,9,1024),(1280,720,3686400)]{
