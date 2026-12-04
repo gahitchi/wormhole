@@ -2195,12 +2195,9 @@ impl RetailRaster{
         if binding.source!=(BindingLocation::Address{parameter:0,flags:0}){
             return Err("retail draw requires root SRV address".into());
         }
-        let mut stage_flags=vk::ShaderStageFlags::empty();
-        if binding.stages&(1<<1)!=0{stage_flags|=vk::ShaderStageFlags::VERTEX;}
-        if binding.stages&(1<<5)!=0{stage_flags|=vk::ShaderStageFlags::FRAGMENT;}
         crate::stage_interface::link_root_srv_raster(vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
-        if props.limits.max_bound_descriptor_sets<=set_index || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
+        let layout_bindings=crate::retail_vk_descriptor::graphics_layout_bindings(&plan,&props.limits)?;
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
         unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
         if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}
@@ -2209,9 +2206,8 @@ impl RetailRaster{
         let mut r=Resources::new(d,memory,HeapLimits::new(vec![]),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
-        let binding=[vk::DescriptorSetLayoutBinding::default().binding(register).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1).stage_flags(stage_flags)];
-        let srv=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None)?};r.set_layouts.push(srv);
+        let srv=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default()
+            .bindings(&layout_bindings[set_index as usize]),None)?};r.set_layouts.push(srv);
         let mut layouts=vec![empty;set_index as usize];layouts.push(srv);
         let layout=r.layout(&layouts,&[])?;
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
