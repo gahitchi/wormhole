@@ -59,49 +59,7 @@ pub fn retail_rgba8_key(
 // No bit is a native or console GPU address, and native sampling is not
 // qualified merely by generating this identity. Legacy RGBA8 keys stay intact.
 pub(crate) fn retail_color_encoding(dxgi:u32)->Option<(u32,u32)>{
-    Some(match dxgi{
-        2=>(77,4),
-        3=>(75,4),
-        4=>(76,4),
-        10=>(71,4),
-        11=>(65,4),
-        12=>(69,4),
-        13=>(66,4),
-        14=>(70,4),
-        16=>(64,2),
-        17=>(62,2),
-        18=>(63,2),
-        28=>(56,4),
-        29=>(130,4),
-        30=>(60,4),
-        31=>(57,4),
-        32=>(61,4),
-        34=>(29,2),
-        35=>(23,2),
-        36=>(27,2),
-        37=>(24,2),
-        38=>(28,2),
-        41=>(22,1),
-        42=>(20,1),
-        43=>(21,1),
-        49=>(14,2),
-        50=>(18,2),
-        51=>(15,2),
-        52=>(19,2),
-        54=>(13,1),
-        56=>(7,1),
-        57=>(11,1),
-        58=>(8,1),
-        59=>(12,1),
-        61=>(1,1),
-        62=>(5,1),
-        63=>(2,1),
-        64=>(6,1),
-        67=>(132,3), // GFX10 IMG_FORMAT_5_9_9_9_FLOAT.
-        86=>(134,4), // GFX10 1_5_5_5_UNORM, B in low bits.
-        65=>(1,1), // A8: GFX10 8_UNORM, physical X is logical alpha.
-        24=>(50,4),26=>(36,3),87=>(56,4),91=>(130,4),_=>return None,
-    })
+    crate::retail_format::info(dxgi).map(|f|(f.gfx,f.components))
 }
 // Mapping uses logical channels (0..3), constant 0/1 (4/5). The physical
 // GFX selects and Vulkan channel mapping are derived from the same swizzle.

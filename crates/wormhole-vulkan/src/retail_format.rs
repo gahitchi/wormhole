@@ -4,61 +4,26 @@
 use ash::vk;
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Typed { pub dxgi:u32, pub vk:vk::Format, pub bytes:u32 }
-pub(crate) const FORMATS:[Typed;38]=[
-    Typed{dxgi:2,vk:vk::Format::R32G32B32A32_SFLOAT,bytes:16},
-    Typed{dxgi:3,vk:vk::Format::R32G32B32A32_UINT,bytes:16},
-    Typed{dxgi:4,vk:vk::Format::R32G32B32A32_SINT,bytes:16},
-    Typed{dxgi:10,vk:vk::Format::R16G16B16A16_SFLOAT,bytes:8},
-    Typed{dxgi:11,vk:vk::Format::R16G16B16A16_UNORM,bytes:8},
-    Typed{dxgi:12,vk:vk::Format::R16G16B16A16_UINT,bytes:8},
-    Typed{dxgi:13,vk:vk::Format::R16G16B16A16_SNORM,bytes:8},
-    Typed{dxgi:14,vk:vk::Format::R16G16B16A16_SINT,bytes:8},
-    Typed{dxgi:16,vk:vk::Format::R32G32_SFLOAT,bytes:8},
-    Typed{dxgi:17,vk:vk::Format::R32G32_UINT,bytes:8},
-    Typed{dxgi:18,vk:vk::Format::R32G32_SINT,bytes:8},
-    Typed{dxgi:28,vk:vk::Format::R8G8B8A8_UNORM,bytes:4},
-    Typed{dxgi:29,vk:vk::Format::R8G8B8A8_SRGB,bytes:4},
-    Typed{dxgi:30,vk:vk::Format::R8G8B8A8_UINT,bytes:4},
-    Typed{dxgi:31,vk:vk::Format::R8G8B8A8_SNORM,bytes:4},
-    Typed{dxgi:32,vk:vk::Format::R8G8B8A8_SINT,bytes:4},
-    Typed{dxgi:34,vk:vk::Format::R16G16_SFLOAT,bytes:4},
-    Typed{dxgi:35,vk:vk::Format::R16G16_UNORM,bytes:4},
-    Typed{dxgi:36,vk:vk::Format::R16G16_UINT,bytes:4},
-    Typed{dxgi:37,vk:vk::Format::R16G16_SNORM,bytes:4},
-    Typed{dxgi:38,vk:vk::Format::R16G16_SINT,bytes:4},
-    Typed{dxgi:41,vk:vk::Format::R32_SFLOAT,bytes:4},
-    Typed{dxgi:42,vk:vk::Format::R32_UINT,bytes:4},
-    Typed{dxgi:43,vk:vk::Format::R32_SINT,bytes:4},
-    Typed{dxgi:49,vk:vk::Format::R8G8_UNORM,bytes:2},
-    Typed{dxgi:50,vk:vk::Format::R8G8_UINT,bytes:2},
-    Typed{dxgi:51,vk:vk::Format::R8G8_SNORM,bytes:2},
-    Typed{dxgi:52,vk:vk::Format::R8G8_SINT,bytes:2},
-    Typed{dxgi:54,vk:vk::Format::R16_SFLOAT,bytes:2},
-    Typed{dxgi:56,vk:vk::Format::R16_UNORM,bytes:2},
-    Typed{dxgi:57,vk:vk::Format::R16_UINT,bytes:2},
-    Typed{dxgi:58,vk:vk::Format::R16_SNORM,bytes:2},
-    Typed{dxgi:59,vk:vk::Format::R16_SINT,bytes:2},
-    Typed{dxgi:61,vk:vk::Format::R8_UNORM,bytes:1},
-    Typed{dxgi:62,vk:vk::Format::R8_UINT,bytes:1},
-    Typed{dxgi:63,vk:vk::Format::R8_SNORM,bytes:1},
-    Typed{dxgi:64,vk:vk::Format::R8_SINT,bytes:1},
-    // Shared-exponent RGB has no alpha channel and is sampled-only.
-    Typed{dxgi:67,vk:vk::Format::E5B9G9R9_UFLOAT_PACK32,bytes:4},
-];
+#[derive(Clone,Copy,Debug)]
+pub(crate) struct FormatInfo{pub typed:Typed,pub gfx:u32,pub components:u32,pub xg:bool,pub general:bool,pub float_clear:bool,pub xg_storage:bool}
+include!(concat!(env!("OUT_DIR"),"/retail_formats.rs"));
+pub(crate) fn info(dxgi:u32)->Option<FormatInfo>{ALL_FORMATS.iter().copied().find(|f|f.typed.dxgi==dxgi)}
+pub(crate) fn xg_format(dxgi:u32)->Option<Typed>{info(dxgi).filter(|f|f.xg).map(|f|f.typed)}
+pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_storage)}
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.iter().copied().find(|f|f.dxgi==dxgi)}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
 /// Native typed colors whose Vulkan clear union uses float32 components.
 /// Integer render targets need typed clear conversion and are deliberately
 /// not admitted through this float-clear contract.
 pub(crate) fn float_color(dxgi:u32)->bool{
-    matches!(dxgi,2|10|11|13|16|28|29|31|34|35|37|41|49|51|54|56|58|61|63|86)
+    info(dxgi).is_some_and(|f|f.float_clear)
 }
 /// Semantic usage for native-owned typed 2D images. Actual format support,
 /// dimensions and memory limits remain physical Vulkan queries.
 pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     -> Option<(vk::ImageUsageFlags,vk::FormatFeatureFlags)> {
     // Native-only packed format: do not admit an unverified XG swizzle.
-    let f=if dxgi==86{Typed{dxgi:86,vk:vk::Format::A1R5G5B5_UNORM_PACK16,bytes:2}}else{by_dxgi(dxgi)?};
+    let f=info(dxgi).filter(|f|f.general)?.typed;
     if width==0||height==0||flags&!13!=0||flags==8||(dxgi==67&&flags!=0){return None;}
     if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
     if flags&1!=0&&!float_color(dxgi){return None;}

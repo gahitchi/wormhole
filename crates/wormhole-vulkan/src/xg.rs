@@ -25,14 +25,14 @@ pub struct TypedLayout {
 }
 impl TypedLayout {
     fn plane(self)->Result<Plane>{
-        let f=crate::retail_format::by_dxgi(self.format).ok_or("unsupported typed XG format")?;
+        let f=crate::retail_format::xg_format(self.format).ok_or("unsupported typed XG format")?;
         if !(1..=16384).contains(&self.width)||!(1..=16384).contains(&self.height)||
             !(1..=2048).contains(&self.layers)||self.mips==0||
             self.mips>32-self.width.max(self.height).leading_zeros(){
             return Err("invalid XG geometry".into());
         }
         let flags=match self.layout{
-            256|257|258 if self.flags&!0x0030_0004==0&&!(self.flags&4!=0&&matches!(self.format,29|67))=>self.flags,
+            256|257|258 if self.flags&!0x0030_0004==0&&(self.flags&4==0||crate::retail_format::xg_storage(self.format))=>self.flags,
             261 if matches!(self.flags,0|0x0030_0000)=>0,
             _=>return Err("unsupported typed XG layout/flags".into()),
         };
@@ -74,7 +74,7 @@ impl TypedLayout {
         if mip>=self.mips||layer>=self.layers||p.size>u64::from(u32::MAX){
             return Err("XG transfer address space or subresource limit".into());
         }
-        let f=crate::retail_format::by_dxgi(self.format).ok_or("typed format")?;
+        let f=crate::retail_format::xg_format(self.format).ok_or("typed format")?;
         let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
         let linear=w.checked_mul(h).and_then(|n|n.checked_mul(f.bytes)).ok_or("XG transfer size overflow")?;
         CopyPlan::from_plane_limit(p,self.layout,mip,layer,w,h,f.bytes,linear,MAX_TOTAL_RUNS)
@@ -330,7 +330,7 @@ mod tests{
         assert!(p.retile(&data[..5],&mut tiled).is_err());
     }
     #[test]fn general_typed_layout_roundtrip_matrix(){
-        for f in crate::retail_format::FORMATS {
+        for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg).map(|f|f.typed) {
             for layout in [256,257,258,261]{
                 // Exercise odd extents, mip chains and multiple slices.
                 let d=TypedLayout{width:33,height:19,layers:3,mips:3,format:f.dxgi,layout,flags:0,alignment:0};

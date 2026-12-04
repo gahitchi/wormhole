@@ -561,50 +561,18 @@ static unsigned color_texel(DXGI_FORMAT format);
 /* Typed formats: DXGI -> GFX10 IMG_FORMAT, component byte extent/count.
  * Codes from Mesa gfx10-rsrc.json; XG tile geometry from pinned color Plane.
  * New types remain restricted to no-metadata non-render-target single tiles. */
-static unsigned retail_typed_format(DXGI_FORMAT format,unsigned *bytes,unsigned *components){
+/* One registry, separate metadata and qualified execution admission. */
+static unsigned retail_format_lookup(DXGI_FORMAT format,unsigned *bytes,unsigned *components,unsigned mode){
     switch((unsigned)format){
-    case 2: *bytes=16;*components=4;return 77;
-    case 3: *bytes=16;*components=4;return 75;
-    case 4: *bytes=16;*components=4;return 76;
-    case 10: *bytes=8;*components=4;return 71;
-    case 11: *bytes=8;*components=4;return 65;
-    case 12: *bytes=8;*components=4;return 69;
-    case 13: *bytes=8;*components=4;return 66;
-    case 14: *bytes=8;*components=4;return 70;
-    case 16: *bytes=8;*components=2;return 64;
-    case 17: *bytes=8;*components=2;return 62;
-    case 18: *bytes=8;*components=2;return 63;
-    case 28: *bytes=4;*components=4;return 56;
-    case 29: *bytes=4;*components=4;return 130;
-    case 30: *bytes=4;*components=4;return 60;
-    case 31: *bytes=4;*components=4;return 57;
-    case 32: *bytes=4;*components=4;return 61;
-    case 34: *bytes=4;*components=2;return 29;
-    case 35: *bytes=4;*components=2;return 23;
-    case 36: *bytes=4;*components=2;return 27;
-    case 37: *bytes=4;*components=2;return 24;
-    case 38: *bytes=4;*components=2;return 28;
-    case 41: *bytes=4;*components=1;return 22;
-    case 42: *bytes=4;*components=1;return 20;
-    case 43: *bytes=4;*components=1;return 21;
-    case 49: *bytes=2;*components=2;return 14;
-    case 50: *bytes=2;*components=2;return 18;
-    case 51: *bytes=2;*components=2;return 15;
-    case 52: *bytes=2;*components=2;return 19;
-    case 54: *bytes=2;*components=1;return 13;
-    case 56: *bytes=2;*components=1;return 7;
-    case 57: *bytes=2;*components=1;return 11;
-    case 58: *bytes=2;*components=1;return 8;
-    case 59: *bytes=2;*components=1;return 12;
-    case 61: *bytes=1;*components=1;return 1;
-    case 62: *bytes=1;*components=1;return 5;
-    case 63: *bytes=1;*components=1;return 2;
-    case 64: *bytes=1;*components=1;return 6;
-    /* GFX10 IMG_FORMAT_5_9_9_9_FLOAT (Mesa gfx10-rsrc.json). */
-    case 67: *bytes=4;*components=3;return 132;
-    default: *bytes=0;*components=0;return 0;
+#define WH_FORMAT(dxgi,vk,extent,gfx,channels,execution,xg,general,clear,storage) case dxgi: if(mode==0||(mode==1&&execution)||(mode==2&&xg)||(mode==3&&general)||(mode==4&&clear)||(mode==5&&xg&&storage)){*bytes=extent;*components=channels;return gfx;}break;
+#include "retail-formats.def"
+#undef WH_FORMAT
+    default:break;
     }
+    *bytes=0;*components=0;return 0;
 }
+static unsigned retail_typed_format(DXGI_FORMAT format,unsigned *bytes,unsigned *components){return retail_format_lookup(format,bytes,components,1);}
+static unsigned retail_metadata_format(DXGI_FORMAT format,unsigned *bytes,unsigned *components){return retail_format_lookup(format,bytes,components,2);}
 static int retail_typed_tile(const D3D12_RESOURCE_DESC *d){
     unsigned bytes,components;
     if(!d||!retail_typed_format(d->Format,&bytes,&components)||!d->Width||!d->Height)return 0;
@@ -694,12 +662,12 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
        !d->DepthOrArraySize||d->DepthOrArraySize>2048||!d->MipLevels||d->MipLevels>15||
        ((d->Width>>(d->MipLevels-1))==0&&(d->Height>>(d->MipLevels-1))==0)||
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||
-       !retail_typed_format(d->Format,&bytes,&components))return 0;
+       !retail_metadata_format(d->Format,&bytes,&components))return 0;
     const unsigned layout=(unsigned)d->Layout,flags=(unsigned)d->Flags;
     if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
     if(layout<256||layout>258)return 0;
     return (!d->Alignment||d->Alignment==256)&&!(flags&~0x00300004u)&&
-        !((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
+        (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
 static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!typed_xg_query_desc(desc))return E_NOTIMPL;
@@ -710,7 +678,7 @@ static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t
     wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
     HRESULT hr=status(wh_rpc_call(&d->rpc,92,b,sizeof(b),result,sizeof(result)));
     if(FAILED(hr))return hr;
-    unsigned texel=0,components=0;if(!retail_typed_format(desc->Format,&texel,&components))return E_INVALIDARG;
+    unsigned texel=0,components=0;if(!retail_metadata_format(desc->Format,&texel,&components))return E_INVALIDARG;
     uint64_t minimum=0;
     for(UINT mip=0;mip<desc->MipLevels;mip++){
         uint64_t w=desc->Width>>mip,h=(uint64_t)desc->Height>>mip;
@@ -802,18 +770,13 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||
        d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
        (d->Alignment&&d->Alignment!=65536)||
-       (d->Format!=DXGI_FORMAT_B5G5R5A1_UNORM&&!retail_typed_format(d->Format,&bytes,&components)))return 0;
+       !retail_format_lookup(d->Format,&bytes,&components,3))return 0;
     const unsigned flags=(unsigned)d->Flags;
     if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
         /* Float/normalized clear values use the Vulkan float clear union.
          * Integer RTs require a separate typed clear conversion. */
-        switch((unsigned)d->Format){
-        case 2:case 10:case 11:case 13:case 16:case 28:case 29:case 31:
-        case 34:case 35:case 37:case 41:case 49:case 51:case 54:case 56:
-        case 58:case 61:case 63:case 86:return 1;
-        default:return 0;
-        }
+        return retail_format_lookup(d->Format,&bytes,&components,4)!=0;
     }
     return 1;
 }
@@ -1116,15 +1079,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_trace(D3D12_RES
 }
 
 static unsigned color_texel(DXGI_FORMAT format){
-    switch(format){
-    case DXGI_FORMAT_R8_UNORM:case DXGI_FORMAT_A8_UNORM:return 1;
-    case DXGI_FORMAT_R11G11B10_FLOAT:return 4;
-    case DXGI_FORMAT_B5G5R5A1_UNORM:return 2;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:return 8;
-    case DXGI_FORMAT_R10G10B10A2_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:return 4;
-    default:{unsigned bytes,components;return retail_typed_format(format,&bytes,&components)?bytes:0;}
-    }
+    unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,0)?bytes:0;
 }
 
 /* XG 64 KiB single-mip RGBA8 no-metadata profile: 128x128 texels per tile.

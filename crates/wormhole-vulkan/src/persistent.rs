@@ -1582,21 +1582,9 @@ impl Store{
         supported_color_format(self.color_mask,dxgi)
     }
     fn image_format(&self,dxgi:u32,required:vk::FormatFeatureFlags)->Result<(vk::Format,u64)>{
-        let (format,texel)=match dxgi{
-            10=>(vk::Format::R16G16B16A16_SFLOAT,8),
-            24=>(vk::Format::A2B10G10R10_UNORM_PACK32,4),
-            26=>(vk::Format::B10G11R11_UFLOAT_PACK32,4),
-            28=>(vk::Format::R8G8B8A8_UNORM,4),
-            29=>(vk::Format::R8G8B8A8_SRGB,4),
-            // DXGI_FORMAT_R8_UNORM: one byte per texel, not RGBA8.
-            61=>(vk::Format::R8_UNORM,1),
-            // Preserve alpha-only semantics: no red-channel substitution.
-            65 if self.maintenance5=>(vk::Format::A8_UNORM_KHR,1),
-            86=>(vk::Format::A1R5G5B5_UNORM_PACK16,2),
-            87=>(vk::Format::B8G8R8A8_UNORM,4),
-            91=>(vk::Format::B8G8R8A8_SRGB,4),
-            _=>{let f=crate::retail_format::by_dxgi(dxgi).ok_or(Error::Invalid)?;(f.vk,u64::from(f.bytes))},
-        };
+        if dxgi==65&&!self.maintenance5{return Err(Error::Invalid);}
+        let f=crate::retail_format::info(dxgi).ok_or(Error::Invalid)?.typed;
+        let (format,texel)=(f.vk,u64::from(f.bytes));
         let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
         if !props.optimal_tiling_features.contains(required){
             return Err(Error::Invalid);
