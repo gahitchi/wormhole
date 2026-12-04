@@ -667,7 +667,8 @@ pub(crate) struct Store{
     // Each translated shader pair owns its pipelines and descriptor pool.
     // Index zero is not special; handles identify both the pair and state.
     retail_library:Option<crate::programs::Library>,
-    retail_rasters:Vec<(crate::programs::Package,crate::gpu::RetailRaster)>,
+    retail_rasters:BTreeMap<usize,(crate::programs::Package,crate::gpu::RetailRaster)>,
+    retail_idle:VecDeque<usize>,retail_next_family:usize,retail_bytes:usize,
     retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
@@ -756,7 +757,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:Vec::new(),retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1425,6 +1426,14 @@ impl Store{
     }
     pub(crate) fn has_pending_submission(&self)->bool{self.progress.pending.is_some()}
     fn wait_through(&mut self,ticket:u64)->Result<()>{
+        // A nonblocking counter query can retire already completed work
+        // without entering a blocking driver wait. It is not a prediction.
+        if let Some(last)=self.progress.pending{
+            let actual=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
+            if actual>last{return Err(Error::Backend);}
+            self.progress.retire_through(actual)?;
+            if self.progress.completed.is_some_and(|done|done>=ticket){return Ok(());}
+        }
         unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
         self.progress.retire_through(ticket)
     }
@@ -2258,7 +2267,7 @@ impl Store{
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
-        let family=if let Some(index)=self.retail_rasters.iter().position(|(p,_)|matches(p)){
+        let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,_))|matches(p).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2280,7 +2289,6 @@ impl Store{
                     eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?;
                 matches(&p).then_some(p)
             }else{None};
-            if self.retail_rasters.len()>=128{return Err(Error::Limit);}
             let (package,jit)=match cached{
                 Some(p)=>(p,false),
                 None=>{
@@ -2291,24 +2299,52 @@ impl Store{
                 }
             };
             if !matches(&package){return Err(Error::Invalid);}
+            let bytes=package.retained_bytes();
+            self.reserve_raster_family(bytes)?;
+            let index=self.retail_next_family;
+            let next=index.checked_add(1).ok_or(Error::Limit)?;
             let raster=crate::gpu::RetailRaster::new_with_keys(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key])
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
-            let index=self.retail_rasters.len();
-            self.retail_rasters.push((package,raster));
+            self.retail_rasters.insert(index,(package,raster));
+            self.retail_next_family=next;self.retail_bytes+=bytes;
             if jit{println!("G07 GRAPHICS_JIT_ADMITTED family={index}");}
             println!("V07 RETAIL_RASTER_FAMILY_CREATED family={index}");
             index
         };
-        let (package,raster)=&mut self.retail_rasters[family];
+        let (package,raster)=self.retail_rasters.get_mut(&family).ok_or(Error::Backend)?;
         raster.ensure_variant(&self.instance,self.physical,self.cache,&package.vs,&package.ps,key)
             .map_err(|why|{eprintln!("V07 RETAIL_VARIANT_ERROR {why}");Error::Invalid})?;
         let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
         self.retail_handles.insert(id,(family,key));
+        self.retail_idle.retain(|&i|i!=family);
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
         Ok(id)
     }
+    // Retired families remain reusable until pressure, but cannot accumulate
+    // forever. Never evict a family with a live guest handle. The queue is
+    // drained before destroying descriptor pools or native pipeline objects.
+    fn reserve_raster_family(&mut self,bytes:usize)->Result<()>{
+        const LIMIT:usize=64*1024*1024;
+        if bytes>LIMIT{return Err(Error::Limit);}
+        while self.retail_rasters.len()>=128||self.retail_bytes.checked_add(bytes).ok_or(Error::Limit)?>LIMIT{
+            let family=*self.retail_idle.front().ok_or(Error::Limit)?;
+            if self.retail_handles.values().any(|&(i,_)|i==family){return Err(Error::Backend);}
+            self.drain()?;
+            let (package,raster)=self.retail_rasters.remove(&family).ok_or(Error::Backend)?;
+            self.retail_idle.pop_front();
+            self.retail_bytes=self.retail_bytes.checked_sub(package.retained_bytes()).ok_or(Error::Backend)?;
+            drop(raster);
+            println!("CORE RASTER_CACHE_EVICT family={family} retained_bytes={}",self.retail_bytes);
+        }
+        Ok(())
+    }
     pub(crate) fn graphics_destroy(&mut self,id:u64)->Result<()>{
-        if self.retail_handles.remove(&id).is_some(){return Ok(());}
+        if let Some((family,_))=self.retail_handles.remove(&id){
+            if !self.retail_handles.values().any(|&(i,_)|i==family){
+                self.retail_idle.push_back(family);
+            }
+            return Ok(());
+        }
         let identity=*self.graphics_handles.get(&id).ok_or(Error::Invalid)?;
         let (_,refs)=self.pipelines.get_mut(&identity).ok_or(Error::Backend)?;
         *refs=refs.checked_sub(1).ok_or(Error::Backend)?;
@@ -2505,7 +2541,7 @@ impl Store{
                     };
                     let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(b,c,range)?;
-                    let (_,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
+                    let (_,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
                     let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,buf,offset,range,physical_size)
                         .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
                     let old=img.initialized||initialized.whole.contains(&id);
@@ -2523,7 +2559,7 @@ impl Store{
                     let count=u32::try_from(b).map_err(|_|Error::Invalid)?;
                     let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
                     if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
-                    let (package,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
+                    let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
                     if pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
                     let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
                     use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
@@ -2700,7 +2736,7 @@ impl Store{
     fn prepare_retail_draw_batch(&mut self)->Result<()> {
         self.drain()?;
         if self.retail_rasters.is_empty(){return Err(Error::Invalid);}
-        for (_,raster) in &self.retail_rasters{raster.reset_draw_pool().map_err(|_|Error::Backend)?;}
+        for (_,raster) in self.retail_rasters.values(){raster.reset_draw_pool().map_err(|_|Error::Backend)?;}
         Ok(())
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{

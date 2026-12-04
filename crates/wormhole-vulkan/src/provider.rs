@@ -59,14 +59,19 @@ pub unsafe extern "C" fn wh_native_execute_v1(
     match result { Ok(Ok(()))=>0, Ok(Err(code))=>code, Err(_)=>PANIC }
 }
 
-// V06B: opaque, never-reused IDs. Serialize entry into Vulkan and ensure
-// close cannot race a submission. This is a bounded experimental registry.
-use std::{collections::BTreeMap,sync::{Mutex,OnceLock}};
+// Opaque never-reused IDs; the registry only protects membership.
+// Independent sessions own separate Vulkan devices and execution locks.
+// A cloned slot is not authority to execute after close has taken its value.
+use std::{collections::BTreeMap,sync::{Arc,Mutex,OnceLock}};
 struct Session{context:host::Context,shader_dir:std::path::PathBuf,failed:bool}
-struct Sessions{next:u64,live:BTreeMap<u64,Session>}
+type SessionSlot=Arc<Mutex<Option<Session>>>;
+struct Sessions{next:u64,live:BTreeMap<u64,SessionSlot>}
 fn sessions()->&'static Mutex<Sessions>{
     static LIVE:OnceLock<Mutex<Sessions>>=OnceLock::new();
     LIVE.get_or_init(||Mutex::new(Sessions{next:1,live:BTreeMap::new()}))
+}
+fn session_slot(id:u64)->std::result::Result<SessionSlot,i32>{
+    sessions().lock().map_err(|_|PANIC)?.live.get(&id).cloned().ok_or(INVALID)
 }
 fn status(f:impl FnOnce()->std::result::Result<(),i32>)->i32{
     match catch_unwind(AssertUnwindSafe(f)){Ok(Ok(()))=>0,Ok(Err(e))=>e,Err(_)=>PANIC}
@@ -84,7 +89,7 @@ pub unsafe extern "C" fn wh_native_open_v2(dir:*const u8,len:usize,features:u32,
         if registry.live.len()>=8{return Err(SIZE);}
         let id=registry.next;let next=id.checked_add(1).ok_or(SIZE)?;
         let context=host::Context::session(features).map_err(|e|{eprintln!("V06B open: {e}");BACKEND})?;
-        registry.live.insert(id,Session{context,shader_dir:path.into(),failed:false});registry.next=next;
+        registry.live.insert(id,Arc::new(Mutex::new(Some(Session{context,shader_dir:path.into(),failed:false}))));registry.next=next;
         unsafe{out.write_unaligned(id)};Ok(())
     })
 }
@@ -98,8 +103,9 @@ pub unsafe extern "C" fn wh_native_submit_v2(id:u64,input:*const u8,len:usize,ou
         let lowered=commands::lower(stream).map_err(|_|INVALID)?;
         let plan=runtime::decode(&lowered.wire).map_err(|_|INVALID)?;
         if plan.reads().iter().try_fold(0usize,|x,s|x.checked_add(s.size as usize)).ok_or(SIZE)?!=n{return Err(SIZE);}
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
         if !session.context.supports(&plan){return Err(UNSUPPORTED);}
         let receipt=match session.context.execute(&session.shader_dir,&plan){Ok(r)=>r,Err(e)=>{session.failed=true;eprintln!("V06B submit: {e}");return Err(BACKEND);}};
@@ -116,8 +122,9 @@ pub unsafe extern "C" fn wh_native_submit_v2(id:u64,input:*const u8,len:usize,ou
 pub unsafe extern "C" fn wh_native_timeline_v2(id:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
     status(||{
-        let registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_ref().ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
         let value=session.context.timeline().map_err(|_|BACKEND)?;
         unsafe{out.write_unaligned(value)};Ok(())
@@ -126,9 +133,15 @@ pub unsafe extern "C" fn wh_native_timeline_v2(id:u64,out:*mut u64)->i32{
 #[no_mangle]
 pub extern "C" fn wh_native_close_v2(id:u64)->i32{
     status(||{
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.remove(&id).ok_or(INVALID)?;
-        session.context.close().map_err(|_|BACKEND)
+        let slot=session_slot(id)?;
+        // Keep the membership charged until the device actually closes.
+        // Lock order: membership lookup, release, then slot; never wait for
+        // a slot while holding the global registry.
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.take().ok_or(INVALID)?;
+        let result=catch_unwind(AssertUnwindSafe(||session.context.close().map_err(|_|BACKEND)));
+        sessions().lock().map_err(|_|PANIC)?.live.remove(&id);
+        match result{Ok(r)=>r,Err(_)=>Err(PANIC)}
     })
 }
 #[no_mangle]
@@ -136,8 +149,9 @@ pub extern "C" fn wh_native_session_abi_version()->u32{2}
 
 pub fn require_discrete_heaps(id: u64) -> i32 {
     status(|| {
-        let registry = sessions().lock().map_err(|_| PANIC)?;
-        let session = registry.live.get(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_ref().ok_or(INVALID)?;
         if session.failed { return Err(BACKEND); }
         if !session.context.supports_discrete_heaps() { return Err(UNSUPPORTED); }
         Ok(())
@@ -147,8 +161,9 @@ pub fn require_discrete_heaps(id: u64) -> i32 {
 // V06C persistent resource ABI. Resource IDs are scoped to a live session.
 fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
     use crate::persistent::Error;
-    let mut registry=sessions().lock().map_err(|_|PANIC)?;
-    let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+    let slot=session_slot(id)?;
+    let mut guard=slot.lock().map_err(|_|PANIC)?;
+    let session=guard.as_mut().ok_or(INVALID)?;
     if session.failed{return Err(BACKEND);}
     match session.context.buffer_op(f){
         Ok(value)=>Ok(value),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
@@ -159,8 +174,9 @@ fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::resu
 // admitted here. All resource access and destruction retain buffer_call.
 fn metadata_call<T>(id:u64,f:impl FnOnce(&crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
     use crate::persistent::Error;
-    let mut registry=sessions().lock().map_err(|_|PANIC)?;
-    let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+    let slot=session_slot(id)?;
+    let mut guard=slot.lock().map_err(|_|PANIC)?;
+    let session=guard.as_mut().ok_or(INVALID)?;
     if session.failed{return Err(BACKEND);}
     match session.context.metadata_op(f){
         Ok(value)=>Ok(value),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
@@ -317,8 +333,9 @@ pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const
     if input.is_null()||out.is_null()||!(15..=3*1024*1024+12).contains(&len){return INVALID;}
     status(||{
         let data=unsafe{slice::from_raw_parts(input,len)};
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         let handle=session.context.buffer_op(|s|s.graphics_create(&session.shader_dir,data,dxgi))
             .map_err(|e|match e{crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
         unsafe{out.write_unaligned(handle)};Ok(())
@@ -482,8 +499,9 @@ pub unsafe extern "C" fn wh_native_buffer_copy_async_v2(id:u64,input:*const u8,l
             std::array::from_fn(|i|u64::from_le_bytes(record[i*8..i*8+8].try_into().unwrap()))).collect();
         // Do not route async copies through the full-drain buffer_call.
         use crate::persistent::Error;
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
         let ticket=match session.context.copy_async_op(&items){
             Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
@@ -496,8 +514,9 @@ pub unsafe extern "C" fn wh_native_buffer_copy_async_v2(id:u64,input:*const u8,l
 #[no_mangle]
 pub extern "C" fn wh_native_wait_ticket_v2(id:u64,ticket:u64)->i32{
     status(||{
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         session.context.wait_ticket(ticket).map_err(|e|match e{
             crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})
     })
@@ -515,8 +534,9 @@ pub unsafe extern "C" fn wh_native_compute_create_v2(id:u64,input:*const u8,len:
     if input.is_null()||out.is_null()||!(10..=2*1024*1024+8).contains(&len){return INVALID;}
     status(||{
         let data=unsafe{slice::from_raw_parts(input,len)};
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         let handle=session.context.buffer_op(|s|s.compute_create(&session.shader_dir,data)).map_err(|e|match e{
             crate::persistent::Error::Invalid=>INVALID,crate::persistent::Error::Limit=>SIZE,crate::persistent::Error::Backend=>BACKEND})?;
         unsafe{out.write_unaligned(handle)};Ok(())
@@ -582,8 +602,9 @@ pub unsafe extern "C" fn wh_native_ordered_compute_async_v2(id:u64,input:*const 
     status(||{
         use crate::persistent::Error;
         let items=decode_ordered_records(unsafe{slice::from_raw_parts(input,len)})?;
-        let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get_mut(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
         let ticket=match session.context.compute_async_op(&items){
             Ok(ticket)=>ticket,Err(Error::Invalid)=>return Err(INVALID),
@@ -741,8 +762,9 @@ pub unsafe extern "C" fn wh_native_bvh_prebuild_v2(id:u64,count:u32,stride:u64,f
 /// leave the output untouched and do not poison a healthy session.
 pub fn queue_clock_calibration(id:u64,out:&mut [u64;3])->i32{
     status(||{
-        let registry=sessions().lock().map_err(|_|PANIC)?;
-        let session=registry.live.get(&id).ok_or(INVALID)?;
+        let slot=session_slot(id)?;
+        let guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_ref().ok_or(INVALID)?;
         if session.failed{return Err(BACKEND);}
         let sample=session.context.clock_calibration().map_err(|_|BACKEND)?.ok_or(UNSUPPORTED)?;
         *out=sample;Ok(())

@@ -4,6 +4,7 @@ on:
     branches:
       - v07/general-engine
       - v07/general-engine-g07-runtime
+      - v07/core-consolidation
   workflow_dispatch:
 permissions:
   contents: read

@@ -9,6 +9,12 @@ const MAX_PACKAGE:usize=5*MAX_BLOB+28;
 const MAX_LIBRARY:usize=64*1024*1024;
 #[derive(Clone,Debug)]
 pub(crate) struct Package{pub root:Vec<u8>,pub vs_code:Vec<u8>,pub ps_code:Vec<u8>,pub vs:Vec<u32>,pub ps:Vec<u32>}
+impl Package{
+    pub(crate) fn retained_bytes(&self)->usize{
+        self.root.capacity()+self.vs_code.capacity()+self.ps_code.capacity()+
+            4*(self.vs.capacity()+self.ps.capacity())
+    }
+}
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     let header=N.checked_mul(4).ok_or("header overflow")?;
     if data.len()<header{return Err("truncated lengths".into());}
