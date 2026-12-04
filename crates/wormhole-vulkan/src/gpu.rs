@@ -2074,6 +2074,10 @@ fn retail_root(root:&[u8])->Result<()> {
     if s.version!=2 || s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.as_slice()!=[
         Parameter{visibility:0,binding:Binding::Address{kind:3,register:0,space:3,flags:0}}
     ]{return Err("unsupported retail raster root".into());}
+    use crate::rootsig::{RegisterClass,BindingLocation};
+    if s.resolve_register(RegisterClass::Srv,3,0,1)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
+        return Err("retail vertex register resolution failed".into());
+    }
     Ok(())
 }
 // Check the small reflected resource contract before creating driver objects.
@@ -2139,22 +2143,16 @@ impl RetailRaster{
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
-        let vertex=vk::PipelineVertexInputStateCreateInfo::default();
-        let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        // This narrow retail profile requires DepthClipEnable == FALSE.
-        // Core Vulkan depth clamp disables z clipping and clamps fragment depth.
-        let raster=vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL)
-            .depth_clamp_enable(true).cull_mode(vk::CullModeFlags::NONE).front_face(vk::FrontFace::COUNTER_CLOCKWISE).line_width(1.0);
-        println!("V07 RETAIL_DEPTH_PROFILE depth_clip=0 depth_clamp=1");
+        use crate::graphics_state::{BlendTarget,DepthStencil,StencilFace,Raster,PipelineDesc,PipelineFeatures};
+        // Preserve the qualified profile while routing real pipeline creation
+        // through the general native constructor.
+        let raster=Raster{fill:3,cull:1,counter_clockwise:true,depth_clip:false,depth_bias:0.,bias_clamp:0.,slope_bias:0.};
+        let face=StencilFace{fail:1,depth_fail:1,pass:1,compare:8};
+        let depth=DepthStencil{depth_test:false,depth_write:false,depth_compare:8,stencil_test:false,
+            front:face,back:face,read_mask:255,write_mask:255};
+        let targets=[BlendTarget{enabled:false,src:2,dst:1,op:1,src_alpha:2,dst_alpha:1,op_alpha:1,write_mask:15}];
         let mask=[u32::MAX];
-        let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1).sample_mask(&mask);
-        // A declared DSV format does not imply enabled depth/stencil tests.
-        let depth_state=vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(false).depth_write_enable(false).stencil_test_enable(false);
-        let attachments=[vk::PipelineColorBlendAttachmentState::default().blend_enable(false).color_write_mask(vk::ColorComponentFlags::from_raw(15))];
-        let blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
-        let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
+        println!("V07 RETAIL_DEPTH_PROFILE depth_clip=0 depth_clamp=1");
         let mut pipelines=BTreeMap::new();
         for color in [28,29,26]{for depth_stencil in [0,20]{
             let key=RetailRasterKey{color,depth_stencil};let (color_format,depth_format)=key.formats()?;
@@ -2164,12 +2162,12 @@ impl RetailRaster{
                 return Err(format!("unsupported retail attachment format {key:?}").into());
             }
             let formats=[color_format];
-            let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats)
-                .depth_attachment_format(depth_format).stencil_attachment_format(depth_format);
-            let info=vk::GraphicsPipelineCreateInfo::default().stages(&stages).vertex_input_state(&vertex).input_assembly_state(&assembly)
-                .viewport_state(&viewport).rasterization_state(&raster).multisample_state(&samples).depth_stencil_state(&depth_state)
-                .color_blend_state(&blend).dynamic_state(&dynamic).layout(layout).push_next(&mut rendering);
-            let pipeline=r.save_pipeline(unsafe{d.create_graphics_pipelines(r.cache,&[info],None)})?;
+            let request=PipelineDesc{stages:&stages,bindings:&[],attributes:&[],
+                topology:vk::PrimitiveTopology::TRIANGLE_LIST,primitive_restart:false,raster,depth,
+                blend:&targets,independent_blend:false,logic:None,samples:vk::SampleCountFlags::TYPE_1,
+                sample_mask:&mask,alpha_to_coverage:false,color:&formats,depth_format,stencil_format:depth_format,layout};
+            let pipeline=unsafe{request.create(d,r.cache,PipelineFeatures{depth_clamp:true,..Default::default()})}?;
+            r.pipelines.push(pipeline);
             pipelines.insert(key,pipeline);
             println!("V07 RETAIL_PIPELINE_CREATED color={color} dsv={depth_stencil}");
         }}
