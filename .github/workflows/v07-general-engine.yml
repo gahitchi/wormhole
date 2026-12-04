@@ -40,6 +40,9 @@ jobs:
       - name: Guest provider and fixture compilation
         run: |
           mkdir -p /tmp/wh-build
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-input-wire-test.c -o /tmp/wh-build/input-wire
+          /tmp/wh-build/input-wire /tmp/wh-build/named-input.bin | tee /tmp/wh-input-wire.log
+          grep -Fx 'P1 GUEST_INPUT_WIRE PASS layout_bytes=288 draw_bytes=136 negatives=10' /tmp/wh-input-wire.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
@@ -107,7 +110,7 @@ jobs:
           grep -Fx "CORE COPY_JOIN PASS split_batches=2 dependent_fallback=1 verified_bytes=1310720" /tmp/wh-core-copy-join.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_managed_residency_vulkan -- --ignored --nocapture | tee /tmp/wh-core-managed.log
           grep -Fx "CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536" /tmp/wh-core-managed.log
-          python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
+          python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan --guest-input-layout /tmp/wh-build/named-input.bin | tee /tmp/wh-general-raster.log
           python3 -c 'import json; r=json.load(open("/tmp/wh-general-raster/receipt.json")); assert r["scope"]=="synthetic_vulkan_raster_matrix"; assert [(c["space"],c["register"]) for c in r["coordinates"]]==[(3,0),(1,7),(0,19)]; assert all(c["draws"]==7 and c["pixels"]==448 and c["validation_errors"]==0 for c in r["coordinates"]); assert (r["draws"],r["pixels"],r["negatives"],r["validation_errors"])==(21,1344,2,0); assert (r["shared_srv_draws"],r["access_negatives"])==(3,2); assert (r["mixed_draws"],r["mixed_pixels"],r["mixed_missing_rejections"],r["additional_control_draws"],r["additional_control_pixels"])==(3,192,3,21,1344); assert (r["wire_draws"],r["wire_pixels"],r["wire_negatives"])==(3,192,18); assert (r["ordered_draws"],r["ordered_pixels"],r["ordered_split_rejections"])==(3,192,3); assert (r["jit_draws"],r["jit_pixels"],r["jit_negatives"],r["jit_translation_verified"])==(6,384,1,False); assert (r["descriptor_free_draws"],r["descriptor_free_pixels"],r["descriptor_free_negatives"])==(1,64,2); assert (r["aggregate_stage_draws"],r["aggregate_stage_pixels"],r["aggregate_stage_negatives"])==(1,64,2); assert (r["vertex_input_draws"],r["vertex_input_instances"],r["vertex_input_pixels"],r["vertex_input_negatives"])==(1,2,64,3); assert (r["input_runtime_draws"],r["input_runtime_pixels"],r["input_runtime_negatives"])==(2,64,5); assert (r["input_rpc_draws"],r["input_rpc_pixels"],r["input_rpc_negatives"])==(1,64,3); assert (r["named_input_draws"],r["named_input_pixels"],r["named_input_negatives"])==(1,64,3); print("RASTER_RECEIPT_VERIFIED")'
       - name: Evidence
         run: |
@@ -143,6 +146,7 @@ jobs:
             /tmp/wh-core-mixed-lane.log
             /tmp/wh-guest-async-policy.log
             /tmp/wh-resource-policy.log
+            /tmp/wh-input-wire.log
             /tmp/wh-aligned-reservation.log
             /tmp/wh-native-mip.log
             /tmp/wh-core-reclaim.log
