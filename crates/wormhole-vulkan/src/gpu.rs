@@ -2236,7 +2236,7 @@ impl RetailRaster{
             let mut uses=Vec::new();let mut shapes=BTreeMap::new();
             for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
                 for b in raster_inventory(words,model)?.bindings{
-                    if !matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
+                    if !matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::WriteBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
                         return Err("unsupported graphics table descriptor class or array".into());
                     }
                     if let Some(shape)=b.image{
@@ -2252,6 +2252,9 @@ impl RetailRaster{
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
+                if binding.kind==DescriptorKind::WriteBuffer&&!matches!(binding.source,BindingLocation::Table{flags:0,..}){
+                    return Err("graphics writable buffer requires explicit UAV table".into());
+                }
                 match binding.source{
                     BindingLocation::StaticSampler{index}=>{
                         if !samplers.contains_key(&index){
@@ -2319,6 +2322,13 @@ impl RetailRaster{
         let core=features.features;
         validate_raster_indexing(vs,0,&core,&f12)?;
         validate_raster_indexing(ps,4,&core,&f12)?;
+        for binding in &plan{
+            if binding.kind==crate::rootsig::DescriptorKind::WriteBuffer&&
+                ((binding.stages&2!=0&&core.vertex_pipeline_stores_and_atomics!=vk::TRUE)||
+                 (binding.stages&32!=0&&core.fragment_stores_and_atomics!=vk::TRUE)){
+                return Err("graphics writable storage buffer feature unavailable".into());
+            }
+        }
         if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}
         if unsafe{instance.get_physical_device_features(physical)}.depth_clamp!=vk::TRUE{return Err("retail depth clamp feature unsupported".into());}
         let memory=unsafe{instance.get_physical_device_memory_properties(physical)};

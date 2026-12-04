@@ -1942,7 +1942,7 @@ static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsign
             int sampler_table=wh_get32(root+range_at)==3;
             for(UINT j=0;j<ranges;j++){
                 const uint8_t *range=root+range_at+j*range_stride;UINT type=wh_get32(range);
-                if((type!=0&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
+                if((type!=0&&type!=1&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
                    (version==2&&wh_get32(range+16)))return -1;
             }
         }else if((kind!=2&&kind!=3)||bytes-at<stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
@@ -3393,7 +3393,7 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
     s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
     for(UINT i=0;i<p->table_count;i++){
         const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2],stages=plan[3];
-        if(param>=32||!stages||(stages&~34u)||kind>3)return E_INVALIDARG;
+        if(param>=32||!stages||(stages&~34u)||kind>4)return E_INVALIDARG;
         Heap *h=l->bound_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
         if(!base||h->free_arena)return E_NOTIMPL;
         uint64_t handle=l->graphics_tables[param];
@@ -3418,6 +3418,12 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
             const D3D12_BUFFER_SRV *b=&v->data.srv.Buffer;
             if(!buffer_view_range(r,b->FirstElement,b->NumElements,b->StructureByteStride,b->Flags==D3D12_BUFFER_SRV_FLAG_RAW,v->data.srv.Format))return E_INVALIDARG;
             UINT stride=b->Flags==D3D12_BUFFER_SRV_FLAG_RAW?4:b->StructureByteStride;
+            offset=b->FirstElement*stride;bytes=(uint64_t)b->NumElements*stride;
+        }else if(kind==4){
+            if(v->kind!=VIEW_UAV||!input_buffer(r)||!(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)||v->data.uav.ViewDimension!=D3D12_UAV_DIMENSION_BUFFER)return E_INVALIDARG;
+            const D3D12_BUFFER_UAV *b=&v->data.uav.Buffer;
+            if(b->CounterOffsetInBytes||!buffer_view_range(r,b->FirstElement,b->NumElements,b->StructureByteStride,b->Flags==D3D12_BUFFER_UAV_FLAG_RAW,v->data.uav.Format))return E_INVALIDARG;
+            UINT stride=b->Flags==D3D12_BUFFER_UAV_FLAG_RAW?4:b->StructureByteStride;
             offset=b->FirstElement*stride;bytes=(uint64_t)b->NumElements*stride;
         }else{
             if(!barrier_image_owned(r)||r->desc.SampleDesc.Count!=1||(r->desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)||
@@ -3859,12 +3865,12 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             for(UINT slot=0;slot<s->table_count;slot++){
                 GraphicsTableRow *t=&s->table[slot];Resource *r=t->resource;
                 if(t->kind==3){if(r)fatal("invalid sampler snapshot");continue;}
-                UINT required=t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
+                UINT required=t->kind==4?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     ((t->stages&2?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:0)|(t->stages&32?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:0));
                 if(t->kind==2){if(!barrier_image_owned(r))fatal("table image ownership changed");}
                 else if(!input_buffer(r)||r->mapped||!resource_resident(r)||!range(r,t->offset,t->bytes))fatal("table buffer ownership changed");
                 UINT state=recorded_state(r,resources,states,&used);
-                if(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required)fatal("graphics table resource state mismatch");
+                if(t->kind==4?state!=required:(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("graphics table resource state mismatch");
             }
         }
         if(op->words[0]==WH_DEPTH_CLEAR_OP&&!native_depth_owned(op->image))fatal("depth clear ownership changed");

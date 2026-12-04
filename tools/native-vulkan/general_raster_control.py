@@ -74,7 +74,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None, nonuniform_ps=None, nonuniform_texture_ps=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None, nonuniform_ps=None, nonuniform_texture_ps=None, uav_ps=None, uav_root=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -494,6 +494,30 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 for t in (t0,t1): call(22,struct.pack("<Q",t))
                 for c in (c0,c1): call(15,struct.pack("<Q",c))
                 print("P1 FIXED_DESCRIPTOR_ARRAY PASS draws=3 pixels=192 negatives=3",flush=True)
+                # A shader writes every pixel's index to a bounded storage
+                # buffer region; surrounding bytes must remain untouched.
+                uav_blobs=[uav_root.read_bytes(),vs.read_bytes(),uav_ps.read_bytes()]
+                uav_shaders=struct.pack("<3I",*(len(b) for b in uav_blobs))+b"".join(uav_blobs)
+                up=handle(102,state+struct.pack("<I",len(named))+named+uav_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",up)))
+                if plan[:5]!=(1,0,6,4,32) or any(plan[5:]):
+                    raise RuntimeError("graphics UAV plan mismatch")
+                dest=handle(10,struct.pack("<Q",768))
+                sentinel=bytes([0xa5])*768
+                call(11,struct.pack("<QQ",dest,0)+sentinel)
+                array_body=struct.pack("<QQ3Ii4I3Q",image,up,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                for bad in [[],[(0,6,dest,512,512)],[(0,6,dest,1,256)],[(0,6,pv,0,60)],[(0,6,pi,0,16)]]:
+                    array_draw(bad,expected=-1)
+                if call(12,struct.pack("<QQI",dest,0,768))!=sentinel:
+                    raise RuntimeError("rejected UAV draw modified destination")
+                array_draw([(0,6,dest,256,256)])
+                colors(green,green)
+                expected=sentinel[:256]+struct.pack("<64I",*(0x12340000+i for i in range(64)))+sentinel[512:]
+                if call(12,struct.pack("<QQI",dest,0,768))!=expected:
+                    raise RuntimeError("graphics UAV write or bounds mismatch")
+                call(24,struct.pack("<Q",up))
+                call(15,struct.pack("<Q",dest))
+                print("P1 GRAPHICS_BUFFER_UAV PASS draws=1 pixels=64 storage_words=64 negatives=5",flush=True)
                 # Four actual samples per pixel. Resolve through the existing
                 # native image operation, never use a single-sample substitute.
                 ms=handle(74,struct.pack("<5IQ",8,8,28,9,4,0))
@@ -921,7 +945,21 @@ void main(){
 """)
     assert_spirv_capability(nonuniform_ps,5306)
     assert_spirv_capability(nonuniform_texture_ps,5307)
-    nonuniform_draws,nonuniform_unsupported=qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps,nonuniform_ps,nonuniform_texture_ps)
+    uav_ps=compile_module(empty,"graphics-uav.frag","""#version 450
+layout(set=0,binding=1,std430) buffer Output { uint data[]; } dst;
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){
+    uint index=uint(gl_FragCoord.y)*8u+uint(gl_FragCoord.x);
+    dst.data[index]=0x12340000u+index;
+    color=vec4(0,1,0,1);
+}
+""")
+    uav_words=[2,1,24,0,68,1,0,5,36,1,44,1,1,1,0,0,6]
+    uav_payload=struct.pack("<"+"I"*len(uav_words),*uav_words)
+    uav_root=empty/"graphics-uav-root.dxbc"
+    uav_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(uav_payload),1,36,0x30535452,len(uav_payload))+uav_payload)
+    nonuniform_draws,nonuniform_unsupported=qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps,nonuniform_ps,nonuniform_texture_ps,uav_ps,uav_root)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -1000,6 +1038,7 @@ void main() {{ color={ty}({value}); }}
                   dynamic_index_draws=2,dynamic_index_pixels=128,dynamic_index_negatives=1,
                   nonuniform_index_draws=nonuniform_draws,nonuniform_index_pixels=64*nonuniform_draws,
                   nonuniform_index_unsupported=nonuniform_unsupported,
+                  graphics_uav_draws=1,graphics_uav_pixels=64,graphics_uav_words=64,graphics_uav_negatives=5,
                   raster_msaa_draws=4,raster_msaa_pixels=256,raster_msaa_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,

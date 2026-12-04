@@ -2769,7 +2769,7 @@ impl Store{
         let mut rows=BTreeMap::<(usize,u32),(u32,u32)>::new();
         for b in raster.root_bindings(){
             if let BindingLocation::Table{parameter,descriptor,flags:0}=b.source{
-                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,_=>return Err(Error::Invalid)};
+                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,DescriptorKind::WriteBuffer=>4,_=>return Err(Error::Invalid)};
                 let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
                 if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
             }
@@ -2919,6 +2919,12 @@ impl Store{
             // Resource bases are 64 KiB aligned for placed/sparse resources.
             buffers.push((v.slot,buffer,offset));
         }
+        // Track the actual backing spans of all input and descriptor reads.
+        // A writable descriptor may not alias another draw access in this
+        // conservative profile, even through different placed resource IDs.
+        if let Some(v)=request.index{
+            if !self.physical_accesses(v.resource,v.offset,v.bytes,false,&mut accesses)?{return Err(Error::Limit);}
+        }
         let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
         let mut roots=BTreeMap::new();
         if request.roots.len()>32||table.len()>128{return Err(Error::Invalid);}
@@ -2933,6 +2939,7 @@ impl Store{
             let remaining=size.checked_sub(start).filter(|n|*n>0).ok_or(Error::Invalid)?;
             let bytes=if kind==2{remaining.min(65536)}else{remaining};
             if kind==3&&bytes%4!=0{return Err(Error::Invalid);}
+            if !self.physical_accesses(resource,start,bytes,false,&mut accesses)?{return Err(Error::Limit);}
             let (buffer,offset)=self.transfer_range(resource,start,bytes)?;
             let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
             if roots.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage}).is_some(){return Err(Error::Invalid);}
@@ -2968,10 +2975,18 @@ impl Store{
             let &(id,offset,bytes)=table_rows.get(&(parameter,descriptor)).ok_or(Error::Invalid)?;
             used_rows.insert((parameter,descriptor));
             let view=match binding.kind{
-                DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer=>{
+                DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::WriteBuffer=>{
                     if bytes==0||self.sparse.contains_key(&id){return Err(Error::Invalid);}
                     let (size,physical)=self.input_extent(id)?;
                     if offset.checked_add(bytes).is_none_or(|end|end>size){return Err(Error::Invalid);}
+                    let write=binding.kind==DescriptorKind::WriteBuffer;
+                    if write&&(offset%4!=0||bytes%4!=0){return Err(Error::Invalid);}
+                    let mut spans=Vec::new();
+                    if !self.physical_accesses(id,offset,bytes,write,&mut spans)?{return Err(Error::Limit);}
+                    if spans.iter().any(|a|accesses.iter().any(|b|a.backing==b.backing&&a.start<b.end&&b.start<a.end&&(a.write||b.write))){
+                        return Err(Error::Invalid);
+                    }
+                    accesses.extend(spans);
                     let (buffer,offset)=self.transfer_range(id,offset,bytes)?;
                     let usage=if binding.kind==DescriptorKind::ConstantBuffer{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
                     GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical,usage}

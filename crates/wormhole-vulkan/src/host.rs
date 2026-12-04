@@ -478,6 +478,8 @@ impl Context {
     let available_core=unsafe{instance.get_physical_device_features(physical)};
     let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
         .independent_blend(independent_blend)
+        .fragment_stores_and_atomics(retail_raster&&available_core.fragment_stores_and_atomics==vk::TRUE)
+        .vertex_pipeline_stores_and_atomics(retail_raster&&available_core.vertex_pipeline_stores_and_atomics==vk::TRUE)
         .fill_mode_non_solid(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.fill_mode_non_solid==vk::TRUE)
         .depth_bias_clamp(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.depth_bias_clamp==vk::TRUE)
         .shader_sampled_image_array_dynamic_indexing(needs_images||(graphics_indexing&&available_core.shader_sampled_image_array_dynamic_indexing==vk::TRUE))
