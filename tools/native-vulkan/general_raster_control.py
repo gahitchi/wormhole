@@ -145,7 +145,8 @@ def main():
         print(result.stdout, end="", flush=True)
         (directory / "wire-render.log").write_text(result.stdout)
         marker = "V07 MULTI_ROOT_WIRE PASS draws=1 pixels=64 negatives=6 validation_errors=0"
-        if result.returncode or result.stdout.splitlines().count(marker)!=1:
+        ordered = "V07 MULTI_ROOT_ORDERED PASS copies=1 draws=1 pixels=64 split_rejected=1"
+        if result.returncode or result.stdout.splitlines().count(marker)!=1 or result.stdout.splitlines().count(ordered)!=1:
             raise RuntimeError(f"persistent multi-root wire qualification failed: {result.returncode}")
         wire_draws += 1
         if space == 3:
@@ -187,6 +188,7 @@ def main():
                   mixed_draws=mixed_draws, mixed_pixels=64*mixed_draws, mixed_missing_rejections=mixed_draws,
                   additional_control_draws=7*mixed_draws, additional_control_pixels=448*mixed_draws,
                   wire_draws=wire_draws, wire_pixels=64*wire_draws, wire_negatives=6*wire_draws,
+                  ordered_draws=wire_draws, ordered_pixels=64*wire_draws, ordered_split_rejections=wire_draws,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
