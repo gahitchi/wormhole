@@ -931,7 +931,7 @@ fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("V07 MULTI_ROOT_WIRE PASS draws=1 pixels=64 negatives=6 validation_errors=0");
     Ok(())
 }
-fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
+fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path,instanced:bool)->Result<()> {
     use std::io::Read;
     let read=|path:&Path|->Result<Vec<u8>>{
         let mut bytes=Vec::new();
@@ -949,7 +949,7 @@ fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
         use crate::persistent::Error;
         let pipeline=store.retail_graphics_create(&request,gpu::RetailRasterKey::legacy(28,0))?;
         let image=store.image_create(8,8,28)?;let buf=store.create(256)?;
-        let draw=[12,image,pipeline,3,0,0];
+        let draw=[12,image,pipeline,if instanced{6|(2u64<<32)}else{3},0,0];
         let read=[2,image,buf,0,32,0];
         let one=u64::from(1f32.to_bits());
         let clear=[1,image,0,0,one,one];
@@ -958,9 +958,33 @@ fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
         if store.image_batch(&[wrong]).is_ok()||store.image_batch(&[[11,image,pipeline,0,buf,0],draw]).is_ok(){
             return Err(Error::Backend);
         }
-        store.image_batch(&[draw,read])?;
-        if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[255,0,0,255]){
-            return Err(Error::Backend);
+        if instanced{
+            let mut over=draw;over[3]=6|(1048576u64<<32);
+            let mut zero=draw;zero[3]=2u64<<32;
+            let mut overflow=draw;overflow[4]=u64::from(u32::MAX);
+            if store.image_batch(&[clear,over]).is_ok()||store.image_batch(&[zero]).is_ok()||
+               store.image_batch(&[overflow]).is_ok(){return Err(Error::Backend);}
+            store.image_batch(&[read])?;
+            if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[0,0,255,255]){
+                return Err(Error::Backend);
+            }
+            // One legacy instance draws the left half only; the two-instance
+            // packet must draw both halves with distinct InstanceIndex values.
+            let mut single=draw;single[3]=6;
+            store.image_batch(&[single,read])?;
+            let check=|bytes:Vec<u8>,two:bool|bytes.chunks_exact(4).enumerate().all(|(i,p)|
+                p==if i%8<4{[255,0,0,255]}else if two{[0,255,0,255]}else{[0,0,255,255]});
+            if !check(store.read(buf,0,256)?,false){return Err(Error::Backend);}
+            store.image_batch(&[clear,draw,read])?;
+            if !check(store.read(buf,0,256)?,true){return Err(Error::Backend);}
+            let row=|r:[u64;6]|[21,r[0],r[1],r[2],r[3],r[4],r[5]];
+            store.ordered_batch(&[row(clear),[60,0,0,0,0,0,0],row(draw),row(read)])?;
+            if !check(store.read(buf,0,256)?,true){return Err(Error::Backend);}
+        }else{
+            store.image_batch(&[draw,read])?;
+            if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[255,0,0,255]){
+                return Err(Error::Backend);
+            }
         }
         store.graphics_destroy(pipeline)?;store.image_destroy(image)?;store.destroy(buf)?;
         Ok(())
@@ -968,7 +992,11 @@ fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     result.map_err(|e|format!("descriptor-free wire control: {e:?}"))?;
     drop(context.buffers.take());
     if context.errors.load(Ordering::Relaxed)!=0{return Err("descriptor-free wire validation errors".into());}
-    println!("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0");
+    if instanced{
+        println!("P1 INSTANCED_WIRE PASS draws=3 pixels=192 negatives=5 validation_errors=0");
+    }else{
+        println!("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0");
+    }
     Ok(())
 }
 // Synthetic, exact JIT request; not a console shader translator test.
@@ -1023,7 +1051,8 @@ fn run() -> Result<()> {
     match args.as_slice() {
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
-        [flag,root,vs,ps] if flag=="--descriptor-free-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps)),
+        [flag,root,vs,ps] if flag=="--descriptor-free-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps),false),
+        [flag,root,vs,ps] if flag=="--instanced-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps),true),
         [flag,root,vs,ps,kind] if flag=="--integer-wire-control"=>{
             let signed=match kind.to_str(){Some("signed")=>true,Some("unsigned")=>false,_=>return Err("invalid integer class".into())};
             qualify_integer_wire(Path::new(root),Path::new(vs),Path::new(ps),signed)
