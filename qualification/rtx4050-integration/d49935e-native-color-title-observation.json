@@ -1,0 +1,61 @@
+{
+  "scope": "user_reported_bounded_title_observation",
+  "date": "2026-12-04",
+  "revision": "d49935ef7b94e404a3445744afc4bd9d801d91e5",
+  "driver_revision": "30bd283a3bcc0f3829d507387f12034e21277776",
+  "provider_sha256": "250382f1a96d3955f1e9a6e419666d893250192639dd15eb810e307c87ea5451",
+  "native_host_sha256": "cb6ba713e7c7c413bce089888b7183566e1b492384fceec1fbf4478cc4c9939d",
+  "integration_receipt_sha256": "5f6f61853dffb50d1877a0149b89a0dd787bad8e024192064c7166836ee431dc",
+  "retail_timestamp_passed": true,
+  "retail_device_passed": true,
+  "title_preflight_passed": true,
+  "title_started": true,
+  "guest_exit": 1,
+  "host_exit": 1,
+  "host_failure_cause_verified": false,
+  "maintenance5_enabled": true,
+  "a8_title_allocation_records": 2,
+  "a8_title_requirements_records": 3,
+  "a8_title_native_creation": {
+    "width": 3840,
+    "height": 2160,
+    "bytes": 8388608,
+    "alignment": 65536,
+    "id": 63
+  },
+  "fp16_title_creation_verified": false,
+  "retail_execute_frame_accept": 1,
+  "retail_execute_frame_reject": 0,
+  "unsupported_calls": 0,
+  "native_rtx_workload_observed": true,
+  "host_log_bytes": 20924,
+  "successful_presents": 0,
+  "reported_vulkan_validation_errors": 0,
+  "pipeline_results": [
+    {
+      "slot": 57,
+      "hr": "80004001",
+      "count": 10241
+    },
+    {
+      "slot": 62,
+      "hr": "00000000",
+      "count": 42
+    },
+    {
+      "slot": 67,
+      "hr": "80004001",
+      "count": 42
+    },
+    {
+      "slot": 86,
+      "hr": "00000000",
+      "count": 6
+    }
+  ],
+  "gameplay_verified": false,
+  "production_authorized": false,
+  "local_receipts": "native-color-integrated.20261204-125448",
+  "disk_free_reported": "8.1 GiB",
+  "next": "Inspect final host/guest operations and transport termination; inventory disposable storage; retain pinned qualification chain."
+}
