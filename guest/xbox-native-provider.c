@@ -2215,17 +2215,27 @@ static HRESULT WINAPI retail_pool_reset_139(List *l,Allocator *a,uintptr_t arg3,
  * additionally requires a real Vulkan memory dependency at this position.
  * Native layouts remain tracked independently and transition at use. */
 static int barrier_image_owned(const Resource *r){
-    const unsigned flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
         texture_desc(&r->desc)&&r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&
-        (texture_host_flags(&r->desc)&flags)==flags&&!r->reserved&&!r->mapped&&
+        !r->reserved&&!r->mapped&&
         !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&
         resource_resident(r);
 }
+/* Guest legacy-state projection for native-owned single-subresource images.
+ * A full native dependency is deliberately stronger than the guest's
+ * specified stage scopes. Keep unsupported layouts and ownership separate. */
+static int enhanced_state_supported(const Resource *r,D3D12_RESOURCE_STATES state){
+    unsigned flags=texture_host_flags(&r->desc);
+    const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if(state==D3D12_RESOURCE_STATE_COMMON||state==D3D12_RESOURCE_STATE_COPY_SOURCE||
+       state==D3D12_RESOURCE_STATE_COPY_DEST)return 1;
+    if(state==D3D12_RESOURCE_STATE_RENDER_TARGET)return (flags&1u)!=0;
+    if(state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS)return (flags&4u)!=0;
+    return state==shader&&!(flags&8u);
+}
 static int enhanced_metadata(const ImageOp *op){
     return !op->words[0]&&op->words[1]==WIRE_GLOBAL_BARRIER&&!op->buffer&&!op->pipeline&&
-        op->before==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&op->after==D3D12_RESOURCE_STATE_RENDER_TARGET&&
-        barrier_image_owned(op->image);
+        barrier_image_owned(op->image)&&enhanced_state_supported(op->image,op->before)&&enhanced_state_supported(op->image,op->after);
 }
 static int segment_metadata_only(const List *l){
     for(unsigned i=0;i<l->image_count;i++)if(!enhanced_metadata(&l->images[i]))return 0;
@@ -3050,8 +3060,9 @@ static void WINAPI clear_rtv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,const FL
     image_record(l,*slot,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 /* Slot 146 measured enhanced-barrier ABI, independent of MinGW headers.
- * Admit only the observed native color UAV -> render target profile.
- * Unknown sync/access/layout/range combinations remain fail-closed. */
+ * Project compatible enhanced layouts into the current guest state model.
+ * Split/discard barriers, explicit tiled ownership and multi-subresource
+ * state tracking are separate contracts and remain fail-closed. */
 typedef struct { uint32_t type,count; const void *records; } WhBarrierGroup146;
 typedef struct {
     uint32_t sync_before,sync_after,access_before,access_after,layout_before,layout_after;
@@ -3063,6 +3074,32 @@ _Static_assert(sizeof(WhTextureBarrier146)==64&&offsetof(WhTextureBarrier146,res
 static int read_barrier146(const void *p,void *out,SIZE_T n){
     SIZE_T got=0;
     return p&&ReadProcessMemory(GetCurrentProcess(),p,out,n,&got)&&got==n;
+}
+/* D3D12 access and sync constants follow the documented enhanced-barrier
+ * ABI, also confirmed for the measured UAV->RT title record.
+ * Use a conservative full Vulkan memory dependency after validating that
+ * the layout/access pair and at least one matching sync scope are present. */
+static int barrier146_state(UINT layout,UINT access,UINT sync,D3D12_RESOURCE_STATES *state){
+    const UINT shader_sync=0x2u|0x8u|0x10u|0x80u|0x100u|0x1000u|0x2000u;
+    const UINT known_sync=0x3fffu|0x8000u;
+    if(!sync||(sync&~known_sync))return 0;
+    UINT required_access,allowed_sync;
+    switch(layout){
+    case WH_BARRIER_LAYOUT_COMMON:*state=D3D12_RESOURCE_STATE_COMMON;required_access=0;allowed_sync=known_sync;break;
+    case WH_BARRIER_LAYOUT_RENDER_TARGET:*state=D3D12_RESOURCE_STATE_RENDER_TARGET;required_access=0x8;allowed_sync=0x2|0x40;break;
+    case WH_BARRIER_LAYOUT_UNORDERED_ACCESS:*state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;required_access=0x10;allowed_sync=shader_sync|0x8000;break;
+    case WH_BARRIER_LAYOUT_SHADER_RESOURCE:*state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;required_access=0x80;allowed_sync=shader_sync;break;
+    case WH_BARRIER_LAYOUT_COPY_SOURCE:*state=D3D12_RESOURCE_STATE_COPY_SOURCE;required_access=0x800;allowed_sync=0x200;break;
+    case WH_BARRIER_LAYOUT_COPY_DEST:*state=D3D12_RESOURCE_STATE_COPY_DEST;required_access=0x400;allowed_sync=0x200;break;
+    default:return 0;
+    }
+    return access==required_access&&(sync&(allowed_sync|1u));
+}
+static int barrier146_single_range(const UINT range[6]){
+    /* When NumMipLevels is zero the other range members are ignored by
+     * D3D12. Both ALL_SUBRESOURCES and index zero identify this image. */
+    if(!range[1])return range[0]==UINT32_MAX||range[0]==0;
+    return range[0]==0&&range[1]==1&&range[2]==0&&range[3]==1&&range[4]==0&&range[5]==1;
 }
 static void WINAPI barrier146(List *l,UINT count,const WhBarrierGroup146 *groups){
     if(!count)return;
@@ -3082,10 +3119,10 @@ static void WINAPI barrier146(List *l,UINT count,const WhBarrierGroup146 *groups
             if(bp>UINTPTR_MAX-j*sizeof(b)||!read_barrier146((const void *)(bp+j*sizeof(b)),&b,sizeof(b))){
                 l->error=E_INVALIDARG;return;
             }
-            if(b.sync_before!=0x1000||b.sync_after!=0x40||b.access_before!=0x10||b.access_after!=8||
-                b.layout_before!=WH_BARRIER_LAYOUT_UNORDERED_ACCESS||b.layout_after!=WH_BARRIER_LAYOUT_RENDER_TARGET||
-                b.flags||b.subresources[0]!=UINT32_MAX||b.subresources[1]||b.subresources[2]||
-                b.subresources[3]||b.subresources[4]||b.subresources[5]){
+            D3D12_RESOURCE_STATES before,after;
+            if(!barrier146_state(b.layout_before,b.access_before,b.sync_before,&before)||
+                !barrier146_state(b.layout_after,b.access_after,b.sync_after,&after)||
+                b.flags||!barrier146_single_range(b.subresources)){
                 fprintf(stderr,"V07 BARRIER146_REJECT reason=profile sync=%x,%x access=%x,%x layout=%u,%u flags=%x\n",
                     b.sync_before,b.sync_after,b.access_before,b.access_after,b.layout_before,b.layout_after,b.flags);
                 l->error=E_NOTIMPL;return;
@@ -3094,17 +3131,18 @@ static void WINAPI barrier146(List *l,UINT count,const WhBarrierGroup146 *groups
                 l->error=E_INVALIDARG;return;
             }
             Resource *r=b.resource;
-            if(!barrier_image_owned(r)){
+            if(!barrier_image_owned(r)||!enhanced_state_supported(r,before)||!enhanced_state_supported(r,after)){
                 fprintf(stderr,"V07 BARRIER146_REJECT reason=resource dim=%u format=%u flags=%x samples=%u layout=%u state=%x\n",
                     (unsigned)r->desc.Dimension,(unsigned)r->desc.Format,(unsigned)r->desc.Flags,
                     r->desc.SampleDesc.Count,(unsigned)r->desc.Layout,(unsigned)r->state);
                 l->error=E_NOTIMPL;return;
             }
             uint64_t words[6]={0,WIRE_GLOBAL_BARRIER};
-            if(!image_record(l,r,NULL,words,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_RENDER_TARGET))return;
+            if(!image_record(l,r,NULL,words,before,after))return;
             static volatile LONG reports;
             if(InterlockedIncrement(&reports)<=32)
-                fprintf(stderr,"V07 BARRIER146_RECORDED uav_to_rt=1 whole=1 format=%u state=%x\n",
+                fprintf(stderr,"V07 BARRIER146_RECORDED uav_to_rt=%u whole=1 format=%u state=%x\n",
+                    (unsigned)(before==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&after==D3D12_RESOURCE_STATE_RENDER_TARGET),
                     (unsigned)r->desc.Format,(unsigned)r->state);
         }
     }
