@@ -7,7 +7,7 @@ use crate::containers;
 const MAX_BLOB:usize=1024*1024;
 const MAX_PACKAGE:usize=5*MAX_BLOB+28;
 const MAX_LIBRARY:usize=64*1024*1024;
-#[derive(Debug)]
+#[derive(Clone,Debug)]
 pub(crate) struct Package{pub root:Vec<u8>,pub vs_code:Vec<u8>,pub ps_code:Vec<u8>,pub vs:Vec<u32>,pub ps:Vec<u32>}
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     let header=N.checked_mul(4).ok_or("header overflow")?;
@@ -89,6 +89,9 @@ impl Library{
     // Hash-only matches cannot select a native graphics pipeline.
     #[cfg(test)]
     fn lookup(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
+        self.find(self.key(root,vs,ps),root,vs,ps)
+    }
+    pub(crate) fn resolve_parts(&self,root:&[u8],vs:&[u8],ps:&[u8])->Option<(usize,&Package)>{
         self.find(self.key(root,vs,ps),root,vs,ps)
     }
     pub(crate) fn resolve(&self,data:&[u8])->Result<Option<(usize,&Package)>,String>{
