@@ -23,7 +23,14 @@ layout(location=0) in vec4 value;
 layout(location=0) out vec4 color;
 void main() { color = value; }
 """
-PS2 = PS.replace("color = value;", "color = value.grba;")
+PS2 = """#version 450
+layout(set=3,binding=0,std430) readonly buffer Root {
+    vec4 positions[3];
+    vec4 rgba;
+} root;
+layout(location=0) out vec4 color;
+void main() { color = root.rgba.grba; }
+"""
 
 def compile_module(directory, name, source):
     path = directory / name
@@ -34,11 +41,11 @@ def compile_module(directory, name, source):
     subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(module)], check=True)
     return module
 
-def root_file(directory, space, register):
+def root_file(directory, space, register, visibility=0):
     # DXBC envelope carrying an RTS0 v1.1 root SRV.
     words = [0x43425844, 0, 0, 0, 0, 1, 92, 1, 36,
              0x30535452, 48, 2, 1, 24, 0, 48, 0,
-             3, 0, 36, register, space, 0]
+             3, visibility, 36, register, space, 0]
     root = directory / "root.dxbc"
     root.write_bytes(struct.pack("<23I", *words))
     return root
@@ -52,13 +59,14 @@ def main():
     host = str(args.host.resolve())
     receipts = []
     negatives = 0
+    access_negatives = 0
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
         directory.mkdir()
         root = root_file(directory, space, register)
         vs = compile_module(directory, "control.vert", VS.replace("set=3,binding=0", f"set={space},binding={register}"))
         ps = compile_module(directory, "control.frag", PS)
-        ps2 = compile_module(directory, "alternate.frag", PS2)
+        ps2 = compile_module(directory, "alternate.frag", PS2.replace("set=3,binding=0", f"set={space},binding={register}"))
         command = [host, "--general-raster-control", str(root), str(vs), str(ps), str(ps2)]
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, timeout=120)
@@ -103,12 +111,28 @@ def main():
                 raise RuntimeError(f"root mismatch not rejected as expected:\n{mismatch.stdout}")
             root_file(directory, space, register)
             negatives = 2
+            # A fragment SRV cannot use a vertex-only root parameter.
+            vertex_only = root_file(directory, space, register, visibility=1)
+            mismatch = subprocess.run([host, "--general-raster-control", str(vertex_only), str(vs), str(ps), str(ps2)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            if mismatch.returncode == 0 or "retail root SRV stage visibility mismatch" not in mismatch.stdout:
+                raise RuntimeError(f"stage visibility not rejected:\n{mismatch.stdout}")
+            root_file(directory, space, register)
+            writable = compile_module(directory, "writable.frag", PS2.replace("readonly buffer", "buffer")
+                .replace("color = root.rgba.grba;", "root.rgba = vec4(1); color = root.rgba.grba;"))
+            mismatch = subprocess.run([host, "--general-raster-control", str(root), str(vs), str(ps), str(writable)],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+            if mismatch.returncode == 0 or "retail root SRV missing read-only contract" not in mismatch.stdout:
+                raise RuntimeError(f"writable SRV not rejected:\n{mismatch.stdout}")
+            access_negatives = 2
+            print("V07 GENERAL_RASTER ACCESS NEGATIVE PASS visibility=1 writable=1", flush=True)
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
-    if len(receipts) != 3 or negatives != 2:
+    if len(receipts) != 3 or negatives != 2 or access_negatives != 2:
         raise RuntimeError("incomplete matrix")
     report = dict(scope="synthetic_vulkan_raster_matrix", coordinates=receipts,
                   families_per_coordinate=2, draws=sum(r["draws"] for r in receipts),
                   pixels=sum(r["pixels"] for r in receipts), negatives=negatives,
+                  shared_srv_draws=len(receipts), access_negatives=access_negatives,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
