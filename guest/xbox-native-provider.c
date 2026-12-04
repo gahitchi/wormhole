@@ -3153,19 +3153,19 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
     if(l->pipeline&&l->pipeline->retail_raster){
         D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
         // Narrow first draw profile: one full-target viewport/scissor, no
-        // DSV, non-indexed triangles, one instance. Reject rather than substitute.
+        // DSV, non-indexed triangles, zero base instance. Reject rather than substitute.
         unsigned kinds[32];unsigned root_count=wh_retail_raster_roots(l->root,kinds,NULL),bound=0;
         for(unsigned i=0;i<root_count;i++)if(l->graphics.views[i])bound++;
         if(!root_equal(l->pipeline->root,l->root)||!wh_retail_raster_candidate(l->root)||!l->target||
            (root_count&&!bound)||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
            l->pipeline->format!=l->target->desc.Format||l->topology!=4||!l->has_viewport||!l->has_scissor||
-           !vertices||vertices>1048576||first>UINT32_MAX-vertices||instances!=1||instance||
+           !vertices||!instances||(uint64_t)vertices*instances>1048576||first>UINT32_MAX-vertices||instance||
            v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)l->target->desc.Width||v.Height!=(float)l->target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
            r.left!=0||r.top!=0||r.right!=(LONG)l->target->desc.Width||r.bottom!=(LONG)l->target->desc.Height){
             fprintf(stderr,"V07 RETAIL_DRAW_REJECT vertices=%u instances=%u first=%u instance=%u root=%d target=%d srv=%d dsv=%u topo=%u\n",vertices,instances,first,instance,l->root!=NULL,l->target!=NULL,bound!=0,(UINT)l->pipeline->depth_format,l->topology);
             l->error=E_NOTIMPL;return;
         }
-        if(root_count==1&&kinds[0]==3){
+        if(root_count==1&&kinds[0]==3&&instances==1){
             Resource *srv=l->graphics.views[0];
             uint64_t words[6]={6,l->target->id,l->pipeline->id,srv->id,l->graphics.offsets[0],(uint64_t)vertices|((uint64_t)first<<32)};
             if(image_record(l,l->target,srv,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
@@ -3173,12 +3173,12 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
                 fprintf(stderr,"V07 RETAIL_DRAW_RECORDED vertices=%u first=%u\n",vertices,first);
             }
         }else{
-            uint64_t words[6]={12,l->target->id,l->pipeline->id,vertices,first,bound};
+            uint64_t words[6]={12,l->target->id,l->pipeline->id,(uint64_t)vertices|(instances==1?0:((uint64_t)instances<<32)),first,bound};
             if(image_record(l,l->target,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
                 ImageOp *op=&l->images[l->image_count-1];
                 addref(&l->pipeline->obj);op->pipeline=l->pipeline;
                 if(root_count){op->graphics=l->graphics;retain_graphics_args(&op->graphics);}
-                fprintf(stderr,"V07 MULTI_ROOT_DRAW_RECORDED vertices=%u first=%u bindings=%u\n",vertices,first,bound);
+                fprintf(stderr,"V07 MULTI_ROOT_DRAW_RECORDED vertices=%u first=%u bindings=%u instances=%u\n",vertices,first,bound,instances);
             }
         }return;
     }
