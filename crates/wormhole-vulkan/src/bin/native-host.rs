@@ -173,6 +173,14 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let end=16+8*count;
             result(p::retail_mrt_draw(id,u64_at(b,0),u32_at(b,8),&b[16..end],&b[end..]),vec![])
         },
+        // Unified dynamic draw: depth ID/reference, auxiliary count,
+        // viewport/scissor words, auxiliary handles, normalized draw.
+        109 if (128..=1976).contains(&b.len())=>{
+            let count=u32_at(b,12) as usize;
+            if count>7||56+8*count+72>b.len(){return Err(INVALID);}
+            let end=56+8*count;
+            result(p::retail_dynamic_draw(id,u64_at(b,0),u32_at(b,8),&b[56..end],&b[16..56],&b[end..]),vec![])
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
