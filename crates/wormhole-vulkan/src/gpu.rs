@@ -2202,7 +2202,7 @@ impl RetailRaster{
             let mut uses=Vec::new();let mut shapes=BTreeMap::new();
             for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
                 for b in raster_inventory(words,model)?.bindings{
-                    if b.count!=1||!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
+                    if !matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
                         return Err("unsupported graphics table descriptor class or array".into());
                     }
                     if let Some(shape)=b.image{
@@ -2211,10 +2211,10 @@ impl RetailRaster{
                         }
                         if shapes.insert((b.set,b.binding),shape).is_some_and(|old|old!=shape){return Err("graphics image shape mismatch across stages".into());}
                     }
-                    uses.push(DescriptorUse{stage,kind:b.kind,space:b.set,register:b.binding,set:b.set,binding:b.binding});
+                    uses.push((DescriptorUse{stage,kind:b.kind,space:b.set,register:b.binding,set:b.set,binding:b.binding},b.count));
                 }
             }
-            let plan=crate::rootsig::descriptor_plan(&signature,&uses)?;
+            let plan=crate::rootsig::descriptor_array_plan(&signature,&uses)?;
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
@@ -2302,7 +2302,7 @@ impl RetailRaster{
         }
         let mut counts=BTreeMap::<i32,u32>::new();
         for bindings in &layout_bindings{for binding in bindings{
-            *counts.entry(binding.descriptor_type.as_raw()).or_default()+=256;
+            *counts.entry(binding.descriptor_type.as_raw()).or_default()+=256*binding.descriptor_count;
         }}
         let sizes:Vec<_>=counts.into_iter().map(|(ty,count)|vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::from_raw(ty)).descriptor_count(count)).collect();

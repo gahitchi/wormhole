@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -391,6 +391,39 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(22,struct.pack("<Q",tex))
                 call(15,struct.pack("<Q",staging))
                 print("P1 DYNAMIC_SAMPLER PASS draws=3 pixels=192 negatives=4",flush=True)
+                # Two fixed texture and CBV array elements at distinct heap slots.
+                array_blobs=[array_root.read_bytes(),vs.read_bytes(),array_ps.read_bytes()]
+                array_shaders=struct.pack("<3I",*(len(b) for b in array_blobs))+b"".join(array_blobs)
+                ap=handle(102,state+struct.pack("<I",len(named))+named+array_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",ap)))
+                if plan[:17]!=(4,0,7,2,32,0,8,2,32,0,9,0,32,0,10,0,32) or any(plan[17:]):
+                    raise RuntimeError("fixed descriptor array plan mismatch")
+                t0=handle(20,struct.pack("<4I",8,8,28,1))
+                t1=handle(20,struct.pack("<4I",8,8,28,1))
+                call(21,struct.pack("<6Q",1,t0,one,0,0,one))
+                call(21,struct.pack("<6Q",1,t1,0,one,0,one))
+                c0=handle(10,struct.pack("<Q",256))
+                c1=handle(10,struct.pack("<Q",256))
+                call(11,struct.pack("<QQ",c0,0)+struct.pack("<4f",1.,1.,1.,1.))
+                call(11,struct.pack("<QQ",c1,0)+struct.pack("<4f",0.,0.,0.,0.))
+                array_body=struct.pack("<QQ3Ii4I3Q",image,ap,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                def array_draw(rows,expected=0):
+                    prefix=bytes(16)+struct.pack("<6f4iI",0.,0.,8.,8.,0.,1.,0,0,8,8,len(rows))
+                    call(110,prefix+b"".join(struct.pack("<5Q",*row) for row in rows)+array_body,expected)
+                rows=[(0,7,t0,0,0),(0,8,t1,0,0),(0,9,c0,0,16),(0,10,c1,0,16)]
+                for bad in [rows[:-1],rows+[rows[0]],[(0,7,t0,0,0),(0,11,t1,0,0),*rows[2:]]]:
+                    array_draw(bad,expected=-1)
+                colors(blue,blue)
+                array_draw(rows)
+                colors(red,red)
+                array_draw([*rows[:2],(0,9,c1,0,16),(0,10,c0,0,16)])
+                colors(green,green)
+                array_draw([(0,7,t1,0,0),(0,8,t0,0,0),*rows[2:]])
+                colors(green,green)
+                call(24,struct.pack("<Q",ap))
+                for t in (t0,t1): call(22,struct.pack("<Q",t))
+                for c in (c0,c1): call(15,struct.pack("<Q",c))
+                print("P1 FIXED_DESCRIPTOR_ARRAY PASS draws=3 pixels=192 negatives=3",flush=True)
                 # Four actual samples per pixel. Resolve through the existing
                 # native image operation, never use a single-sample substitute.
                 ms=handle(74,struct.pack("<5IQ",8,8,28,9,4,0))
@@ -768,7 +801,24 @@ void main(){color=texture(sampler2D(sourceTexture,sourceSampler),vec2(1.25,0.5))
     sampler_payload=struct.pack("<"+"I"*len(sampler_words),*sampler_words)
     sampler_root=empty/"graphics-sampler-root.dxbc"
     sampler_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(sampler_payload),1,36,0x30535452,len(sampler_payload))+sampler_payload)
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root)
+    array_ps=compile_module(empty,"graphics-array.frag","""#version 450
+layout(set=0,binding=1) uniform texture2D sourceTextures[2];
+layout(set=0,binding=5) uniform sampler sourceSampler;
+layout(set=0,binding=3) uniform Tint { vec4 value; } tints[2];
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){
+    color=texture(sampler2D(sourceTextures[0],sourceSampler),vec2(0.5))*tints[0].value
+         +texture(sampler2D(sourceTextures[1],sourceSampler),vec2(0.5))*tints[1].value;
+}
+""")
+    array_words=[2,1,24,1,92,1, 0,5,36, 2,44,
+                 0,2,1,0,0,7, 2,2,3,0,0,9,
+                 0,3,3,3,0,1,8,0,0,0,5,0,5]
+    array_payload=struct.pack("<"+"I"*len(array_words),*array_words)
+    array_root=empty/"graphics-array-root.dxbc"
+    array_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(array_payload),1,36,0x30535452,len(array_payload))+array_payload)
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -843,6 +893,7 @@ void main() {{ color={ty}({value}); }}
                   dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
                   graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
                   dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,
+                  fixed_array_draws=3,fixed_array_pixels=192,fixed_array_negatives=3,
                   raster_msaa_draws=4,raster_msaa_pixels=256,raster_msaa_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,

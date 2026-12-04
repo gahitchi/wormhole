@@ -2997,7 +2997,7 @@ impl Store{
                 DescriptorKind::Sampler=>GraphicsView::Sampler(dynamic_samplers.get(&(parameter,descriptor)).ok_or(Error::Invalid)?.handle),
                 _=>return Err(Error::Invalid),
             };
-            table_views.insert((binding.set,binding.binding),view);
+            table_views.insert((binding.set,binding.binding,binding.array_element),view);
         }
         if used_rows.len()!=table_rows.len(){return Err(Error::Invalid);}
         let depth_attachment=if let Some((id,reference))=depth{
@@ -3013,7 +3013,7 @@ impl Store{
         raster.reset_draw_pool().map_err(|_|Error::Backend)?;
         let (pipeline,pipeline_layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
             BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),
-            BindingLocation::Table{..}=>table_views.get(&(binding.set,binding.binding)).copied(),_=>None,
+            BindingLocation::Table{..}=>table_views.get(&(binding.set,binding.binding,binding.array_element)).copied(),_=>None,
         }).map_err(|_|Error::Invalid)?;
         let (width,height)=(img.width,img.height);
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;

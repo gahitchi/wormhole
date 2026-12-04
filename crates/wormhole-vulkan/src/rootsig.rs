@@ -233,6 +233,7 @@ pub struct DescriptorUse {
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct DescriptorBinding {
     pub set:u32, pub binding:u32, pub kind:DescriptorKind,
+    pub array_element:u32,
     pub space:u32, pub register:u32, pub source:BindingLocation,
     /// Bit N corresponds to D3D shader visibility N. Bit zero is compute.
     pub stages:u32,
@@ -241,29 +242,50 @@ pub struct DescriptorBinding {
 /// descriptor-table byte stride, array extent, resource lifetime or driver
 /// feature. Those contracts are enforced by the subsequent native materializer.
 pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<DescriptorBinding>,String>{
+    let counted:Vec<_>=uses.iter().copied().map(|u|(u,1)).collect();
+    descriptor_array_plan(signature,&counted)
+}
+/// Expand finite reflected descriptor arrays into exact logical table slots.
+/// The physical coordinate remains unchanged; only the array element varies.
+/// All stages sharing a physical binding must declare the same extent.
+pub fn descriptor_array_plan(signature:&Signature,uses:&[(DescriptorUse,u32)])->Result<Vec<DescriptorBinding>,String>{
     use std::collections::BTreeMap;
-    if !signature.explicit_graphics_flags()||(uses.first().is_some_and(|u|u.stage==0)&&signature.flags!=0){
+    if !signature.explicit_graphics_flags()||(uses.first().is_some_and(|(u,_)|u.stage==0)&&signature.flags!=0){
         return Err("descriptor plan requires explicit root flag semantics".into());
     }
     retained_root_cost(signature)?;
     if uses.len()>128{return Err("descriptor use budget".into());}
-    let mut result=BTreeMap::<(u32,u32),DescriptorBinding>::new();
+    let mut result=BTreeMap::<(u32,u32,u32),DescriptorBinding>::new();
     let mut logical=std::collections::BTreeSet::new();
-    for u in uses{
+    let mut extents=BTreeMap::new();
+    let mut expanded=0u32;
+    for &(u,count) in uses{
+        expanded=expanded.checked_add(count).filter(|n|*n<=256).ok_or("descriptor element budget")?;
+        if count==0||count>128{return Err("invalid descriptor array extent".into());}
+        if extents.insert((u.set,u.binding),count).is_some_and(|old|old!=count){return Err("descriptor array extent mismatch across stages".into());}
         if u.stage>7||u.set>=32{return Err("descriptor stage or set limit".into());}
         // Compute and graphics are separate pipeline bind points.
-        if (u.stage==0)!=(uses[0].stage==0){return Err("mixed compute and graphics stages".into());}
+        if (u.stage==0)!=(uses[0].0.stage==0){return Err("mixed compute and graphics stages".into());}
         let class=match u.kind.class(){RegisterClass::Cbv=>0,RegisterClass::Srv=>1,RegisterClass::Uav=>2,RegisterClass::Sampler=>3};
-        if !logical.insert((u.stage,class,u.space,u.register)){
+        let mut first_slot=None;
+        for element in 0..count{
+        let register=u.register.checked_add(element).ok_or("descriptor register overflow")?;
+        if !logical.insert((u.stage,class,u.space,register)){
             return Err("duplicate logical descriptor use in stage".into());
         }
-        let source=signature.resolve_register(u.kind.class(),u.space,u.register,u.stage)?
+        let source=signature.resolve_register(u.kind.class(),u.space,register,u.stage)?
             .ok_or("missing or invisible root descriptor")?;
         if !u.kind.accepts(source){return Err("root descriptor kind/source mismatch".into());}
+        if count>1{
+            let BindingLocation::Table{parameter,descriptor,flags}=source else{return Err("descriptor array requires table source".into());};
+            if let Some((p,d,f))=first_slot{
+                if p!=parameter||f!=flags||d!=descriptor.checked_sub(element).ok_or("descriptor array slot underflow")?{return Err("descriptor array is not contiguous".into());}
+            }else{first_slot=Some((parameter,descriptor,flags));}
+        }
         let bit=1u32<<u.stage;
-        let binding=DescriptorBinding{set:u.set,binding:u.binding,kind:u.kind,
-            space:u.space,register:u.register,source,stages:bit};
-        match result.entry((u.set,u.binding)){
+        let binding=DescriptorBinding{set:u.set,binding:u.binding,kind:u.kind,array_element:element,
+            space:u.space,register,source,stages:bit};
+        match result.entry((u.set,u.binding,element)){
             std::collections::btree_map::Entry::Vacant(e)=>{e.insert(binding);},
             std::collections::btree_map::Entry::Occupied(mut e)=>{
                 let old=e.get_mut();
@@ -275,6 +297,8 @@ pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<D
             },
         }
     }
+    }
+    if result.len()>128{return Err("descriptor snapshot element budget".into());}
     Ok(result.into_values().collect())
 }
 #[cfg(test)]
@@ -316,6 +340,23 @@ mod descriptor_plan_tests {
         assert_eq!(p[6].source,BindingLocation::Table{parameter:2,descriptor:14,flags:0});
         let mut reversed=uses;reversed.reverse();
         assert_eq!(p,descriptor_plan(&s,&reversed).unwrap());
+    }
+    #[test]fn fixed_array_plan_maps_exact_slots(){
+        use DescriptorKind::*;
+        let mut s=signature();
+        let u=use_at(5,SampledImage,1,30);
+        let p=descriptor_array_plan(&s,&[(u,4)]).unwrap();
+        assert_eq!(p.iter().map(|b|(b.binding,b.array_element,b.register,b.source)).collect::<Vec<_>>(),
+            (0..4).map(|i|(30,i,1+i,BindingLocation::Table{parameter:2,descriptor:8+i,flags:0})).collect::<Vec<_>>());
+        assert!(descriptor_array_plan(&s,&[(u,5)]).is_err());
+        assert!(descriptor_array_plan(&s,&[(u,0)]).is_err());
+        assert!(descriptor_array_plan(&s,&[(u,2),(use_at(5,ReadBuffer,2,31),1)]).is_err());
+        assert!(descriptor_array_plan(&s,&[(use_at(1,ReadBuffer,0,20),2)]).is_err());
+        s.parameters[2].visibility=0;
+        let v=DescriptorUse{stage:1,..u};
+        assert!(descriptor_array_plan(&s,&[(u,2),(v,3)]).is_err());
+        let both=descriptor_array_plan(&s,&[(u,2),(v,2)]).unwrap();
+        assert!(both.iter().all(|b|b.stages==34));
     }
     #[test]fn explicit_graphics_root_flags(){
         use DescriptorKind::*;
