@@ -1,0 +1,76 @@
+{
+  "scope": "user_reported_local_hardware_control_not_independently_reproduced",
+  "date": "2026-12-04",
+  "revision": "0a90fea3f99afa9c4ed3b198ed5a53dab358dc97",
+  "device": "10de:28e1",
+  "native_host_build_passed": true,
+  "descriptor_unit_tests_passed": true,
+  "qualified_provider_reused": true,
+  "provider_sha256": "250382f1a96d3955f1e9a6e419666d893250192639dd15eb810e307c87ea5451",
+  "control_build_passed": true,
+  "native_color_regression_passed": true,
+  "wait64_regression_passed": true,
+  "barrier146_regression_passed": true,
+  "automatic_virtual_control_passed": true,
+  "profiles": [
+    {
+      "dxgi": 65,
+      "addressed": true,
+      "default_mapping": true,
+      "custom_mapping": true,
+      "reuse": true
+    },
+    {
+      "dxgi": 10,
+      "addressed": true,
+      "default_mapping": true,
+      "custom_mapping": true,
+      "reuse": true
+    }
+  ],
+  "a8_mappings": [
+    {
+      "physical": [
+        0,
+        0,
+        0,
+        4
+      ],
+      "vulkan": [
+        0,
+        0,
+        0,
+        7
+      ]
+    },
+    {
+      "physical": [
+        4,
+        0,
+        1,
+        4
+      ],
+      "vulkan": [
+        7,
+        0,
+        1,
+        7
+      ]
+    }
+  ],
+  "native_views": 4,
+  "reuse": 2,
+  "srv_host_requests": 17,
+  "local_receipts": "slot18-a8-srv.setrWYFX",
+  "local_artifact_hash_manifest": "qualification-hashes.txt",
+  "artifact_hashes_published": false,
+  "cleanup": {
+    "completed_control_prefixes_removed": 4,
+    "reported_free_space": "12 GiB"
+  },
+  "retail_regression_reverified": false,
+  "title_execution_with_candidate_verified": false,
+  "shader_sampling_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
