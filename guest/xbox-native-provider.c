@@ -730,8 +730,22 @@ static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESO
  * Only native-owned textures with UNKNOWN layout use this translation.
  * Explicit console layouts require their own layout/backing implementation.
  */
+/* Exact observed native-owned, single-sample color attachment profiles.
+ * The pinned XG implementation recognizes both high-bit flag families for
+ * UNKNOWN-layout color targets (tiled.rs::compute_64k_color).
+ * Do not interpret them as Vulkan usage bits or admit CPU aliasing. */
+static int retail_native_color_desc(const D3D12_RESOURCE_DESC *d){
+    return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+        d->Width&&d->Width<=16384&&d->Height&&d->Height<=16384&&
+        d->DepthOrArraySize==1&&d->MipLevels==1&&d->SampleDesc.Count==1&&
+        !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
+        (!d->Alignment||d->Alignment==65536)&&
+        ((d->Format==DXGI_FORMAT_A8_UNORM&&(UINT)d->Flags==0x00300001u)||
+         (d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT&&(UINT)d->Flags==0x00c00001u));
+}
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     unsigned guest=(unsigned)desc->Flags;
+    if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native
      * allocation and creation paths both consume this normalized usage. */
@@ -798,7 +812,7 @@ static int retail_depth_desc(const D3D12_RESOURCE_DESC *d){
         d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(d->Flags==2||d->Flags==10)&&
         (!d->Alignment||d->Alignment==65536||(d->SampleDesc.Count>1&&d->Alignment==4194304));
 }
-static int retail_attachment_desc(const D3D12_RESOURCE_DESC *d){return retail_msaa_desc(d)||retail_depth_desc(d);}
+static int retail_attachment_desc(const D3D12_RESOURCE_DESC *d){return retail_native_color_desc(d)||retail_msaa_desc(d)||retail_depth_desc(d);}
 static int retail_attachment_state(const D3D12_RESOURCE_DESC *d,D3D12_RESOURCE_STATES state){
     const D3D12_RESOURCE_STATES shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     if(state&&!(state&~shader))return !(d->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
@@ -849,7 +863,8 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
         }else if(retail_attachment_desc(&descs[i])){
             HRESULT hr=retail_msaa_requirements(d,&descs[i],&reserved,&alignment);
             if(FAILED(hr)){allocation_rejected("msaa_requirements",visible,i,&descs[i],hr);return out;}
-            if(retail_depth_desc(&descs[i]))fprintf(stderr,"V07 DEPTH_ALLOCATION format=%u samples=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
+            if(retail_native_color_desc(&descs[i]))fprintf(stderr,"V07 NATIVE_COLOR_ALLOCATION format=%u flags=%08x size=%llu alignment=%llu\n",(unsigned)descs[i].Format,(unsigned)descs[i].Flags,(unsigned long long)reserved,(unsigned long long)alignment);
+            else if(retail_depth_desc(&descs[i]))fprintf(stderr,"V07 DEPTH_ALLOCATION format=%u samples=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
             else fprintf(stderr,"V07 MSAA_ALLOCATION format=%u samples=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
         }else if(texture_desc(&descs[i])){
             uint8_t b[36],result[16];
@@ -963,7 +978,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_trace(D3D12_RES
 
 static unsigned color_texel(DXGI_FORMAT format){
     switch(format){
-    case DXGI_FORMAT_R8_UNORM:return 1;
+    case DXGI_FORMAT_R8_UNORM:case DXGI_FORMAT_A8_UNORM:return 1;
     case DXGI_FORMAT_R11G11B10_FLOAT:return 4;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:return 8;
     case DXGI_FORMAT_R10G10B10A2_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
