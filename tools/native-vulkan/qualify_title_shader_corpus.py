@@ -190,7 +190,7 @@ def variants(role,blob,temp,args):
                                     isa_bytes=v["isa_bytes"],data_bytes=v["data_bytes"],
                                     helper_sha256=binary_hash,diagnostic_only=manifest.get("diagnostic_only",False),
                                     metadata_issues=manifest.get("metadata_issues",[]),psv_threads=manifest.get("psv_threads"),
-                                    fssm_threads=v.get("threads"),lds_bytes=v.get("lds_bytes"))))
+                                    fssm_threads=v.get("threads"),preamble=v.get("preamble"),lds_bytes=v.get("lds_bytes"))))
         return out
     native=[p[tag] for tag in (b"FSPX",b"ACCC") if tag in p and p[tag].startswith(b"FSPX")]
     require(len(native)==1,"no unique supported native code section")
@@ -207,7 +207,39 @@ import rdna2_decode
 raw=pathlib.Path(sys.argv[2]).read_bytes()
 listing,invalid=rdna2_decode.disasm_bytes(raw,mcpu=sys.argv[3],wave32=sys.argv[4]=="32")
 enc=re.findall(r"encoding:\s*\[([^]]+)\]",listing)
-actual=bytes(int(x.strip(),16) for item in enc for x in item.split(","))
+segments=[bytes(int(x.strip(),16) for x in item.split(",")) for item in enc]
+actual=b"".join(segments)
+
+def gap_inventory(raw,segments):
+    # Find unique instruction-aligned placements. Earliest and latest
+    # monotone matches bound all possible placements; if they differ we
+    # cannot attribute an omitted word to an exact source offset.
+    if not segments or any(not s or len(s)%4 for s in segments):
+        return dict(status="unavailable",gaps=[])
+    first=[];at=0
+    for s in segments:
+        pos=raw.find(s,at)
+        while pos>=0 and pos%4:
+            pos=raw.find(s,pos+1)
+        if pos<0:return dict(status="encoding_not_subsequence",gaps=[])
+        first.append(pos);at=pos+len(s)
+    last=[];end=len(raw)
+    for s in reversed(segments):
+        pos=raw.rfind(s,0,end)
+        while pos>=0 and pos%4:
+            pos=raw.rfind(s,0,pos+len(s)-1)
+        if pos<0:return dict(status="encoding_not_subsequence",gaps=[])
+        last.append(pos);end=pos
+    if first!=last[::-1]:return dict(status="ambiguous_alignment",gaps=[])
+    gaps=[];at=0
+    for pos,s in zip(first+[len(raw)],segments+[b""]):
+        if pos>at:
+            words=[int.from_bytes(raw[i:i+4],"little") for i in range(at,pos,4)]
+            # Report only encoding class prefixes, not full shader bytes.
+            gaps.append(dict(offset=at,bytes=pos-at,header_classes=[f"{w>>20:03x}" for w in words]))
+        at=pos+len(s)
+    return dict(status="unique_alignment",gaps=gaps)
+
 prefix=0
 for a,b in zip(actual,raw):
     if a!=b:break
@@ -218,7 +250,8 @@ if exact:pathlib.Path(sys.argv[5]).write_text(listing)
 # Byte offsets/counts are evidence; no original instruction bytes are printed.
 print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,
                       first_mismatch_offset=None if actual==raw else prefix,
-                      instructions=len(enc))))"""
+                      instructions=len(enc),gap_inventory=gap_inventory(raw,segments) if not exact else
+                      dict(status="complete",gaps=[]))))"""
 
 def probe(upstream,code,mcpu,wave,work):
     src=work/"code.bin";src.write_bytes(code)
@@ -279,6 +312,7 @@ def main():
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
     p.add_argument("--diagnose-metadata",action="store_true",help="use diagnostic helper to extract structurally verified code despite unresolved compute launch metadata")
+    p.add_argument("--summary-only",action="store_true",help="print aggregate original-data evidence; detailed local receipt remains private")
     p.add_argument("--limit",type=int,default=128)
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
@@ -385,12 +419,36 @@ def main():
                 if row["error"].startswith("XDAT helper exit="):
                     families["helper: "+row["error"][:512]]+=1
             rows.append(row)
-            print(json.dumps(row,separators=(",",":")),flush=True)
+            if not a.summary_only:print(json.dumps(row,separators=(",",":")),flush=True)
             # Do not keep multiple proprietary ISA/listing/module copies.
             import shutil
             shutil.rmtree(target)
     attempts=[a for row in rows for a in row["attempts"]]
-    report=dict(scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
+    # Do not count the same original program twice merely because both
+    # speculative wave sizes produced identical observations.
+    gaps=Counter();alignments=Counter();metadata=Counter();dimensions=Counter()
+    for row in rows:
+        observed=set();profiles=set()
+        for attempt in row["attempts"]:
+            inv=attempt.get("gap_inventory",{})
+            key=json.dumps([attempt.get("isa_sha256"),inv],sort_keys=True)
+            if key not in observed:
+                observed.add(key)
+                alignments[inv.get("status","unavailable")]+=1
+                for gap in inv.get("gaps",[]):
+                    for header in gap["header_classes"]:gaps[header]+=1
+            if row["role"]=="cs":
+                profile=json.dumps(dict(preamble=attempt.get("preamble"),psv_threads=attempt.get("psv_threads"),
+                    fssm_threads=attempt.get("fssm_threads"),lds_bytes=attempt.get("lds_bytes")),sort_keys=True)
+                if profile not in profiles:
+                    profiles.add(profile);metadata[profile]+=1
+                    dimensions[str(attempt.get("psv_threads"))]+=1
+    census=dict(unique_exact_shaders=sum(any(a.get("exact") for a in r["attempts"]) for r in rows),
+                role_exact_counts=dict(Counter(r["role"] for r in rows if any(a.get("exact") for a in r["attempts"]))),
+                instruction_gap_alignment=dict(alignments),missing_word_header_classes=dict(gaps),
+                compute_metadata_profiles=[dict(**json.loads(k),programs=v) for k,v in sorted(metadata.items())],
+                compute_psv_dimensions=dict(dimensions))
+    report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
                 diagnostic_only=a.diagnose_metadata,

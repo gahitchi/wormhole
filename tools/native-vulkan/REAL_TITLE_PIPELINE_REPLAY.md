@@ -183,3 +183,15 @@ rather than suppressing structurally extracted instructions. The ordinary
 helper invocation remains strict. Diagnostic analysis cannot translate or
 admit a package, and never reports runtime success. These are source changes,
 not confirmation that any of the 42 original shaders can now be executed.
+
+## Exact instruction-gap census
+
+The first physical diagnostic extraction recovered all 44 original stage
+containers. Fourteen compute shaders achieved exact byte coverage in both
+wave probes, while 30 stages remained incomplete. The corpus analyzer now
+aligns each emitted instruction against the original byte sequence, accepting
+an attribution only when earliest and latest monotone aligned placements
+agree. It groups omitted-word encoding prefixes and original FSSM/PSV launch
+metadata, deduplicating repeated wave observations. A matching prefix alone
+is not an instruction boundary proof. No instruction substitutions or
+runtime admission are added by this census.
