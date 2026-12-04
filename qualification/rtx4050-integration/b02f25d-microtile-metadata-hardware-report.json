@@ -1,0 +1,38 @@
+{
+  "scope": "user_reported_local_hardware_control_not_independently_reproduced",
+  "revision": "b02f25de9e01b4d4455162490c489636f31e96e2",
+  "date": "2026-12-04",
+  "device": "10de:28e1",
+  "builds_passed": true,
+  "microtile_unit_test_passed": true,
+  "regression_passed": true,
+  "srv_passed": true,
+  "addressed_passed": true,
+  "metadata": {
+    "format": 42,
+    "layout": 258,
+    "flags": "00300004",
+    "width": 1280,
+    "height": 720,
+    "bytes": 3686400,
+    "alignment": 256,
+    "info2_entries": 2,
+    "invalid_rejected": 8,
+    "creation_rejected": 2
+  },
+  "pipeline_inventory": {
+    "primary_cap": 16384,
+    "saturated": true,
+    "stream_success": 6,
+    "stream_notimpl": 2,
+    "stream_invalidarg_clean_records": 18892,
+    "stream_invalidarg_interleaved_records": 2,
+    "unique_pipeline_count_known": false
+  },
+  "local_receipts": "slot25-microtile.cd7f4wl3",
+  "reported_disk_free": "9.8 GiB",
+  "creation_verified": false,
+  "transfer_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
