@@ -131,26 +131,47 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
 }
 type PlanWithSamplers=(rd::Plan,BTreeMap<(u32,u32),[u32;13]>);
 fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
-        if row.get("physical_resources")==Some(&Value::Null){
-            if let (Ok(sig),Ok(evidence))=(crate::containers::root_signature(&entry.root),
-                crate::containers::PhysicalComputeBindings::parse(&entry.shader)){
-                for b in &entry.bindings{
-                    if b.kind==2{
-                        if let Some(parameter)=evidence.inline_constant_parameter(&sig,b.set,b.binding%1024){
-                            println!("V07 RETAIL_COMPUTE_INLINE_CONSTANT_EVIDENCE parameter={parameter} words=1");
+        let absent=row.get("physical_resources")==Some(&Value::Null);
+        let sig=match crate::containers::root_signature(&entry.root){
+            Ok(sig)=>sig,Err(_) if absent=>return Ok(None),Err(e)=>return Err(e),
+        };
+        let mut inline=None;
+        let mut derived=Vec::new();
+        if absent{
+            let Ok(evidence)=crate::containers::PhysicalComputeBindings::parse(&entry.shader) else{return Ok(None);};
+            // Only recover this ABI when the original metadata and exact
+            // translated scalar block both identify the same root constant.
+            for b in &entry.bindings{
+                if b.kind==2{
+                    if let Some(parameter)=evidence.inline_constant_parameter(&sig,b.set,b.binding%1024){
+                        if inline.is_some(){return Err("multiple inline constant bindings".into());}
+                        if !crate::shader_reflection::singleton_root_uniform(&entry.words,b.set,b.binding){
+                            println!("V07 RETAIL_COMPUTE_INLINE_CONSTANT_LAYOUT_UNSUPPORTED parameter={parameter}");
+                            return Ok(None);
                         }
+                        inline=Some((b.set,b.binding,parameter));
                     }
                 }
             }
-            return Ok(None);
+            let Some((set,binding,_))=inline else{return Ok(None);};
+            for b in &entry.bindings{
+                if b.kind==3||(b.set,b.binding)==(set,binding){continue;}
+                let register=b.binding%1024;
+                let slots:Vec<_>=(0..32).map(|i|i*32).filter(|&offset|
+                    evidence.corroborates(b.kind,b.set,register,offset)).collect();
+                if slots.len()!=1{return Err("inline profile table evidence not unique".into());}
+                derived.push(serde_json::json!({"set":b.set,"register":register,"kind":b.kind,
+                    "byte_offset":slots[0],"normalized_binding":b.binding}));
+            }
         }
-        let physical=row["physical_resources"].as_array().ok_or("missing physical bindings")?;
+        let physical=if absent{&derived}else{row["physical_resources"].as_array().ok_or("missing physical bindings")?};
         let reflected=row["bindings"].as_array().ok_or("missing reflected bindings")?;
         if reflected.len()!=entry.bindings.len()||physical.len()>32{return Err("binding count mismatch".into());}
-        let sig=crate::containers::root_signature(&entry.root)?;
-        // The corroborated compute mappings are relative to the single table at s4.
-        if sig.parameters.len()!=1||sig.parameters[0].visibility!=0||
-           !matches!(sig.parameters[0].binding,crate::rootsig::Binding::Table(_)){return Err("unsupported compute root topology".into());}
+        // Physical table zero plus an optional independently corroborated
+        // singleton inline root constant. No other parameter is ignored.
+        if sig.parameters.len()!=1+usize::from(inline.is_some())||sig.parameters[0].visibility!=0||
+           !matches!(sig.parameters[0].binding,crate::rootsig::Binding::Table(_))||
+           inline.is_some_and(|(_,_,parameter)|parameter!=1){return Err("unsupported compute root topology".into());}
         // Physical byte positions are compiler-correlated, NOT the logical
         // root range offsets. Independently require the register/class/space
         // to be declared in exactly one root range.
@@ -227,6 +248,8 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
                 if matching.next().is_some(){return Err("duplicate static sampler".into());}
                 samplers.insert((b.set,register),sampler);
                 rd::Source::StaticSampler{space:b.set,register}
+            }else if let Some((_,_,parameter))=inline.filter(|&(set,binding,_)|(set,binding)==(b.set,b.binding)){
+                rd::Source::RootConstant{root_parameter:parameter as u32}
             }else{
                 let byte_offset=offsets.remove(&(b.set,register,b.kind)).ok_or("missing physical source")?;
                 rd::Source::Table{root_parameter:0,byte_offset}
@@ -444,7 +467,8 @@ mod tests{
         if let Some(pkg)=std::env::var_os("WH_TEST_QUALIFIED_COMPUTE"){
             let library=Library::load(Path::new(&pkg)).unwrap();
             assert_eq!(library.entries.len(),42);
-            assert_eq!(library.entries.iter().filter(|e|e.plan.is_some()).count(),32);
+            assert_eq!(library.entries.iter().filter(|e|e.plan.as_ref().is_some_and(|p|
+                !p.requirements().iter().any(|r|matches!(r.source,rd::Source::RootConstant{..})))).count(),32);
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
         }

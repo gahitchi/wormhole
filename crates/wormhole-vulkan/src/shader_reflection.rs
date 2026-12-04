@@ -189,3 +189,62 @@ mod tests{
         let mut bad=w.clone();bad.push(0);assert!(reflect(&bad,5).is_err());
     }
 }
+
+/// A root constant is a raw DWORD. Admit only an exact scalar 32-bit block
+/// at offset zero, not a vector, array, padded tail or inferred layout.
+pub(crate) fn singleton_root_uniform(words:&[u32],set:u32,binding:u32)->bool{
+    let Ok(inventory)=reflect(words,5) else{return false;};
+    if !inventory.bindings.iter().any(|b|b.set==set&&b.binding==binding&&
+        b.kind==DescriptorKind::ConstantBuffer&&b.count==1){return false;}
+    let mut scalars=BTreeSet::new();
+    let mut structs=BTreeMap::new();let mut pointers=BTreeMap::new();
+    let mut variables=BTreeMap::new();let mut sets=BTreeMap::new();let mut binds=BTreeMap::new();
+    let mut offsets=BTreeMap::new();let mut other_members=BTreeSet::new();
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let a=&words[i..i+n];
+        match words[i]&65535{
+            21 if n==4&&a[2]==32&&a[3]<=1=>{scalars.insert(a[1]);},
+            22 if n==3&&a[2]==32=>{scalars.insert(a[1]);},
+            30 if n==3=>{structs.insert(a[1],a[2]);},
+            32 if n==4&&a[2]==2=>{pointers.insert(a[1],a[3]);},
+            59 if n==4&&a[3]==2=>{variables.insert(a[2],a[1]);},
+            71 if n==4&&a[2]==33=>{binds.insert(a[1],a[3]);},
+            71 if n==4&&a[2]==34=>{sets.insert(a[1],a[3]);},
+            72 if n==5&&a[3]==35=>{
+                if offsets.insert((a[1],a[2]),a[4]).is_some(){return false;}
+            },
+            72 if n>=4=>{other_members.insert(a[1]);},
+            _=>{},
+        }
+        i+=n;
+    }
+    let mut matching=variables.iter().filter(|(v,_)|sets.get(v)==Some(&set)&&binds.get(v)==Some(&binding));
+    let Some((_,ptr))=matching.next() else{return false;};
+    if matching.next().is_some(){return false;}
+    let Some(block)=pointers.get(ptr) else{return false;};
+    let Some(scalar)=structs.get(block) else{return false;};
+    scalars.contains(scalar)&&!other_members.contains(block)&&
+        offsets.get(&(*block,0))==Some(&0)&&offsets.keys().filter(|(b,_)|b==block).count()==1
+}
+#[cfg(test)]
+mod singleton_root_tests{
+    use super::*;
+    fn op(w:&mut Vec<u32>,code:u32,a:&[u32]){w.push(((a.len() as u32+1)<<16)|code);w.extend_from_slice(a);}
+    fn module(offset:u32,vector:bool)->Vec<u32>{
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[5,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,21,&[1,32,0]);op(&mut w,23,&[2,1,4]);
+        op(&mut w,30,&[4,if vector{2}else{1}]);op(&mut w,71,&[4,2]);
+        op(&mut w,72,&[4,0,35,offset]);op(&mut w,32,&[5,2,4]);
+        op(&mut w,59,&[5,6,2]);op(&mut w,71,&[6,34,0]);op(&mut w,71,&[6,33,2055]);w
+    }
+    #[test]fn singleton_block_layout(){
+        assert!(singleton_root_uniform(&module(0,false),0,2055));
+        assert!(!singleton_root_uniform(&module(4,false),0,2055));
+        assert!(!singleton_root_uniform(&module(0,true),0,2055));
+        assert!(!singleton_root_uniform(&module(0,false),1,2055));
+        let mut bad=module(0,false);op(&mut bad,72,&[4,0,35,0]);
+        assert!(!singleton_root_uniform(&bad,0,2055));
+    }
+}

@@ -24,6 +24,7 @@ impl Binding {
 pub enum Source {
     Table { root_parameter: u32, byte_offset: u32 },
     StaticSampler { space: u32, register: u32 },
+    RootConstant { root_parameter: u32 },
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Dimension { D1, D2 }
@@ -90,6 +91,8 @@ impl Plan {
                 return Err(Error::Duplicate);
             }
             match (b.kind, r.shape, r.source) {
+                (Kind::UniformBuffer, Shape::Uniform, Source::RootConstant{root_parameter})
+                    if root_parameter<64=>{},
                 (Kind::Sampler, Shape::Sampler, Source::StaticSampler {space, register})
                     if (space,register)==(b.set,b.register) => {},
                 (Kind::SampledImage, Shape::Image {storage_format:None,..},
@@ -122,6 +125,8 @@ impl Plan {
             let view=resolve(r.source).ok_or(Error::Missing)?;
             let resource=view.resource();
             if !resource.valid() { return Err(Error::Stale); }
+            if matches!(r.source,Source::RootConstant{..})&&
+                !matches!(view,View::Uniform{offset:0,bytes:4,resource_bytes:4,..}){return Err(Error::Range);}
             match (r.shape,view) {
                 (Shape::Uniform,View::Uniform{offset,bytes,resource_bytes,..}) => {
                     if offset % limits.uniform_alignment != 0 || bytes == 0
