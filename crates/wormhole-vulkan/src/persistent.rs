@@ -2781,7 +2781,7 @@ impl Store{
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
-        let draws=items.iter().filter(|r|r[0]==21&&r[1]==6).count();
+        let draws=items.iter().filter(|r|r[0]==21&&matches!(r[1],6|12)).count();
         if draws!=0{if asynchronous{return Err(Error::Invalid);}self.prepare_retail_draw_batch()?;}
         enum Plan{
             Typed(std::sync::Arc<ImageBatch>,[u32;3]),
