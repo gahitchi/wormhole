@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - v07/general-engine
+      - v07/general-engine-g07-runtime
   workflow_dispatch:
 permissions:
   contents: read

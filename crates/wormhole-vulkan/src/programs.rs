@@ -31,6 +31,59 @@ fn parse(data:&[u8])->Result<Package,String>{
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
     Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps})
 }
+/// Admit only an exact response to a validated request. A compiler cannot
+/// substitute a different root or stage identity. Driver-specific admission
+/// (descriptor plan, stage linkage and features) still happens at creation.
+fn runtime_graphics_response(data:&[u8],parts:[&[u8];3])->Result<Package,String>{
+    if data.len()>MAX_PACKAGE{return Err("runtime graphics package budget".into());}
+    let package=parse(data)?;
+    if package.root!=parts[0]||package.vs_code!=parts[1]||package.ps_code!=parts[2]{
+        return Err("runtime graphics identity mismatch".into());
+    }
+    Ok(package)
+}
+/// Host-configured local compiler protocol: stdin is the exact three-blob
+/// graphics request, stdout is one WHPSO1 package. No guest-controlled path,
+/// shell interpolation, unbounded stdout or implicit shader substitutions.
+pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,String>{
+    let Some(script)=std::env::var_os("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT")else{return Ok(None);};
+    let parts=request(data)?;
+    // Runtime compilation is opt-in. The configured script is a trusted host
+    // component, not a guest-provided executable or a pretranslated fallback.
+    let script=std::path::PathBuf::from(script);
+    if !script.is_absolute()||!script.is_file(){return Err("graphics compiler path must be absolute and available".into());}
+    let output=invoke_graphics_compiler(&script,data)?;
+    let package=runtime_graphics_response(&output,parts)?;
+    crate::stage_interface::link_root_srv_raster(&package.vs,&package.ps)?;
+    Ok(Some(package))
+}
+fn invoke_graphics_compiler(script:&Path,data:&[u8])->Result<Vec<u8>,String>{
+    use std::{io::Write,process::{Command,Stdio}};
+    // GNU timeout bounds both compilation and a non-cooperating protocol
+    // peer. Its process group also covers ordinary compiler descendants.
+    let mut child=Command::new("timeout").args(["--kill-after=5s","180s","python3","-I","-B"])
+        .arg(script).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit())
+        .spawn().map_err(|e|format!("graphics compiler spawn: {e}"))?;
+    let result=(||->Result<Vec<u8>,String>{
+        let mut input=child.stdin.take().ok_or("graphics compiler stdin")?;
+        input.write_all(data).map_err(|e|e.to_string())?;
+        drop(input);
+        let mut output=Vec::new();
+        child.stdout.take().ok_or("graphics compiler stdout")?
+            .take((MAX_PACKAGE+1) as u64).read_to_end(&mut output).map_err(|e|e.to_string())?;
+        if output.len()>MAX_PACKAGE{return Err("graphics compiler output budget".into());}
+        let status=child.wait().map_err(|e|e.to_string())?;
+        if !status.success(){return Err(format!("graphics compiler failed: {status}"));}
+        Ok(output)
+    })();
+    if result.is_err(){
+        // Closing stdout on a size rejection makes a writing compiler fail.
+        // Wait for the timeout supervisor to reap the process group.
+        drop(child.stdin.take());drop(child.stdout.take());
+        let _=child.wait();
+    }
+    result
+}
 // Single local retail pair. The launcher pins all five byte sequences;
 // the runtime compares the original root and shader bytes, not hash prefixes.
 pub(crate) fn load_retail(path:&Path)->Result<Package,String>{
@@ -150,6 +203,27 @@ mod tests{
         assert!(lib.resolve(&packet([&dxbc,&dxbc,&[1]])).unwrap().is_none());
         let mut trailing=data;trailing.push(0);
         assert!(lib.resolve(&trailing).is_err());
+    }
+    #[test]fn runtime_graphics_response_exact_and_bounded(){
+        let module:Vec<u8>=[0x07230203u32,0x00010300,0,1,0].into_iter().flat_map(u32::to_le_bytes).collect();
+        let make=|parts:[&[u8];3]|{
+            let blobs=[parts[0],parts[1],parts[2],module.as_slice(),module.as_slice()];
+            let mut out=b"WHPSO1\0\0".to_vec();
+            for b in blobs{out.extend((b.len() as u32).to_le_bytes());}
+            for b in blobs{out.extend(b);}
+            out
+        };
+        let request=[&b"root"[..],&b"vertex"[..],&b"fragment"[..]];
+        let valid=make(request);
+        assert!(runtime_graphics_response(&valid,request).is_ok());
+        for i in 0..valid.len(){assert!(runtime_graphics_response(&valid[..i],request).is_err());}
+        for i in 0..3{
+            let mut wrong=request;wrong[i]=b"other";
+            assert!(runtime_graphics_response(&make(wrong),request).is_err());
+        }
+        let mut trailing=valid.clone();trailing.push(0);
+        assert!(runtime_graphics_response(&trailing,request).is_err());
+        assert!(runtime_graphics_response(&vec![0;MAX_PACKAGE+1],request).is_err());
     }
     #[test]fn exact_request_boundaries(){
         let mut packet=Vec::new();

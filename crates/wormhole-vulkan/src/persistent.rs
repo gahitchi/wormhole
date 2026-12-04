@@ -2263,7 +2263,10 @@ impl Store{
         }else{
             // A library is a translation cache, not a bypass for shader
             // validation. Never select by length or approximate identity.
-            let package=if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+            // Exact cache hits retain the old behavior. On an exact miss,
+            // a configured host compiler can produce a new pair; its result
+            // must pass the same root, interface and native driver gates.
+            let cached=if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
                 let dir=std::path::Path::new(&dir);
                 if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
                 if self.retail_library.is_none(){
@@ -2271,18 +2274,28 @@ impl Store{
                         .map_err(|why|{eprintln!("V07 RETAIL_LIBRARY_ERROR {why}");Error::Invalid})?);
                 }
                 self.retail_library.as_ref().ok_or(Error::Backend)?
-                    .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone()).ok_or(Error::Invalid)?
-            }else{
-                let path=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO").ok_or(Error::Invalid)?;
-                crate::programs::load_retail(std::path::Path::new(&path)).map_err(|why|{
-                    eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?
+                    .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone())
+            }else if let Some(path)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO"){
+                let p=crate::programs::load_retail(std::path::Path::new(&path)).map_err(|why|{
+                    eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?;
+                matches(&p).then_some(p)
+            }else{None};
+            if self.retail_rasters.len()>=128{return Err(Error::Limit);}
+            let (package,jit)=match cached{
+                Some(p)=>(p,false),
+                None=>{
+                    let p=crate::programs::compile_runtime_graphics(data)
+                        .map_err(|why|{eprintln!("G07 GRAPHICS_JIT_REJECT {why}");Error::Invalid})?
+                        .ok_or(Error::Invalid)?;
+                    (p,true)
+                }
             };
             if !matches(&package){return Err(Error::Invalid);}
-            if self.retail_rasters.len()>=128{return Err(Error::Limit);}
             let raster=crate::gpu::RetailRaster::new_with_keys(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key])
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
             let index=self.retail_rasters.len();
             self.retail_rasters.push((package,raster));
+            if jit{println!("G07 GRAPHICS_JIT_ADMITTED family={index}");}
             println!("V07 RETAIL_RASTER_FAMILY_CREATED family={index}");
             index
         };
