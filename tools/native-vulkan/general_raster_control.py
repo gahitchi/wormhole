@@ -61,6 +61,87 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
+def qualify_input_rpc(directory, host, root, vs, ps, env):
+    """Use the authenticated production transport, not the internal Store API."""
+    import socket
+    import time
+    ready = directory / "input-rpc.ready"
+    log = directory / "input-rpc-render.log"
+    native = pathlib.Path(host).with_name("native-host")
+    with log.open("wb") as output:
+        child = subprocess.Popen([str(native), str(ready.resolve()), str(directory.resolve())],
+                                 stdout=output, stderr=subprocess.STDOUT, env=env)
+        try:
+            until = time.monotonic() + 30
+            while not ready.exists() or not ready.read_text().strip():
+                if child.poll() is not None or time.monotonic() >= until:
+                    raise RuntimeError("native input RPC did not become ready")
+                time.sleep(0.02)
+            port, token = ready.read_text().split()
+            with socket.create_connection(("127.0.0.1", int(port)), timeout=30) as sock:
+                def exact(n):
+                    data = bytearray()
+                    while len(data) < n:
+                        chunk = sock.recv(n-len(data))
+                        if not chunk:
+                            raise RuntimeError("unexpected input RPC EOF")
+                        data.extend(chunk)
+                    return bytes(data)
+                def reply(expected=0):
+                    status, size = struct.unpack("<iI", exact(8))
+                    if status != expected or size > 16*1024*1024:
+                        raise RuntimeError(f"input RPC status {status}, expected {expected}, size {size}")
+                    return exact(size)
+                def call(op, payload=b"", expected=0):
+                    sock.sendall(struct.pack("<II",op,len(payload))+payload)
+                    return reply(expected)
+                def handle(op, payload):
+                    return struct.unpack("<Q",call(op,payload))[0]
+                sock.sendall(b"WHR2"+bytes.fromhex(token))
+                reply()
+                call(1,struct.pack("<I",34))
+                blobs=[p.read_bytes() for p in (root,vs,ps)]
+                shaders=struct.pack("<III",*(len(b) for b in blobs))+b"".join(blobs)
+                spec=struct.pack("<21I",4,2,3,0,12,0,1,8,1,0,0,0,16,1,0,8,28,2,1,0,16)
+                state=struct.pack("<11I",28,0,0,15,0,0,0,0,0,0,0)
+                create=state+struct.pack("<I",len(spec))+spec+shaders
+                call(100,state+struct.pack("<I",len(spec)+1)+spec+shaders,expected=-1)
+                pipeline=handle(100,create)
+                image=handle(20,struct.pack("<III",8,8,28))
+                vertices=handle(10,struct.pack("<Q",60))
+                instances=handle(10,struct.pack("<Q",24))
+                indices=handle(10,struct.pack("<Q",16))
+                readback=handle(10,struct.pack("<Q",256))
+                vb=bytes(12)+b"".join(struct.pack("<ff4B",x,y,255,0,0,255)
+                        for x,y in [(-1,-1),(0,-1),(-1,1),(0,1)])
+                ib=struct.pack("<8H",99,99,0,1,2,2,1,3)
+                for ident,data in [(vertices,vb),(instances,bytes(8)+struct.pack("<4f",0,0,1,0)),(indices,ib)]:
+                    call(11,struct.pack("<QQ",ident,0)+data)
+                one=0x3f800000
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                head=struct.pack("<QQ8I3Q",image,pipeline,6,2,2,0,2,0,57,0,indices,0,16)
+                rows=struct.pack("<II3Q",0,0,vertices,12,48)+struct.pack("<II3Q",1,0,instances,8,16)
+                call(101,head+rows[:-1],expected=-1)
+                call(101,head+struct.pack("<II3Q",0,0,vertices,12,47)+rows[32:],expected=-1)
+                call(101,head+rows)
+                call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                pixels=call(12,struct.pack("<QQI",readback,0,256))
+                expected=(bytes([255,0,0,255])*4+bytes([0,255,0,255])*4)*8
+                if pixels!=expected:
+                    raise RuntimeError("input RPC pixel mismatch")
+                call(24,struct.pack("<Q",pipeline))
+                call(22,struct.pack("<Q",image))
+                for ident in (vertices,instances,indices,readback):
+                    call(15,struct.pack("<Q",ident))
+                call(2)
+            if child.wait(timeout=30)!=0:
+                raise RuntimeError("native input RPC failed to close")
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    print("P1 INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=pathlib.Path, required=True)
@@ -308,6 +389,7 @@ void main(){color=value;}
     (empty/"input-runtime-render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0")!=1:
         raise RuntimeError("persistent input runtime qualification failed")
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env)
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
@@ -353,6 +435,7 @@ void main() {{ color={ty}({value}); }}
                   aggregate_stage_draws=1,aggregate_stage_pixels=64,aggregate_stage_negatives=2,
                   vertex_input_draws=1,vertex_input_instances=2,vertex_input_pixels=64,vertex_input_negatives=3,
                   input_runtime_draws=2,input_runtime_pixels=64,input_runtime_negatives=5,
+                  input_rpc_draws=1,input_rpc_pixels=64,input_rpc_negatives=3,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
