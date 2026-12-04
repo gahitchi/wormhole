@@ -373,9 +373,14 @@ mod tests{
                             for flags in [0,4,0x00300000,0x00300004,0x80300004]{
                                 for alignment in [0,256,4096]{
                                     let d=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment};
-                                    let expected_alignment=if layout==261{4096}else{256};
+                                    let envelope=matches!(layout,257|258)&&alignment==4096&&mips>1;
+                                    let expected_alignment=if layout==261||envelope{4096}else{256};
+                                    let microtile_bytes=if matches!(layout,257|258)&&mips<=32-width.max(height).leading_zeros(){
+                                        let (tw,th)=match f.typed.bytes{1=>(16u32,16u32),2=>(16,8),4=>(8,8),8=>(8,4),16=>(4,4),_=>unreachable!()};
+                                        (0..mips).map(|m|u64::from(width.div_ceil((1<<m)*tw))*u64::from(height.div_ceil((1<<m)*th))*256*u64::from(layers)).sum::<u64>()
+                                    }else{0};
                                     let valid=f.xg&&mips<=32-width.max(height).leading_zeros()&&
-                                        (alignment==0||alignment==expected_alignment)&&
+                                        (alignment==0||alignment==expected_alignment)&&(!envelope||microtile_bytes<=65536)&&
                                         (if layout==261{matches!(flags,0|0x00300000)}
                                         else{flags&!0x00300004==0&&(flags&4==0||f.xg_storage)});
                                     let got=d.requirements();
@@ -385,9 +390,8 @@ mod tests{
                                     let minimum=(0..mips).map(|m|u64::from((width>>m).max(1))*u64::from((height>>m).max(1))*u64::from(f.typed.bytes)*u64::from(layers)).sum::<u64>();
                                     assert!(bytes>=minimum&&bytes%align==0,"{d:?}");
                                     if matches!(layout,257|258){
-                                        let (tw,th)=match f.typed.bytes{1=>(16u32,16u32),2=>(16,8),4=>(8,8),8=>(8,4),16=>(4,4),_=>unreachable!()};
                                         // Independent reverse-order padded mip geometry oracle.
-                                        let expected=(0..mips).map(|m|u64::from(width.div_ceil((1<<m)*tw))*u64::from(height.div_ceil((1<<m)*th))*256*u64::from(layers)).sum::<u64>();
+                                        let expected=if envelope{microtile_bytes.next_multiple_of(4096)}else{microtile_bytes};
                                         assert_eq!(bytes,expected,"{d:?}");
                                     }
                                     accepted+=1;
