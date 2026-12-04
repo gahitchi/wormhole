@@ -449,10 +449,16 @@ impl Context {
         println!("memory_type index={i} heap={} flags={:?}",ty.heap_index,ty.property_flags);
     }
     println!("V02L SPARSE_BUFFERS enabled={sparse}");
-    let priorities = [1.0];
-    let queues = [vk::DeviceQueueCreateInfo::default()
-        .queue_family_index(family)
-        .queue_priorities(&priorities)];
+    let copy_mode=std::env::var("WORMHOLE_NATIVE_PARALLEL_COPIES").unwrap_or_default();
+    if !matches!(copy_mode.as_str(),""|"0"|"1"|"shared-test"){return Err("invalid parallel copy mode".into());}
+    let available_queues=unsafe{instance.get_physical_device_queue_family_properties(physical)}[family as usize].queue_count;
+    let physical_copy_lane=persistent_cache&&copy_mode=="1"&&available_queues>=2;
+    let test_copy_lane=persistent_cache&&copy_mode=="shared-test"&&std::env::var("WORMHOLE_REQUIRE_CPU").as_deref()==Ok("1");
+    if copy_mode=="shared-test"&&!test_copy_lane{return Err("shared-copy test requires CPU persistent context".into());}
+    let priorities=[1.0,1.0];
+    let queues=[vk::DeviceQueueCreateInfo::default().queue_family_index(family)
+        .queue_priorities(&priorities[..if physical_copy_lane{2}else{1}])];
+    if persistent_cache&&copy_mode=="1"&&!physical_copy_lane{println!("CORE COPY_LANE unavailable same_family_queues={available_queues}");}
     let mut f11=vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(needs_graphics_translation);
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
         .descriptor_indexing(needs_images).runtime_descriptor_array(needs_images);
@@ -555,7 +561,12 @@ impl Context {
             });
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let mut buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        if physical_copy_lane||test_copy_lane{
+            let copy_queue=if physical_copy_lane{unsafe{device_guard.device.get_device_queue(family,1)}}else{queue};
+            buffers.as_mut().ok_or("copy lane needs persistent store")?.enable_copy_lane(copy_queue)
+                .map_err(|e|format!("copy lane initialization: {e:?}"))?;
+        }
         let calibration=calibration_choice.map(|(khr,domain,bits)|{
             let loader=if khr{CalibrationLoader::Khr(ash::khr::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))}
                 else{CalibrationLoader::Ext(ash::ext::calibrated_timestamps::Device::new(&guard.instance,&device_guard.device))};

@@ -113,3 +113,24 @@ This is an implementation checkpoint, not a declaration of full core closure.
   Zero cached completed/pending ticket means unknown/none, respectively.
   This is a local native ABI, not a new guest RPC. Counters saturate.
 - Added CPU graph differential and Vulkan asynchronous reclamation controls.
+
+## Eighth increment — opt-in same-family parallel transfer batches
+- `WORMHOLE_NATIVE_PARALLEL_COPIES=1` requests a second queue from the
+  selected graphics/compute family when available; otherwise stays on
+  the existing queue. No ownership transfers or device switching.
+- Buffer-copy batches with at least four records and 1 MiB total data may
+  split into two halves only after full native preflight and a physical
+  interval proof of no cross-half write hazard. Sparse and tile-view
+  transfers retain the original one-queue route. All other work stays
+  on the existing path.
+- Each half waits the previous public timeline ticket and signals its
+  own completion semaphore. A primary-queue join waits both signals
+  and only then advances the public timeline. Command-buffer bank
+  reuse, host hazards and deferred lifetime accounting keep their prior
+  ticket contract. Partial submit errors poison the context.
+- CPU qualification can exercise the exact split/join submit sequence
+  with both logical lanes on one physical queue using `shared-test`
+  (CPU-only). This proves ordering/visibility, not concurrent hardware
+  execution or a speedup. Two real queues require physical qualification.
+- Cross-submission independent scheduling and general graphics/compute
+  queue lanes remain distinct future work.

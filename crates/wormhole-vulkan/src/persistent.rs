@@ -659,11 +659,16 @@ mod color_capability_tests{
         assert_eq!(calls,8);
     }
 }
+struct CopyLane{
+    queue:vk::Queue,primary_done:vk::Semaphore,secondary_done:vk::Semaphore,
+    cbs:Vec<vk::CommandBuffer>,
+}
 #[derive(Default)]
 struct CoreStats{
     submissions:u64,async_submissions:u64,dependency_edges:u64,opaque_submissions:u64,
     counter_queries:u64,blocking_waits:u64,wait_ns:u64,host_conflicts:u64,host_independent:u64,
     retire_requests:u64,retired_freed:u64,pressure_reclaims:u64,pressure_rejections:u64,
+    parallel_batches:u64,
 }
 pub(crate) struct Store{
     query_pools:BTreeMap<u64,QueryPool>,
@@ -686,6 +691,7 @@ pub(crate) struct Store{
     retired_buffers:VecDeque<(u64,Buffer)>,
     retired_images:VecDeque<(u64,Image)>,
     core_stats:CoreStats,
+    copy_lane:Option<CopyLane>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -769,7 +775,23 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+    }
+    pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
+        if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
+        let d=&self.device;
+        let semaphore=||{
+            let mut ty=vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            unsafe{d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty),None)}
+        };
+        let primary_done=semaphore()?;
+        let secondary_done=match semaphore(){Ok(v)=>v,Err(e)=>{unsafe{d.destroy_semaphore(primary_done,None);}return Err(e.into());}};
+        let cbs=match unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
+            Ok(v)=>v,Err(e)=>{unsafe{d.destroy_semaphore(primary_done,None);d.destroy_semaphore(secondary_done,None);}return Err(e.into());}
+        };
+        println!("CORE COPY_LANE enabled=1 physical_queues={}",if queue==self.queue{1}else{2});
+        self.copy_lane=Some(CopyLane{queue,primary_done,secondary_done,cbs});
+        Ok(())
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1628,18 +1650,7 @@ impl Store{
         }
         Ok((next,(next%SUBMISSION_SLOTS) as usize*64))
     }
-    fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
-    fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
-        // WSI and all synchronous callers keep their existing full drain.
-        // Only copy_many_async reaches here through the non-draining host path.
-        if wsi.is_some(){self.drain()?;}
-        self.completed_timeline()?;
-        let (current,next)=self.progress.next()?;
-        if let Some(old)=self.progress.slot_wait(next)?{
-            self.wait_through(old)?;
-            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
-        }
-        let d=&self.device;let cb=self.cbs[(next%SUBMISSION_SLOTS) as usize];
+    fn record_submission(d:&Device,cb:vk::CommandBuffer,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<()>{
         unsafe{
             d.reset_command_buffer(cb,vk::CommandBufferResetFlags::empty())?;
             d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
@@ -1657,6 +1668,23 @@ impl Store{
                 .dst_access_mask(vk::AccessFlags2::HOST_READ|vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
             d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
             d.end_command_buffer(cb)?;
+        }
+        Ok(())
+    }
+    fn enqueue(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{self.enqueue_with_wsi(record,None)}
+    fn enqueue_with_wsi(&mut self,record:impl FnOnce(&Device,vk::CommandBuffer),wsi:Option<(vk::Semaphore,vk::Semaphore)>)->Result<u64>{
+        // WSI and all synchronous callers keep their existing full drain.
+        // Only copy_many_async reaches here through the non-draining host path.
+        if wsi.is_some(){self.drain()?;}
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
+        if let Some(old)=self.progress.slot_wait(next)?{
+            self.wait_through(old)?;
+            println!("V07 SUBMISSION_RING_REUSE retired={old} next={next}");
+        }
+        let d=&self.device;let cb=self.cbs[(next%SUBMISSION_SLOTS) as usize];
+        unsafe{
+            Self::record_submission(d,cb,record)?;
             let commands=[vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
             if let Some((acquired,finished))=wsi{
                 // Keep the WSI handoff in one queue-ordered chain. The legacy
@@ -1737,6 +1765,63 @@ impl Store{
             }
         });
     }
+    fn parallel_copy_split(&self,items:&[[u64;5]])->Result<Option<usize>>{
+        if self.copy_lane.is_none()||items.len()<4||
+            items.iter().try_fold(0u64,|sum,r|sum.checked_add(r[4])).ok_or(Error::Invalid)?<MIB{
+            return Ok(None);
+        }
+        // Sparse bindings and tile-view alias transitions retain the
+        // existing one-queue path until their lifetime/alias rules qualify.
+        if items.iter().any(|r|[r[0],r[2]].iter().any(|id|self.sparse.contains_key(id)||self.tile_views.contains_key(id))){
+            return Ok(None);
+        }
+        let split=items.len()/2;
+        let (Some(mut first),Some(mut second))=(self.copy_accesses(&items[..split])?,self.copy_accesses(&items[split..])?)else{return Ok(None);};
+        first.sort_unstable_by_key(|a|(a.backing,a.start,a.end));
+        second.sort_unstable_by_key(|a|(a.backing,a.start,a.end));
+        Ok((!crate::hazards::overlap(&first,&second)).then_some(split))
+    }
+    fn enqueue_parallel_copy(&mut self,native:&[NativeCopy],split:usize,policy:CopyPolicy)->Result<u64>{
+        self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
+        if let Some(old)=self.progress.slot_wait(next)?{self.wait_through(old)?;}
+        let slot=(next%SUBMISSION_SLOTS) as usize;
+        let lane=self.copy_lane.as_ref().ok_or(Error::Backend)?;
+        let d=&self.device;
+        // Both command buffers must be completely recorded before either
+        // queue receives work. The public timeline only signals after join.
+        Self::record_submission(d,self.cbs[slot],|d,cb|Self::record_copies(d,cb,&native[..split],policy))?;
+        Self::record_submission(d,lane.cbs[slot],|d,cb|Self::record_copies(d,cb,&native[split..],policy))?;
+        let semaphore_info=|semaphore,value|vk::SemaphoreSubmitInfo::default()
+            .semaphore(semaphore).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+        let prior=[semaphore_info(self.timeline,current)];
+        let primary_cmd=[vk::CommandBufferSubmitInfo::default().command_buffer(self.cbs[slot])];
+        let secondary_cmd=[vk::CommandBufferSubmitInfo::default().command_buffer(lane.cbs[slot])];
+        let primary_signal=[semaphore_info(lane.primary_done,next)];
+        let secondary_signal=[semaphore_info(lane.secondary_done,next)];
+        let both=[primary_signal[0],secondary_signal[0]];
+        let joined=[semaphore_info(self.timeline,next)];
+        let secondary=[vk::SubmitInfo2::default().wait_semaphore_infos(&prior)
+            .command_buffer_infos(&secondary_cmd).signal_semaphore_infos(&secondary_signal)];
+        let primary=[
+            vk::SubmitInfo2::default().wait_semaphore_infos(&prior)
+                .command_buffer_infos(&primary_cmd).signal_semaphore_infos(&primary_signal),
+            vk::SubmitInfo2::default().wait_semaphore_infos(&both).signal_semaphore_infos(&joined),
+        ];
+        // Failure after a partial queue submission is fatal to the
+        // session; device-idle teardown retains every referenced object.
+        unsafe{d.queue_submit2(lane.queue,&secondary,vk::Fence::null())}.map_err(|e|{
+            eprintln!("CORE COPY_LANE secondary submit {e:?}");Error::Backend
+        })?;
+        unsafe{d.queue_submit2(self.queue,&primary,vk::Fence::null())}.map_err(|e|{
+            eprintln!("CORE COPY_LANE primary/join submit {e:?}");Error::Backend
+        })?;
+        self.progress.issued(next);
+        self.core_stats.submissions=self.core_stats.submissions.saturating_add(1);
+        self.core_stats.parallel_batches=self.core_stats.parallel_batches.saturating_add(1);
+        println!("CORE COPY_LANE_SPLIT ticket={next} first={split} second={}",native.len()-split);
+        Ok(next)
+    }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
         let access=if asynchronous{
@@ -1751,7 +1836,11 @@ impl Store{
             self.enqueue(|d,cb|unsafe{d.cmd_copy_buffer(cb,src,dst,&[region])})?
         }else{
             let native=self.plan_copies(items)?;
-            self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
+            if let Some(split)=self.parallel_copy_split(items)?{
+                self.enqueue_parallel_copy(&native,split,policy)?
+            }else{
+                self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
+            }
         };
         if asynchronous{
             self.record_async_access(ticket,access);
@@ -3766,6 +3855,10 @@ impl Drop for Store{
         unsafe{
             let _=self.device.device_wait_idle();
             self.presenter.take();
+            if let Some(lane)=self.copy_lane.take(){
+                self.device.destroy_semaphore(lane.primary_done,None);
+                self.device.destroy_semaphore(lane.secondary_done,None);
+            }
             // Native AS handles must die before their backing buffers.
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
@@ -4566,5 +4659,45 @@ mod core_reclamation_tests{
         context.buffer_op(|s|{s.destroy(src)?;s.destroy(dst)?;assert_eq!(s.logical,0);s.audit_memory_accounting()}).unwrap();
         context.close().unwrap();
         println!("CORE ASYNC_RECLAIM PASS image_retirement=1 pressure_reclaim=1 independent_allocation=1 bytes=512");
+    }
+}
+
+#[cfg(test)]
+mod core_copy_lane_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_parallel_copy_join_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let size=256*1024u64;
+        let (src,dst)=context.buffer_op(|s|{
+            assert!(s.copy_lane.is_some());
+            let src=s.create(4*size)?;let dst=s.create(4*size)?;
+            for i in 0..4{s.write(src,i*size,&vec![0x31+i as u8;size as usize])?;}
+            Ok((src,dst))
+        }).unwrap();
+        let copies:Vec<_>=(0..4).map(|i|[src,i*size,dst,i*size,size]).collect();
+        let first=context.copy_async_op(&copies).unwrap();
+        let second=context.copy_async_op(&copies).unwrap();
+        assert_eq!(second,first+1);
+        context.coherent_buffer_op(|s|{
+            assert_eq!(s.core_stats.parallel_batches,2);
+            assert_eq!(s.progress.pending,Some(second));
+            for i in 0..4{assert_eq!(s.read_coherent(dst,i*size,size as usize)?,vec![0x31+i as u8;size as usize]);}
+            assert_eq!(s.progress.completed,Some(second));
+            Ok(())
+        }).unwrap();
+        // Copy 0 writes the bytes used by copy 2; the split must be denied.
+        let dependent=[[src,0,dst,0,size],[src,size,dst,size,size],
+            [dst,0,src,2*size,size],[src,3*size,dst,3*size,size]];
+        let last=context.copy_async_op(&dependent).unwrap();
+        context.wait_ticket(last).unwrap();
+        context.buffer_op(|s|{
+            assert_eq!(s.core_stats.parallel_batches,2);
+            assert_eq!(s.read(src,2*size,size as usize)?,vec![0x31;size as usize]);
+            s.destroy(src)?;s.destroy(dst)
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE COPY_JOIN PASS split_batches=2 dependent_fallback=1 verified_bytes=1310720");
     }
 }

@@ -16,7 +16,7 @@ impl Access{
 }
 // Each access list is sorted on publication. Sweep independently over
 // writes of A vs all of B and writes of B vs all of A.
-fn overlap(a:&[Access],b:&[Access])->bool{
+pub(crate) fn overlap(a:&[Access],b:&[Access])->bool{
     fn sweep(a:&[Access],b:&[Access])->bool{
         let mut j=0;
         for x in a.iter().filter(|x|x.write){
