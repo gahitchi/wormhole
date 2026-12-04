@@ -696,7 +696,7 @@ static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t
     wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
     HRESULT hr=status(wh_rpc_call(&d->rpc,92,b,sizeof(b),result,sizeof(result)));
     if(FAILED(hr))return hr;
-    unsigned texel,components;retail_typed_format(desc->Format,&texel,&components);
+    unsigned texel=0,components=0;if(!retail_typed_format(desc->Format,&texel,&components))return E_INVALIDARG;
     uint64_t minimum=0;
     for(UINT mip=0;mip<desc->MipLevels;mip++){
         uint64_t w=desc->Width>>mip,h=(uint64_t)desc->Height>>mip;
