@@ -278,6 +278,28 @@ void main() {
     if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
         raise RuntimeError("aggregate stage linkage execution failed")
     print("P1 AGGREGATE_STAGE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0",flush=True)
+    vertex_vs=compile_module(empty,"vertex-input.vert","""#version 450
+layout(location=0) in vec2 position;
+layout(location=1) in vec4 color;
+layout(location=2) in vec2 instanceOffset;
+layout(location=0) flat out vec4 value;
+void main(){
+    gl_Position=vec4(position+instanceOffset,0,1);
+    value=gl_InstanceIndex==0?color:color.grba;
+}
+""")
+    vertex_ps=compile_module(empty,"vertex-input.frag","""#version 450
+layout(location=0) flat in vec4 value;
+layout(location=0) out vec4 color;
+void main(){color=value;}
+""")
+    result=subprocess.run([host,"--vertex-input-control",str(vertex_vs),str(vertex_ps)],
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+    print(result.stdout,end="",flush=True)
+    (empty/"vertex-input-render.log").write_text(result.stdout)
+    lines=result.stdout.splitlines()
+    if result.returncode or lines.count("P1 VERTEX_INPUT_WIRE PASS draws=1 instances=2 pixels=64 negatives=3")!=1 or lines.count("P1 VERTEX_INPUT_QUALIFICATION=PASS validation_errors=0")!=1:
+        raise RuntimeError("native vertex input qualification failed")
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
@@ -321,6 +343,7 @@ void main() {{ color={ty}({value}); }}
                   jit_draws=jit_draws, jit_pixels=64*jit_draws, jit_negatives=jit_negatives,
                   jit_translation_verified=False, descriptor_free_draws=1,descriptor_free_pixels=64,descriptor_free_negatives=2,
                   aggregate_stage_draws=1,aggregate_stage_pixels=64,aggregate_stage_negatives=2,
+                  vertex_input_draws=1,vertex_input_instances=2,vertex_input_pixels=64,vertex_input_negatives=3,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
