@@ -823,6 +823,63 @@ static int general_plane_control(void *dev,void *queue){
     printf("V07 GENERAL_PLANE CONTROL PASS cases=%u formats=4 usages=2 extents=2 invalid=16\n",cases);
     return 0;
 }
+/* General native color usage matrix. No title-specific format/extent
+ * admission: test distinct channel counts, representations and usage flags. */
+static int general_color_control(void *dev,void *queue){
+    const DXGI_FORMAT formats[]={DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R8G8_UNORM,
+        DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R32G32_FLOAT};
+    const UINT texels[]={1,2,2,8};
+    const UINT flags[]={1,5,9,13};
+    const uint8_t expected[4][8]={{255},{255,0},{0,0x3c},{0,0,0x80,0x3f,0,0,0,0}};
+    unsigned cases=0;
+    for(unsigned f=0;f<4;f++)for(unsigned u=0;u<4;u++)for(unsigned extent=0;extent<2;extent++){
+        UINT w=extent?129:257,h=extent?257:131,pitch=(w*texels[f]+255)&~255u,bytes=pitch*h;
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=w,.Height=h,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags=(D3D12_RESOURCE_FLAGS)flags[u]};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes!=UINT64_MAX&&info.SizeInBytes>=rd.Width*h*texels[f]&&info.Alignment>=65536);
+        void *image=NULL,*dst=NULL,*heap=NULL,*alloc=NULL,*list=NULL;
+        D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK);
+        hp.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=bytes,.Height=1,
+            .DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+        D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        CHECK(handle.ptr);METHOD(dev,20,BarrierCreateRtv)(dev,image,NULL,handle);
+        UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+        CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+        CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+        const FLOAT red[4]={1,0,0,1};
+        METHOD(list,52,BarrierClearRtv)(list,handle,red,0,NULL);
+        D3D12_RESOURCE_BARRIER b={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        b.Transition.pResource=image;b.Transition.Subresource=UINT32_MAX;
+        b.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        METHOD(list,26,BarrierLegacy)(list,1,&b);
+        D3D12_TEXTURE_COPY_LOCATION native={.pResource=image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=0};
+        D3D12_TEXTURE_COPY_LOCATION linear={.pResource=dst,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint={.Offset=0,.Footprint={.Format=rd.Format,.Width=w,.Height=h,.Depth=1,.RowPitch=pitch}}};
+        METHOD(list,16,BarrierCopyTexture)(list,&linear,0,0,0,&native,NULL);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+        METHOD(queue,10,Execute)(queue,1,&list);
+        void *mapped=NULL;D3D12_RANGE read={0,bytes},empty={0,0};
+        CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+        for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
+            const uint8_t *p=(const uint8_t *)mapped+y*pitch+x*texels[f];
+            CHECK(!memcmp(p,expected[f],texels[f]));
+        }
+        METHOD(dst,9,Unmap)(dst,0,&empty);
+        CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+        CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));CHECK(!METHOD(dst,2,Release)(dst));
+        cases++;
+    }
+    printf("V07 GENERAL_COLOR CONTROL PASS cases=%u formats=4 usages=4 extents=2\n",cases);
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -852,6 +909,7 @@ static int base_control(Factory create){
         if(!i&&getenv("WORMHOLE_TEST_BARRIER146"))CHECK(!barrier146_control(dev,q));
         if(!i&&getenv("WORMHOLE_TEST_NATIVE_COLOR"))CHECK(!native_color_control(dev,q));
         if(!i&&getenv("WORMHOLE_TEST_GENERAL_PLANE"))CHECK(!general_plane_control(dev,q));
+        if(!i&&getenv("WORMHOLE_TEST_GENERAL_COLOR"))CHECK(!general_color_control(dev,q));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
