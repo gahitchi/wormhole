@@ -1,0 +1,44 @@
+{
+  "scope": "isolated_private_wine_native_vulkan_presentation",
+  "fixture_revision": "64dbacd85d3617451225a2826cb7f87e15169da9",
+  "runtime_receipt": "64dbacd-private-wine-hardware.json",
+  "native_host_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "device": "10de:28e1",
+  "runtime_configuration": "headless AMD64 Wine 11.23",
+  "frames": 4,
+  "tokens": [
+    11,
+    12,
+    13,
+    14
+  ],
+  "swapchain_generations": [
+    {
+      "id": 1,
+      "width": 64,
+      "height": 64
+    },
+    {
+      "id": 2,
+      "width": 96,
+      "height": 48
+    },
+    {
+      "id": 3,
+      "width": 32,
+      "height": 64
+    }
+  ],
+  "host_requests": 16,
+  "reported_validation_errors": 0,
+  "elapsed_seconds": 6,
+  "passed": true,
+  "title_started": false,
+  "production_authorized": false,
+  "gameplay_verified": false,
+  "sha256": {
+    "result/guest.log": "97f7aa3d76ed7e2f25e4634c60f5c6bf41bba385985c4cb82b4b6b8489172d75",
+    "result/host.log": "e255ac62234f052b308d1dd10025e351098f83104f1c2af0bc45387fc4b1e404"
+  },
+  "evidence": "User-reported local terminal output. The presenter control uses the already-qualified graphics provider under its native test import name. New PE fixture binary hash and full graphical-runtime compatibility are not established. No actual title execution."
+}
