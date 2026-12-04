@@ -531,8 +531,13 @@ pub fn retail_depth_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words
     status(||{*out=buffer_call(id,|s|s.retail_graphics_create_depth(data,key,input,depth))?;Ok(())})
 }
 pub fn retail_mrt_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words:[u32;14],extra:&[u8],spec:&[u8],out:&mut u64)->i32{
+    if extra.is_empty(){return INVALID;}
+    retail_profile_pipeline_create(id,data,state,depth_words,extra,spec,crate::graphics_state::RasterProfile::default().0,out)
+}
+pub fn retail_profile_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words:[u32;14],extra:&[u8],spec:&[u8],profile:[u32;9],out:&mut u64)->i32{
+    let Ok(profile)=crate::graphics_state::RasterProfile::decode(profile)else{return INVALID;};
     let [color,depth_stencil,clip,mask,blend,src,dst,op,sa,da,oa]=state;
-    if clip>1||blend>1||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6])||extra.is_empty()||extra.len()%36!=0||extra.len()>7*36{return INVALID;}
+    if clip>1||blend>1||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6])||extra.len()%36!=0||extra.len()>7*36{return INVALID;}
     let key=crate::gpu::RetailRasterKey{color,depth_stencil,depth_clip:clip!=0,mask,
         blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
     let Ok((_,format))=key.formats()else{return INVALID;};
@@ -551,7 +556,7 @@ pub fn retail_mrt_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words:[
     let input=if spec.is_empty(){None}else{
         let Ok(input)=crate::vertex_input::NamedSpec::decode(spec)else{return INVALID;};Some(input)
     };
-    status(||{*out=buffer_call(id,|s|s.retail_graphics_create_mrt(data,key,input,depth,keys))?;Ok(())})
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create_profile(data,key,input,depth,keys,profile))?;Ok(())})
 }
 pub fn retail_mrt_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],data:&[u8])->i32{
     if extra.is_empty()||extra.len()%8!=0||extra.len()>56||reference>255||(depth_image==0&&reference!=0){return INVALID;}
