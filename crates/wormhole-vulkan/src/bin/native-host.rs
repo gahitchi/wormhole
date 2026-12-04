@@ -113,6 +113,17 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let code=p::retail_graphics_state_create(id,&b[44..],state,&mut pipeline);
             result(code,pipeline.to_le_bytes().to_vec())
         },
+        // Explicit-location input pipeline: eleven state words, layout
+        // byte count, exact layout bytes, then the original shader request.
+        100 if (75..=3*1024*1024+956).contains(&b.len())=>{
+            let size=u32_at(b,44) as usize;
+            if !(12..=908).contains(&size)||48+size>=b.len(){return result(-1,vec![]);}
+            let state=std::array::from_fn(|i|u32_at(b,i*4));
+            let mut pipeline=0;
+            let code=p::retail_input_pipeline_create(id,&b[48+size..],state,&b[48..48+size],&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
+        101 if (104..=1864).contains(&b.len())=>result(p::retail_input_draw(id,b),vec![]),
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
