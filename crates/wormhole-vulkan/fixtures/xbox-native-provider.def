@@ -9,3 +9,7 @@ EXPORTS
     D3D12XboxGetProcessDebugFlags     @15
     D3D12XboxSetProcessDebugFlags     @16
     WhNativeBvhPrebuild @4096
+    ; Private normalized controls, not Xbox ABI slots.
+    WhNativeInputVertices @4097
+    WhNativeInputIndex @4098
+    WhNativeInputDrawIndexed @4099
