@@ -2505,7 +2505,11 @@ mod retail_raster_tests{
         let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey::legacy(color,depth_stencil))).collect();
         assert_eq!(keys.len(),6);for key in keys{assert!(key.formats().is_ok());}
         assert!(RetailRasterKey::legacy(61,0).formats().is_ok());
-        assert!(RetailRasterKey::legacy(42,0).formats().is_err());
+        for color in [17,18,42,43]{
+            let key=RetailRasterKey::legacy(color,0);
+            assert!(key.formats().is_ok());
+            assert!(RetailRasterKey{blend:Some([5,6,1,2,1,1]),..key}.formats().is_err());
+        }
         assert!(RetailRasterKey::legacy(28,40).formats().is_err());
         let base=RetailRasterKey::legacy(28,0);
         let mut keys=BTreeSet::new();
