@@ -590,7 +590,7 @@ static int barrier146_control(void *dev,void *queue){
     Barrier146 barrier=METHOD(list,146,Barrier146);
     for(unsigned i=0;i<5;i++){
         TextureBarrier146 invalid=b;BarrierGroup146 bad=g;bad.records=&invalid;
-        switch(i){case 0:invalid.flags=1;break;case 1:invalid.subresources[0]=0;break;
+        switch(i){case 0:invalid.flags=1;break;case 1:invalid.subresources[0]=1;break;
             case 2:invalid.resource=NULL;break;case 3:bad.type=2;break;default:invalid.access_after=0;break;}
         barrier(list,1,&bad);
         CHECK(FAILED(METHOD(list,9,NoArg)(list)));
@@ -796,13 +796,27 @@ static int general_plane_control(void *dev,void *queue){
         D3D12_TEXTURE_COPY_LOCATION linear={.pResource=upload,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             .PlacedFootprint={.Offset=0,.Footprint={.Format=rd.Format,.Width=w,.Height=h,.Depth=1,.RowPitch=pitch}}};
         METHOD(list,16,BarrierCopyTexture)(list,&native,0,0,0,&linear,NULL);
-        D3D12_RESOURCE_BARRIER b={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
-        b.Transition.pResource=image;b.Transition.Subresource=UINT32_MAX;
-        b.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;
-        b.Transition.StateAfter=u?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-        METHOD(list,26,BarrierLegacy)(list,1,&b);
-        b.Transition.StateBefore=b.Transition.StateAfter;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
-        METHOD(list,26,BarrierLegacy)(list,1,&b);
+        if(extent){
+            // COPY_DEST -> shader or UAV, same-layout ordering, then COPY_SRC.
+            // Exercise all three equivalent single-subresource encodings.
+            TextureBarrier146 b={0x200,0x1000,0x400,u?0x10:0x80,8,u?3:6,image,{UINT32_MAX,0,0,0,0,0},0};
+            BarrierGroup146 g={1,1,&b};Barrier146 barrier=METHOD(list,146,Barrier146);
+            barrier(list,1,&g);
+            b.sync_before=b.sync_after;b.access_before=b.access_after;b.layout_before=b.layout_after;
+            b.subresources[0]=0;
+            barrier(list,1,&g);
+            b.sync_after=0x200;b.access_after=0x800;b.layout_after=7;
+            b.subresources[1]=1;b.subresources[3]=1;b.subresources[5]=1;
+            barrier(list,1,&g);
+        }else{
+            D3D12_RESOURCE_BARRIER b={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+            b.Transition.pResource=image;b.Transition.Subresource=UINT32_MAX;
+            b.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;
+            b.Transition.StateAfter=u?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            METHOD(list,26,BarrierLegacy)(list,1,&b);
+            b.Transition.StateBefore=b.Transition.StateAfter;b.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+            METHOD(list,26,BarrierLegacy)(list,1,&b);
+        }
         linear.pResource=readback;
         METHOD(list,16,BarrierCopyTexture)(list,&linear,0,0,0,&native,NULL);
         CHECK(METHOD(list,9,NoArg)(list)==S_OK);
@@ -820,7 +834,7 @@ static int general_plane_control(void *dev,void *queue){
         CHECK(!METHOD(readback,2,Release)(readback));
         cases++;
     }
-    printf("V07 GENERAL_PLANE CONTROL PASS cases=%u formats=4 usages=2 extents=2 invalid=16\n",cases);
+    printf("V07 GENERAL_PLANE CONTROL PASS cases=%u formats=4 usages=2 extents=2 invalid=16 enhanced_cases=8\n",cases);
     return 0;
 }
 /* General native color usage matrix. No title-specific format/extent
