@@ -129,7 +129,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     env.update(WINELOADER=str(wine),WINESERVER=str(server),
         PATH=str(wine.parent)+os.pathsep+os.environ["PATH"],
         WINEDLLOVERRIDES="d3d12_xs=n;xmem=n;wh_actual_xmem=n;tuxbox_xhttp=n;d3d12=b;mscoree=d;mshtml=d;winemenubuilder.exe=d",
-        WORMHOLE_NATIVE_COMPUTE="1",WORMHOLE_NATIVE_XMEM_ACCESS="1",
+        WORMHOLE_NATIVE_COMPUTE="1",WORMHOLE_NATIVE_MVP_XMEM="1",WORMHOLE_NATIVE_XMEM_ACCESS="1",
         WORMHOLE_NATIVE_XMEM_WRITEBACK="1",WORMHOLE_WINE_VM_ACTIVATE="1",
         WORMHOLE_TEST_MICROTILE_EXECUTION="1",WORMHOLE_NATIVE_XG_CONTROL="1",
         XDG_CACHE_HOME=str(out/"control-cache"),XDG_CONFIG_HOME=str(out/"control-config"))
