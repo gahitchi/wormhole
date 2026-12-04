@@ -28,7 +28,7 @@ CASES = {
     "packed-5551": r"^V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134$",
     "mip-plane": r"^G03 MIP_PLANE_CONTROL PASS cases=19 subresources=228 pixels=[0-9]+$",
     "projected-mip": r"^G05 PROJECTED_MIP_CONTROL PASS cases=3 subresources=30 pixels=[0-9]+$",
-    "raster": r"^CORE RASTER_RECEIPT PASS$",
+    "raster": r"^V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2$",
 }
 EXPECTED_RASTER = dict(draws=21,pixels=1344,negatives=2,validation_errors=0,
     shared_srv_draws=3,access_negatives=2,mixed_draws=3,mixed_pixels=192,
@@ -51,6 +51,16 @@ def validate_results(text):
     rows=text.splitlines()
     require(rows and rows[0]=="test\tstatus\texit","invalid hardware results header")
     require(rows[1:]==[name+"\tPASS\t0" for name in CASES],"incomplete or failed hardware matrix")
+
+def validate_case_marker(name,data,full):
+    require(re.search(CASES[name],data,re.M),"missing control marker: "+name)
+    require(full.splitlines().count("HARDWARE_CASE name="+name+" status=PASS exit=0")==1,
+            "missing overall case marker: "+name)
+    # The runner's post-raster JSON/adapter check writes to the overall
+    # qualification stream after the raster.log tee has closed.
+    if name=="raster":
+        require(full.splitlines().count("CORE RASTER_RECEIPT PASS")==1,
+                "missing overall raster receipt marker")
 
 def validate_gpu_log(text, label):
     require("Vulkan validation ERROR" not in text,"validation error: "+label)
@@ -88,9 +98,7 @@ def hardware_inputs(hw,checkout,revision):
     require(full.splitlines().count("QUALIFICATION_EXIT=0")==1,"hardware run did not complete")
     for name,marker in CASES.items():
         data=read(hw/(name+".log"))
-        require(re.search(marker,data,re.M),"missing control marker: "+name)
-        require(full.splitlines().count("HARDWARE_CASE name="+name+" status=PASS exit=0")==1,
-                "missing overall case marker: "+name)
+        validate_case_marker(name,data,full)
         require("Vulkan validation ERROR" not in data,"validation failure: "+name)
         if name!="unit":
             validate_gpu_log(data,name)

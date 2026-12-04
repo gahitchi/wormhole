@@ -9,6 +9,13 @@ class ReceiptChecks(unittest.TestCase):
         for bad in (rows[:-1],rows+rows[-1:],rows[:1]+rows[2:]+rows[1:2],
                     rows[:-1]+["raster\tFAIL\t1"],rows[:-1]+["raster\tSKIP\t0"]):
             with self.assertRaises(RuntimeError):receipt.validate_results("\n".join(bad))
+    def test_raster_split_stream(self):
+        data="V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2\n"
+        full=data+"CORE RASTER_RECEIPT PASS\nHARDWARE_CASE name=raster status=PASS exit=0\n"
+        receipt.validate_case_marker("raster",data,full)
+        for bad_data,bad_full in (("",full),(data,full.replace("CORE RASTER_RECEIPT PASS\n","")),
+            (data,full.replace("status=PASS","status=FAIL")),(data,full+"CORE RASTER_RECEIPT PASS\n")):
+            with self.assertRaises(RuntimeError):receipt.validate_case_marker("raster",bad_data,bad_full)
     def test_gpu_identity(self):
         good="selected_identity vendor=10de device=28e1 type=DISCRETE_GPU"
         receipt.validate_gpu_log(good,"ok")
