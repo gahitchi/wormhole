@@ -3401,6 +3401,40 @@ mod retail_msaa_tests{
 }
 
 #[cfg(test)]
+mod retail_microtile_controls {
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn retail_microtile_transfer_vulkan() {
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            assert!(s.retail_microtile_create(4096,4096).is_err());
+            for (w,h) in [(9u32,9u32),(1280,720)] {
+                let plan=crate::xg::CopyPlan::microtile(w,h).unwrap();
+                let id=s.retail_microtile_create(w,h)?;
+                let linear=(0..plan.linear_bytes).map(|i|(i.wrapping_mul(37)%251) as u8).collect::<Vec<_>>();
+                let mut input=vec![0x51;plan.source_bytes as usize];
+                let mut expected=vec![0xa7;plan.source_bytes as usize];
+                plan.retile(&linear,&mut input).unwrap();
+                plan.retile(&linear,&mut expected).unwrap();
+                assert!(s.retail_microtile_upload(id,&input[..input.len()-256]).is_err());
+                s.retail_microtile_upload(id,&input)?;
+                let staging=s.create(u64::from(plan.linear_bytes))?;
+                s.image_batch(&[[2,id,staging,0,u64::from(w)*4,0]])?;
+                assert_eq!(s.read(staging,0,linear.len())?,linear);
+                assert_eq!(s.retail_microtile_read(id,&vec![0xa7;input.len()])?,expected);
+                assert!(s.retail_xg_plan(id).is_err());
+                s.destroy(staging)?;
+                s.image_destroy(id)?;
+                assert!(s.retail_microtile_upload(id,&input).is_err());
+                println!("V07 MICROTILE_TRANSFER_CONTROL PASS width={w} height={h} bytes={}",plan.source_bytes);
+            }
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+}
+#[cfg(test)]
 mod retail_line_controls {
     use super::*;
     #[test]
