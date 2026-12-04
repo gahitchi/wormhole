@@ -160,9 +160,19 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
 }
 /// The current draw route has no vertex input bindings and one color
 /// attachment. Reflect its output class independently of the PSO format.
-fn raster_output_class(vs:&[u32],ps:&[u32])->Result<Option<Scalar>>{
+fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::Layout>)->Result<Option<Scalar>>{
     let v=reflect(vs,0)?;let p=reflect(ps,4)?;
-    if !v.inputs.is_empty(){return Err("vertex input binding not implemented".into());}
+    if let Some(layout)=layout{
+        use crate::vertex_input::Numeric;
+        if v.inputs.len()!=layout.types.len(){return Err("vertex input count mismatch".into());}
+        for (&(location,component),input) in &v.inputs{
+            let f=layout.types.get(&location).ok_or("missing vertex input location")?;
+            let scalar=match f.numeric{Numeric::Float=>Scalar::Float,Numeric::Signed=>Scalar::Signed,Numeric::Unsigned=>Scalar::Unsigned};
+            if component!=0||input.shape.aggregate()||input.shape.scalar!=scalar||input.shape.lanes!=f.lanes{
+                return Err("vertex input numeric class or shape mismatch".into());
+            }
+        }
+    }else if !v.inputs.is_empty(){return Err("vertex input binding not implemented".into());}
     for (loc,input) in &p.inputs{
         let output=v.outputs.get(loc).ok_or_else(||format!("stage linkage missing vertex output {loc:?}"))?;
         if output.shape!=input.shape{return Err(format!("stage linkage type mismatch {loc:?}"));}
@@ -179,15 +189,18 @@ fn raster_output_class(vs:&[u32],ps:&[u32])->Result<Option<Scalar>>{
 }
 /// Structural validation independent of a particular attachment variant.
 pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
-    raster_output_class(vs,ps).map(|_|())
+    raster_output_class(vs,ps,None).map(|_|())
 }
 /// Validate the actual numeric class at variant creation and cache reuse.
 pub(crate) fn link_raster_attachment(vs:&[u32],ps:&[u32],format:u32)->Result<()>{
+    link_raster_vertex_attachment(vs,ps,format,None)
+}
+pub fn link_raster_vertex_attachment(vs:&[u32],ps:&[u32],format:u32,layout:Option<&crate::vertex_input::Layout>)->Result<()>{
     let expected=if let Some((signed,_))=crate::retail_format::integer_color(format){
         if signed{Scalar::Signed}else{Scalar::Unsigned}
     }else if crate::retail_format::float_color(format){Scalar::Float}
     else{return Err("unsupported raster attachment class".into());};
-    if raster_output_class(vs,ps)?.is_some_and(|c|c!=expected){
+    if raster_output_class(vs,ps,layout)?.is_some_and(|c|c!=expected){
         return Err("fragment output numeric class does not match attachment".into());
     }
     Ok(())
