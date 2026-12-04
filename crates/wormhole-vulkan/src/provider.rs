@@ -325,6 +325,18 @@ pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const
     })
 }
 // New opcode is opt-in and does not change the existing graphics ABI.
+/// General guest backing requirements, deliberately independent of native
+/// image creation and backing-coherence admission.
+pub fn typed_xg_requirements(id:u64,desc:crate::xg::TypedLayout,out:&mut [u64;2])->i32{
+    status(||{*out=metadata_call(id,|_|desc.requirements()
+        .map(|(bytes,align)|[bytes,align]).map_err(|why|{
+            eprintln!("V07 GENERAL_XG_REJECT format={} layout={} reason={why}",desc.format,desc.layout);
+            crate::persistent::Error::Invalid
+        }))?;
+        println!("V07 GENERAL_XG_REQUIREMENTS format={} layout={} width={} height={} layers={} mips={} size={} alignment={}",
+            desc.format,desc.layout,desc.width,desc.height,desc.layers,desc.mips,out[0],out[1]);
+        Ok(())})
+}
 pub fn retail_xg_requirements(id:u64,width:u32,height:u32,format:u32,layout:u32,flags:u32,alignment:u64,out:&mut [u64;2])->i32{
     status(||{*out=metadata_call(id,|_|crate::xg::retail_requirements(width,height,format,layout,flags,alignment)
         .map(|(bytes,align)|[bytes,align]).map_err(|_|crate::persistent::Error::Invalid))?;Ok(())})
