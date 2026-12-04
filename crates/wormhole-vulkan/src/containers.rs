@@ -174,9 +174,9 @@ fn physical_rows(data:&[u8],off:usize,count:usize)->Result<(usize,Vec<[u32;5]>),
     }
     Ok((start,rows))
 }
-fn compute_program(dxil:&[u8])->Result<Vec<u8>,String>{
+fn native_program(dxil:&[u8],stage:usize)->Result<Vec<u8>,String>{
     use miniz_oxide::inflate::{core::{decompress,DecompressorOxide,inflate_flags::*},TINFLStatus};
-    if word(dxil,0)?>>16!=5||word(dxil,4)?.checked_mul(4)!=Some(dxil.len())||
+    if word(dxil,0)?>>16!=stage||word(dxil,4)?.checked_mul(4)!=Some(dxil.len())||
         dxil.get(8..12)!=Some(b"DXIL")||dxil.get(24..28)!=Some(b"XDAT"){
         return Err("not an XDAT compute program".into());
     }
@@ -208,6 +208,9 @@ fn compute_program(dxil:&[u8])->Result<Vec<u8>,String>{
 }
 impl PhysicalComputeBindings{
     pub(crate) fn parse(shader:&[u8])->Result<Self,String>{
+        Self::parse_stage(shader,5,11)
+    }
+    fn parse_stage(shader:&[u8],stage:u8,slot:usize)->Result<Self,String>{
         let p=parts(shader)?;
         if p.iter().any(|v|matches!(&v.tag,b"RTS0"|b"ACCC"|b"FSPX")){
             return Err("ambiguous compute metadata container".into());
@@ -215,7 +218,7 @@ impl PhysicalComputeBindings{
         let psv=single(&p,*b"PSV0")?;
         let runtime=word(psv,0)?;
         let at=end(4,runtime,psv.len())?;
-        if runtime<48||psv.get(28)!=Some(&5){return Err("invalid compute PSV runtime".into());}
+        if runtime<48||psv.get(28)!=Some(&stage){return Err("invalid stage PSV runtime".into());}
         let n=word(psv,at)?;
         if !(1..=128).contains(&n){return Err("PSV resource budget".into());}
         let stride=word(psv,at+4)?;
@@ -228,18 +231,18 @@ impl PhysicalComputeBindings{
             if v[2]>v[3]{return Err("invalid PSV register span".into());}
             resources.push(v);
         }
-        let program=compute_program(single(&p,*b"DXIL")?)?;
+        let program=native_program(single(&p,*b"DXIL")?,stage as usize)?;
         if program.get(..8)!=Some(b"FSSM\x01\x01\0\0")||quad(&program,8)?!=program.len()-16||
             quad(&program,16)?!=6{return Err("unsupported FSSM binding envelope".into());}
-        // Compute slot 11 must be the sole executable descriptor.
+        // The requested stage must be the sole executable descriptor.
         for i in 0..12{
             let v=program.get(24+8*i..32+8*i).ok_or("truncated FSSM stage directory")?;
             let value=u64::from_le_bytes(v.try_into().unwrap());
-            if (i==11&&value==0xdead_beef_dead_beef)||(i!=11&&value!=0xdead_beef_dead_beef){
+            if (i==slot&&value==0xdead_beef_dead_beef)||(i!=slot&&value!=0xdead_beef_dead_beef){
                 return Err("ambiguous FSSM compute stage".into());
             }
         }
-        let desc=quad(&program,24+8*11)?.checked_add(16).ok_or("FSSM stage offset")?;
+        let desc=quad(&program,24+8*slot)?.checked_add(16).ok_or("FSSM stage offset")?;
         if desc<120||end(desc,112,program.len()).is_err(){return Err("invalid FSSM stage descriptor".into());}
         let code=quad(&program,desc)?.checked_add(16).ok_or("FSSM code offset")?;
         let code_size=quad(&program,desc+8)?;
@@ -294,6 +297,66 @@ impl PhysicalComputeBindings{
         true
     }
 }
+/// Physical graphics metadata is stage-specific and does not by itself
+/// describe the guest logical table or the compiler's packed pointer ABI.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+pub(crate) struct GraphicsPhysicalResource{
+    pub class:u32,pub space:u32,pub register:u32,pub byte_offset:u32,
+}
+#[derive(Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsPhysicalBindings{
+    pub resources:Vec<GraphicsPhysicalResource>,
+    pub inline:Option<(usize,u32)>,
+}
+impl GraphicsPhysicalBindings{
+    pub(crate) fn parse(shader:&[u8],signature:&crate::rootsig::Signature,stage:u32)->Result<Self,String>{
+        let (kind,slot)=match stage{1=>(1,4),5=>(0,5),_=>return Err("unsupported physical graphics stage".into())};
+        let m=PhysicalComputeBindings::parse_stage(shader,kind,slot)?;
+        Self::from_rows(&m,signature,stage)
+    }
+    fn from_rows(m:&PhysicalComputeBindings,sig:&crate::rootsig::Signature,stage:u32)->Result<Self,String>{
+        use crate::rootsig::{BindingLocation,RegisterClass};
+        if !matches!(stage,1|5)||!sig.stage_allowed(stage){return Err("graphics stage denied".into());}
+        let mut resources=Vec::new();let mut inline=None;
+        let mut seen=std::collections::BTreeSet::new();
+        let mut offsets=std::collections::BTreeSet::new();
+        for row in &m.used{
+            let [class,offset,register,aux,location]=*row;
+            if class==2{
+                if offset!=0||aux!=0||location!=0x10904||inline.is_some()||
+                    m.users.iter().filter(|v|v[0]==0&&v[3]==register).copied().collect::<Vec<_>>()!=
+                    [[0,0,2,register,0x109]]||
+                    m.psv.iter().filter(|v|v[0]==2&&v[2]<=register&&register<=v[3]).copied().collect::<Vec<_>>()!=
+                    [[2,0,register,register]]{
+                    return Err("unresolved graphics inline constant evidence".into());
+                }
+                let BindingLocation::Constants{parameter,words:2}=sig.resolve_register(RegisterClass::Cbv,0,register,stage)?
+                    else{return Err("graphics inline root mismatch".into());};
+                inline=Some((parameter,2));
+                if !seen.insert([2,0,register,register]){return Err("duplicate graphics inline PSV".into());}
+                continue;
+            }
+            let (kind,ty)=match (class,aux,location){
+                (0x300,4,0x808)=>(0,3),
+                (0x302,0,0x804)=>(2,2),
+                _=>return Err("unsupported graphics physical resource class".into()),
+            };
+            if offset%8!=0||offset>=256||!offsets.insert(offset)||
+                m.users.iter().filter(|v|v[0]==3&&v[1]==offset&&v[4]==8).copied().collect::<Vec<_>>()!=
+                [[3,offset,1,register,8]]{
+                return Err("unresolved graphics table word offset".into());
+            }
+            let psv:Vec<_>=m.psv.iter().filter(|v|v[0]==ty&&v[2]<=register&&register<=v[3]).collect();
+            if psv.len()!=1||*psv[0]!=[ty,1,register,register]||!seen.insert(*psv[0]){
+                return Err("unresolved graphics physical PSV resource".into());
+            }
+            resources.push(GraphicsPhysicalResource{class:kind,space:1,register,byte_offset:offset*4});
+        }
+        if seen.len()!=m.psv.len()||resources.is_empty(){return Err("incomplete graphics physical resource evidence".into());}
+        resources.sort_unstable_by_key(|r|r.byte_offset);
+        Ok(Self{resources,inline})
+    }
+}
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
     if data.starts_with(b"DXBC"){validate_dxbc(data)}else{Ok(())}
 }
@@ -336,6 +399,23 @@ mod tests{
         m.used[0][4]=0x10408;assert!(!m.corroborates(0,1,10,0));
     }
     // Structural wire regression, not shader execution or a title fixture.
+    #[test]fn graphics_physical_metadata_contract(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature};
+        let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:0,count:1,register:2,space:1,flags:1,offset:u32::MAX},
+                Range{kind:2,count:1,register:0,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:2}}]};
+        let mut m=PhysicalComputeBindings{users:vec![[3,0,1,2,8],[3,8,1,5,8],[3,16,1,4,8],
+            [0,0,2,500,0x109],[6,0,1,0,11]],used:vec![[0x300,0,2,4,0x808],[0x300,8,5,4,0x808],
+            [2,0,500,0,0x10904]],psv:vec![[2,0,500,500],[3,1,2,2],[3,1,5,5]]};
+        let a=GraphicsPhysicalBindings::from_rows(&m,&sig,5).unwrap();
+        assert_eq!(a.inline,Some((1,2)));assert_eq!(a.resources[1].byte_offset,32);
+        m.used[1][1]=0;assert!(GraphicsPhysicalBindings::from_rows(&m,&sig,5).is_err());
+        m.used=vec![[0x302,16,4,0,0x804]];m.psv=vec![[2,1,4,4]];
+        let a=GraphicsPhysicalBindings::from_rows(&m,&sig,1).unwrap();
+        assert_eq!(a.inline,None);assert_eq!(a.resources[0].byte_offset,64);
+        m.psv[0][2]=3;assert!(GraphicsPhysicalBindings::from_rows(&m,&sig,1).is_err());
+    }
     #[test]fn physical_compute_container_roundtrip(){
         fn put(b:&mut [u8],at:usize,n:u32){b[at..at+4].copy_from_slice(&n.to_le_bytes());}
         fn wide(b:&mut [u8],at:usize,n:u64){b[at..at+8].copy_from_slice(&n.to_le_bytes());}
