@@ -3588,6 +3588,17 @@ static void WINAPI resolve_subresource(List *l,Resource *dst,UINT dst_sub,Resour
     uint64_t words[6]={7,dst->id,src->id,0,0,0};
     image_record(l,dst,src,words,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_RESOLVE_DEST);
 }
+static UINT recorded_state(Resource *r,Resource **resources,D3D12_RESOURCE_STATES *states,size_t *used){
+    size_t i=0;while(i<*used&&resources[i]!=r)i++;
+    if(i==*used){if(*used==256)fatal("too many input resources");resources[i]=r;states[i]=r->state;(*used)++;}
+    return states[i];
+}
+static void validate_input_binding(const InputBinding *b,UINT required,Resource **resources,D3D12_RESOURCE_STATES *states,size_t *used){
+    Resource *r=b->resource;
+    if(!input_buffer(r)||r->mapped||!resource_resident(r)||!range(r,b->offset,b->bytes))fatal("input buffer ownership or range changed");
+    UINT state=recorded_state(r,resources,states,used);
+    if(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required)fatal("input buffer state mismatch");
+}
 static size_t validate_images(UINT count,List *const *lists,Resource **resources,D3D12_RESOURCE_STATES *states){
     size_t used=0,n=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -3626,7 +3637,16 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||!backing_live(r)||
                (r->state!=D3D12_RESOURCE_STATE_COMMON&&!(r->state&D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))fatal("retail graphics SRV state or backing mismatch");
         }
-        if(op->words[0]==12){
+        if(op->words[0]==WH_INPUT_IMAGE_OP){
+            InputSnapshot *s=op->input;
+            if(!s||!op->pipeline||!op->pipeline->input||s->draw.pipeline!=s->variant||
+               s->draw.image!=op->image->id||!barrier_image_owned(op->image))fatal("invalid input draw snapshot");
+            for(unsigned slot=0;slot<32;slot++)if(s->bindings.vertices[slot].resource)
+                validate_input_binding(&s->bindings.vertices[slot],D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,resources,states,&used);
+            if(s->bindings.index.resource)
+                validate_input_binding(&s->bindings.index,D3D12_RESOURCE_STATE_INDEX_BUFFER,resources,states,&used);
+        }
+        if(op->words[0]==12||op->words[0]==WH_INPUT_IMAGE_OP){
             unsigned kinds[32],visibility[32];
             unsigned count=op->pipeline?wh_retail_raster_roots(op->pipeline->root,kinds,visibility):0,bound=0;
             if(!op->pipeline||!wh_retail_raster_candidate(op->pipeline->root))fatal("invalid multi-root draw signature");
@@ -3642,7 +3662,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 if(r->mapped||!resource_resident(r)||!backing_live(r)||r->reserved||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
                     (state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("multi-root resource state or backing mismatch");
             }
-            if(bound!=op->words[5])fatal("multi-root binding count mismatch");
+            if(bound!=(op->input?op->input->draw.root_count:op->words[5]))fatal("multi-root binding count mismatch");
         }
         if(op->words[0]==5||op->words[0]==7||op->words[0]==10||op->words[0]==15){
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
@@ -3913,7 +3933,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
-    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
+    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0,input_count=0;
     int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0,segment_image_unsupported=0;
     unsigned enhanced_count=0;
     size_t resolved_queries=0;unsigned wait_count=0;
@@ -3921,7 +3941,10 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
         segment_image_unsupported|=!segment_metadata_only(l);
-        for(unsigned j=0;j<l->image_count;j++)if(enhanced_metadata(&l->images[j]))enhanced_count++;
+        for(unsigned j=0;j<l->image_count;j++){
+            if(enhanced_metadata(&l->images[j]))enhanced_count++;
+            if(l->images[j].input)input_count++;
+        }
         if(l->wait64_resource){if(!wait64_live(l))fatal("invalid slot 74 lease");wait_count++;}
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->timestamp_count;j++){
@@ -3940,6 +3963,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)external_copy=1;
     }
+    if(input_count&&(wait_count||external_copy||timestamp_backing))fatal("external backing or leased wait mixed with input draw unsupported");
     /* A transfer-only external DWORD stream publishes each write after
      * its segment retires, including repeated writes to the same address. */
     if(virtual_dword_backing&&(total_dispatch||segment_image_unsupported))fatal("mixed virtual DWORD graphics/compute unsupported");
@@ -4018,6 +4042,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
         }
     }
+    if(input_count&&(external||!async_native_only))fatal("external image or compute operand mixed with input draw unsupported");
     if(external){
         if(total_dispatch||total_copy||total_timestamps||enhanced_count)fatal("external texture/root mixed submission unsupported");
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("external texture queue wait failed");}
@@ -4073,7 +4098,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
     if(wh_async_ordered_allowed(d->async_ordered,async_work,async_native_only,async_images_ok,
         inline_count!=0,total_barriers!=0,total_timestamps!=0,enhanced_count!=0))asynchronous=1;
-    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows){
+    if(input_count)asynchronous=0;
+    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows||input_count){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps+multi_rows;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
@@ -4086,6 +4112,17 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         size_t n=0;unsigned previous=0,groups=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];
+            if(op>=128&&op<192&&l->images[op-128].input){
+                /* The normalized input RPC checks the actual index bytes
+                 * after preceding GPU operations have completed. Flush at
+                 * this boundary; do not reorder or fabricate completion. */
+                if(n&&wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0))fatal("pre-input ordered segment failed");
+                n=0;memset(packet,0,bytes);previous=0;groups++;
+                InputSnapshot *input=l->images[op-128].input;
+                uint8_t draw_wire[WH_INPUT_DRAW_MAX];size_t draw_bytes=wh_ia_draw(&input->draw,draw_wire,sizeof(draw_wire));
+                if(!draw_bytes||wh_rpc_call(&d->rpc,WH_INPUT_DRAW_RPC,draw_wire,draw_bytes,NULL,0))fatal("native input draw failed");
+                continue;
+            }
             unsigned kind;
             if(op>=ORDER_TIMESTAMP_FIRST){
                 unsigned index=op-ORDER_TIMESTAMP_FIRST;
@@ -4157,8 +4194,9 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
-        if(n){
+        if(n||input_count){
             queue->ticket=asynchronous?wh_get64(reply):0;
+            if(input_count)printf("P1 GUEST_INPUT_DRAW_COMPLETED count=%llu segmented=1\n",(unsigned long long)input_count);
             if(asynchronous)printf("CORE GUEST_ORDERED_ASYNC ticket=%llu rows=%llu\n",(unsigned long long)queue->ticket,(unsigned long long)n);
         }
         return;
