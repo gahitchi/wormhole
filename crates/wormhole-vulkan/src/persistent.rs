@@ -5577,3 +5577,62 @@ mod native_mip_controls{
         context.close().unwrap();
     }
 }
+
+#[cfg(test)]
+mod inline_constant_dispatch_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan 1.3, validation and glslc"]
+    fn retail_inline_constant_dispatch_vulkan(){
+        use std::{io::Write,process::{Command,Stdio}};
+        let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        compiler.stdin.take().unwrap().write_all(br#"#version 450
+layout(local_size_x=1) in;
+layout(set=0,binding=2055,std140) uniform Inline {float value;} params;
+layout(set=1,binding=1029,rgba32f) uniform writeonly image2D dst;
+void main(){imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(params.value));}
+"#).unwrap();
+        let out=compiler.wait_with_output().unwrap();assert!(out.status.success());
+        let words=ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap();
+        let (library,request)=crate::retail_compute::Library::inline_control(words).unwrap();
+        let mut context=crate::host::Context::session(32).unwrap();
+        context.buffer_op(|s|{
+            s.retail_compute=Some(library);
+            let pipe=s.retail_compute_create(&request)?;
+            assert_eq!(s.typed_binding_masks(pipe)?,[0,1,0]);
+            let a=s.image_create_with_usage(4,2,2,5,None)?;
+            let b=s.image_create_with_usage(4,2,2,5,None)?;
+            let staging=s.create(256)?;
+            s.image_batch(&[[1,a,0,0,0,0],[1,b,0,0,0,0]])?;
+            let akey=s.retail_native_view(a,2,2,5768,9,None,(0,1))?;
+            let bkey=s.retail_native_view(b,2,2,5768,9,None,(0,1))?;
+            let mut values=[0;64];values[0]=3.5f32.to_bits();
+            assert!(s.capture_image_table(pipe,&[akey]).is_err());
+            assert!(s.capture_image_table_constants(pipe,&[akey],0,&values).is_err());
+            values[1]=1;assert!(s.capture_image_table_constants(pipe,&[akey],1,&values).is_err());values[1]=0;
+            let prior=s.logical;
+            let first=s.capture_image_table_constants(pipe,&[akey],1,&values)?;
+            values[0]=(-2.25f32).to_bits();
+            let second=s.capture_image_table_constants(pipe,&[bkey],1,&values)?;
+            assert_eq!(s.logical,prior+8);assert_eq!(s.inline_constant_buffers.len(),2);
+            s.audit_memory_accounting()?;
+            assert!(s.compute_destroy(pipe).is_err());assert!(s.image_destroy(a).is_err());
+            let ticket=s.ordered_compute_async(&[[79,first,4,2,1,0,0],[79,second,4,2,1,0,0]])?;
+            s.release_image_table(first)?;
+            assert!(s.progress.completed.unwrap_or(0)>=ticket);
+            assert_eq!(s.inline_constant_buffers.len(),1);
+            s.release_image_table(second)?;assert!(s.inline_constant_buffers.is_empty());
+            assert_eq!(s.logical,prior);assert!(s.release_image_table(first).is_err());
+            s.image_batch(&[[2,a,staging,0,64,0],[2,b,staging,128,64,0]])?;
+            let bytes=s.read(staging,0,256)?;
+            for (region,expected) in [(&bytes[..128],3.5f32),(&bytes[128..],-2.25f32)]{
+                assert!(region.chunks_exact(4).all(|v|v==expected.to_le_bytes()));
+            }
+            s.compute_destroy(pipe)?;s.image_destroy(a)?;s.image_destroy(b)?;s.destroy(staging)?;
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("V07 INLINE_CONSTANT_DISPATCH_CONTROL PASS dispatches=2 pixels=16 missing_rejected=1 retirement=1 accounting=1");
+    }
+}

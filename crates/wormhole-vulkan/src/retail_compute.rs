@@ -360,6 +360,29 @@ impl Pipeline{
 }
 pub(crate) struct Library{entries:Vec<Entry>,pipelines:BTreeMap<usize,Pipeline>}
 impl Library{
+    /// Public software-Vulkan control only: original metadata validation
+    /// is exercised separately by the container tests. This constructor
+    /// is never present in a production build.
+    #[cfg(test)]
+    pub(crate) fn inline_control(words:Vec<u32>)->Result<(Self,Vec<u8>),String>{
+        if !crate::shader_reflection::singleton_root_uniform(&words,0,2055){
+            return Err("synthetic inline block layout".into());
+        }
+        let root=b"synthetic inline root".to_vec();let shader=b"synthetic inline shader".to_vec();
+        let mut request=Vec::new();
+        request.extend((root.len() as u32).to_le_bytes());request.extend((shader.len() as u32).to_le_bytes());
+        request.extend(&root);request.extend(&shader);
+        let plan=rd::Plan::new(vec![
+            rd::Requirement{binding:rd::Binding{set:0,register:7,kind:rd::Kind::UniformBuffer},
+                source:rd::Source::RootConstant{root_parameter:1},shape:rd::Shape::Uniform},
+            rd::Requirement{binding:rd::Binding{set:1,register:5,kind:rd::Kind::StorageImage},
+                source:rd::Source::Table{root_parameter:0,byte_offset:0},shape:rd::Shape::Image{
+                    dimension:rd::Dimension::D2,arrayed:false,storage_format:Some(vk::Format::R32G32B32A32_SFLOAT.as_raw() as u32)}},
+        ]).map_err(|_|"synthetic inline plan")?;
+        let entry=Entry{root,shader,words,bindings:vec![Binding{set:0,binding:2055,kind:2},
+            Binding{set:1,binding:1029,kind:1}],plan:Some(plan),samplers:BTreeMap::new()};
+        Ok((Self{entries:vec![entry],pipelines:BTreeMap::new()},request))
+    }
     pub(crate) fn load(path:&Path)->Result<Self,String>{
         if !path.is_absolute()||!fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid compute package path".into());}
         let mut bytes=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
