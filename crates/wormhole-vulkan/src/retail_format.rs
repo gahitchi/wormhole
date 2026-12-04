@@ -45,20 +45,25 @@ pub(crate) const FORMATS:[Typed;37]=[
 ];
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.iter().copied().find(|f|f.dxgi==dxgi)}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
-/// General native-owned, single-layer, single-mip sampled/storage plane.
-/// The guest ABI owns layout and flag normalization; the backend owns the
-/// actual format feature and extent checks. No dimensions from title traces
-/// or per-format allocation thresholds are needed for this contract.
-/// Explicit Xbox tiled backing, render-target clears, depth and MSAA are
-/// separate operation/ownership contracts, not implicitly enabled here.
+/// Native typed colors whose Vulkan clear union uses float32 components.
+/// Integer render targets need typed clear conversion and are deliberately
+/// not admitted through this float-clear contract.
+pub(crate) fn float_color(dxgi:u32)->bool{
+    matches!(dxgi,2|10|11|13|16|28|29|31|34|35|37|41|49|51|54|56|58|61|63)
+}
+/// Semantic usage for native-owned typed 2D images. Actual format support,
+/// dimensions and memory limits remain physical Vulkan queries.
 pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     -> Option<(vk::ImageUsageFlags,vk::FormatFeatureFlags)> {
     let f=by_dxgi(dxgi)?;
-    if width==0||height==0||!matches!(flags,0|4){return None;}
-    if flags==4&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
-    let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::SAMPLED;
-    let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST|vk::FormatFeatureFlags::SAMPLED_IMAGE;
-    if flags==4{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
+    if width==0||height==0||flags&!13!=0||flags==8{return None;}
+    if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
+    if flags&1!=0&&!float_color(dxgi){return None;}
+    let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+    let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+    if flags&8==0{usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+    if flags&4!=0{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
+    if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
     Some((usage,features))
 }
 impl Typed {
@@ -93,7 +98,18 @@ mod tests {
                     assert!(u.contains(vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::STORAGE));
                     assert!(p.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::STORAGE_IMAGE));
                 }
-                for flags in [1,2,8,0x00300004,0x80000000]{
+                for flags in [1,5,9,13]{
+                    let got=native_plane_usage(f.dxgi,flags,w,h);
+                    let legal=float_color(f.dxgi)&&!(f.dxgi==29&&flags&4!=0);
+                    assert_eq!(got.is_some(),legal);
+                    if let Some((u,p))=got{
+                        assert!(u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
+                        assert!(p.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT));
+                        assert_eq!(u.contains(vk::ImageUsageFlags::SAMPLED),flags&8==0);
+                        assert_eq!(u.contains(vk::ImageUsageFlags::STORAGE),flags&4!=0);
+                    }
+                }
+                for flags in [2,8,0x00300004,0x80000000]{
                     assert!(native_plane_usage(f.dxgi,flags,w,h).is_none());
                 }
             }
