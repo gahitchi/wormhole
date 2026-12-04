@@ -174,7 +174,7 @@ enum ImageCommand{
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,u32,u32,bool),
     Resolve(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
-    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,bool)}
+    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,u32,bool)}
 // Dynamic state reuse is limited to the exact same persistent pipeline.
 // A pipeline change or non-draw command resets every tracked value.
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -2397,12 +2397,12 @@ impl Store{
                     let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(b,c,range)?;
                     let (_,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
-                    let (pipeline,layout,set)=raster.draw_snapshot(key,buf,offset,range,physical_size)
+                    let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,buf,offset,range,physical_size)
                         .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
                     let old=img.initialized||initialized.whole.contains(&id);
                     // Do not invent a clear color for an undefined target.
                     // The title determines coverage; unrendered texels remain undefined.
-                    native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,count,first,old));
+                    native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,set_index,count,first,old));
                     initialized.whole.insert(id);
                 },
                 _=>return Err(Error::Invalid)
@@ -2493,9 +2493,9 @@ impl Store{
                         draw_state=Some(next);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::RetailDraw(image,view,width,height,pipeline,layout,set,count,first,old)=>{
+                    ImageCommand::RetailDraw(image,view,width,height,pipeline,layout,set,set_index,count,first,old)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                        crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,count,first,old);
+                        crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,set_index,count,first,old);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
