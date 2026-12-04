@@ -294,3 +294,12 @@ subresources, overlap rejection, alignment rejection, release/reuse and
 padding preservation. Shader execution through these mip views is still
 explicitly gated; RTV/DSV mip attachments and arbitrary partial 2D copies
 are not implemented by this pass.
+
+### P0 shared allocation extent and aggregate arithmetic
+Native requirements RPC and extent checks are shared by allocation-info,
+placed creation and addressed color creation. Allocation-info and INFO2
+use the same overflow-safe reservation accumulator. Invalid sizes and
+alignment cannot mutate the accumulator; final sentinel-sized results are
+rejected. Existing committed resource creation still validates actual Vulkan
+requirements in the host, without a redundant query. Native mip fixture is
+candidate-only to preserve use of earlier pinned hosts. No new laptop run.

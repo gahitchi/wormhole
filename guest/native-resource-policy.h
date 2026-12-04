@@ -44,4 +44,22 @@ static inline struct wh_native_resource_plan wh_native_resource_plan(
     p.usage=usage;
     return p;
 }
+/* Append a reservation transactionally. Item extents may have final padding
+ * supplied by the aggregate rather than the underlying guest layout. */
+static inline int wh_resource_append(uint64_t *end,uint64_t *maximum,
+    uint64_t bytes,uint64_t alignment,uint64_t *offset){
+    if(!bytes||bytes==UINT64_MAX||!alignment||(alignment&(alignment-1))||
+       *end>UINT64_MAX-(alignment-1))return 0;
+    uint64_t start=(*end+alignment-1)&~(alignment-1);
+    if(bytes>UINT64_MAX-start)return 0;
+    *offset=start;*end=start+bytes;
+    if(alignment>*maximum)*maximum=alignment;
+    return 1;
+}
+static inline int wh_resource_finish(uint64_t end,uint64_t alignment,uint64_t *total){
+    if(!alignment||(alignment&(alignment-1))||end>UINT64_MAX-(alignment-1))return 0;
+    uint64_t rounded=(end+alignment-1)&~(alignment-1);
+    if(rounded==UINT64_MAX||!rounded)return 0;
+    *total=rounded;return 1;
+}
 #endif

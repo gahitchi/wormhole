@@ -209,7 +209,8 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         print("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE HARDWARE PASS cases=16 views=28 addressed=4 negatives=36",flush=True)
     require("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected" in (control/"guest.log").read_text(errors="replace"),"missing guest projection qualification")
     require("G03 GUEST_MIP_PLANE PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing guest mip copy qualification")
-    require("P0 GUEST_NATIVE_MIP PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing native mip copy qualification")
+    if integer_candidate:
+        require("P0 GUEST_NATIVE_MIP PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing native mip copy qualification")
     require(re.search(r"G02 GUEST_XG_MATRIX PASS accepted=[0-9]+ rejected=[0-9]+ total=1056",(control/"guest.log").read_text(errors="replace")),"missing guest XG matrix qualification")
     require(re.search(r"V07 GUEST PACKED_5551 PASS width=2560 height=1440 bytes=[0-9]+ alignment=[0-9]+ addressed=1 uav=1 reuse=1",(control/"guest.log").read_text(errors="replace")),"missing guest packed 5551 qualification")
     for name,sha in report["logs"].items():verified(control/name,sha)

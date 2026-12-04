@@ -929,6 +929,25 @@ static int texture_desc(const D3D12_RESOURCE_DESC *desc){
     if(texture_line_desc(desc))return 1;
     return desc&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&texture_alignment(desc)&&desc->Width&&desc->Width<=16384&&desc->Height&&desc->Height<=16384&&(desc->DepthOrArraySize==1||retail_small_rgba(desc))&&desc->MipLevels==1&&color_texel(desc->Format)&&desc->SampleDesc.Count==1&&!desc->SampleDesc.Quality&&desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&texture_flags(desc);
 }
+/* All native allocation entry points use the same physical extent query.
+ * The metadata result is independent of budget admission at create time. */
+static HRESULT native_texture_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *bytes,uint64_t *alignment){
+    if(!texture_desc(desc))return E_NOTIMPL;
+    uint8_t b[36],result[16];
+    const UINT packet=native_texture_wire(b,desc);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,53,b,packet,result,16));if(FAILED(hr))return hr;
+    uint64_t n=wh_get64(result),a=wh_get64(result+8);
+    uint64_t minimum=0;
+    const unsigned texel=color_texel(desc->Format);
+    for(UINT m=0;m<desc->MipLevels;m++){
+        uint64_t w=desc->Width>>m,h=(uint64_t)desc->Height>>m;
+        minimum+=(w?w:1)*(h?h:1)*texel*desc->DepthOrArraySize;
+    }
+    const int small=desc->Alignment==4096;
+    if(!n||n<minimum||n==UINT64_MAX||!a||(a&(a-1))||
+       (small?a!=4096:a<65536)||n%a)return E_FAIL;
+    *bytes=n;*alignment=a;return S_OK;
+}
 /* Native-owned, UNKNOWN-layout, typed color MSAA. The exact sample
  * count reaches VkImage creation; do not lower MSAA to single-sample. */
 static int retail_msaa_desc(const D3D12_RESOURCE_DESC *desc){
@@ -1020,16 +1039,8 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
             else if(retail_depth_desc(&descs[i]))fprintf(stderr,"V07 DEPTH_ALLOCATION format=%u samples=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
             else fprintf(stderr,"V07 MSAA_ALLOCATION format=%u samples=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
         }else if(texture_desc(&descs[i])){
-            uint8_t b[36],result[16];
-            const UINT packet=native_texture_wire(b,&descs[i]);
-            const int small=descs[i].Alignment==4096;
-            int32_t rc=wh_rpc_call(&d->rpc,53,b,packet,result,16);
-            if(rc){allocation_rejected("native_requirements",visible,i,&descs[i],rc);return out;}
-            reserved=wh_get64(result);alignment=wh_get64(result+8);
-            uint64_t minimum=descs[i].Width*descs[i].Height*color_texel(descs[i].Format)*descs[i].DepthOrArraySize;
-            if(reserved<minimum||(small?alignment!=4096:alignment<65536)||reserved%(small?4096:65536)){
-                allocation_rejected("native_extent",visible,i,&descs[i],0);return out;
-            }
+            HRESULT hr=native_texture_requirements(d,&descs[i],&reserved,&alignment);
+            if(FAILED(hr)){allocation_rejected("native_requirements",visible,i,&descs[i],hr);return out;}
             if(retail_small_rgba(&descs[i])){
                 if(descs[i].Format==DXGI_FORMAT_R8G8B8A8_UNORM)fprintf(stderr,"V07 SMALL_RGBA_ALLOCATION requested=%llu size=%llu alignment=%llu\n",
                     (unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
@@ -1039,15 +1050,12 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
         }else{allocation_rejected("unsupported_descriptor",visible,i,&descs[i],0);return out;}
         if(descs[i].Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&descs[i].DepthOrArraySize>1)
             fprintf(stderr,"V07 ARRAY_ALLOCATION layout=%u format=%u layers=%u requested=%llu size=%llu alignment=%llu\n",(UINT)descs[i].Layout,(UINT)descs[i].Format,(UINT)descs[i].DepthOrArraySize,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
-        if(!reserved||!alignment||(alignment&(alignment-1))||total>UINT64_MAX-(alignment-1)){
+        uint64_t offset;
+        if(!wh_resource_append(&total,&maximum,reserved,alignment,&offset)){
             allocation_rejected("alignment_or_overflow",visible,i,&descs[i],0);return out;
         }
-        total=(total+alignment-1)&~(alignment-1);if(alignment>maximum)maximum=alignment;
-        if(reserved>UINT64_MAX-total){allocation_rejected("size_overflow",visible,i,&descs[i],0);return out;}
-        total+=reserved;
     }
-    if(total>UINT64_MAX-(maximum-1)){allocation_rejected("aggregate_overflow",visible,count,NULL,0);return out;}
-    total=(total+maximum-1)&~(maximum-1);
+    if(!wh_resource_finish(total,maximum,&total)){allocation_rejected("aggregate_overflow",visible,count,NULL,0);return out;}
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};
     if(getenv("WORMHOLE_NATIVE_ALLOCATION_TRACE"))fprintf(stderr,"V07 ALLOCATION_INFO count=%u size=%llu alignment=%llu\n",count,(unsigned long long)total,(unsigned long long)maximum);
     return out;
@@ -1074,11 +1082,9 @@ _Static_assert(sizeof(RetailAllocationInfo1)==24 && offsetof(RetailAllocationInf
  * batch transactionally. No sampler-feedback support is invented. */
 static int retail_info2_append(uint64_t *end,uint64_t *maximum,const D3D12_RESOURCE_ALLOCATION_INFO *item,RetailAllocationInfo1 *placement){
     const uint64_t a=item->Alignment,n=item->SizeInBytes;
-    if(!a||(a&(a-1))||!n||n==UINT64_MAX||n%a||*end>UINT64_MAX-(a-1))return 0;
-    const uint64_t start=(*end+a-1)&~(a-1);
-    if(n>UINT64_MAX-start)return 0;
-    *placement=(RetailAllocationInfo1){start,a,n};*end=start+n;
-    if(a>*maximum)*maximum=a;
+    uint64_t start;
+    if(!a||n%a||!wh_resource_append(end,maximum,n,a,&start))return 0;
+    *placement=(RetailAllocationInfo1){start,a,n};
     return 1;
 }
 static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_info2(D3D12_RESOURCE_ALLOCATION_INFO *out,Device *d,UINT visible,UINT count,const RetailResourceDesc1 *descs,RetailAllocationInfo1 *details){
@@ -1102,8 +1108,8 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_info2(D3D12_RES
         }
         if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))fprintf(stderr,"V07 INFO2_ITEM index=%u dim=%u width=%llu height=%u depth=%u mips=%u format=%u layout=%u samples=%u flags=%08x requested=%llu offset=%llu size=%llu alignment=%llu\n",i,(unsigned)v.Dimension,(unsigned long long)v.Width,v.Height,(unsigned)v.DepthOrArraySize,(unsigned)v.MipLevels,(unsigned)v.Format,(unsigned)v.Layout,v.SampleDesc.Count,(unsigned)v.Flags,(unsigned long long)v.Alignment,(unsigned long long)placements[i].Offset,(unsigned long long)placements[i].SizeInBytes,(unsigned long long)placements[i].Alignment);
     }
-    if(end>UINT64_MAX-(maximum-1)){allocation_rejected("info2_aggregate_overflow",visible,count,NULL,0);return out;}
-    uint64_t total=(end+maximum-1)&~(maximum-1);
+    uint64_t total;
+    if(!wh_resource_finish(end,maximum,&total)){allocation_rejected("info2_aggregate_overflow",visible,count,NULL,0);return out;
     if(details)memcpy(details,placements,count*sizeof(*details));
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};
     fprintf(stderr,"V07 INFO2_ADMITTED count=%u details=%u size=%llu alignment=%llu\n",count,(unsigned)(details!=NULL),(unsigned long long)total,(unsigned long long)maximum);fflush(stderr);
@@ -1439,6 +1445,9 @@ static HRESULT WINAPI create_placed(Device *d,MemoryHeap *h,uint64_t offset,cons
         int target=(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET)!=0;
         if(target!=(h->desc.Flags==D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES)|| (clear&&(!target||clear->Format!=desc->Format)))return E_INVALIDARG;
         if(!texture_state_with_resolve(desc,state,target))return E_NOTIMPL;
+        uint64_t size,align;
+        hr=native_texture_requirements(d,desc,&size,&align);if(FAILED(hr))return hr;
+        if(offset%align||offset>h->desc.SizeInBytes||size>h->desc.SizeInBytes-offset)return E_INVALIDARG;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[52],result[8];wh_put64(b,h->id);wh_put64(b+8,offset);
         UINT packet=native_texture_wire(b+16,desc);
@@ -4718,12 +4727,7 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     }else if(!retail_attachment_state(desc,state))return E_NOTIMPL;
     uint64_t bytes,align,checked=address;
     if(generic){
-        uint8_t b[36],result[16];
-        const UINT packet=native_texture_wire(b,desc);
-        hr=status(wh_rpc_call(&d->rpc,53,b,packet,result,16));if(FAILED(hr))return hr;
-        bytes=wh_get64(result);align=wh_get64(result+8);
-        if(align<65536||(align&(align-1))||bytes%align||
-           bytes<desc->Width*desc->Height*color_texel(desc->Format))return E_FAIL;
+        hr=native_texture_requirements(d,desc,&bytes,&align);if(FAILED(hr))return hr;
     }else{
         hr=retail_msaa_requirements(d,desc,&bytes,&align);if(FAILED(hr))return hr;
     }

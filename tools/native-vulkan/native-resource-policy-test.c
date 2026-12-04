@@ -39,6 +39,19 @@ int main(void){
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,4,0,0,0,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,1,0,0,4096,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,1,999,1,0,0,0,0xc00005).profile);
-    printf("P0 RESOURCE_POLICY PASS total=%u accepted=%u rejected=%u opaque=%u geometry_negatives=5\n",total,accepted,negative,opaque);
+    uint64_t end=0,maximum=0,offset=0,total_bytes=0;
+    assert(wh_resource_append(&end,&maximum,45056,4096,&offset)&&offset==0);
+    assert(wh_resource_append(&end,&maximum,65536,65536,&offset)&&offset==65536);
+    assert(wh_resource_append(&end,&maximum,41984,256,&offset)&&offset==131072);
+    assert(wh_resource_finish(end,maximum,&total_bytes)&&total_bytes==196608);
+    const uint64_t saved_end=end,saved_max=maximum,saved_offset=offset;
+    for(unsigned i=0;i<5;i++){
+        const uint64_t sizes[]={0,UINT64_MAX,65536,65536,UINT64_MAX-1};
+        const uint64_t aligns[]={256,256,0,3,65536};
+        assert(!wh_resource_append(&end,&maximum,sizes[i],aligns[i],&offset));
+        assert(end==saved_end&&maximum==saved_max&&offset==saved_offset);
+    }
+    assert(!wh_resource_finish(UINT64_MAX,65536,&total_bytes)&&total_bytes==196608);
+    printf("P0 RESOURCE_POLICY PASS total=%u accepted=%u rejected=%u opaque=%u geometry_negatives=5 aggregate_negatives=6\n",total,accepted,negative,opaque);
     return 0;
 }

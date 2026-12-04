@@ -1192,7 +1192,12 @@ static int general_xg_abi_matrix(void *dev){
     return 0;
 }
 static int generic_mip_guest_control(void *dev,void *queue){
-    for(unsigned mode=0;mode<3;mode++){
+#if defined(WH_ENABLE_FLOAT_ATTACHMENT_CONTROL) && WH_ENABLE_FLOAT_ATTACHMENT_CONTROL == 1
+    const unsigned modes=3;
+#else
+    const unsigned modes=2;
+#endif
+    for(unsigned mode=0;mode<modes;mode++){
     const unsigned addressed=mode==1,native=mode==2;
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=33,.Height=19,
         .DepthOrArraySize=2,.MipLevels=6,.Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},
