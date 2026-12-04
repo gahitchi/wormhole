@@ -575,11 +575,11 @@ static int shader_buffer_desc(const Device *d,const D3D12_RESOURCE_DESC *desc){
     return default_buffer_desc(&shape);
 }
 static int can_assign_va(Device *d,const D3D12_RESOURCE_DESC *desc){
-    if(desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return 1;
-    return d->compute_enabled&&desc->Width<=runtime_resource_limit()&&vm_range_fits(d->next_va,(desc->Width+65535)&~UINT64_C(65535))&&wh_va_reserve(&d->va_index);
+    if(desc->Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots&&!d->input_assembly)return 1;
+    return (d->compute_enabled||d->input_assembly)&&desc->Width<=runtime_resource_limit()&&vm_range_fits(d->next_va,(desc->Width+65535)&~UINT64_C(65535))&&wh_va_reserve(&d->va_index);
 }
 static void assign_va(Device *d,Resource *r){
-    if(r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots)return;
+    if(r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&!d->inline_roots&&!d->input_assembly)return;
     r->va=d->next_va;d->next_va+=(r->desc.Width+65535)&~UINT64_C(65535);
     if(!wh_va_append(&d->va_index,r->va,r->desc.Width,r))fatal("VA index publication failed");
 }
@@ -3214,7 +3214,7 @@ static void WINAPI targets(List *l,UINT n,const D3D12_CPU_DESCRIPTOR_HANDLE *han
  * Xbox vtable slots. All view ownership is captured atomically. */
 static int input_buffer(const Resource *r){
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
-        !r->placed&&!r->reserved&&!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed;
+        !r->reserved&&!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed;
 }
 static int input_resolve(List *l,uint64_t address,UINT bytes,UINT stride,InputBinding *out){
     if(!address||!bytes)return 0;
@@ -3257,13 +3257,13 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
        !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=1||p->format!=target->desc.Format||
        p->depth_format!=DXGI_FORMAT_UNKNOWN||(l->topology!=4&&l->topology!=5)||
-       !l->has_viewport||!l->has_scissor||start_instance||(!indexed&&base)||
+       !l->has_viewport||!l->has_scissor||(!indexed&&base)||
        v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)target->desc.Width||v.Height!=(float)target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
        r.left!=0||r.top!=0||r.right!=(LONG)target->desc.Width||r.bottom!=(LONG)target->desc.Height||
        l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return;}
     InputSnapshot *s=calloc(1,sizeof(*s));if(!s){l->error=E_OUTOFMEMORY;return;}
     s->refs=1;s->device=l->obj.parent;
-    WhInputDraw *d=&s->draw;d->image=target->id;d->pipeline=p->id;d->count=count;d->instances=instances;d->first=first;d->base_vertex=base;
+    WhInputDraw *d=&s->draw;d->image=target->id;d->pipeline=p->id;d->count=count;d->instances=instances;d->first=first;d->base_vertex=base;d->first_instance=start_instance;
     uint32_t used=0;uint8_t specialization[272]={0},reply[8];
     wh_put64(specialization,p->id);wh_put32(specialization+8,l->topology);
     for(UINT i=0;i<p->input->count;i++)used|=UINT32_C(1)<<p->input->elements[i].slot;
