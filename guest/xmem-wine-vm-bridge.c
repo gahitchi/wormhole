@@ -65,8 +65,24 @@ void * WINAPI XMemVirtualAlloc(void *requested,SIZE_T bytes,DWORD type,uint64_t 
     DWORD incoming=GetLastError();
     if(!ready()){SetLastError(ERROR_MOD_NOT_FOUND);return NULL;}
     SetLastError(incoming);
-    if(!active()||requested||bytes!=65536||type!=0x20401000u||profile!=0x283||protect!=0x42404u)
+    if(requested||bytes!=65536||type!=0x20401000u||profile!=0x283||protect!=0x42404u)
         return allocate_actual(requested,bytes,type,profile,protect);
+    /* Explicit per-process opt-in, evaluated only on the exact profile.
+     * No loader-lock initialization, no executable patch, no activation
+     * on stock Wine. An invalid opt-in must not silently delegate. */
+    if(!active()){
+        char flag[2]={0};
+        SetLastError(ERROR_SUCCESS);
+        DWORD len=GetEnvironmentVariableA("WORMHOLE_WINE_VM_ACTIVATE",flag,sizeof(flag));
+        DWORD env_error=GetLastError();
+        if(!len&&env_error==ERROR_ENVVAR_NOT_FOUND){
+            SetLastError(incoming);
+            return allocate_actual(requested,bytes,type,profile,protect);
+        }
+        if(len!=1||flag[0]!='1'){SetLastError(ERROR_INVALID_PARAMETER);return NULL;}
+        HRESULT hr=WormholeEnableCooperativeVirtualMemoryV1();
+        if(FAILED(hr)){SetLastError(ERROR_NOT_SUPPORTED);return NULL;}
+    }
     ULONGLONG result=0;LONG s=vm(1,0,0,0,&result);
     if(s||!result){SetLastError(s?error_for(s):ERROR_INVALID_DATA);return NULL;}
     SetLastError(incoming);return (void *)(uintptr_t)result;

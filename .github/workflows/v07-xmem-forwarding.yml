@@ -97,6 +97,10 @@ jobs:
           export WINEPREFIX="$RUNNER_TEMP/runtime-stock-prefix"
           timeout 90s wineboot -u
           (cd "$RUNNER_TEMP/runtime-bridge"; timeout 60s wine native-control.exe --stock) 2>&1 | tee "$RUNNER_TEMP/runtime-stock.log"
+          (cd "$RUNNER_TEMP/runtime-bridge"; WORMHOLE_WINE_VM_ACTIVATE=1 timeout 60s wine native-control.exe --auto-stock) 2>&1 | tee "$RUNNER_TEMP/runtime-auto-stock.log"
+          (cd "$RUNNER_TEMP/runtime-bridge"; WORMHOLE_WINE_VM_ACTIVATE=bad timeout 60s wine native-control.exe --invalid-opt-in) 2>&1 | tee "$RUNNER_TEMP/runtime-invalid.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 WINE VM AUTO STOCK REFUSAL PASS")==1' "$RUNNER_TEMP/runtime-auto-stock.log"
+          python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 WINE VM INVALID OPT IN PASS")==1' "$RUNNER_TEMP/runtime-invalid.log"
           timeout 45s "$WH_WINESERVER" -w
           python3 -c 'import pathlib,sys; assert pathlib.Path(sys.argv[1]).read_text().splitlines().count("V07 WINE VM STOCK REFUSAL PASS")==1' "$RUNNER_TEMP/runtime-stock.log"
       - name: Retain isolated loader evidence
@@ -108,6 +112,8 @@ jobs:
             ${{ runner.temp }}/bridge-probe.log
             ${{ runner.temp }}/synthetic-call.log
             ${{ runner.temp }}/runtime-stock.log
+            ${{ runner.temp }}/runtime-auto-stock.log
+            ${{ runner.temp }}/runtime-invalid.log
             ${{ runner.temp }}/bridge/bridge.def
             ${{ runner.temp }}/bridge/bridge-import.def
           if-no-files-found: warn

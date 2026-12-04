@@ -29,6 +29,25 @@ int main(int argc,char **argv){
     Release release=GET(xm,"WormholeReleaseVirtualDwordLeaseV1",Release);
     Publish publish=GET(xm,"WormholePublishVirtualDwordV1",Publish);
     CHECK(enable&&allocate&&acquire&&release&&publish);
+    if(argc==2&&!strcmp(argv[1],"--auto-stock")){
+        CHECK(!vm);
+        CHECK(!allocate(NULL,65536,0x20401000u,0x283,0x42404u)&&GetLastError()==ERROR_NOT_SUPPORTED);
+        puts("V07 WINE VM AUTO STOCK REFUSAL PASS");
+        return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"--invalid-opt-in")){
+        CHECK(!allocate(NULL,65536,0x20401000u,0x283,0x42404u)&&GetLastError()==ERROR_INVALID_PARAMETER);
+        puts("V07 WINE VM INVALID OPT IN PASS");
+        return 0;
+    }
+    if(argc==2&&!strcmp(argv[1],"--passive")){
+        void *plain=allocate(NULL,65536,0x20401000u,0x283,0x42404u);
+        uint64_t id=0;
+        CHECK(plain&&acquire((uintptr_t)plain,65536,&id)==HRESULT_FROM_WIN32(ERROR_NOT_FOUND)&&!id);
+        CHECK(VirtualFree(plain,0,MEM_RELEASE));
+        puts("V07 WINE VM PASSIVE ALLOCATION PASS");
+        return 0;
+    }
     if(argc==2&&!strcmp(argv[1],"--stock")){
         CHECK(!vm&&enable()==HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED));
         void *plain=allocate(NULL,65536,0x20401000u,0x283,0x42404u);
@@ -38,7 +57,8 @@ int main(int argc,char **argv){
         puts("V07 WINE VM STOCK REFUSAL PASS");
         return 0;
     }
-    CHECK(argc==1&&vm);
+    int automatic=argc==2&&!strcmp(argv[1],"--auto");
+    CHECK((argc==1||automatic)&&vm);
     NtFree nf=GET(n,"NtFreeVirtualMemory",NtFree);
     NtProtect np=GET(n,"NtProtectVirtualMemory",NtProtect);
     NtAlloc na=GET(n,"NtAllocateVirtualMemory",NtAlloc);
@@ -46,7 +66,7 @@ int main(int argc,char **argv){
     CHECK(nf&&np&&na&&na2);
     ULONGLONG version=0;
     CHECK(vm(0,0,0,0,&version)==0&&version==UINT64_C(0x5748564d00000001));
-    CHECK(enable()==S_OK&&enable()==S_OK);
+    if(!automatic)CHECK(enable()==S_OK&&enable()==S_OK);
     /* Unmanaged allocations cannot be adopted. */
     void *plain=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     uint64_t id=0,second=0;
@@ -88,6 +108,7 @@ int main(int argc,char **argv){
     CHECK(plain==base&&acquire((uintptr_t)plain,65536,&id)==HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     CHECK(vm(4,second,0,0,NULL)==UNKNOWN&&((uint32_t *)plain)[0]==0);
     CHECK(VirtualFree(plain,0,MEM_RELEASE));
+    if(automatic)puts("V07 WINE VM AUTO ACTIVATION PASS first_allocation=1 explicit_enable=0");
     puts("V07 WINE VM NATIVE PASS win32=4 native=6 process_handle=1 guards=1 leases=2 reuse=1 release=1");
     return 0;
 }
