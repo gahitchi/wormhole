@@ -2682,14 +2682,12 @@ impl Store{
         let normalize=|p:&crate::programs::Package|input.as_ref().map(|spec|spec.resolve(&p.semantics)).transpose()
             .map_err(|why|{eprintln!("P1 INPUT_SEMANTIC_REJECT {why}");Error::Invalid});
         let id=self.next;let next_id=id.checked_add(1).ok_or(Error::Limit)?;
-        let existing=self.retail_rasters.iter().find(|(_, (p,_))|matches(p));
-        // Resolve against an already admitted package first. Never invoke
-        // the compiler again just because a vertex stride/offset differs.
-        let (cached_package,normalized)=if let Some((_,(p,_)))=existing{
-            (Some(p.clone()),normalize(p)?)
-        }else{(None,None)};
+        let existing=self.retail_rasters.iter().find(|(_, (p,_))|matches(p)).map(|(_, (p,_))|p);
+        // Resolve against an admitted package first. The ordinary cache-hit
+        // path never clones shader blobs or invokes the compiler again.
+        let normalized=if let Some(p)=existing{normalize(p)?}else{None};
         let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|
-            (cached_package.is_some()&&matches(p)&&r.input_spec==normalized).then_some(i)){
+            (existing.is_some()&&matches(p)&&r.input_spec==normalized).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2697,7 +2695,7 @@ impl Store{
             // Exact cache hits retain the old behavior. On an exact miss,
             // a configured host compiler can produce a new pair; its result
             // must pass the same root, interface and native driver gates.
-            let cached=if cached_package.is_some(){cached_package}else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+            let cached=if let Some(package)=existing{Some(package.clone())}else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
                 let dir=std::path::Path::new(&dir);
                 if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
                 if self.retail_library.is_none(){
