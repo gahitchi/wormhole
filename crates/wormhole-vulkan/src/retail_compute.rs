@@ -102,7 +102,7 @@ fn number(value:&Value,key:&str)->Result<u32,String>{
 fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
     let rows:Vec<Value>=serde_json::from_slice(bytes).map_err(|_|"invalid binding manifest")?;
     if rows.len()!=entries.len(){return Err("binding manifest inventory".into());}
-    for (index,(row,entry)) in rows.iter().zip(entries).enumerate(){
+    for (index,(row,entry)) in rows.iter().zip(entries.iter()).enumerate(){
         let digest=|data:&[u8]|Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
         let spv:Vec<_>=entry.words.iter().flat_map(|w|w.to_le_bytes()).collect();
         if number(row,"index")? as usize!=index || row["root_sha256"]!=digest(&entry.root)
@@ -112,7 +112,7 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
     }
     // Identity and manifest framing are global integrity gates. Only after
     // all identities agree do we attempt independently qualified plans.
-    for (index,(row,entry)) in rows.iter().zip(entries).enumerate(){
+    for (index,(row,entry)) in rows.iter().zip(entries.iter_mut()).enumerate(){
         entry.plan=None;entry.samplers.clear();
         match build_plan(row,entry){
             Ok(Some((plan,samplers)))=>{
