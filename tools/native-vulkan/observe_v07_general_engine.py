@@ -68,6 +68,31 @@ def replace_host(source, replacement):
     raw = source.encode("utf-8")
     return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
+def capture_environment(source):
+    """Wrap the actual supervisor environment argument, not its producer.
+    Historical observers build that environment in several different ways."""
+    tree=ast.parse(source)
+    calls=[node for node in ast.walk(tree) if isinstance(node,ast.Call)
+           and isinstance(node.func,ast.Attribute) and node.func.attr=="run_peer"
+           and ast.unparse(node.func.value)=="old.sup"]
+    require(len(calls)==1 and len(calls[0].args)>=5,"observer capture invocation is ambiguous")
+    call=calls[0]
+    env=call.args[4]
+    execution=ast.get_source_segment(source,call.args[3])
+    original=ast.get_source_segment(source,env)
+    require(execution and original,"cannot identify observer execution directory or environment")
+    replacement=('(lambda wh_env, wh_dir: (wh_dir.mkdir(mode=0o700,exist_ok=False),'
+                 'dict(wh_env,WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR=str(wh_dir)))[1])'
+                 f'(({original}),Path({execution}).parent/"private-pipeline-captures")')
+    offsets=[0]
+    for line in source.splitlines(keepends=True):offsets.append(offsets[-1]+len(line.encode("utf-8")))
+    start=offsets[env.lineno-1]+env.col_offset
+    end=offsets[env.end_lineno-1]+env.end_col_offset
+    raw=source.encode("utf-8")
+    result=(raw[:start]+replacement.encode("utf-8")+raw[end:]).decode("utf-8")
+    compile(result,"<capture-observer>","exec")
+    return result
+
 def hardware_inputs(hardware, checkout, revision):
     require(re.fullmatch(r"[0-9a-f]{40}",revision) is not None,"explicit revision required")
     require(subprocess.run(["git","-C",str(checkout),"merge-base","--is-ancestor",MIN_REV,revision]).returncode==0,
@@ -358,12 +383,7 @@ def main():
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
     if a.capture_pipelines:
-        # The prior observer builds a clean environment and binds only the
-        # private output writable. Insert the exact capture directory there,
-        # not in the read-only checkout or installed game.
-        anchor='    env=mvp.environment(os.environ,execution,bundle,source,False,v07.DEVICE)'
-        require(script.count(anchor)==1,"pipeline capture observer anchor not unique")
-        script=script.replace(anchor,anchor+'\n    capture=out/"private-pipeline-captures"\n    capture.mkdir(mode=0o700,exist_ok=False)\n    env["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]=str(capture)',1)
+        script=capture_environment(script)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]
