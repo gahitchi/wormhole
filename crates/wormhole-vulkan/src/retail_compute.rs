@@ -109,31 +109,63 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
             || row["shader_sha256"]!=digest(&entry.shader) || row["normalized_spirv_sha256"]!=digest(&spv){
             return Err("binding manifest identity mismatch".into());
         }
-        if row.get("physical_resources")==Some(&Value::Null){continue;}
+    }
+    // Identity and manifest framing are global integrity gates. Only after
+    // all identities agree do we attempt independently qualified plans.
+    for (index,(row,entry)) in rows.iter().zip(entries).enumerate(){
+        entry.plan=None;entry.samplers.clear();
+        match build_plan(row,entry){
+            Ok(Some((plan,samplers)))=>{
+                entry.plan=Some(plan);entry.samplers=samplers;
+                println!("V07 RETAIL_COMPUTE_PLAN_READY index={index}");
+            },
+            Ok(None)=>println!("V07 RETAIL_COMPUTE_PLAN_ABSENT index={index}"),
+            Err(reason)=>{
+                // Never publish partial bindings. A creation-only pipeline
+                // has no dispatch plan, so RPC 87/80 cannot submit work.
+                eprintln!("V07 RETAIL_COMPUTE_PLAN_REJECT index={index} reason={reason}");
+            },
+        }
+    }
+    Ok(())
+}
+type PlanWithSamplers=(rd::Plan,BTreeMap<(u32,u32),[u32;13]>);
+fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
+        if row.get("physical_resources")==Some(&Value::Null){return Ok(None);}
         let physical=row["physical_resources"].as_array().ok_or("missing physical bindings")?;
         let reflected=row["bindings"].as_array().ok_or("missing reflected bindings")?;
         if reflected.len()!=entry.bindings.len()||physical.len()>32{return Err("binding count mismatch".into());}
         let sig=crate::containers::root_signature(&entry.root)?;
         // The corroborated compute mappings are relative to the single table at s4.
         if sig.parameters.len()!=1||sig.parameters[0].visibility!=0||
-           !matches!(sig.parameters[0].binding,crate::rootsig::Binding::Table(_)){continue;}
-        let crate::rootsig::Binding::Table(ranges)=&sig.parameters[0].binding else{unreachable!()};
+           !matches!(sig.parameters[0].binding,crate::rootsig::Binding::Table(_)){return Err("unsupported compute root topology".into());}
         // Physical byte positions are compiler-correlated, NOT the logical
         // root range offsets. Independently require the register/class/space
         // to be declared in exactly one root range.
         crate::rootsig::retained_root_cost(&sig)?;
-        let mut offsets=BTreeMap::new();
+        let mut offsets=BTreeMap::new();let mut physical_slots=BTreeSet::new();
         for p in physical{
             let set=number(p,"set")?;let register=number(p,"register")?;let kind=number(p,"kind")?;
             let offset=number(p,"byte_offset")?;
             if kind>2||set>1||register>=1024||offset%32!=0||offset/32>=32||
-               ranges.iter().filter(|r|r.kind==kind&&r.space==set&&register>=r.register&&
-                   (r.count==u32::MAX||register-r.register<r.count)).count()!=1||
                number(p,"normalized_binding")?!=register+1024*kind||
-               offsets.insert((set,register,kind),offset).is_some(){return Err("invalid physical binding".into());}
+               !physical_slots.insert(offset)||
+               offsets.insert((set,register,kind),offset).is_some(){return Err("invalid physical binding coordinates".into());}
+            let class=match kind{
+                0=>crate::rootsig::RegisterClass::Srv,
+                1=>crate::rootsig::RegisterClass::Uav,
+                2=>crate::rootsig::RegisterClass::Cbv,
+                _=>unreachable!(),
+            };
+            // Use the canonical root resolver. Never equate a physical
+            // descriptor byte offset with a logical register number.
+            match sig.resolve_register(class,set,register,0)?{
+                Some(crate::rootsig::BindingLocation::Table{parameter:0,..})=>{},
+                _=>return Err(format!("physical binding not declared: class={kind} space={set} register={register}")),
+            }
         }
         let inventory=crate::shader_reflection::reflect(&entry.words,5)?;
-        let mut reqs=Vec::new();
+        let mut reqs=Vec::new();let mut samplers=BTreeMap::new();
         for b in &entry.bindings{
             let mut matching=reflected.iter().filter(|v|v["set"]==b.set&&v["binding"]==b.binding);
             let v=matching.next().ok_or("missing shader binding")?;
@@ -165,7 +197,7 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
                 let mut matching=sig.static_samplers.iter().filter(|s|s[10]==register&&s[11]==b.set&&s[12]==0);
                 let sampler=*matching.next().ok_or("static sampler mismatch")?;
                 if matching.next().is_some(){return Err("duplicate static sampler".into());}
-                entry.samplers.insert((b.set,register),sampler);
+                samplers.insert((b.set,register),sampler);
                 rd::Source::StaticSampler{space:b.set,register}
             }else{
                 let byte_offset=offsets.remove(&(b.set,register,b.kind)).ok_or("missing physical source")?;
@@ -174,9 +206,8 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
             reqs.push(rd::Requirement{binding:rd::Binding{set:b.set,register,kind},source,shape});
         }
         if !offsets.is_empty(){return Err("unmatched physical binding".into());}
-        entry.plan=Some(rd::Plan::new(reqs).map_err(|_|"invalid descriptor plan")?);
-    }
-    Ok(())
+        let plan=rd::Plan::new(reqs).map_err(|_|"invalid descriptor plan")?;
+        Ok(Some((plan,samplers)))
 }
 fn request(mut input:&[u8])->Result<(&[u8],&[u8]),String>{
     let n=word(&mut input)? as usize;let m=word(&mut input)? as usize;
@@ -359,6 +390,7 @@ impl Library{
             })?;
             self.pipelines.insert(index,pipeline);
             println!("V07 RETAIL_COMPUTE_DRIVER_CREATED index={index} descriptors={}",e.bindings.len());
+            println!("V07 RETAIL_COMPUTE_CREATION_PROFILE index={index} plan_attached={}",u8::from(e.plan.is_some()));
         }
         Ok(index)
     }
@@ -387,6 +419,23 @@ mod tests{
             assert_eq!((0..42).filter(|&i|library.image_plan(i).is_some()).collect::<Vec<_>>(),[9]);
             println!("V07 PHYSICAL_PLAN_AUDIT identities=42 physical=32 image_only=1");
         }
+    }
+    #[test]fn invalid_plan_isolated_but_identity_remains_global(){
+        let make=|shader:u8|Entry{root:b"r".to_vec(),shader:vec![shader],words:vec![0x07230203],
+            bindings:Vec::new(),plan:None,samplers:BTreeMap::new()};
+        let mut entries=[make(1),make(2)];
+        let digest=|data:&[u8]|Sha256::digest(data).iter().map(|b|format!("{b:02x}")).collect::<String>();
+        let rows:Vec<_>=entries.iter().enumerate().map(|(index,e)|serde_json::json!({
+            "index":index,"root_sha256":digest(&e.root),"shader_sha256":digest(&e.shader),
+            "normalized_spirv_sha256":digest(&e.words[0].to_le_bytes()),
+            "bindings":[],"physical_resources":if index==0{serde_json::json!([])}else{Value::Null}
+        })).collect();
+        assert!(build_plan(&rows[0],&entries[0]).is_err());
+        assert!(build_plan(&rows[1],&entries[1]).unwrap().is_none());
+        attach_plans(&mut entries,serde_json::to_string(&rows).unwrap().as_bytes()).unwrap();
+        assert!(entries.iter().all(|e|e.plan.is_none()&&e.samplers.is_empty()));
+        let mut wrong=rows;wrong[1]["shader_sha256"]=Value::Null;
+        assert!(attach_plans(&mut entries,serde_json::to_string(&wrong).unwrap().as_bytes()).is_err());
     }
     #[test]fn static_sampler_profile_preserves_fields(){
         let l=vk::PhysicalDeviceLimits{max_sampler_lod_bias:2.0,..Default::default()};

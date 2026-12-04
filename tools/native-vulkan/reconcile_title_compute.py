@@ -131,7 +131,7 @@ def expected_masks(physical):
         masks[k]|=bit
     return masks
 
-def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out):
+def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,*,attach_manifest=True):
     """Actual captured PSO create + query + destroy only; no dispatch or fabricated resources."""
     host=host.resolve(strict=True)
     require(host.is_file() and host.stat().st_size<=128*MAX_BLOB,"invalid native host")
@@ -148,8 +148,8 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out)
         work=Path(name);package=work/"original.whcso";bindings=work/"bindings.json"
         package.write_bytes(package_raw);bindings.write_bytes(manifest_raw)
         env={k:v for k,v in os.environ.items() if not k.startswith(("WORMHOLE_","WH_TEST_","WH_SYNTHETIC_"))}
-        env.update(WORMHOLE_REQUIRE_DEVICE_ID=device,WORMHOLE_NATIVE_RETAIL_COMPUTE=str(package),
-                   WORMHOLE_NATIVE_RETAIL_BINDINGS=str(bindings))
+        env.update(WORMHOLE_REQUIRE_DEVICE_ID=device,WORMHOLE_NATIVE_RETAIL_COMPUTE=str(package))
+        if attach_manifest:env["WORMHOLE_NATIVE_RETAIL_BINDINGS"]=str(bindings)
         for mask,records in sorted(by_mask.items()):
             ready=work/f"host-{mask}.ready";log=out/f"native-mask-{mask}.log"
             session=dict(mask=mask,requests=len(records),host_exit=None,adapter_verified=False)
@@ -200,6 +200,9 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out)
             ids=re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)",log_text)
             session["adapter_verified"]=bool(ids) and all(f"{v}:{d}"==device and t!="CPU" for v,d,t in ids)
             session["validation_error"]="Vulkan validation ERROR" in log_text
+            session["library_load_errors"]=dict(Counter(translator_error_signature(x) for x in
+                re.findall(r"(?m)^V07 RETAIL_COMPUTE_PACKAGE_ERROR (.*)$",log_text)))
+            session["native_plan_status"]=dict(Counter(re.findall(r"(?m)^V07 RETAIL_COMPUTE_PLAN_(READY|ABSENT|REJECT) index=",log_text)))
     verified_masks={s["mask"] for s in sessions if s["adapter_verified"] and s["host_exit"]==0 and not s["validation_error"] and "error" not in s}
     confirmed=[r for r in results if r["mask"] in verified_masks]
     return dict(host_sha256=host_sha,device=device,eligible_requests=sum(map(len,by_mask.values())),
@@ -207,6 +210,8 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out)
                 typed_plan_available=sum(r["plan_status"]==0 for r in confirmed),
                 exact_mask_matches=sum(r["mask_match"] is True for r in confirmed),
                 mask_mismatches=sum(r["mask_match"] is False for r in confirmed),
+                creation_rejections=dict(Counter(str(r["creation_status"]) for r in confirmed if r["creation_status"] not in (0,None))),
+                manifest_attached=attach_manifest,
                 plan_rejections=dict(Counter(str(r["plan_status"]) for r in confirmed if r["plan_status"] not in (0,None))),
                 sessions=sessions,results=results,dispatch_verified=False)
 
@@ -253,6 +258,7 @@ def main():
     p.add_argument("--host",type=Path,help="optional exact previously qualified physical native host")
     p.add_argument("--expect-host-sha")
     p.add_argument("--device",default="10de:28e1")
+    p.add_argument("--creation-baseline",action="store_true",help="also replay exact captured creation without optional binding manifest")
     a=p.parse_args()
     os.umask(0o077)
     raw=private_read(a.package,MAX_PACKAGE)
@@ -266,6 +272,7 @@ def main():
     metadata=metadata_by_shader(json.loads(private_read(a.corpus_receipt,64*MAX_BLOB)))
     out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
     rows=[];status=Counter();maps=Counter();matched=set();manifest_status=Counter();reasons=Counter()
+    root_coordinate_mismatches=Counter();root_layouts={}
     for i,entry in enumerate(entries):
         key,root,shader,module,bindings=entry
         if key not in requests:continue
@@ -282,6 +289,17 @@ def main():
             row["manifest_reason"]=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
         manifest_status[row["manifest_status"]]+=1
         if row["manifest_status"]=="identity_consistent":
+            physical=manifest[i].get("physical_resources")
+            if isinstance(physical,list):
+                info=root_inventory(root)
+                root_layouts[key[0]]=info
+                for p in physical:
+                    if not isinstance(p,dict):continue
+                    kind,space,register=(p.get(n) for n in ("kind","set","register"))
+                    if not all(type(v) is int for v in (kind,space,register)):continue
+                    matching=[v for v in info["ranges"] if v["parameter"]==0 and v["kind"]==kind and v["space"]==space and v["register"]<=register and (v["unbounded"] or register-v["register"]<v["count"])]
+                    if len(matching)!=1:
+                        root_coordinate_mismatches[(key[0],kind,space,register,len(matching))]+=1
             try:
                 row["physical_map"]=check_physical_map(entry,manifest[i])
                 if row["physical_map"]=="recorded_map_consistent":
@@ -316,17 +334,23 @@ def main():
                 unmatched_capture_requests=len(requests)-len(matched),
                 module_status=dict(status),manifest_status=dict(manifest_status),physical_map_status=dict(maps),
                 rejection_reasons=dict(reasons),
+                physical_root_coordinate_mismatches=[dict(root_sha256=root,kind=k,space=s,register=r,matches=n,occurrences=count)
+                    for (root,k,s,r,n),count in sorted(root_coordinate_mismatches.items())],
+                physical_root_layouts=root_layouts,
                 previous_compiler_reasons=compiler_reasons(a.compiler_errors),
                 runtime_admitted=False,semantic_equivalence_verified=False,
                 compute_dispatch_verified=False,gameplay_verified=False,entries=rows)
     if a.host is not None:
         # Keep the qualified package/manifest intact. Creation/plan queries
         # use the real captured bytes and native runtime; never submit work.
+        if a.creation_baseline:
+            baseline=out/"creation-baseline";baseline.mkdir(mode=0o700)
+            report["creation_only_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,baseline,attach_manifest=False)
         report["physical_plan_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,out)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     summary={k:v for k,v in report.items() if k!="entries"}
-    if "physical_plan_replay" in summary:
-        summary["physical_plan_replay"]={k:v for k,v in summary["physical_plan_replay"].items() if k!="results"}
+    for field in ("physical_plan_replay","creation_only_replay"):
+        if field in summary:summary[field]={k:v for k,v in summary[field].items() if k!="results"}
     print(json.dumps(summary,indent=2))
     return 0 if len(matched)==len(requests) and status["exact_identity_and_module_validated"]==len(requests) and manifest_status["identity_consistent"]==len(requests) and not maps["rejected"] and not maps["identity_unresolved"] and (a.host is None or report["physical_plan_replay"]["creation_verified"]==report["physical_plan_replay"]["eligible_requests"]==len(wire)) else 1
 

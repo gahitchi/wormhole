@@ -289,3 +289,19 @@ It also extracts normalized reasons from the already retained compiler logs.
 No runtime admission, generated shader, proprietary data publication, or
 replacement instruction is authorized. Reuse of prior modules is preferable
 to recompilation when exact identity and qualification agree.
+
+## Physical descriptor admission isolation
+
+All 42 exact captured compute identities and their modules and manifest
+identities revalidated. The 32 present physical maps fail the independent
+root-range membership check; the other 10 have no physical map. The original
+host replay with the optional manifest attached created zero pipelines despite
+successful hardware session initialization. A failed plan previously aborted
+loading the entire library. Manifest identity validation remains global, while
+physical plan construction is now transactional per entry. Rejected plans
+cannot create descriptor snapshots or dispatch. Creation-only pipeline handles
+remain available, as in the original manifest-free title run. The replay tool
+can additionally compare the manifest-free baseline, report creation status
+codes and host package failures, and census mismatched logical coordinates.
+This does not authorize mappings absent from the actual original root or
+prove original shader semantics.
