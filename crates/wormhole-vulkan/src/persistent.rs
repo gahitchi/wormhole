@@ -118,18 +118,19 @@ struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,r
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64,pin:std::sync::Arc<()>}
 const PLACEMENT_ALIGN:u64=65536;
 #[derive(Clone,Copy,PartialEq,Eq)]
-enum ImageDimension { Line { mips:u32 }, Plane, Volume }
-use ImageDimension::{Line,Plane,Volume};
+enum ImageDimension { Line { mips:u32 }, Plane, MipPlane { mips:u32 }, Volume }
+use ImageDimension::{Line,Plane,MipPlane,Volume};
 impl ImageDimension {
-    fn mips(self)->u32 { if let Line{mips}=self {mips} else {1} }
+    fn mips(self)->u32 { match self {Line{mips}|MipPlane{mips}=>mips,_=>1} }
     fn is_line(self)->bool { matches!(self,Line{..}) }
+    fn is_mip_plane(self)->bool { matches!(self,MipPlane{..}) }
     fn image_type(self)->vk::ImageType {
-        match self { Line{..}=>vk::ImageType::TYPE_1D,Plane=>vk::ImageType::TYPE_2D,Volume=>vk::ImageType::TYPE_3D }
+        match self { Line{..}=>vk::ImageType::TYPE_1D,Plane|MipPlane{..}=>vk::ImageType::TYPE_2D,Volume=>vk::ImageType::TYPE_3D }
     }
     fn view_type(self,layers:u32)->vk::ImageViewType {
         match (self,layers) {
             (Line{..},1)=>vk::ImageViewType::TYPE_1D,(Line{..},_)=>vk::ImageViewType::TYPE_1D_ARRAY,
-            (Plane,1)=>vk::ImageViewType::TYPE_2D,(Plane,_)=>vk::ImageViewType::TYPE_2D_ARRAY,
+            (Plane|MipPlane{..},1)=>vk::ImageViewType::TYPE_2D,(Plane|MipPlane{..},_)=>vk::ImageViewType::TYPE_2D_ARRAY,
             (Volume,_)=>vk::ImageViewType::TYPE_3D,
         }
     }
@@ -141,6 +142,13 @@ struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::d
 #[derive(Clone,Copy)]
 struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
 impl Image {
+    fn plane_slice(&self,index:u64)->Result<(u32,LineSlice,u32)>{
+        let MipPlane{mips}=self.dimension else{return Err(Error::Invalid);};
+        let index=u32::try_from(index).map_err(|_|Error::Invalid)?;
+        let layer=index/mips;let mip=index%mips;
+        if layer>=self.depth{return Err(Error::Invalid);}
+        Ok((index,LineSlice{image:self.handle,mip,layer,width:(self.width>>mip).max(1)},(self.height>>mip).max(1)))
+    }
     fn line_slice(&self,index:u64)->Result<(u32,LineSlice)> {
         let Line{mips}=self.dimension else {return Err(Error::Invalid);};
         let index=u32::try_from(index).map_err(|_|Error::Invalid)?;
@@ -168,6 +176,8 @@ impl LineSlice {
 }
 #[derive(Clone,Copy)]
 enum ImageCommand{
+    PlaneBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,row:u32,height:u32,upload:bool,old:bool},
+    PlaneCopy{src:LineSlice,dst:LineSlice,height:u32,old:bool},
     LineBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,x:u32,width:u32,upload:bool,old:bool},
     LineCopy{src:LineSlice,dst:LineSlice,src_x:u32,dst_x:u32,width:u32,old:bool},
     Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
@@ -1615,6 +1625,11 @@ impl Store{
         if line && (height!=1 || samples!=1 || mips==0 || mips>u32::BITS-width.leading_zeros()
             || !matches!(flags,Some(0|4)) || crate::retail_format::by_dxgi(dxgi).is_none()
             || (matches!(dxgi,29|67) && flags==Some(4))) { return Err(Error::Invalid); }
+        let mip_plane=dimension.is_mip_plane();
+        if mip_plane&&(samples!=1||mips<2||mips>32-width.max(height).leading_zeros()||
+            depth==0||depth>64||!matches!(flags,Some(0|4))||
+            crate::retail_format::xg_format(dxgi).is_none()||
+            (flags==Some(4)&&!crate::retail_format::xg_storage(dxgi))){return Err(Error::Invalid);}
         let sample_flags=Self::image_sample_flags(samples)?;
         if matches!(flags,Some(2)|Some(10)){
             let (format,texel)=Self::depth_format(dxgi).ok_or(Error::Invalid)?;
@@ -1633,9 +1648,9 @@ impl Store{
         }
         if samples!=1&&(volume||depth!=1||!matches!(dxgi,10|24|26|28|29|61|87|91)||!matches!(flags,Some(1)|Some(9))){return Err(Error::Invalid);}
         if volume&&(flags!=Some(0)||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|f.single_volume_tile(width,height,depth))){return Err(Error::Invalid);}
-        if !volume&&(depth==0||depth>64||depth>1&&!line&&(samples!=1||flags!=Some(0))){return Err(Error::Invalid);}
+        if !volume&&(depth==0||depth>64||depth>1&&!line&&!mip_plane&&(samples!=1||flags!=Some(0))){return Err(Error::Invalid);}
         let layers=if volume{1}else{depth};let image_depth=if volume{depth}else{1};
-        let mut create_flags=if dimension==Plane&&layers>=6&&width==height{vk::ImageCreateFlags::CUBE_COMPATIBLE}else{vk::ImageCreateFlags::empty()};
+        let mut create_flags=if (dimension==Plane||mip_plane)&&layers>=6&&width==height{vk::ImageCreateFlags::CUBE_COMPATIBLE}else{vk::ImageCreateFlags::empty()};
         let image_type=dimension.image_type();
         let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
@@ -1645,7 +1660,7 @@ impl Store{
         let general_plane=if dimension==Plane&&layers==1&&samples==1{
             crate::retail_format::native_plane_usage(dxgi,flags,width,height)
         }else{None};
-        if general_plane.is_none()&&!line&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
+        if general_plane.is_none()&&!line&&!mip_plane&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
             ((flags!=0&&!(dxgi==2&&flags==4&&dimension==Plane&&layers==1&&samples==1))||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|if volume{f.single_tile(width,height)}else{f.small_native(width,height)})){return Err(Error::Invalid);}
         if flags&!13!=0||flags==8{return Err(Error::Invalid);}
         if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
@@ -1655,7 +1670,7 @@ impl Store{
         // Metadata queries create only a temporary unbound VkImage. They
         // must not inherit the deliberately small allocation smoke profile.
         let limit=if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048};
-        let limit=if dimension==Plane {limit.min(self.max_image_dimension)} else {limit};
+        let limit=if dimension==Plane||mip_plane {limit.min(self.max_image_dimension)} else {limit};
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
         let packed_storage=dxgi==86&&flags&4!=0;
         let (format,texel)=if packed_storage{
@@ -1908,6 +1923,14 @@ impl Store{
     pub(crate) fn retail_microtile_create(&mut self,width:u32,height:u32)->Result<u64>{
         self.retail_typed_microtile_create(width,height,42,0x00300004)
     }
+    // Native-owned multi-mip image: validate the actual guest backing geometry,
+    // but do not claim aliasing to an externally addressed allocation.
+    pub(crate) fn typed_xg_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
+        desc.requirements().map_err(|_|Error::Invalid)?;
+        let id=self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},desc.format,Some(desc.flags&4),place,false,1,0)?;
+        println!("G03 MIP_PLANE_CREATE id={id} format={} width={} height={} layers={} mips={} placed={}",desc.format,desc.width,desc.height,desc.layers,desc.mips,place.is_some());
+        Ok(id)
+    }
     pub(crate) fn retail_typed_microtile_create(&mut self,width:u32,height:u32,format:u32,flags:u32)->Result<u64>{
         let plan=crate::xg::CopyPlan::typed_microtile(width,height,format,flags).map_err(|_|Error::Invalid)?;
         let id=self.image_create_internal(width,height,format,Some(flags&4),None,false)?;
@@ -1927,7 +1950,7 @@ impl Store{
         let (info,texel)=self.image_spec_dim(width,height,depth,dimension,dxgi,flags,false,samples)?;
         let packed_storage=dxgi==86&&info.format==vk::Format::R16_UINT;
         let format=if packed_storage{vk::Format::A1R5G5B5_UNORM_PACK16}else{info.format};
-        let logical=(0..dimension.mips()).map(|m|u64::from(width>>m)*u64::from(height)*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
+        let logical=(0..dimension.mips()).map(|m|u64::from((width>>m).max(1))*u64::from(if dimension.is_mip_plane(){(height>>m).max(1)}else{height})*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
         if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
             (place.is_none()&&self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit){return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
@@ -2307,6 +2330,43 @@ impl Store{
             }
             if op!=12&&pending_draw.is_some(){return Err(Error::Invalid);}
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
+            if img.dimension.is_mip_plane(){
+                match op{
+                    // Full selected 2D subresource; offset and pitch are bytes.
+                    13|14=>{
+                        let (sub,slice,height)=img.plane_slice(e)?;
+                        let old=initialized.coverage(img,id,sub).is_some();
+                        if op==13&&!old{return Err(Error::Invalid);}
+                        let row=u64::from(slice.width)*img.texel;
+                        if c<row||c%img.texel!=0||c/img.texel>u64::from(u32::MAX){return Err(Error::Invalid);}
+                        let bytes=c.checked_mul(u64::from(height-1)).and_then(|v|v.checked_add(row)).ok_or(Error::Invalid)?;
+                        let (buffer,offset)=self.transfer_range(a,b,bytes)?;
+                        if offset%4!=0||offset%img.texel!=0{return Err(Error::Invalid);}
+                        native.push(ImageCommand::PlaneBuffer{slice,buffer,offset,row:(c/img.texel) as u32,height,upload:op==14,old});
+                        if op==14{initialized.write(img,id,sub,0,slice.width)?;}
+                    },
+                    // CopyResource or one complete matching subresource.
+                    5|15=>{
+                        let src=self.images.get(&a).ok_or(Error::Invalid)?;
+                        if id==a||!src.dimension.is_mip_plane()||src.format!=img.format||e!=0{return Err(Error::Invalid);}
+                        let count=if op==5{
+                            if b!=0||c!=0||src.width!=img.width||src.height!=img.height||src.depth!=img.depth||src.dimension!=img.dimension{return Err(Error::Invalid);}
+                            u64::from(img.depth*img.dimension.mips())
+                        }else{1};
+                        if native.len()+count as usize>4096{return Err(Error::Limit);}
+                        for i in 0..count{
+                            let (from,source,sh)=src.plane_slice(c+i)?;
+                            let (to,dest,dh)=img.plane_slice(b+i)?;
+                            if source.width!=dest.width||sh!=dh||initialized.coverage(src,a,from).is_none(){return Err(Error::Invalid);}
+                            let old=initialized.coverage(img,id,to).is_some();
+                            native.push(ImageCommand::PlaneCopy{src:source,dst:dest,height:dh,old});
+                            initialized.write(img,id,to,0,dest.width)?;
+                        }
+                    },
+                    _=>return Err(Error::Invalid),
+                }
+                continue;
+            }
             if img.dimension.is_line() {
                 match op {
                     // Single row: byte offset in the buffer, texel count, packed image x and subresource.
@@ -2509,6 +2569,19 @@ impl Store{
             for cmd in native.iter().copied(){
                 if !matches!(cmd,ImageCommand::Draw(..)){draw_state=None;}
                 match cmd{
+                    ImageCommand::PlaneBuffer{slice,buffer,offset,row,height,upload,old}=>{
+                        slice.barrier(d,cb,old);
+                        let region=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).image_subresource(slice.layers())
+                            .image_extent(vk::Extent3D{width:slice.width,height,depth:1})];
+                        if upload{d.cmd_copy_buffer_to_image(cb,buffer,slice.image,vk::ImageLayout::GENERAL,&region);}
+                        else{d.cmd_copy_image_to_buffer(cb,slice.image,vk::ImageLayout::GENERAL,buffer,&region);}
+                    },
+                    ImageCommand::PlaneCopy{src,dst,height,old}=>{
+                        src.barrier(d,cb,true);dst.barrier(d,cb,old);
+                        let region=[vk::ImageCopy::default().src_subresource(src.layers()).dst_subresource(dst.layers())
+                            .extent(vk::Extent3D{width:src.width,height,depth:1})];
+                        d.cmd_copy_image(cb,src.image,vk::ImageLayout::GENERAL,dst.image,vk::ImageLayout::GENERAL,&region);
+                    },
                     ImageCommand::LineBuffer{slice,buffer,offset,x,width,upload,old}=>{
                         slice.barrier(d,cb,old);
                         let region=[vk::BufferImageCopy::default().buffer_offset(offset).image_subresource(slice.layers())
@@ -2633,7 +2706,7 @@ impl Store{
     /// must serialize CPU access and remapping across this operation.
     fn retail_xg_plan(&self,id:u64)->Result<crate::xg::CopyPlan>{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
-        if img.dimension.is_line()||img.samples!=1||img.microtile{return Err(Error::Invalid);}
+        if img.dimension.is_line()||img.dimension.is_mip_plane()||img.samples!=1||img.microtile{return Err(Error::Invalid);}
         let format=crate::retail_format::by_vk(img.format).ok_or(Error::Invalid)?;
         if img.texel!=u64::from(format.bytes){return Err(Error::Backend);}
         if img.dimension==Volume{crate::xg::CopyPlan::retail_volume(img.width,img.height,img.depth,format.dxgi)}else if img.depth>1{crate::xg::CopyPlan::retail_array(img.width,img.height,img.depth,format.dxgi)}else{crate::xg::CopyPlan::retail(img.width,img.height,format.dxgi)}.map_err(|_|Error::Invalid)
@@ -3095,7 +3168,7 @@ impl Store{
         if count==0||base.checked_add(count).is_none_or(|end|end>image.depth)||
             !image.usage.contains(required)||
             mip.1==0||mip.0.checked_add(mip.1).is_none_or(|end|end>image.dimension.mips())||(access==2&&mip.1!=1)||
-            !matches!((kind,image.dimension,image.samples),(8|12,Line{..},1)|(9|11|13|16,Plane,1)|(10,Volume,1)|(14|15,Plane,2|4|8))||
+            !matches!((kind,image.dimension,image.samples),(8|12,Line{..},1)|(9|11|13|16,Plane|MipPlane{..},1)|(10,Volume,1)|(14|15,Plane,2|4|8))||
             (matches!(kind,8|9|14)&&(image.depth!=1||base!=0||count!=1))||
             (kind==10&&(base!=0||count!=image.depth))||
             (matches!(kind,11|16)&&(base%6!=0||count%6!=0||(kind==11&&count!=6)||image.width!=image.height||access!=1))||
@@ -3129,7 +3202,7 @@ impl Store{
         let mut encoded=if dxgi==65{retail_view_selectors(mapping,[0,0,0,4]).map_err(|_|Error::Invalid)?}else{sw};
         if matches!(dxgi,86|87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
         let mut key=retail_native_view_range_key(id,image.width,image.height,image.depth,image.samples,kind,code,encoded,base,count).map_err(|_|Error::Invalid)?;
-        if image.dimension.is_line(){key[6]=mip.0 | ((mip.1-1)<<16);}
+        if image.dimension.is_line()||image.dimension.is_mip_plane(){key[6]=mip.0 | ((mip.1-1)<<16);}
         if image.retail_views.contains_key(&(key,access)){return Ok(key);}
         if image.retail_views.len()>=256{return Err(Error::Limit);}
         let component=|n:u32|match n{0=>vk::ComponentSwizzle::ZERO,1 if aspects!=vk::ImageAspectFlags::COLOR=>vk::ComponentSwizzle::A,1=>vk::ComponentSwizzle::ONE,4=>vk::ComponentSwizzle::R,5=>vk::ComponentSwizzle::G,6=>vk::ComponentSwizzle::B,7=>vk::ComponentSwizzle::A,_=>unreachable!()};
@@ -3142,7 +3215,7 @@ impl Store{
             .format(view_format).components(mapping).subresource_range(Self::image_range().base_mip_level(mip.0).level_count(mip.1).base_array_layer(if image.dimension==Volume{0}else{base}).layer_count(if image.dimension==Volume{1}else{count}).aspect_mask(aspect)).push_next(&mut usage),None)?};
         // Packed UAV metadata is real, but typed shader execution needs
         // explicit pack/unpack lowering. Do not expose it as a normalized UAV.
-        let descriptor=if !packed_uav && image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
+        let descriptor=if !packed_uav && !image.dimension.is_mip_plane() && image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
             use crate::retail_descriptor::{View,Resource,Dimension};
             Some(View::Image{resource:Resource{id,generation:id},dimension:if image.dimension.is_line(){Dimension::D1}else{Dimension::D2},
                 writable:access==2,arrayed:matches!(kind,12|13),format:image.format.as_raw() as u32,
@@ -3159,7 +3232,7 @@ impl Store{
         let image=self.images.get(&u64::from(key[0]))?;
         // Addressed tiled images are not coherent with guest CPU memory
         // during shader execution. Descriptor registration is not admission.
-        if image.microtile{return None;}
+        if image.microtile||image.dimension.is_mip_plane(){return None;}
         let pin=image.retail_views.get(&(*key,access))?;
         Some(crate::retail_vk_descriptor::Resolved{view:pin.descriptor?,native:crate::retail_vk_descriptor::NativeView::Image(pin.handle),pin:pin.clone()})
     }
@@ -3167,7 +3240,7 @@ impl Store{
         &self,key:&crate::descriptor::Key,access:u32
     )->Result<u64>{
         let id=u64::from(key[0]);
-        if self.images.get(&id).is_some_and(|img|img.microtile||(img.packed_storage&&access==2)){return Err(Error::Invalid);}
+        if self.images.get(&id).is_some_and(|img|img.microtile||img.dimension.is_mip_plane()||(img.packed_storage&&access==2)){return Err(Error::Invalid);}
         if let Some(view)=self.resolve_descriptor_view(key,access){return Ok(view.view.resource().id);}
         if self.images.get(&id).is_some_and(|img|img.retail_views.contains_key(&(*key,access))){return Ok(id);}
         if self.retail_image_key(id,access)?!=*key{

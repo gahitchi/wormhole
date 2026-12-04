@@ -669,13 +669,18 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
     return (!d->Alignment||d->Alignment==256)&&!(flags&~0x00300004u)&&
         (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
-static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
-    if(!typed_xg_query_desc(desc))return E_NOTIMPL;
-    uint8_t b[36],result[16];
+static int typed_mip_plane(const D3D12_RESOURCE_DESC *d){
+    return typed_xg_query_desc(d)&&d->MipLevels>1&&d->DepthOrArraySize<=64;
+}
+static void typed_xg_wire(uint8_t b[36],const D3D12_RESOURCE_DESC *desc){
     wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
     wh_put32(b+8,desc->DepthOrArraySize);wh_put32(b+12,desc->MipLevels);
     wh_put32(b+16,(UINT)desc->Format);wh_put32(b+20,(UINT)desc->Layout);
     wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
+}
+static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
+    if(!typed_xg_query_desc(desc))return E_NOTIMPL;
+    uint8_t b[36],result[16];typed_xg_wire(b,desc);
     HRESULT hr=status(wh_rpc_call(&d->rpc,92,b,sizeof(b),result,sizeof(result)));
     if(FAILED(hr))return hr;
     unsigned texel=0,components=0;if(!retail_metadata_format(desc->Format,&texel,&components))return E_INVALIDARG;
@@ -792,7 +797,7 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
-    if(texture_native_plane(desc)){
+    if(texture_native_plane(desc)||typed_mip_plane(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         if((state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
            (state&&!(state&~shader)&&!(desc->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)))return 1;
@@ -1107,6 +1112,16 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!heap||!desc)return E_INVALIDARG;
+    if(typed_mip_plane(desc)){
+        if(flags||clear||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
+           heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
+           !texture_state_with_resolve(desc,state,0))return E_NOTIMPL;
+        Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
+        uint8_t b[36],result[8];typed_xg_wire(b,desc);
+        hr=status(wh_rpc_call(&d->rpc,93,b,sizeof(b),result,8));if(FAILED(hr)){free(r);return hr;}
+        init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;*out=r;
+        fprintf(stderr,"G03 MIP_PLANE_COMMITTED format=%u layers=%u mips=%u\n",(UINT)desc->Format,desc->DepthOrArraySize,desc->MipLevels);return S_OK;
+    }
     if(retail_xg_desc(desc)){
         // Committed native-owned texture: no guest pointer or aliased tile
         // bytes are exposed. Transfers use the normal linear footprint API.
@@ -3252,12 +3267,44 @@ static void copy_line(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,cons
     D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
     image_record(l,im,buf,words,state,state);
 }
+static int plane_sub_extent(const Resource *r,UINT index,UINT *w,UINT *h){
+    if(!typed_mip_plane(&r->desc)||r->xg_addressed||index>=(UINT)r->desc.MipLevels*r->desc.DepthOrArraySize)return 0;
+    UINT m=index%r->desc.MipLevels;
+    *w=(UINT)(r->desc.Width>>m);if(!*w)*w=1;
+    *h=r->desc.Height>>m;if(!*h)*h=1;
+    return 1;
+}
+static void copy_mip_plane(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,const D3D12_TEXTURE_COPY_LOCATION *src){
+    Resource *from=(Resource *)src->pResource,*to=(Resource *)dst->pResource;
+    if(src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX){
+        UINT sw,sh,dw,dh;
+        if(!plane_sub_extent(from,src->SubresourceIndex,&sw,&sh)||!plane_sub_extent(to,dst->SubresourceIndex,&dw,&dh)||
+           sw!=dw||sh!=dh||from->desc.Format!=to->desc.Format){l->error=E_INVALIDARG;return;}
+        uint64_t words[]={15,to->id,from->id,dst->SubresourceIndex,src->SubresourceIndex,0};
+        image_record(l,to,from,words,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_DEST);return;
+    }
+    const int upload=src->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const D3D12_TEXTURE_COPY_LOCATION *linear=upload?src:dst,*sub=upload?dst:src;
+    Resource *im=(Resource *)sub->pResource,*buf=(Resource *)linear->pResource;
+    UINT w,h,texel=color_texel(im->desc.Format);
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&linear->PlacedFootprint;
+    if(linear->Type!=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT||sub->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||
+       !plane_sub_extent(im,sub->SubresourceIndex,&w,&h)||!texel||buf->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
+       buf->backing||buf->retail_addressed||(!buf->placed&&buf->heap.Type!=(upload?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK))||
+       p->Footprint.Format!=im->desc.Format||p->Footprint.Width!=w||p->Footprint.Height!=h||p->Footprint.Depth!=1||
+       p->Offset%512||p->Footprint.RowPitch%256||p->Footprint.RowPitch<(uint64_t)w*texel||
+       !range(buf,p->Offset,(uint64_t)p->Footprint.RowPitch*(h-1)+(uint64_t)w*texel)){l->error=E_INVALIDARG;return;}
+    uint64_t words[]={upload?14:13,im->id,buf->id,p->Offset,p->Footprint.RowPitch,sub->SubresourceIndex};
+    D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
+    image_record(l,im,buf,words,state,state);
+}
 static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *region){
     if(!src||!dst||y||z){l->error=E_NOTIMPL;return;}
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
     if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
     if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){copy_line(l,dst,x,src,region);return;}
     if(x||region){l->error=E_NOTIMPL;return;}
+    if(typed_mip_plane(&a->desc)||typed_mip_plane(&b->desc)){copy_mip_plane(l,dst,src);return;}
     if((a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&a->desc.DepthOrArraySize>1)||
        (b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&b->desc.DepthOrArraySize>1)){l->error=E_NOTIMPL;return;}
     if(src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&src->SubresourceIndex==0&&(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D||a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D)){
@@ -3285,7 +3332,7 @@ static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,U
 static void WINAPI copy_resource(List *l,Resource *dst,Resource *src){
     Device *d=l->obj.parent;
     if(!child(dst?&dst->obj:NULL,d,RES)||!child(src?&src->obj:NULL,d,RES)||dst==src||
-       (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&
+       (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&!typed_mip_plane(&dst->desc)&&
         (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||(dst->desc.DepthOrArraySize<=1&&!retail_linear_desc(&dst->desc)&&!retail_linear_desc(&src->desc))||dst->desc.MipLevels!=1))||
        src->desc.Dimension!=dst->desc.Dimension||src->desc.DepthOrArraySize!=dst->desc.DepthOrArraySize||
        dst->desc.MipLevels!=src->desc.MipLevels||dst->desc.SampleDesc.Count!=1||src->desc.SampleDesc.Count!=1||
@@ -3358,7 +3405,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             }
             if(bound!=op->words[5])fatal("multi-root binding count mismatch");
         }
-        if(op->words[0]==5||op->words[0]==7||op->words[0]==10){
+        if(op->words[0]==5||op->words[0]==7||op->words[0]==10||op->words[0]==15){
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
             if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
             if(states[s]!=(op->words[0]==7?D3D12_RESOURCE_STATE_RESOLVE_SOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE))fatal("source image state mismatch");
@@ -5181,7 +5228,7 @@ static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI
         return retail_image_record(d,r,access==1?18:19,format,record);
     uint8_t input[40];wh_put64(input,r->id);wh_put32(input+8,access);wh_put32(input+12,(UINT)format);wh_put32(input+16,mapping);wh_put32(input+20,kind);wh_put32(input+24,base);wh_put32(input+28,count);
     wh_put32(input+32,mip);wh_put32(input+36,levels);
-    HRESULT hr=status(wh_rpc_call(&d->rpc,61,input,(kind==8||kind==12)?40:32,(uint8_t *)record,32));
+    HRESULT hr=status(wh_rpc_call(&d->rpc,61,input,(kind==8||kind==12||r->desc.MipLevels>1)?40:32,(uint8_t *)record,32));
     if(SUCCEEDED(hr)){
         hr=register_native_view_owner(d,r);
         fprintf(stderr,"V07 NATIVE_VIEW_CREATED format=%u kind=%u access=%u samples=%u execution_qualified=0\n",(UINT)format,kind,access,r->desc.SampleDesc.Count);fflush(stderr);
@@ -5204,8 +5251,8 @@ static void WINAPI retail_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_
                 else{inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE1DARRAY;inferred.Texture1DArray.MipLevels=r->desc.MipLevels;inferred.Texture1DArray.ArraySize=r->desc.DepthOrArraySize;}
             }else if(r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D){inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE3D;inferred.Texture3D.MipLevels=1;}
             else if(r->desc.SampleDesc.Count>1)inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DMS;
-            else if(r->desc.DepthOrArraySize>1){inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;inferred.Texture2DArray.MipLevels=1;inferred.Texture2DArray.ArraySize=r->desc.DepthOrArraySize;}
-            else{inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;inferred.Texture2D.MipLevels=1;}
+            else if(r->desc.DepthOrArraySize>1){inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;inferred.Texture2DArray.MipLevels=r->desc.MipLevels;inferred.Texture2DArray.ArraySize=r->desc.DepthOrArraySize;}
+            else{inferred.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;inferred.Texture2D.MipLevels=r->desc.MipLevels;}
             desc=&inferred;
         }
         UINT kind=0,base=0,count=r->desc.DepthOrArraySize,mip=0,levels=1;int valid=0;
@@ -5215,9 +5262,9 @@ static void WINAPI retail_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_
             case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
                 kind=12;mip=desc->Texture1DArray.MostDetailedMip;levels=desc->Texture1DArray.MipLevels;valid=desc->Texture1DArray.ResourceMinLODClamp==0;
                 base=desc->Texture1DArray.FirstArraySlice;count=desc->Texture1DArray.ArraySize;break;
-            case D3D12_SRV_DIMENSION_TEXTURE2D:kind=9;valid=retail_full_mip(desc->Texture2D.MostDetailedMip,desc->Texture2D.MipLevels,desc->Texture2D.ResourceMinLODClamp)&&
+            case D3D12_SRV_DIMENSION_TEXTURE2D:kind=9;mip=desc->Texture2D.MostDetailedMip;levels=desc->Texture2D.MipLevels;valid=desc->Texture2D.ResourceMinLODClamp==0&&
                 (desc->Texture2D.PlaneSlice==0||((desc->Format==(DXGI_FORMAT)22||desc->Format==(DXGI_FORMAT)47)&&desc->Texture2D.PlaneSlice==1));break;
-            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:kind=13;valid=retail_full_mip(desc->Texture2DArray.MostDetailedMip,desc->Texture2DArray.MipLevels,desc->Texture2DArray.ResourceMinLODClamp)&&retail_layer_range(r->desc.DepthOrArraySize,desc->Texture2DArray.FirstArraySlice,desc->Texture2DArray.ArraySize)&&
+            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:kind=13;mip=desc->Texture2DArray.MostDetailedMip;levels=desc->Texture2DArray.MipLevels;valid=desc->Texture2DArray.ResourceMinLODClamp==0&&retail_layer_range(r->desc.DepthOrArraySize,desc->Texture2DArray.FirstArraySlice,desc->Texture2DArray.ArraySize)&&
                 (desc->Texture2DArray.PlaneSlice==0||((desc->Format==(DXGI_FORMAT)22||desc->Format==(DXGI_FORMAT)47)&&desc->Texture2DArray.PlaneSlice==1));base=desc->Texture2DArray.FirstArraySlice;count=desc->Texture2DArray.ArraySize;break;
             case D3D12_SRV_DIMENSION_TEXTURECUBE:kind=11;count=6;valid=retail_full_mip(desc->TextureCube.MostDetailedMip,desc->TextureCube.MipLevels,desc->TextureCube.ResourceMinLODClamp);break;
             case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:kind=16;base=desc->TextureCubeArray.First2DArrayFace;valid=retail_full_mip(desc->TextureCubeArray.MostDetailedMip,desc->TextureCubeArray.MipLevels,desc->TextureCubeArray.ResourceMinLODClamp)&&retail_cube_range(r->desc.DepthOrArraySize,base,desc->TextureCubeArray.NumCubes,&count);break;
@@ -5249,8 +5296,8 @@ static void WINAPI retail_uav(Device *d,Resource *r,Resource *counter,const D3D1
         switch(desc->ViewDimension){
             case D3D12_UAV_DIMENSION_TEXTURE1D:kind=8;mip=desc->Texture1D.MipSlice;valid=1;break;
             case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:kind=12;mip=desc->Texture1DArray.MipSlice;base=desc->Texture1DArray.FirstArraySlice;count=desc->Texture1DArray.ArraySize;valid=1;break;
-            case D3D12_UAV_DIMENSION_TEXTURE2D:kind=9;valid=!desc->Texture2D.MipSlice&&!desc->Texture2D.PlaneSlice;break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:kind=13;base=desc->Texture2DArray.FirstArraySlice;count=desc->Texture2DArray.ArraySize;valid=!desc->Texture2DArray.MipSlice&&!desc->Texture2DArray.PlaneSlice&&retail_layer_range(r->desc.DepthOrArraySize,base,count);break;
+            case D3D12_UAV_DIMENSION_TEXTURE2D:kind=9;mip=desc->Texture2D.MipSlice;valid=!desc->Texture2D.PlaneSlice;break;
+            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:kind=13;base=desc->Texture2DArray.FirstArraySlice;count=desc->Texture2DArray.ArraySize;mip=desc->Texture2DArray.MipSlice;valid=!desc->Texture2DArray.PlaneSlice&&retail_layer_range(r->desc.DepthOrArraySize,base,count);break;
             case D3D12_UAV_DIMENSION_TEXTURE3D:kind=10;valid=!desc->Texture3D.MipSlice&&!desc->Texture3D.FirstWSlice&&(desc->Texture3D.WSize==r->desc.DepthOrArraySize||desc->Texture3D.WSize==UINT32_MAX);break;
             default:break;
         }

@@ -327,6 +327,9 @@ pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const
 // New opcode is opt-in and does not change the existing graphics ABI.
 /// General guest backing requirements, deliberately independent of native
 /// image creation and backing-coherence admission.
+pub fn typed_xg_create(id:u64,desc:crate::xg::TypedLayout,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.typed_xg_create(desc,None))?;Ok(())})
+}
 pub fn typed_xg_requirements(id:u64,desc:crate::xg::TypedLayout,out:&mut [u64;2])->i32{
     status(||{*out=metadata_call(id,|_|desc.requirements()
         .map(|(bytes,align)|[bytes,align]).map_err(|why|{
