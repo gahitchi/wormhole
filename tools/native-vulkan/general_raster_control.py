@@ -413,6 +413,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 rows=[(0,7,t0,0,0),(0,8,t1,0,0),(0,9,c0,0,16),(0,10,c1,0,16)]
                 for bad in [rows[:-1],rows+[rows[0]],[(0,7,t0,0,0),(0,11,t1,0,0),*rows[2:]]]:
                     array_draw(bad,expected=-1)
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
                 colors(blue,blue)
                 array_draw(rows)
                 colors(red,red)
