@@ -52,9 +52,13 @@ cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked -
 mkdir "$out/guest"
 x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$out/guest/d3d12_xs.dll"
 sha256sum "$CARGO_TARGET_DIR/release/native-host" "$CARGO_TARGET_DIR/release/wormhole-vulkan" "$out/guest/d3d12_xs.dll" > "$out/binaries.sha256"
-python3 tools/native-vulkan/general_raster_control.py --out "$out/render" --host "$CARGO_TARGET_DIR/release/wormhole-vulkan"
+cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-input-wire-test.c -o "$out/guest/input-wire"
+"$out/guest/input-wire" "$out/guest/named-input.bin" | tee "$out/input-wire.log"
+sparse_args=()
+if [[ ${WH_QUALIFY_SPARSE_INPUT:-0} == 1 ]]; then sparse_args+=(--sparse-input); fi
+python3 tools/native-vulkan/general_raster_control.py --out "$out/render" --host "$CARGO_TARGET_DIR/release/wormhole-vulkan" --guest-input-layout "$out/guest/named-input.bin" "${sparse_args[@]}"
 python3 - "$out/render" "$device" <<'PY'
-import json, pathlib, re, sys
+import json, os, pathlib, re, sys
 root, device = pathlib.Path(sys.argv[1]), sys.argv[2]
 r = json.loads((root / "receipt.json").read_text())
 assert r["scope"] == "synthetic_vulkan_raster_matrix"
@@ -64,9 +68,16 @@ expected = dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_d
                 additional_control_draws=21,additional_control_pixels=1344,
                 wire_draws=3,wire_pixels=192,wire_negatives=18,
                 ordered_draws=3,ordered_pixels=192,ordered_split_rejections=3,
+                input_runtime_draws=2,input_runtime_pixels=64,input_runtime_negatives=5,
+                input_rpc_draws=1,input_rpc_pixels=64,input_rpc_negatives=3,
+                named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
+                input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
+                placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
                 validation_errors=0)
 for k, v in expected.items():
     assert r[k] == v, (k, r[k], v)
+sparse = int(os.environ.get("WH_QUALIFY_SPARSE_INPUT","0") == "1")
+assert (r["sparse_input_draws"],r["sparse_input_pixels"],r["sparse_input_negatives"]) == (sparse,64*sparse,3*sparse)
 logs = list(root.glob("s*-t*/*render.log"))
 assert len(logs) == 9, logs
 vendor, product = device.split(":")
@@ -78,4 +89,5 @@ for log in logs:
 print("V07 GENERAL_ENGINE_HARDWARE PASS device=" + device + " draws=48 pixels=3072 validation_errors=0")
 PY
 echo "Receipt: $out/render/receipt.json"
+echo "Input resource controls: placed=required sparse=${WH_QUALIFY_SPARSE_INPUT:-0}"
 echo "Hardware synthetic qualification only: retail shader translation, Wine guest execution and title launch are separate gates."
