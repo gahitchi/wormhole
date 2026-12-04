@@ -141,6 +141,20 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let code=p::retail_input_specialize(id,u64_at(b,0),&b[8..],&mut pipeline);
             result(code,pipeline.to_le_bytes().to_vec())
         },
+        // Active depth/stencil PSO: legacy 11 state words, 14 depth words,
+        // named-layout byte count, layout bytes (optional), exact shaders.
+        104 if (119..=3*1024*1024+3200).contains(&b.len())=>{
+            let size=u32_at(b,100) as usize;
+            if (size!=0&&!(108..=3084).contains(&size))||104+size>=b.len(){return Err(INVALID);}
+            let state=std::array::from_fn(|i|u32_at(b,i*4));
+            let depth=std::array::from_fn(|i|u32_at(b,44+i*4));
+            let mut pipeline=0;
+            let code=p::retail_depth_pipeline_create(id,&b[104+size..],state,depth,&b[104..104+size],&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
+        105 if b.len()==16=>result(p::retail_depth_clear(id,u64_at(b,0),f32::from_bits(u32_at(b,8)),u32_at(b,12)),vec![]),
+        106 if (88..=1880).contains(&b.len())&&u32_at(b,12)==0=>
+            result(p::retail_depth_draw(id,u64_at(b,0),u32_at(b,8),&b[16..]),vec![]),
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
