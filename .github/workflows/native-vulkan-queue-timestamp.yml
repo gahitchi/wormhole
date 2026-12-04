@@ -67,6 +67,8 @@ jobs:
           python3 -B -m unittest discover -s tools/native-vulkan -p test_plan_xmem_bridge.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_cooperative_xmem_bridge.py
           python3 -B -m unittest discover -s tools/native-vulkan -p test_observe_v07_timestamp.py
+          "$cc" -std=c11 -O2 -Wall -Wextra -Werror -municode "$f/wine-vm-remote-control.c" -o "$RUNNER_TEMP/wine-vm-remote-control.exe"
+          python3 -B -m unittest discover -s tools/native-vulkan -p test_inspect_pe_data_refs.py -v
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-queue-timestamp-guest.c" -luuid -o "$RUNNER_TEMP/xbox-queue-timestamp-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/xbox-typed-compute-guest.c" -luuid -o "$RUNNER_TEMP/xbox-typed-compute-guest.exe"
           "$cc" -std=c11 -O2 -Wall -Wextra -Werror "$f/cpu-clzero-test.c" -o "$RUNNER_TEMP/cpu-clzero-test.exe"
