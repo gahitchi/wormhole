@@ -2120,16 +2120,16 @@ fn retail_root(root:&[u8])->Result<(u32,u32,u32)> {
 // Check the small reflected resource contract before creating driver objects.
 // The pinned local inputs must also pass spirv-val; this is not a full validator.
 fn raster_inventory(words:&[u32],model:u32)->Result<crate::shader_reflection::Inventory>{
-    let inventory=crate::shader_reflection::reflect(words,model)?;
+    let inventory=crate::shader_reflection::reflect_graphics(words,model)?;
     if inventory.push_constants{return Err("raster push constants need explicit ABI".into());}
     // Physical device features are independently checked at pipeline creation.
     // Admit known indexing capabilities structurally; check exact device
-    // feature support before creating a native pipeline. Runtime arrays
-    // still require a separately defined bindless resource ABI.
+    // feature support before creating a native pipeline. Unsized arrays
+    // require a finite root table extent or a separate heap-capacity ABI.
     let mut i=5;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
-        if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|49|5301|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
+        if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|49|5301|5302|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
             return Err("unsupported raster capability".into());
         }
         i+=n;
@@ -2149,6 +2149,7 @@ fn indexing_capability_supported(cap:u32,core:&vk::PhysicalDeviceFeatures,f12:&v
             f12.shader_sampled_image_array_non_uniform_indexing|
             f12.shader_storage_buffer_array_non_uniform_indexing|
             f12.shader_storage_image_array_non_uniform_indexing,
+        5302=>f12.runtime_descriptor_array,
         5306=>f12.shader_uniform_buffer_array_non_uniform_indexing,
         5307=>f12.shader_sampled_image_array_non_uniform_indexing,
         5308=>f12.shader_storage_buffer_array_non_uniform_indexing,
@@ -2260,6 +2261,8 @@ impl RetailRaster{
                 }
             }
             let plan=crate::rootsig::descriptor_array_plan(&signature,&uses)?;
+            let runtime_count=uses.iter().filter(|(_,count)|*count==0).count();
+            if runtime_count>0{println!("V07 GRAPHICS_RUNTIME_DESCRIPTOR_PLAN bindings={runtime_count} elements={}",plan.len());}
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
@@ -2811,7 +2814,10 @@ mod retail_raster_tests{
         w.extend([(2<<16)|17,29]);
         assert!(validate_raster_indexing(&w,4,&core,&f12).is_err());
         w.pop();w.push(5302);
-        assert!(raster_inventory(&w,4).is_err());
+        assert!(raster_inventory(&w,4).is_ok());
+        assert!(validate_raster_indexing(&w,4,&core,&f12).is_err());
+        let f12=f12.runtime_descriptor_array(true);
+        assert!(validate_raster_indexing(&w,4,&core,&f12).is_ok());
     }
     #[test]fn retail_keys_are_distinct_and_exact(){
         let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey::legacy(color,depth_stencil))).collect();

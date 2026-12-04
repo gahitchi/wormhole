@@ -136,3 +136,15 @@ sampling is conservative: no linear filtering or static border sampler is
 permitted anywhere in the draw until shader-specific sampler pairing is
 proven. Native format sampling support is queried on the selected device.
 The title observer records completed integer-sampled draws separately.
+
+## Runtime-sized shader descriptor arrays
+
+Graphics reflection preserves the element type of OpTypeRuntimeArray and
+resolves its capacity from a unique finite original root-signature range.
+The existing complete native descriptor snapshot materializes that exact
+extent. Vulkan runtimeDescriptorArray support is negotiated and checked.
+Compute reflection remains strict. Nested runtime arrays, non-table sources,
+unbounded root ranges, and snapshots beyond the existing 128-element wire
+budget are rejected. This is a bounded runtime-array path, not complete
+unbounded bindless heap or direct-indexed heap support. No shader replacement
+or invented descriptor count is used.

@@ -245,6 +245,31 @@ pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<D
     let counted:Vec<_>=uses.iter().copied().map(|u|(u,1)).collect();
     descriptor_array_plan(signature,&counted)
 }
+/// A runtime-sized SPIR-V descriptor array can use a fixed Vulkan layout
+/// only when its original root signature supplies a unique finite extent.
+/// An unbounded D3D range is NOT assigned a guessed capacity.
+pub fn runtime_descriptor_extent(signature:&Signature,u:DescriptorUse)->Result<u32,String>{
+    if u.stage>7||!signature.stage_allowed(u.stage){return Err("runtime descriptor stage denied".into());}
+    let mut result=None;
+    for p in &signature.parameters{
+        if !visible(p.visibility,u.stage){continue;}
+        let Binding::Table(ranges)=&p.binding else{continue;};
+        for r in ranges{
+            if range_class(r.kind)!=Some(u.kind.class())||r.space!=u.space||u.register<r.register{continue;}
+            let delta=u.register-r.register;
+            if r.count!=u32::MAX&&delta>=r.count{continue;}
+            if result.is_some(){return Err("ambiguous runtime descriptor range".into());}
+            if r.count==u32::MAX{return Err("unbounded root range requires actual heap capacity ABI".into());}
+            // A shader starting at the middle of a range sees the remainder.
+            result=Some(r.count-delta);
+        }
+    }
+    let count=result.ok_or("runtime descriptor has no finite root table range")?;
+    if count==0||count>128{return Err("runtime descriptor exceeds current snapshot budget".into());}
+    if !matches!(signature.resolve_register(u.kind.class(),u.space,u.register,u.stage)?,
+        Some(BindingLocation::Table{..})){return Err("runtime descriptor source is not a table".into());}
+    Ok(count)
+}
 /// Expand finite reflected descriptor arrays into exact logical table slots.
 /// The physical coordinate remains unchanged; only the array element varies.
 /// All stages sharing a physical binding must declare the same extent.
@@ -259,7 +284,8 @@ pub fn descriptor_array_plan(signature:&Signature,uses:&[(DescriptorUse,u32)])->
     let mut logical=std::collections::BTreeSet::new();
     let mut extents=BTreeMap::new();
     let mut expanded=0u32;
-    for &(u,count) in uses{
+    for &(u,declared_count) in uses{
+        let count=if declared_count==0{runtime_descriptor_extent(signature,u)?}else{declared_count};
         expanded=expanded.checked_add(count).filter(|n|*n<=256).ok_or("descriptor element budget")?;
         if count==0||count>128{return Err("invalid descriptor array extent".into());}
         if extents.insert((u.set,u.binding),count).is_some_and(|old|old!=count){return Err("descriptor array extent mismatch across stages".into());}
@@ -349,7 +375,12 @@ mod descriptor_plan_tests {
         assert_eq!(p.iter().map(|b|(b.binding,b.array_element,b.register,b.source)).collect::<Vec<_>>(),
             (0..4).map(|i|(30,i,1+i,BindingLocation::Table{parameter:2,descriptor:8+i,flags:0})).collect::<Vec<_>>());
         assert!(descriptor_array_plan(&s,&[(u,5)]).is_err());
-        assert!(descriptor_array_plan(&s,&[(u,0)]).is_err());
+        assert_eq!(descriptor_array_plan(&s,&[(u,0)]).unwrap(),p);
+        assert_eq!(runtime_descriptor_extent(&s,DescriptorUse{register:2,..u}).unwrap(),3);
+        let mut unbounded=s.clone();
+        if let Binding::Table(ranges)=&mut unbounded.parameters[2].binding{ranges[0].count=u32::MAX;ranges[1].offset=12;}
+        assert!(descriptor_array_plan(&unbounded,&[(u,0)]).is_err());
+        assert!(runtime_descriptor_extent(&s,DescriptorUse{register:5,..u}).is_err());
         assert!(descriptor_array_plan(&s,&[(u,2),(use_at(5,ReadBuffer,2,31),1)]).is_err());
         assert!(descriptor_array_plan(&s,&[(use_at(1,ReadBuffer,0,20),2)]).is_err());
         s.parameters[2].visibility=0;

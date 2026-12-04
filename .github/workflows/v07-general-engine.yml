@@ -24,6 +24,7 @@ on:
       - v07/real-title-pipeline-replay
       - v07/real-title-addressed-execution
       - v07/real-title-graphics-storage-images
+      - v07/real-title-runtime-descriptor-arrays
   workflow_dispatch:
 permissions:
   contents: read

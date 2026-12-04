@@ -12,10 +12,18 @@ pub(crate) struct Binding{pub set:u32,pub binding:u32,pub kind:DescriptorKind,pu
 #[derive(Debug)]
 pub(crate) struct Inventory{pub bindings:Vec<Binding>,pub push_constants:bool}
 #[derive(Clone,Copy,Debug)]
-enum Type{Int(bool),Float,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sampler,Combined,Array(u32,u32),RuntimeArray}
+enum Type{Int(bool),Float,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sampler,Combined,Array(u32,u32),RuntimeArray(u32)}
 #[derive(Default)]
 struct Decorations{set:Option<u32>,binding:Option<u32>,block:bool,buffer_block:bool,readonly:bool}
 pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
+    reflect_impl(words,model,false)
+}
+/// Graphics may resolve an unsized descriptor array against an explicitly
+/// finite root range. Count zero means runtime-sized, never an empty array.
+pub(crate) fn reflect_graphics(words:&[u32],model:u32)->Result<Inventory>{
+    reflect_impl(words,model,true)
+}
+fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool)->Result<Inventory>{
     if words.len()<5||words.len()>262144||words[0]!=0x07230203||
         words[1]<0x00010000||words[1]>0x00010600||words[1]&0xff0000ff!=0||
         words[3]==0||words[3]>1048576||words[4]!=0{return Err("invalid resource reflection header".into());}
@@ -46,7 +54,7 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
             26 if n==2=>ty(a[1],Type::Sampler)?,
             27 if n==3=>ty(a[1],Type::Combined)?,
             28 if n==4=>ty(a[1],Type::Array(a[2],a[3]))?,
-            29 if n==3=>ty(a[1],Type::RuntimeArray)?,
+            29 if n==3=>ty(a[1],Type::RuntimeArray(a[2]))?,
             30 if n>=2=>ty(a[1],Type::Struct((n-2) as u32))?,
             32 if n==4=>ty(a[1],Type::Pointer(a[2],a[3]))?,
             43 if n==4=>{if !id(a[2])||constants.insert(a[2],(a[1],a[3])).is_some(){return Err("invalid resource constant".into());}},
@@ -85,8 +93,8 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
         let Some(&Type::Pointer(actual,mut base))=types.get(&pointer)else{return Err("missing resource pointer".into());};
         if actual!=storage{return Err("resource pointer storage mismatch".into());}
         let mut count=1u32;
-        // A runtime array is not a finite descriptor inventory. Fixed arrays
-        // are reflected, but callers must explicitly support descriptor_count.
+        // Unsized descriptor arrays retain their element type and use a
+        // zero extent sentinel. Nested runtime arrays remain unsupported.
         for depth in 0..=4{
             match types.get(&base){
                 Some(&Type::Array(element,length))=>{
@@ -95,7 +103,12 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
                     if !matches!(types.get(&integer),Some(Type::Int(_)))||n==0{return Err("invalid descriptor array length".into());}
                     count=count.checked_mul(n).filter(|n|*n<=4096).ok_or("descriptor array budget")?;base=element;
                 },
-                Some(Type::RuntimeArray)=>return Err("runtime descriptor array requires explicit bindless ABI".into()),
+                Some(&Type::RuntimeArray(element))=>{
+                    if !allow_runtime||depth!=0||matches!(types.get(&element),Some(Type::Array(..)|Type::RuntimeArray(..))){
+                        return Err("runtime descriptor array requires explicit bindless ABI".into());
+                    }
+                    base=element;count=0;break;
+                },
                 _=>break,
             }
         }

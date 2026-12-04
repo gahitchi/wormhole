@@ -465,7 +465,8 @@ impl Context {
     let graphics_indexing=retail_raster||needs_graphics_translation;
     let enabled_indexing=graphics_indexing&&f12_inventory.descriptor_indexing==vk::TRUE;
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
-        .descriptor_indexing(needs_images||enabled_indexing).runtime_descriptor_array(needs_images)
+        .descriptor_indexing(needs_images||enabled_indexing)
+        .runtime_descriptor_array(needs_images||(graphics_indexing&&f12_inventory.runtime_descriptor_array==vk::TRUE))
         .shader_uniform_buffer_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_uniform_buffer_array_non_uniform_indexing==vk::TRUE)
         .shader_sampled_image_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_sampled_image_array_non_uniform_indexing==vk::TRUE)
         .shader_storage_buffer_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_storage_buffer_array_non_uniform_indexing==vk::TRUE)
