@@ -3433,6 +3433,22 @@ mod retail_microtile_controls {
             assert_eq!(s.retail_xg_read(image,&vec![0xa7;4096])?,expected);
             s.image_destroy(image)?;
             println!("V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6");
+            assert!(s.retail_typed_microtile_create(1280,720,67,0x00300004).is_err());
+            let image=s.retail_typed_microtile_create(1280,720,67,0x00300000)?;
+            let plan=crate::xg::CopyPlan::typed_microtile(1280,720,67,0x00300000).unwrap();
+            let linear=(0..plan.linear_bytes).map(|i|(i.wrapping_mul(37)%251) as u8).collect::<Vec<_>>();
+            let mut input=vec![0x51;plan.source_bytes as usize];
+            let mut expected=vec![0xa7;plan.source_bytes as usize];
+            plan.retile(&linear,&mut input).unwrap();
+            plan.retile(&linear,&mut expected).unwrap();
+            let key=s.retail_native_view(image,1,67,5768,9,None,(0,1))?;
+            assert_eq!((key[1]>>20)&511,132);
+            assert!(s.retail_native_view(image,2,67,5768,9,None,(0,1)).is_err());
+            s.retail_microtile_upload(image,&input)?;
+            assert_eq!(s.retail_microtile_read(image,&vec![0xa7;input.len()])?,expected);
+            assert!(s.retail_xg_plan(image).is_err());
+            s.image_destroy(image)?;
+            println!("V07 PACKED_HDR_MICROTILE_TRANSFER PASS width=1280 height=720 bytes=3686400");
             Ok(())
         }).unwrap();
         context.close().unwrap();

@@ -1107,14 +1107,18 @@ typedef struct {
 _Static_assert(offsetof(PackedHdrAddressSrv,address)==0x28,"address SRV ABI");
 typedef void (WINAPI *PackedHdrSrv)(void *,const D3D12_RESOURCE_DESC *,const PackedHdrAddressSrv *,D3D12_CPU_DESCRIPTOR_HANDLE);
 static int packed_hdr_address_control(void *dev){
-    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3,.Height=2,
+    for(unsigned micro=0;micro<=1;micro++){
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=micro?1280:3,.Height=micro?720:2,
         .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R9G9B9E5_SHAREDEXP,.SampleDesc={1,0},
-        .Layout=(D3D12_TEXTURE_LAYOUT)261,.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
+        .Layout=(D3D12_TEXTURE_LAYOUT)(micro?258:261),.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
     D3D12_RESOURCE_ALLOCATION_INFO info={0};
     CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
-    CHECK(info.SizeInBytes==4096&&info.Alignment==4096);
-    void *base=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-    CHECK(base&&((uintptr_t)base%4096)==0&&(uintptr_t)base<(UINT64_C(1)<<48));
+    CHECK(info.SizeInBytes==(micro?3686400:4096)&&info.Alignment==(micro?256:4096));
+    void *allocation=VirtualAlloc(NULL,info.SizeInBytes+256,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(allocation);
+    void *base=(unsigned char *)allocation+(micro?256:0);
+    CHECK(((uintptr_t)base%info.Alignment)==0&&(uintptr_t)base<(UINT64_C(1)<<48));
+    if(micro)CHECK((uintptr_t)base%4096!=0);
     void *heap=NULL,*image=NULL;
     D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
     CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
@@ -1126,6 +1130,7 @@ static int packed_hdr_address_control(void *dev){
     uint32_t words[8];memcpy(words,(const void *)handle.ptr,sizeof(words));
     CHECK(words[0]==(uint32_t)(sd.address>>8)&&((words[1]>>20)&511u)==132u);
     CHECK((words[3]>>28)==9u&&(words[3]&4095u)==(4u|(5u<<3)|(6u<<6)|(1u<<9)));
+    CHECK(((words[3]>>20)&31u)==(micro?2u:5u));
     CHECK(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)base,&rd,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
     D3D12_CPU_DESCRIPTOR_HANDLE native={.ptr=handle.ptr+32};
     METHOD(dev,18,NativeColorSrv)(dev,image,&sd.view,native);
@@ -1134,7 +1139,9 @@ static int packed_hdr_address_control(void *dev){
     CHECK((words[3]&4095u)==(4u|(5u<<3)|(6u<<6)|(1u<<9)));
     CHECK(!METHOD(heap,2,Release)(heap));
     CHECK(!METHOD(image,2,Release)(image));
-    CHECK(VirtualFree(base,0,MEM_RELEASE));
+    CHECK(VirtualFree(allocation,0,MEM_RELEASE));
+    if(micro)puts("V07 GUEST PACKED_HDR_MICROTILE PASS width=1280 height=720 bytes=3686400 alignment=256 swizzle=2");
+    }
     puts("V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one");
     return 0;
 }

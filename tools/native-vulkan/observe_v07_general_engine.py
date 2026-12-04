@@ -79,6 +79,7 @@ def hardware_inputs(hardware, checkout, revision):
     hdr=hardware/"packed-hdr.log"
     ht=hdr.read_text(errors="replace")
     require(ht.splitlines().count("V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6")==1,"missing packed HDR hardware marker")
+    require(ht.splitlines().count("V07 PACKED_HDR_MICROTILE_TRANSFER PASS width=1280 height=720 bytes=3686400")==1,"missing packed HDR microtile hardware marker")
     require("Vulkan validation ERROR" not in ht and re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",ht),"packed HDR device or validation failure")
     r=load(hardware/"render/receipt.json")
     expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
@@ -143,7 +144,8 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
             marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
             guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
                 "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600",
-                "V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one"),
+                "V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one",
+                "V07 GUEST PACKED_HDR_MICROTILE PASS width=1280 height=720 bytes=3686400 alignment=256 swizzle=2"),
             host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
             guard=old.sample,timeout=180)
     except Exception:
