@@ -330,7 +330,7 @@ impl GraphicsPhysicalBindings{
                     [[2,0,register,register]]{
                     return Err("unresolved graphics inline constant evidence".into());
                 }
-                let BindingLocation::Constants{parameter,words:2}=sig.resolve_register(RegisterClass::Cbv,0,register,stage)?
+                let Some(BindingLocation::Constants{parameter,words:2})=sig.resolve_register(RegisterClass::Cbv,0,register,stage)?
                     else{return Err("graphics inline root mismatch".into());};
                 inline=Some((parameter,2));
                 if !seen.insert([2,0,register,register]){return Err("duplicate graphics inline PSV".into());}
