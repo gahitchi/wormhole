@@ -843,12 +843,71 @@ static int native_color_srv_control(Factory create){
     puts("V07 NATIVE_COLOR_SRV CONTROL PASS formats=2 addressed=2 views=4 reuse=2");
     return 0;
 }
+/* Title-observed slot 25 -> slot 133 -> native view registration.
+ * No CPU-visible tile aliasing or GPU shader execution is claimed. */
+typedef void (WINAPI *AddressedColorUav)(void *,void *,void *,const D3D12_UNORDERED_ACCESS_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+static int addressed_color_control(Factory create){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
+    void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
+    for(unsigned i=0;i<2;i++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=i?2560:2048,.Height=i?1440:2048,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=i?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_B8G8R8A8_UNORM,
+            .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags=(D3D12_RESOURCE_FLAGS)(i?0x00300005u:0x00300001u)};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+        CHECK(query(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes!=UINT64_MAX&&info.SizeInBytes>=rd.Width*rd.Height*(i?8u:4u)&&
+            info.Alignment>=65536&&!(info.Alignment&(info.Alignment-1))&&info.SizeInBytes%info.Alignment==0);
+        D3D12_RESOURCE_DESC invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)((UINT)rd.Flags|0x40000000u);
+        D3D12_RESOURCE_ALLOCATION_INFO rejected={0};
+        CHECK(query(&rejected,dev,1,1,&invalid)==&rejected&&rejected.SizeInBytes==UINT64_MAX);
+        void *base=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(base&&((uintptr_t)base%info.Alignment)==0);
+        void *image=NULL,*heap=NULL,*bad=NULL;
+        NativeColorPlaceLayout place=METHOD(dev,133,NativeColorPlaceLayout);
+        UINT layout=i?3:6;
+        CHECK(FAILED(place(dev,(uintptr_t)base+1,&rd,layout,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        CHECK(place(dev,(uintptr_t)base,&rd,layout,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(FAILED(place(dev,(uintptr_t)base,&rd,layout,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        if(!i)CHECK(FAILED(place(dev,(uintptr_t)base,&rd,3,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+        D3D12_CPU_DESCRIPTOR_HANDLE h={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        CHECK(h.ptr);
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+        METHOD(dev,18,NativeColorSrv)(dev,image,&sd,h);
+        uint32_t record[8];memcpy(record,(const void *)h.ptr,sizeof(record));
+        CHECK(record[0]&&((record[1]>>20)&511)==(i?71u:56u));
+        CHECK((record[3]>>28)==9&&(record[3]&4095)==(i?(4u|(5u<<3)|(6u<<6)|(7u<<9)):(6u|(5u<<3)|(4u<<6)|(7u<<9))));
+        if(i){
+            D3D12_UNORDERED_ACCESS_VIEW_DESC ud={.Format=rd.Format,.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D};
+            D3D12_CPU_DESCRIPTOR_HANDLE uh={.ptr=h.ptr+32};
+            METHOD(dev,19,AddressedColorUav)(dev,image,NULL,&ud,uh);
+            CHECK(!memcmp(record,(const void *)uh.ptr,sizeof(record)));
+        }
+        CHECK(!METHOD(heap,2,Release)(heap));
+        CHECK(!METHOD(image,2,Release)(image));
+        /* Retirement must remove the address ownership entry. */
+        CHECK(place(dev,(uintptr_t)base,&rd,layout,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(!METHOD(image,2,Release)(image));
+        CHECK(VirtualFree(base,0,MEM_RELEASE));
+        printf("V07 ADDRESSED_COLOR CONTROL format=%u width=%u height=%u size=%llu alignment=%llu layout=%u srv=1 uav=%u reuse=1\n",
+            (unsigned)rd.Format,(unsigned)rd.Width,rd.Height,(unsigned long long)info.SizeInBytes,(unsigned long long)info.Alignment,layout,i);
+    }
+    CHECK(!METHOD(dev,2,Release)(dev));FreeLibrary(xm);
+    puts("V07 ADDRESSED_COLOR CONTROL PASS exact=2 srv=2 uav=1 invalid=7 reuse=2");
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
     ConfigureVm configure=(ConfigureVm)(Slot)GetProcAddress(dll,"D3D12ConfigureVirtualMemoryX");
     uint32_t vm[8]={0,1};
     CHECK(create&&configure&&configure(vm)==(HRESULT)0x10000000);
+    if(getenv("WORMHOLE_TEST_ADDRESSED_COLOR"))return addressed_color_control(create);
     if(getenv("WORMHOLE_TEST_NATIVE_COLOR_SRV"))return native_color_srv_control(create);
     if(getenv("WORMHOLE_TEST_TIMESTAMP_BASE"))return base_control(create);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
