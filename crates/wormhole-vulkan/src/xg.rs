@@ -329,6 +329,60 @@ mod tests{
         let mut result=[0;6];p.copy(&tiled,&mut result).unwrap();assert_eq!(result,data);
         assert!(p.retile(&data[..5],&mut tiled).is_err());
     }
+    // Metadata admission is intentionally much wider than execution admission.
+    // Test the full cross product without allocating GPU or texture buffers.
+    #[test]fn general_xg_metadata_cross_product(){
+        use crate::retail_format::ALL_FORMATS;
+        let mut accepted=0usize;let mut rejected=0usize;
+        for f in ALL_FORMATS{
+            for layout in [256,257,258,261]{
+                for (width,height) in [(1u32,1u32),(9,9),(33,19),(2560,1440),(16384,1),(1,16384)]{
+                    for layers in [1,3,6]{
+                        for mips in [1,3,6,15]{
+                            for flags in [0,4,0x00300000,0x00300004,0x80300004]{
+                                for alignment in [0,256,4096]{
+                                    let d=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment};
+                                    let expected_alignment=if layout==261{4096}else{256};
+                                    let valid=f.xg&&mips<=32-width.max(height).leading_zeros()&&
+                                        (alignment==0||alignment==expected_alignment)&&
+                                        (if layout==261{matches!(flags,0|0x00300000)}
+                                        else{flags&!0x00300004==0&&(flags&4==0||f.xg_storage)});
+                                    let got=d.requirements();
+                                    if !valid{assert!(got.is_err(),"{d:?}");rejected+=1;continue;}
+                                    let (bytes,align)=got.unwrap_or_else(|e|panic!("{d:?}: {e}"));
+                                    assert_eq!(align,expected_alignment);
+                                    let minimum=(0..mips).map(|m|u64::from((width>>m).max(1))*u64::from((height>>m).max(1))*u64::from(f.typed.bytes)*u64::from(layers)).sum::<u64>();
+                                    assert!(bytes>=minimum&&bytes%align==0,"{d:?}");
+                                    if matches!(layout,257|258){
+                                        let (tw,th)=match f.typed.bytes{1=>(16u32,16u32),2=>(16,8),4=>(8,8),8=>(8,4),16=>(4,4),_=>unreachable!()};
+                                        // Independent reverse-order padded mip geometry oracle.
+                                        let expected=(0..mips).map(|m|u64::from(width.div_ceil((1<<m)*tw))*u64::from(height.div_ceil((1<<m)*th))*256*u64::from(layers)).sum::<u64>();
+                                        assert_eq!(bytes,expected,"{d:?}");
+                                    }
+                                    accepted+=1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(accepted+rejected,44*4*6*3*4*5*3);
+        assert!(accepted>10000&&rejected>10000);
+        println!("G02 XG_METADATA_MATRIX PASS accepted={accepted} rejected={rejected} total={}",accepted+rejected);
+    }
+    #[test]fn packed_hdr_six_mip_backing(){
+        let d=TypedLayout{width:2560,height:1440,layers:1,mips:6,format:26,layout:258,flags:0x00300004,alignment:0};
+        assert_eq!(d.requirements().unwrap(),(19665920,256));
+        let p=d.plane().unwrap();
+        let mut offset=0;
+        for m in (0..6).rev(){
+            let size=u64::from((2560u32>>m).div_ceil(8))*u64::from((1440u32>>m).div_ceil(8))*256;
+            assert_eq!(p.mip_range_in_slice(0,m).unwrap(),offset..offset+size);
+            offset+=size;
+        }
+        assert_eq!(offset,19665920);
+    }
     #[test]fn general_typed_layout_roundtrip_matrix(){
         for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg).map(|f|f.typed) {
             for layout in [256,257,258,261]{
