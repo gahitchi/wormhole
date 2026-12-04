@@ -1148,6 +1148,49 @@ static int packed_hdr_address_control(void *dev){
     return 0;
 }
 /* The guest-side test is independent of the host's XG copy planner. */
+/* Matrix crosses the guest ABI and RPC boundary. Keep shapes outside legacy
+ * single-tile profiles, and test accepted as well as invalid requests. */
+static int general_xg_abi_matrix(void *dev){
+    static const struct {UINT format,bytes,xg,storage;} formats[]={
+#define WH_FORMAT(dxgi,vk,extent,gfx,channels,execution,xg,general,clear,storage) {dxgi,extent,xg,storage},
+#include "../../../guest/retail-formats.def"
+#undef WH_FORMAT
+    };
+    UINT accepted=0,rejected=0;
+    for(unsigned f=0;f<sizeof(formats)/sizeof(formats[0]);f++){
+        for(UINT layout=256;layout<=261;layout++){
+            if(layout==259||layout==260)continue;
+            for(unsigned shape=0;shape<2;shape++){
+                for(unsigned flag=0;flag<3;flag++){
+                    const UINT flags[]={0x00300000u,0x00300004u,0x80300004u};
+                    const UINT w=shape?2560:33,h=shape?1440:19,mips=shape?6:3,layers=shape?1:3;
+                    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=w,.Height=h,
+                        .DepthOrArraySize=(UINT16)layers,.MipLevels=(UINT16)mips,.Format=(DXGI_FORMAT)formats[f].format,
+                        .SampleDesc={1,0},.Layout=(D3D12_TEXTURE_LAYOUT)layout,.Flags=(D3D12_RESOURCE_FLAGS)flags[flag]};
+                    D3D12_RESOURCE_ALLOCATION_INFO result={0};
+                    CHECK(METHOD(dev,25,NativeColorAllocation)(&result,dev,1,1,&rd)==&result);
+                    const int valid=formats[f].xg&&(flag==0||(flag==1&&layout!=261&&formats[f].storage));
+                    if(!valid){CHECK(result.SizeInBytes==UINT64_MAX&&result.Alignment==0);rejected++;continue;}
+                    uint64_t minimum=0,expected=0;
+                    UINT tw=0,th=0;
+                    switch(formats[f].bytes){case 1:tw=16;th=16;break;case 2:tw=16;th=8;break;case 4:tw=8;th=8;break;case 8:tw=8;th=4;break;case 16:tw=4;th=4;break;default:CHECK(0);}
+                    for(UINT m=0;m<mips;m++){
+                        UINT mw=w>>m,mh=h>>m,scale=1u<<m;
+                        minimum+=(uint64_t)(mw?mw:1)*(mh?mh:1)*formats[f].bytes*layers;
+                        expected+=(uint64_t)((w+scale*tw-1)/(scale*tw))*((h+scale*th-1)/(scale*th))*256*layers;
+                    }
+                    const UINT align=layout==261?4096:256;
+                    CHECK(result.SizeInBytes!=UINT64_MAX&&result.SizeInBytes>=minimum&&result.Alignment==align&&result.SizeInBytes%align==0);
+                    if(layout==257||layout==258)CHECK(result.SizeInBytes==expected);
+                    accepted++;
+                }
+            }
+        }
+    }
+    CHECK(accepted+rejected==44*4*2*3);
+    printf("G02 GUEST_XG_MATRIX PASS accepted=%u rejected=%u total=%u\n",accepted,rejected,accepted+rejected);
+    return 0;
+}
 static int microtile_execution_control(Factory create){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
@@ -1216,6 +1259,7 @@ static int microtile_execution_control(Factory create){
         printf(hdr?"V07 GUEST HDR MICROTILE COPY PASS width=%u height=%u bytes=%llu pixels=%u\n":"V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
     }
     CHECK(packed_hdr_address_control(dev)==0);
+    CHECK(general_xg_abi_matrix(dev)==0);
     {
         D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=2560,.Height=1440,
             .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_B5G5R5A1_UNORM,.SampleDesc={1,0},
