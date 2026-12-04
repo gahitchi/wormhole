@@ -15,6 +15,7 @@ mod retail_compute;
 pub mod containers;
 pub mod rootsig;
 pub mod graphics_state;
+pub mod vertex_input;
 pub mod stage_interface;
 mod presentation;
 pub mod memory;
