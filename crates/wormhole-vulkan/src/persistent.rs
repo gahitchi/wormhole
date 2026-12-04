@@ -2750,6 +2750,23 @@ impl Store{
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
         Ok(id)
     }
+    /// A finite immutable plan for guest descriptor snapshots. Return only
+    /// reflected table slots, not the declared (possibly unbounded) spans.
+    pub(crate) fn graphics_table_plan(&self,pipeline:u64)->Result<Vec<[u32;4]>>{
+        use crate::rootsig::{BindingLocation,DescriptorKind};
+        let (family,_)=self.retail_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let (_,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
+        let mut rows=BTreeMap::<(usize,u32),(u32,u32)>::new();
+        for b in raster.root_bindings(){
+            if let BindingLocation::Table{parameter,descriptor,flags:0}=b.source{
+                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,_=>return Err(Error::Invalid)};
+                let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
+                if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
+            }
+        }
+        if rows.len()>128{return Err(Error::Limit);}
+        Ok(rows.into_iter().map(|((p,d),(k,s))|[p as u32,d,k,s]).collect())
+    }
     /// Specialize a live input pipeline for the actual bound vertex strides.
     /// The exact source package, render state and semantics remain immutable.
     /// An independent handle owns the selected family; no mutable PSO state.
