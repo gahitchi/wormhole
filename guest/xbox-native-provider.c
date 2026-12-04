@@ -15,6 +15,7 @@
 #include "allocator-callback.h"
 #include "ordered-async-policy.h"
 #include "depth-attachment-policy.h"
+#include "native-resource-policy.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -779,11 +780,9 @@ static int texture_float_plane(const D3D12_RESOURCE_DESC *d){
 static int texture_integer_color(DXGI_FORMAT format,unsigned *bits,int *signed_value){
     unsigned bytes,components;
     if(!retail_format_lookup(format,&bytes,&components,3))return 0;
-    switch((unsigned)format){
-    case 3:case 12:case 17:case 30:case 36:case 42:case 50:case 57:case 62:*signed_value=0;break;
-    case 4:case 14:case 18:case 32:case 38:case 43:case 52:case 59:case 64:*signed_value=1;break;
-    default:return 0;
-    }
+    unsigned kind=wh_integer_class((unsigned)format);
+    if(kind==WH_CLEAR_NONE)return 0;
+    *signed_value=kind==WH_CLEAR_SINT;
     *bits=bytes*8/components;return 1;
 }
 static int texture_integer_clear(DXGI_FORMAT format,FLOAT value){
@@ -794,41 +793,17 @@ static int texture_integer_clear(DXGI_FORMAT format,FLOAT value){
     const double v=value;
     return v>=lo&&v<=hi&&(double)(int64_t)v==v;
 }
-/* Existing native-opaque color attachment profile, previously limited
- * to RGBA16 float. Admit the exact observed modifier with RT or RT/UAV
- * usage on registered float-clear formats. Never expose guest compression
- * metadata or silently mask additional flags. */
-static int opaque_float_attachment_profile(DXGI_FORMAT format,unsigned flags){
-    unsigned bytes,components;
-    return (flags==0x00c00001u||flags==0x00c00005u)&&retail_format_lookup(format,&bytes,&components,3)&&
-        retail_format_lookup(format,&bytes,&components,4);
+/* One semantic plan shared by allocation, committed/placed creation,
+ * addressed ownership, and usage serialization. Legacy special routes
+ * remain separate until independently qualified. */
+static struct wh_native_resource_plan native_resource_plan(const D3D12_RESOURCE_DESC *d){
+    if(!d)return (struct wh_native_resource_plan){0};
+    return wh_native_resource_plan((unsigned)d->Dimension,d->Width,d->Height,
+        d->DepthOrArraySize,d->MipLevels,(unsigned)d->Format,d->SampleDesc.Count,
+        d->SampleDesc.Quality,(unsigned)d->Layout,d->Alignment,(unsigned)d->Flags);
 }
-/* General native-owned typed texture contract.
- * Typed format recognition is independent of dimensions. Do not mask
- * unknown Xbox flag bits or reinterpret explicit guest tiled layouts. The
- * shared host requirement/create paths validate actual device capabilities.
- * Shader dispatch admission remains independent from resource creation. */
 static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
-    unsigned bytes,components;
-    if(!d||d->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
-       !d->Width||d->Width>16384||!d->Height||d->Height>16384||
-       d->DepthOrArraySize!=1||d->MipLevels!=1||
-       d->SampleDesc.Count!=1||d->SampleDesc.Quality||
-       d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
-       (d->Alignment&&d->Alignment!=65536)||
-       !retail_format_lookup(d->Format,&bytes,&components,3))return 0;
-    unsigned flags=(unsigned)d->Flags;
-    /* 0x00300000 is the existing no-metadata profile. Normalize only
-     * that exact modifier, only on the registry-backed native plane. */
-    if((flags&~13u)==0x00300000u)flags&=13u;
-    else if(opaque_float_attachment_profile(d->Format,flags))flags&=13u;
-    if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
-    if(flags&1u){
-        unsigned bits;int sign;
-        return retail_format_lookup(d->Format,&bytes,&components,4)!=0||
-            texture_integer_color(d->Format,&bits,&sign);
-    }
-    return 1;
+    return native_resource_plan(d).profile!=WH_RESOURCE_REJECT;
 }
 static int texture_alignment(const D3D12_RESOURCE_DESC *desc){
     return !desc->Alignment||desc->Alignment==65536||(desc->Alignment==4096&&retail_small_rgba(desc));
@@ -877,15 +852,14 @@ static int retail_native_color_desc(const D3D12_RESOURCE_DESC *d){
  * addressed creation through the same general image contract as slot 25;
  * never reinterpret the Xbox address as linear pixel backing. */
 static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
+    struct wh_native_resource_plan plan=native_resource_plan(d);
+    if((plan.profile==WH_RESOURCE_NO_METADATA||plan.profile==WH_RESOURCE_OPAQUE_ATTACHMENT)&&(plan.usage&1u))return 1;
     return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
         d->Width&&d->Width<=16384&&d->Height&&d->Height<=16384&&
         d->DepthOrArraySize==1&&d->MipLevels==1&&d->SampleDesc.Count==1&&
         !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
         (!d->Alignment||d->Alignment==65536)&&
-        ((texture_native_plane(d)&&(((UINT)d->Flags&~13u)==0x00300000u&&((UINT)d->Flags&1u)))||
-         (texture_native_plane(d)&&opaque_float_attachment_profile(d->Format,(UINT)d->Flags))||
-         (d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
-         ((d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT||d->Format==DXGI_FORMAT_B5G5R5A1_UNORM)&&(UINT)d->Flags==0x00300005u));
+        d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u;
 }
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     unsigned guest=(unsigned)desc->Flags;
@@ -893,8 +867,8 @@ static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     if(depth!=UINT32_MAX&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
        desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN)return depth;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
-    if(texture_native_plane(desc)&&((guest&~13u)==0x00300000u))return guest&13u;
-    if(texture_native_plane(desc)&&opaque_float_attachment_profile(desc->Format,guest))return guest&13u;
+    struct wh_native_resource_plan plan=native_resource_plan(desc);
+    if(plan.profile!=WH_RESOURCE_REJECT)return plan.usage;
     if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native

@@ -36,6 +36,8 @@ jobs:
       - name: Guest provider and fixture compilation
         run: |
           mkdir -p /tmp/wh-build
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
+          /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
           /tmp/wh-build/ordered-async-policy | tee /tmp/wh-guest-async-policy.log
           for flags in '' '-DWH_ENABLE_OPAQUE_DEPTH_HINT=1'; do
@@ -128,6 +130,7 @@ jobs:
             /tmp/wh-core-descriptor-async.log
             /tmp/wh-core-mixed-lane.log
             /tmp/wh-guest-async-policy.log
+            /tmp/wh-resource-policy.log
             /tmp/wh-core-reclaim.log
             /tmp/wh-core-copy-join.log
             /tmp/wh-core-managed.log

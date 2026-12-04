@@ -1482,26 +1482,26 @@ static int aligned_mip_guest_control(void *dev,void *queue){
 }
 static int float_attachment_guest_control(void *dev,void *queue){
     const DXGI_FORMAT formats[]={
-#define WH_FORMAT(dxgi,vk,bytes,gfx,channels,execution,xg,general,clear,storage) (DXGI_FORMAT)((general&&clear)?dxgi:0),
+#define WH_FORMAT(dxgi,vk,bytes,gfx,channels,execution,xg,general,clear,storage) (DXGI_FORMAT)((general&&dxgi!=67)?dxgi:0),
 #include "../../../guest/retail-formats.def"
 #undef WH_FORMAT
     };
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
-    unsigned supported=0,unsupported=0,negative=0,exact=0,exact_rg=0;
+    unsigned supported=0,unsupported=0,negative=0,exact=0,exact_rg=0,exact_uint=0;
     for(unsigned usage=0;usage<2;usage++)for(unsigned f=0;f<sizeof(formats)/sizeof(formats[0]);f++){
         if(!formats[f])continue;
         D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=17,.Height=9,
             .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},
             .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        if(formats[f]==DXGI_FORMAT_R32_FLOAT||(usage&&formats[f]==DXGI_FORMAT_R32G32_FLOAT)){rd.Width=2560;rd.Height=1440;}
+        if(formats[f]==DXGI_FORMAT_R32_FLOAT||(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))){rd.Width=2560;rd.Height=1440;}
         rd.Flags=(D3D12_RESOURCE_FLAGS)(1u|(usage?4u:0u));
         D3D12_RESOURCE_ALLOCATION_INFO plain={0},info={0},bad={0};
         CHECK(query(&plain,dev,1,1,&rd)==&plain);
         rd.Flags=(D3D12_RESOURCE_FLAGS)(0x00c00001u|(usage?4u:0u));
         CHECK(query(&info,dev,1,1,&rd)==&info);
         if(plain.SizeInBytes==UINT64_MAX){
-            CHECK(formats[f]!=DXGI_FORMAT_R32_FLOAT&&!(usage&&formats[f]==DXGI_FORMAT_R32G32_FLOAT)&&info.SizeInBytes==UINT64_MAX);
+            CHECK(formats[f]!=DXGI_FORMAT_R32_FLOAT&&!(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))&&info.SizeInBytes==UINT64_MAX);
             unsupported++;continue;
         }
         CHECK(info.SizeInBytes==plain.SizeInBytes&&info.Alignment==plain.Alignment&&info.Alignment==65536);
@@ -1530,6 +1530,7 @@ static int float_attachment_guest_control(void *dev,void *queue){
             METHOD(dev,19,AddressedColorUav)(dev,image,NULL,&view,handle);
             CHECK(!METHOD(heap,2,Release)(heap));dh.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
             if(formats[f]==DXGI_FORMAT_R32G32_FLOAT)exact_rg=1;
+            if(formats[f]==DXGI_FORMAT_R32G32_UINT)exact_uint=1;
         }
         CHECK(!METHOD(image,2,Release)(image));
         supported++;
@@ -1565,8 +1566,8 @@ static int float_attachment_guest_control(void *dev,void *queue){
             CHECK(!METHOD(buf,2,Release)(buf));CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));exact++;
         }
     }
-    CHECK(exact==2&&exact_rg&&supported+unsupported==40&&negative==supported*3);
-    printf("V07 GUEST FLOAT_ATTACHMENT PASS supported=%u unsupported=%u negatives=%u exact_r32=2 exact_rg32=1 pixels=128\n",supported,unsupported,negative);
+    CHECK(exact==2&&exact_rg&&exact_uint&&supported+unsupported==76&&negative==supported*3);
+    printf("V07 GUEST OPAQUE_ATTACHMENT_MATRIX PASS supported=%u unsupported=%u negatives=%u exact_r32=2 exact_rg32=1 exact_rg32_uint=1 pixels=128\n",supported,unsupported,negative);
     return 0;
 }
 #endif

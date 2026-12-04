@@ -258,3 +258,18 @@ candidate, not independently verified console packing semantics. Guest
 qualification checks 40 format/usage combinations, exact RG32 allocation,
 R32 clear/readback for both usages, and all five aligned R16 mips with tail
 padding preserved. Prior tests retained. Host source unchanged.
+
+## P0 shared resource semantics (native typed 2D)
+Operator receipt 175d610: aligned R16 mip chain and 39/40 float usage cases
+passed; title advanced to R32G32_UINT format 17 with 0x00c00005. The new
+portable native-resource-policy uses a single typed registry and separate
+format class, shape, profile and usage fields, shared by query, creation,
+addressed ownership and wire normalization. Both known opaque attachment
+usages are applied to all 38 RT-capable general formats, including signed
+and unsigned integers. Unknown modifiers and unsupported shapes remain
+rejected; physical Vulkan support is queried independently. 4224 static
+format/flag combinations plus geometry negatives, and 76 guest physical
+format/usage attempts including the exact title extent. Legacy routes,
+raw console metadata, typeless aliases, depth execution and graphics
+shader compatibility are not generalized by this change. No new title
+launch until the broader compatibility pass has been qualified.
