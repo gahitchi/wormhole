@@ -685,6 +685,7 @@ pub(crate) struct Store{
     retail_library:Option<crate::programs::Library>,
     retail_rasters:BTreeMap<usize,(crate::programs::Package,crate::gpu::RetailRaster)>,
     retail_idle:VecDeque<usize>,retail_next_family:usize,retail_bytes:usize,
+    draw_samplers:Vec<crate::retail_compute::NativeSampler>,
     retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
@@ -781,7 +782,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1735,7 +1736,9 @@ impl Store{
     }
     pub(crate) fn drain(&mut self)->Result<()>{
         if let Some(ticket)=self.progress.pending{self.wait_through(ticket)?;}
-        self.collect_retired_buffers()
+        self.collect_retired_buffers()?;
+        self.draw_samplers.clear();
+        Ok(())
     }
     // A separate batch backend uses this semaphore only after draining.
     // Re-observe the actual counter on the next persistent operation.
@@ -3016,6 +3019,9 @@ impl Store{
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
         let dynamic=dynamic.map(|s|s.lower(width,height,&limits)).transpose().map_err(|_|Error::Invalid)?;
         let color_views:Vec<_>=colors.iter().map(|&(_,view,old)|(view,old)).collect();
+        // Keep ownership even when a submitted draw's timeline wait fails.
+        // Only a successful drain (or device-idle teardown) may free these.
+        self.draw_samplers=dynamic_samplers.into_values().collect();
         self.submit(|d,cb|{
             let transition=|image,from,to|{
                 let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
@@ -3310,7 +3316,7 @@ impl Store{
                     let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(b,c,range)?;
                     let (_,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-                    if raster.input_layout.is_some()||!raster.extra_colors.is_empty(){return Err(Error::Invalid);}
+                    if raster.input_layout.is_some()||!raster.extra_colors.is_empty()||raster.profile.samples()!=1||raster.depth_state.is_some(){return Err(Error::Invalid);}
                     let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,buf,offset,range,physical_size)
                         .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
                     let old=img.initialized||initialized.whole.contains(&id);
@@ -3331,7 +3337,7 @@ impl Store{
                     let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
                     if count==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
                     let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-                    if raster.input_layout.is_some()||!raster.extra_colors.is_empty()||pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
+                    if raster.input_layout.is_some()||!raster.extra_colors.is_empty()||raster.profile.samples()!=1||raster.depth_state.is_some()||pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
                     let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
                     use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
                     use crate::retail_vk_descriptor::GraphicsView;
@@ -4419,7 +4425,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
