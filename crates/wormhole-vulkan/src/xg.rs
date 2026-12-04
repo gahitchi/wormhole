@@ -20,10 +20,32 @@ pub fn plane(desc:ImageDesc,layout:u32)->Result<Plane>{
 /// Reviewed TuxBox 11a278a color_plane rule allows 0x300000 on layout 0x105.
 /// Bounded typed single-tile resources and the previously qualified full R8 plane.
 pub fn retail_requirements(width:u32,height:u32,format:u32,layout:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+    // The title requests R32_UINT, swizzle 2 (256-byte display microtiles),
+    // with UAV and disabled-metadata flags. This is a guest backing extent
+    // query only. Do not route it through the 4 KiB copy-plan/creation API.
+    if layout==258{return retail_microtile_requirements(width,height,format,flags,alignment);}
     if (layout,flags)!=(261,0x00300000){return Err("unsupported retail XG profile".into());}
     if !matches!(alignment,0|4096){return Err("unsupported XG backing alignment".into());}
     let (p,_,expected)=retail_plane(width,height,format)?;
     if (p.size,p.alignment)!=(expected,4096){return Err("unexpected retail XG extent".into());}
+    Ok((p.size,p.alignment))
+}
+fn retail_microtile_requirements(width:u32,height:u32,format:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
+    if format!=42||flags!=0x00300004||!matches!(alignment,0|256)||
+        !(1..=16384).contains(&width)||!(1..=16384).contains(&height){
+        return Err("unsupported R32_UINT microtile profile".into());
+    }
+    let d=Desc{dimension:3,alignment,width:u64::from(width),height,slices:1,mips:1,
+        format,samples:1,quality:0,layout:258,flags};
+    let p=Plane::compute_microtile(&d).map_err(|e|format!("XG microtile HRESULT={e:#x}"))?;
+    // Swizzle 2 for four-byte elements occupies an 8x8, 256-byte tile.
+    // Validate the independent extent formula against the pinned XG table.
+    let expected=u64::from(width.div_ceil(8))*u64::from(height.div_ceil(8))*256;
+    if p.size!=expected||p.alignment!=256||p.element_bytes()!=4||p.array_size()!=1||p.mip_count()!=1||
+        p.mip_extent(0)!=Some((width,height,1,false)){
+        return Err("R32_UINT microtile extent mismatch".into());
+    }
+    println!("V07 MICROTILE_REQUIREMENTS format={format} layout=258 width={width} height={height} bytes={} alignment={}",p.size,p.alignment);
     Ok((p.size,p.alignment))
 }
 fn retail_plane(width:u32,height:u32,format:u32)->Result<(Plane,u32,u64)>{
@@ -227,6 +249,20 @@ mod tests{
         assert_eq!(&tiled[255..260],&[0xa7,4,5,6,0xa7]);
         let mut result=[0;6];p.copy(&tiled,&mut result).unwrap();assert_eq!(result,data);
         assert!(p.retile(&data[..5],&mut tiled).is_err());
+    }
+    #[test]fn retail_microtile_metadata_contract(){
+        for (w,h,size) in [(1,1,256),(8,8,256),(9,9,1024),(1280,720,3686400)]{
+            for a in [0,256]{
+                assert_eq!(retail_requirements(w,h,42,258,0x00300004,a).unwrap(),(size,256));
+            }
+        }
+        for (w,h,f,l,flags,a) in [(0,720,42,258,0x00300004,0),(1280,0,42,258,0x00300004,0),
+            (16385,720,42,258,0x00300004,0),(1280,720,41,258,0x00300004,0),
+            (1280,720,42,257,0x00300004,0),(1280,720,42,258,0x00300000,0),
+            (1280,720,42,258,0x00300005,0),(1280,720,42,258,0x00300004,4096)]{
+            assert!(retail_requirements(w,h,f,l,flags,a).is_err());
+        }
+        assert!(CopyPlan::retail(1280,720,42).is_err());
     }
     #[test]fn retail_r8_admission_contract(){
         for a in [0,4096]{assert_eq!(retail_requirements(256,128,61,261,0x00300000,a).unwrap(),(32768,4096));}
