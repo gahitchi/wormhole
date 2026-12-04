@@ -2816,6 +2816,9 @@ impl Store{
         self.retail_input_draw_mrt(request,depth,&[])
     }
     pub(crate) fn retail_input_draw_mrt(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64])->Result<()>{
+        self.retail_draw_dynamic(request,depth,extra,None)
+    }
+    pub(crate) fn retail_draw_dynamic(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
 
         use crate::vertex_input::{View,Draw,index_bounds};
         use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
@@ -2825,7 +2828,7 @@ impl Store{
         self.drain()?;
         let (family,key)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
         let (_,candidate)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-        if candidate.input_layout.is_none()&&(!request.vertices.is_empty()||request.index.is_some()||(depth.is_none()&&extra.is_empty())){return Err(Error::Invalid);}
+        if candidate.input_layout.is_none()&&(!request.vertices.is_empty()||request.index.is_some()||(depth.is_none()&&extra.is_empty()&&dynamic.is_none())){return Err(Error::Invalid);}
         if candidate.depth_state.is_some()!=depth.is_some()||candidate.extra_colors.len()!=extra.len(){return Err(Error::Invalid);}
         // Resolve selected indices before borrowing the pipeline or image:
         // staging can submit and retire a transfer on this same Store.
@@ -2917,6 +2920,8 @@ impl Store{
             BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),_=>None,
         }).map_err(|_|Error::Invalid)?;
         let (width,height)=(img.width,img.height);
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let dynamic=dynamic.map(|s|s.lower(width,height,&limits)).transpose().map_err(|_|Error::Invalid)?;
         let color_views:Vec<_>=colors.iter().map(|&(_,view,old)|(view,old)).collect();
         self.submit(|d,cb|{
             let transition=|image,from,to|{
@@ -2942,7 +2947,7 @@ impl Store{
             depth_transition(vk::ImageLayout::GENERAL,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             crate::gpu::RetailRaster::record_input_draw(d,cb,&color_views,width,height,pipeline,pipeline_layout,&sets,
                 &buffers,index,request.count,request.instances,request.first,request.first_instance,
-                depth_attachment.map(|(_,v,aspects,reference)|(v,aspects.contains(vk::ImageAspectFlags::STENCIL),reference)));
+                depth_attachment.map(|(_,v,aspects,reference)|(v,aspects.contains(vk::ImageAspectFlags::STENCIL),reference)),dynamic);
             depth_transition(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
             for &(image,_,_) in &colors{transition(image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);}
         })?;
