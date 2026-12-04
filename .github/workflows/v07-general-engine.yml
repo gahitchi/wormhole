@@ -18,7 +18,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev
+          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
       - name: Native host
         working-directory: crates/wormhole-vulkan
@@ -31,7 +31,16 @@ jobs:
           mkdir -p /tmp/wh-build
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
+      - name: Software Vulkan raster rendering
+        run: |
+          cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin wormhole-vulkan
+          export WORMHOLE_REQUIRE_CPU=1
+          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          test -f "$VK_DRIVER_FILES"
+          python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
+          grep -Fx 'V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448' /tmp/wh-general-raster.log
+          grep -Fx 'V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0' /tmp/wh-general-raster.log
       - name: Evidence
         run: |
           sha256sum crates/wormhole-vulkan/target/release/native-host /tmp/wh-build/d3d12_xs.dll /tmp/wh-build/control.exe
-          echo "CPU build and test gate only; no physical GPU or title execution."
+          echo "CPU build/test and software Vulkan rendering gate only; no physical GPU or title execution."
