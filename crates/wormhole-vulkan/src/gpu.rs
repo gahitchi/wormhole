@@ -2269,7 +2269,7 @@ impl RetailRaster{
     }
     fn link_colors(vs:&[u32],ps:&[u32],key:RetailRasterKey,extra:&[RetailRasterKey],input:Option<&crate::vertex_input::Layout>)->Result<()>{
         let formats:Vec<_>=std::iter::once(key.color).chain(extra.iter().map(|k|k.color)).collect();
-        crate::stage_interface::link_raster_attachments(vs,ps,&formats,input)
+        Ok(crate::stage_interface::link_raster_attachments(vs,ps,&formats,input)?)
     }
     fn create_variant_with_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey,
         input:Option<&crate::vertex_input::Layout>,topology:vk::PrimitiveTopology,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:&[RetailRasterKey])->Result<vk::Pipeline>{
