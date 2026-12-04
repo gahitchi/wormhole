@@ -78,6 +78,8 @@ jobs:
           grep -E '^G05 PROJECTED_MIP_CONTROL PASS cases=3 subresources=30 pixels=[0-9]+$' /tmp/wh-projected-mip.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib aligned_mip_reservation_vulkan -- --ignored --nocapture | tee /tmp/wh-aligned-reservation.log
           grep -Fx "P0 ALIGNED_MIP_RESERVATION PASS mips=5 payload=41984 reservation=45056" /tmp/wh-aligned-reservation.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_mip_placement_vulkan -- --ignored --nocapture | tee /tmp/wh-native-mip.log
+          grep -Fx "P0 NATIVE_MIP_PLACEMENT PASS cases=4 subresources=48" /tmp/wh-native-mip.log
           set -o pipefail
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_deferred_buffer_retirement_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement.log
           grep -Fx "CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1" /tmp/wh-core-retirement.log
@@ -134,6 +136,7 @@ jobs:
             /tmp/wh-guest-async-policy.log
             /tmp/wh-resource-policy.log
             /tmp/wh-aligned-reservation.log
+            /tmp/wh-native-mip.log
             /tmp/wh-core-reclaim.log
             /tmp/wh-core-copy-join.log
             /tmp/wh-core-managed.log

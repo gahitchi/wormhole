@@ -392,6 +392,12 @@ pub fn typed_xg_read(id:u64,image:u64,sub:u32,data:&[u8],out:&mut [u8])->i32{
         if bytes.len()!=out.len(){return Err(BACKEND);}
         out.copy_from_slice(&bytes);Ok(())})
 }
+pub fn native_mip_requirements(id:u64,desc:crate::xg::TypedLayout,out:&mut [u64;2])->i32{
+    status(||{let (size,align)=metadata_call(id,|s|s.native_mip_requirements(desc))?;*out=[size,align];Ok(())})
+}
+pub fn native_mip_create(id:u64,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.native_mip_create(desc,place))?;Ok(())})
+}
 pub fn typed_xg_create(id:u64,desc:crate::xg::TypedLayout,out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.typed_xg_create(desc,None))?;Ok(())})
 }

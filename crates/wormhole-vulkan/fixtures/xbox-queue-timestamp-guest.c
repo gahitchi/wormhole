@@ -1192,16 +1192,19 @@ static int general_xg_abi_matrix(void *dev){
     return 0;
 }
 static int generic_mip_guest_control(void *dev,void *queue){
-    for(unsigned addressed=0;addressed<=1;addressed++){
+    for(unsigned mode=0;mode<3;mode++){
+    const unsigned addressed=mode==1,native=mode==2;
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=33,.Height=19,
         .DepthOrArraySize=2,.MipLevels=6,.Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},
         .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     void *src=NULL,*dst=NULL,*upload=NULL,*readback=NULL,*alloc=NULL,*list=NULL,*heap=NULL;
     unsigned char *src_alloc=NULL,*dst_alloc=NULL;
+    if(native)rd.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
     D3D12_RESOURCE_ALLOCATION_INFO info={0};
     CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
-    CHECK(info.SizeInBytes<65536&&info.Alignment==256);
+    if(native){CHECK(info.SizeInBytes!=UINT64_MAX&&info.Alignment>=65536&&info.SizeInBytes%info.Alignment==0);}
+    else CHECK(info.SizeInBytes<65536&&info.Alignment==256);
     if(addressed){
         src_alloc=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
         dst_alloc=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
@@ -1290,7 +1293,8 @@ static int generic_mip_guest_control(void *dev,void *queue){
         CHECK(!memcmp(expected,dst_alloc,(size_t)info.SizeInBytes+512));
         free(expected);CHECK(VirtualFree(src_alloc,0,MEM_RELEASE)&&VirtualFree(dst_alloc,0,MEM_RELEASE));
         puts("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected");
-    }else puts("G03 GUEST_MIP_PLANE PASS subresources=12 views=2");
+    }else if(native)puts("P0 GUEST_NATIVE_MIP PASS subresources=12 views=2");
+    else puts("G03 GUEST_MIP_PLANE PASS subresources=12 views=2");
     }
     return 0;
 }

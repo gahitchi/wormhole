@@ -281,3 +281,16 @@ now validate the same requested alignment and reservation extent; projected
 mip offsets still refer only to canonical payload. Added cross-format
 roundtrip/padding checks and an exact Vulkan transfer control. Historical
 hardware receipts for the previous host do not certify the changed host.
+
+### P0 native-owned mip geometry
+Separate native UNKNOWN-layout multi-mip images from the XG backing contract.
+RPCs 98/99 use actual Vulkan requirements and support committed/placed
+images, full selected subresource copy/upload/readback, and SRV/UAV view
+registration. XG projection is not available on native-only images. Existing
+XG and single-mip paths retain their original semantics. The new hardware
+fixture adds a 12-subresource native copy chain; software Vulkan control
+covers four format/usage classes, placed and committed allocation, 48
+subresources, overlap rejection, alignment rejection, release/reuse and
+padding preservation. Shader execution through these mip views is still
+explicitly gated; RTV/DSV mip attachments and arbitrary partial 2D copies
+are not implemented by this pass.

@@ -146,6 +146,15 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=zeroed(b.len()-12)?;
             let code=p::typed_xg_read(id,u64_at(b,0),u32_at(b,8),&b[12..],&mut out);result(code,out)
         },
+        98|99 if b.len()==36 || (op==99&&b.len()==52)=>{
+            let (place,b)=if b.len()==52{(Some((u64_at(b,0),u64_at(b,8))),&b[16..])}else{(None,b)};
+            let desc=wormhole_vulkan::xg::TypedLayout{width:u32_at(b,0),height:u32_at(b,4),
+                layers:u32_at(b,8),mips:u32_at(b,12),format:u32_at(b,16),layout:u32_at(b,20),
+                flags:u32_at(b,24),alignment:u64_at(b,28)};
+            if op==99{let mut out=0;let code=p::native_mip_create(id,desc,place,&mut out);return result(code,out.to_le_bytes().to_vec());}
+            let mut out=[0u64;2];let code=p::native_mip_requirements(id,desc,&mut out);
+            result(code,out.into_iter().flat_map(u64::to_le_bytes).collect())
+        },
         92|94 if b.len()==36=>{
             let desc=wormhole_vulkan::xg::TypedLayout{width:u32_at(b,0),height:u32_at(b,4),
                 layers:u32_at(b,8),mips:u32_at(b,12),format:u32_at(b,16),layout:u32_at(b,20),

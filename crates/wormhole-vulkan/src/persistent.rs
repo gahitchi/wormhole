@@ -2308,6 +2308,30 @@ impl Store{
     pub(crate) fn retail_microtile_create(&mut self,width:u32,height:u32)->Result<u64>{
         self.retail_typed_microtile_create(width,height,42,0x00300004)
     }
+    // Native-owned UNKNOWN-layout mip chains. Do not send them through
+    // the XG allocator or expose a fictitious CPU swizzle.
+    fn native_mip_profile(desc:crate::xg::TypedLayout)->Result<()>{
+        if desc.layout!=0||!matches!(desc.alignment,0|65536)||desc.mips<2||
+            desc.flags&!0x00300004!=0{return Err(Error::Invalid);}
+        Ok(())
+    }
+    pub(crate) fn native_mip_requirements(&self,desc:crate::xg::TypedLayout)->Result<(u64,u64)>{
+        Self::native_mip_profile(desc)?;
+        let (info,texel)=self.image_spec_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},
+            desc.format,Some(desc.flags&4),true,1)?;
+        let handle=self.create_image_checked(&info)?;
+        let (req,_dedicated)=self.image_requirements_native(handle);
+        unsafe{self.device.destroy_image(handle,None);}
+        let (bytes,alignment)=Self::image_extent(req)?;
+        let minimum=(0..desc.mips).map(|m|u64::from((desc.width>>m).max(1))*u64::from((desc.height>>m).max(1))*u64::from(desc.layers)*texel).sum::<u64>();
+        if bytes<minimum{return Err(Error::Backend);}
+        Ok((bytes,alignment))
+    }
+    pub(crate) fn native_mip_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
+        Self::native_mip_profile(desc)?;
+        self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},
+            desc.format,Some(desc.flags&4),place,false,1,0)
+    }
     // Native-owned multi-mip image: validate the actual guest backing geometry,
     // but do not claim aliasing to an externally addressed allocation.
     pub(crate) fn typed_xg_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
@@ -5018,5 +5042,63 @@ mod aligned_reservation_controls{
         }).unwrap();
         context.close().unwrap();
         println!("P0 ALIGNED_MIP_RESERVATION PASS mips=5 payload=41984 reservation=45056");
+    }
+}
+
+#[cfg(test)]
+mod native_mip_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn native_mip_placement_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let mut cases=0;let mut subresources=0;
+            for (format,texel,flags) in [(28,4,0),(42,4,4),(54,2,4),(61,1,0)]{
+                let desc=crate::xg::TypedLayout{width:33,height:19,layers:2,mips:6,format,layout:0,flags:0x00300000|flags,alignment:0};
+                let (size,align)=s.native_mip_requirements(desc)?;
+                assert!(align>=65536&&size%align==0);
+                assert!(s.native_mip_requirements(crate::xg::TypedLayout{layout:258,..desc}).is_err());
+                assert!(s.native_mip_requirements(crate::xg::TypedLayout{flags:0x80000000,..desc}).is_err());
+                let pool=s.image_heap_create(size*2)?;
+                let a=s.native_mip_create(desc,Some((pool,0)))?;
+                assert!(s.native_mip_create(desc,Some((pool,0))).is_err());
+                assert!(s.native_mip_create(desc,Some((pool,1))).is_err());
+                let b=s.native_mip_create(desc,Some((pool,size)))?;
+                let src=s.native_mip_create(desc,None)?;
+                assert!(s.typed_xg_span(src,0).is_err());
+                let view=s.retail_native_view(src,1,format,5768,13,Some((0,2)),(0,6))?;
+                assert!(s.resolve_descriptor_view(&view,1).is_none());
+                let upload=s.create(16384)?;let readback=s.create(16384)?;
+                assert!(s.image_batch(&[[13,src,readback,0,256,0]]).is_err());
+                for sub in 0..12u64{
+                    let h=(19u32>>(sub%6)).max(1);
+                    let n=(256*h) as usize;
+                    s.write(upload,0,&vec![sub as u8+1;n])?;
+                    s.image_batch(&[[14,src,upload,0,256,sub]])?;
+                    subresources+=1;
+                }
+                s.image_batch(&[[5,a,src,0,0,0],[5,b,a,0,0,0]])?;
+                for sub in 0..12u64{
+                    let w=(33u32>>(sub%6)).max(1);let h=(19u32>>(sub%6)).max(1);let n=(256*h) as usize;
+                    s.write(readback,0,&vec![0xa7;n])?;
+                    s.image_batch(&[[13,b,readback,0,256,sub]])?;
+                    let bytes=s.read(readback,0,n)?;
+                    for row in bytes.chunks_exact(256){
+                        assert!(row[..(w*texel) as usize].iter().all(|&x|x==sub as u8+1));
+                        assert!(row[(w*texel) as usize..].iter().all(|&x|x==0xa7));
+                    }
+                }
+                s.image_destroy(a)?;s.image_destroy(b)?;s.image_destroy(src)?;
+                let reuse=s.native_mip_create(desc,Some((pool,0)))?;
+                s.image_destroy(reuse)?;s.image_heap_destroy(pool)?;
+                s.destroy(upload)?;s.destroy(readback)?;cases+=1;
+            }
+            assert_eq!(subresources,48);
+            s.audit_memory_accounting()?;
+            println!("P0 NATIVE_MIP_PLACEMENT PASS cases={cases} subresources={subresources}");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
     }
 }
