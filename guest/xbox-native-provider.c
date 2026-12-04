@@ -71,7 +71,7 @@ struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t bas
 #define WH_DESCRIPTOR_TOTAL 262144u
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
 typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint32_t layout[32]; uint8_t bytes[]; } Root;
-typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4]; } Pipeline;
+typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count,samples; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4]; } Pipeline;
 typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
@@ -1998,6 +1998,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     const D3D12_DEPTH_STENCIL_DESC *ds=&p->DepthStencilState;
     int active_depth=ds->DepthEnable||ds->StencilEnable;
     int mrt=p->NumRenderTargets>1;
+    int profile=retail_raster&&input_enabled(d)&&(active_depth||p->DSVFormat==DXGI_FORMAT_UNKNOWN);
     if(mrt&&(!retail_raster||!input_enabled(d)||p->NumRenderTargets>8||(!active_depth&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN)))return E_NOTIMPL;
     if(active_depth&&(!retail_raster||!input_enabled(d)||p->DSVFormat==DXGI_FORMAT_UNKNOWN||retail_depth_format(p->DSVFormat)!=p->DSVFormat))return E_NOTIMPL;
     if(p->DS.BytecodeLength||p->HS.BytecodeLength||p->GS.BytecodeLength||p->StreamOutput.NumEntries||
@@ -2005,15 +2006,18 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
        p->NodeMask>1||!p->NumRenderTargets||p->NumRenderTargets>8||
        (retail_raster?(!wh_raster_color_format(p->RTVFormats[0])||(p->DSVFormat!=0&&p->DSVFormat!=20&&!active_depth)):
           (!retail_legacy_color(p->RTVFormats[0])||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||
-       p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Count!=1||p->SampleDesc.Quality||p->SampleMask!=UINT32_MAX||
-       p->BlendState.AlphaToCoverageEnable||(!mrt&&p->BlendState.IndependentBlendEnable)||
+       p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Quality||
+       (profile?(p->SampleDesc.Count!=1&&p->SampleDesc.Count!=2&&p->SampleDesc.Count!=4&&p->SampleDesc.Count!=8):
+           (p->SampleDesc.Count!=1||p->SampleMask!=UINT32_MAX))||
+       (!profile&&p->BlendState.AlphaToCoverageEnable)||(!mrt&&p->BlendState.IndependentBlendEnable)||
        blend->LogicOpEnable||(blend->RenderTargetWriteMask&~15u)||
        (blend->BlendEnable&&wh_integer_class((unsigned)p->RTVFormats[0])!=WH_CLEAR_NONE)||
        (!retail_raster&&(blend->BlendEnable||blend->RenderTargetWriteMask!=15))||
-       p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
-       p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||(!retail_raster&&!p->RasterizerState.DepthClipEnable)||
-       p->RasterizerState.DepthBias||p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||
-       p->RasterizerState.MultisampleEnable||p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
+       (!profile&&(p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
+       p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||p->RasterizerState.DepthBias||
+       p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||p->RasterizerState.MultisampleEnable))||
+       (!retail_raster&&!p->RasterizerState.DepthClipEnable)||
+       p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
        p->RasterizerState.ConservativeRaster){
         if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_STATE_REJECT color=%u dsv=%u depth_clip=%u\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)!!p->RasterizerState.DepthClipEnable);
         if(retail_raster)fprintf(stderr,"V07 RETAIL_STATE_DETAIL ds=%u hs=%u gs=%u stream=%u strides=%u input=%u strip=%u flags=%u cache=%u node=%u targets=%u topology=%u samples=%u quality=%u mask=%u atoc=%u independent=%u blend=%u logic=%u write=%u depth=%u stencil=%u fill=%u cull=%u clip=%u bias=%u clamp=%u slope=%u ms=%u aa=%u forced=%u conservative=%u\n",
@@ -2037,16 +2041,23 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
            !(spec_bytes=wh_ia_spec(&layout,4,strides,UINT32_MAX,spec,sizeof(spec))))
             return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     }
-    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=mrt?120+extra_bytes+spec_bytes:active_depth?116+spec_bytes:spec_bytes?60+spec_bytes:retail_raster?56:16,n=header+r->len+v+f;
-    uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
+    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=(mrt||profile)?120+extra_bytes+spec_bytes:active_depth?116+spec_bytes:spec_bytes?60+spec_bytes:retail_raster?56:16,n=header+r->len+v+f;
+    uint8_t *packet=malloc(n+(profile?36:0)),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!packet||!o){free(packet);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
+    uint8_t *b=packet+(profile?36:0);
+    if(profile){
+        uint32_t clamp,slope;memcpy(&clamp,&p->RasterizerState.DepthBiasClamp,4);memcpy(&slope,&p->RasterizerState.SlopeScaledDepthBias,4);
+        UINT words[9]={p->SampleDesc.Count,p->SampleMask,!!p->BlendState.AlphaToCoverageEnable,p->RasterizerState.FillMode,
+            p->RasterizerState.CullMode,!!p->RasterizerState.FrontCounterClockwise,(UINT)p->RasterizerState.DepthBias,clamp,slope};
+        for(UINT i=0;i<9;i++)wh_put32(packet+4*i,words[i]);
+    }
     if(spec_bytes){
         o->input=malloc(sizeof(layout));
-        if(!o->input){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
+        if(!o->input){free(packet);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
         *o->input=layout;
-        if(!active_depth&&!mrt){wh_put32(b+44,(UINT)spec_bytes);memcpy(b+48,spec,spec_bytes);}
+        if(!active_depth&&!mrt&&!profile){wh_put32(b+44,(UINT)spec_bytes);memcpy(b+48,spec,spec_bytes);}
     }
-    if(mrt)wh_put32(b,p->NumRenderTargets);
-    uint8_t *state=b+(mrt?4:0);
+    if(mrt||profile)wh_put32(b,p->NumRenderTargets);
+    uint8_t *state=b+((mrt||profile)?4:0);
     wh_put32(state,(uint32_t)p->RTVFormats[0]);
     if(retail_raster){
         const UINT state[10]={(UINT)p->DSVFormat,(UINT)!!p->RasterizerState.DepthClipEnable,
@@ -2054,21 +2065,21 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             blend->BlendEnable?(UINT)blend->SrcBlend:0,blend->BlendEnable?(UINT)blend->DestBlend:0,
             blend->BlendEnable?(UINT)blend->BlendOp:0,blend->BlendEnable?(UINT)blend->SrcBlendAlpha:0,
             blend->BlendEnable?(UINT)blend->DestBlendAlpha:0,blend->BlendEnable?(UINT)blend->BlendOpAlpha:0};
-        for(unsigned i=0;i<10;i++)wh_put32(b+(mrt?8:4)+4*i,state[i]);
+        for(unsigned i=0;i<10;i++)wh_put32(b+((mrt||profile)?8:4)+4*i,state[i]);
     }
     if(active_depth){
         const UINT words[14]={!!ds->DepthEnable,ds->DepthEnable&&ds->DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL,
             ds->DepthFunc,!!ds->StencilEnable,ds->StencilReadMask,ds->StencilWriteMask,
             ds->FrontFace.StencilFailOp,ds->FrontFace.StencilDepthFailOp,ds->FrontFace.StencilPassOp,ds->FrontFace.StencilFunc,
             ds->BackFace.StencilFailOp,ds->BackFace.StencilDepthFailOp,ds->BackFace.StencilPassOp,ds->BackFace.StencilFunc};
-        if(ds->DepthEnable&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ALL&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO){free(o->input);free(o);free(b);return E_INVALIDARG;}
-        for(unsigned i=0;i<14;i++)wh_put32(b+(mrt?48:44)+4*i,words[i]);
-        if(!mrt){wh_put32(b+100,(UINT)spec_bytes);if(spec_bytes)memcpy(b+104,spec,spec_bytes);}
-    }else if(mrt)memset(b+48,0,56);
-    if(mrt){wh_put32(b+104,(UINT)spec_bytes);memcpy(b+108,extra_wire,extra_bytes);if(spec_bytes)memcpy(b+108+extra_bytes,spec,spec_bytes);}
+        if(ds->DepthEnable&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ALL&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO){free(o->input);free(o);free(packet);return E_INVALIDARG;}
+        for(unsigned i=0;i<14;i++)wh_put32(b+((mrt||profile)?48:44)+4*i,words[i]);
+        if(!mrt&&!profile){wh_put32(b+100,(UINT)spec_bytes);if(spec_bytes)memcpy(b+104,spec,spec_bytes);}
+    }else if(mrt||profile)memset(b+48,0,56);
+    if(mrt||profile){wh_put32(b+104,(UINT)spec_bytes);memcpy(b+108,extra_wire,extra_bytes);if(spec_bytes)memcpy(b+108+extra_bytes,spec,spec_bytes);}
     wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
-    hr=status(wh_rpc_call(&d->rpc,mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,b,n,result,8));free(b);
+    hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));free(packet);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
     if(FAILED(hr)){free(o->input);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
     if(retail_raster&&input_enabled(d)){
@@ -2087,7 +2098,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             o->table_count=count;
         }
     }
-    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->depth_active=active_depth;o->retail_raster=retail_raster;o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
+    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->depth_active=active_depth;o->retail_raster=retail_raster;o->samples=p->SampleDesc.Count;o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
 }
 /* Trace direct slot 60 separately from slot 86 stream admission. */
 /* Shared completion order across entry points. RVAs and sizes suffice to
@@ -2466,7 +2477,7 @@ static HRESULT WINAPI retail_pool_reset_139(List *l,Allocator *a,uintptr_t arg3,
  * Native layouts remain tracked independently and transition at use. */
 static int barrier_image_owned(const Resource *r){
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
-        texture_desc(&r->desc)&&r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&
+        (texture_desc(&r->desc)||retail_msaa_desc(&r->desc))&&r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&
         !r->reserved&&!r->mapped&&
         !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&
         resource_resident(r);
@@ -3291,7 +3302,7 @@ static void WINAPI scissors(List *l,UINT n,const RECT *r){
     if(n!=1||!r){l->error=E_NOTIMPL;return;}l->scissor=*r;l->has_scissor=1;
 }
 static int native_depth_owned(const Resource *r){
-    return r&&r->id&&retail_depth_desc(&r->desc)&&r->desc.SampleDesc.Count==1&&!r->reserved&&!r->mapped&&
+    return r&&r->id&&retail_depth_desc(&r->desc)&&!r->reserved&&!r->mapped&&
         !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&resource_resident(r);
 }
 static Resource *input_dsv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle){
@@ -3426,7 +3437,7 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
     D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
     if(!input_enabled(l->obj.parent)||!p||!p->retail_raster||!target||!root_equal(p->root,l->root)||
        !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
-       target->desc.SampleDesc.Count!=1||p->format!=target->desc.Format||p->extra_count!=l->extra_count||
+       target->desc.SampleDesc.Count!=p->samples||p->format!=target->desc.Format||p->extra_count!=l->extra_count||
        (p->depth_active?!native_depth_owned(l->depth_target)||retail_depth_format(l->depth_target->desc.Format)!=p->depth_format:l->depth_target!=NULL)||
        (l->topology!=4&&(l->topology!=5||!p->input))||(!p->input&&indexed)||
        !l->has_viewport||!l->has_scissor||(!indexed&&base)||
@@ -3492,7 +3503,7 @@ void WINAPI WhNativeInputDrawIndexed(List *l,UINT count,UINT instances,UINT firs
 }
 static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT instance){
     if(!graphics_recording(l))return;
-    if(l->target&&l->target->desc.SampleDesc.Count!=1){l->error=E_NOTIMPL;return;}
+    if(l->target&&l->target->desc.SampleDesc.Count!=1&&!input_enabled(l->obj.parent)){l->error=E_NOTIMPL;return;}
     if(l->pipeline&&l->pipeline->retail_raster&&input_enabled(l->obj.parent)&&(l->pipeline->depth_format==DXGI_FORMAT_UNKNOWN||l->pipeline->depth_active)){record_input_draw(l,vertices,instances,first,0,instance,0);return;}
     if(l->pipeline&&l->pipeline->retail_raster){
         D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
