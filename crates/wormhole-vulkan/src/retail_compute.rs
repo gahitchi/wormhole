@@ -168,10 +168,11 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
                 _=>return Err("physical descriptor resolves to non-table source".into()),
             }
         }
-        if compact{
-            // The compact RTS0 table is only a topology contract. Require
-            // independently decoded original shader metadata for *every*
-            // resource, including those also present in the logical root.
+        if compact||entry.shader.starts_with(b"DXBC"){
+            // A logical root range is not evidence of a physical slot.
+            // Every real DXBC plan must independently corroborate its
+            // physical coordinates, even if the logical root matches.
+            // Public synthetic non-container controls retain their explicit map.
             let evidence=crate::containers::PhysicalComputeBindings::parse(&entry.shader)?;
             for (&(space,register,kind),&offset) in &offsets{
                 if !evidence.corroborates(kind,space,register,offset){

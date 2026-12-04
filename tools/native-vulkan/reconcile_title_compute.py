@@ -198,14 +198,14 @@ def check_physical_map(entry,row):
             compact=True
         actual.add(key);offsets.add(offset)
     require(actual==expected,"incomplete physical binding manifest")
-    # Identity and consistency, not independent evidence that the historical
-    # compiler's physical offsets are semantically correct.
-    if compact:
+    # Root agreement alone does not establish a physical shader slot.
+    # Require original metadata even for non-compact real containers.
+    # This proves coordinate agreement, not shader semantic equivalence.
+    if compact or shader.startswith(b"DXBC"):
         evidence=original_physical_evidence(shader)
         require(all(evidence_matches(evidence,p["kind"],p["set"],p["register"],p["byte_offset"])
                     for p in physical),"physical shader evidence mismatch")
-        return "compact_table_corroborated"
-    return "recorded_map_consistent"
+    return "compact_table_corroborated" if compact else "recorded_map_consistent"
 
 def expected_masks(physical):
     require(isinstance(physical,list),"missing mask source")
