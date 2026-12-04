@@ -163,6 +163,73 @@ impl Snapshot{
     }
     pub fn bytes(&self)->Vec<u8>{self.words().into_iter().flat_map(u32::to_le_bytes).collect()}
 }
+/// One native graphics image index namespace, shared across every typed
+/// sampled bank. Assigning indices separately per bank would change the
+/// result of the compiler's shared descriptor hash lookup.
+use crate::shader_reflection::SampledBank;
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsHeapLimits{
+    pub per_bank:u32,pub total_sampled:u32,pub samplers:u32,
+}
+#[derive(Debug)]
+pub(crate) struct GraphicsHeapPlan{
+    pub lookup:Snapshot,
+    pub banks:Vec<SampledBank>,
+    pub image_count:u32,
+    pub sampler_count:u32,
+    // These are sparse writes, NOT permission to sample an unbound slot.
+    // Index zero and every hole require an explicit native null/fallback
+    // policy and compatible image view before dispatch can be admitted.
+    pub images:Vec<(SampledBank,u32,Key)>,
+    pub samplers:Vec<(u32,[u32;4])>,
+}
+impl GraphicsHeapPlan{
+    pub(crate) fn new(required:&[SampledBank],images:&[(Key,SampledBank)],samplers:&[[u32;4]],
+        limits:GraphicsHeapLimits)->Result<Self>{
+        if required.len()>6||images.len()>MAX_CAPACITY/2||samplers.len()>MAX_CAPACITY/2{
+            return Err("graphics heap plan extent".into());
+        }
+        let banks:BTreeSet<_>=required.iter().copied().collect();
+        if banks.len()!=required.len()||banks.iter().any(|b|!(1..=3).contains(&b.scalar)||
+            b.binding!=16+3*u32::from(b.arrayed)+b.scalar-1){
+            return Err("invalid graphics sampled bank".into());
+        }
+        let image_count=u32::try_from(images.len()).map_err(|_|"graphics image count")?.checked_add(1)
+            .ok_or("graphics image count")?;
+        let sampler_count=u32::try_from(samplers.len()).map_err(|_|"graphics sampler count")?.checked_add(1)
+            .ok_or("graphics sampler count")?;
+        if (!banks.is_empty()&&(image_count>limits.per_bank||
+            image_count.checked_mul(banks.len() as u32).is_none_or(|n|n>limits.total_sampled)))||
+            sampler_count>limits.samplers{
+            return Err("graphics heap descriptor limits".into());
+        }
+        let mut image_keys=BTreeSet::new();let mut sampler_keys=BTreeSet::new();
+        let mut entries=images.to_vec();entries.sort_unstable_by_key(|(key,_)|*key);
+        let mut sampler_entries=samplers.to_vec();sampler_entries.sort_unstable();
+        let mut image_writes=Vec::new();let mut sampler_writes=Vec::new();
+        for (i,(key,bank)) in entries.into_iter().enumerate(){
+            if !banks.contains(&bank)||!image_keys.insert(key){return Err("duplicate or incompatible graphics image key".into());}
+            image_writes.push((bank,i as u32+1,key));
+        }
+        for (i,key) in sampler_entries.into_iter().enumerate(){
+            if !sampler_keys.insert(key){return Err("duplicate graphics sampler key".into());}
+            sampler_writes.push((i as u32+1,key));
+        }
+        let image_map:Vec<_>=image_writes.iter().map(|(_,i,key)|(*key,*i)).collect();
+        let sampler_map:Vec<_>=sampler_writes.iter().map(|(i,key)|(*key,*i)).collect();
+        let lookup=Snapshot::build_bindless(&image_map,image_count,&sampler_map,sampler_count,16)?;
+        Ok(Self{lookup,banks:banks.into_iter().collect(),image_count,sampler_count,
+            images:image_writes,samplers:sampler_writes})
+    }
+    /// Validate the index/type pair when the caller can establish it.
+    /// Missing and mismatched keys are never treated as a valid live view.
+    pub(crate) fn image_index(&self,key:&Key,bank:SampledBank)->Option<u32>{
+        let index=self.lookup.lookup(key);
+        if index==0{return None;}
+        self.images.get(index as usize-1)
+            .filter(|(actual,i,k)|*actual==bank&&*i==index&&k==key).map(|(_,i,_)|*i)
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -176,6 +243,30 @@ mod tests{
             if words[i..i+8]==key[..]{return words[i+8];}
         }
         0
+    }
+    #[test]fn graphics_typed_banks_share_lookup_indices(){
+        let a=SampledBank{binding:16,arrayed:false,scalar:1};
+        let b=SampledBank{binding:18,arrayed:false,scalar:3};
+        let c=SampledBank{binding:19,arrayed:true,scalar:1};
+        let keys=[[8,2,3,4,0,0,0,0],[4,2,3,4,0,0,0,0],[9,2,3,4,0,0,0,0]];
+        let entries=[(keys[0],a),(keys[1],b),(keys[2],c)];
+        let samplers=[[5,6,7,8],[1,2,3,4]];
+        let limits=GraphicsHeapLimits{per_bank:4,total_sampled:12,samplers:3};
+        let p=GraphicsHeapPlan::new(&[a,b,c],&entries,&samplers,limits).unwrap();
+        assert_eq!((p.image_count,p.sampler_count),(4,3));
+        assert_eq!(p.banks,[a,b,c]);
+        assert_eq!(p.image_index(&keys[0],a),Some(2));
+        assert_eq!(p.image_index(&keys[1],b),Some(1));
+        assert_eq!(p.image_index(&keys[2],c),Some(3));
+        assert_eq!(p.image_index(&keys[0],b),None);
+        assert_eq!(p.image_index(&[0;8],a),None);
+        assert_eq!(p.lookup.lookup(&sampler_key(samplers[0])),2);
+        let mut reversed=entries;reversed.reverse();
+        assert_eq!(p.lookup.bytes(),GraphicsHeapPlan::new(&[c,b,a],&reversed,&samplers,limits).unwrap().lookup.bytes());
+        assert!(GraphicsHeapPlan::new(&[a,b,c],&entries,&samplers,GraphicsHeapLimits{total_sampled:11,..limits}).is_err());
+        assert!(GraphicsHeapPlan::new(&[a,b,c],&entries,&samplers,GraphicsHeapLimits{per_bank:3,..limits}).is_err());
+        assert!(GraphicsHeapPlan::new(&[a,b],&entries,&samplers,limits).is_err());
+        assert!(GraphicsHeapPlan::new(&[a,b],&[(keys[0],a),(keys[0],b)],&samplers,limits).is_err());
     }
     #[test]fn raw_buffer_encoding(){
         let bytes=raw_buffer_vsharp(0x123400,256).unwrap();
