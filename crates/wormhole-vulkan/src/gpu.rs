@@ -2880,3 +2880,139 @@ mod retail_raster_tests{
         }
     }
 }
+
+/// Synthetic native descriptor execution control. The original guest
+/// root-data ABI is not inferred from these independently authored shaders.
+#[cfg(test)]
+pub(crate) fn qualify_graphics_heap_native(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,
+    family:u32,queue:vk::Queue)->Result<()>{
+    use crate::{descriptor::{GraphicsHeapPlan,GraphicsHeapLimits},shader_reflection::SampledBank,
+        retail_vk_descriptor::{GraphicsHeapLayout,GraphicsView,HeapResolved,HeapSource}};
+    use std::{io::Write,process::{Command,Stdio},sync::Arc};
+    fn compile(stage:&str,source:&[u8])->Result<Vec<u32>>{
+        let mut child=Command::new("glslc").args([format!("-fshader-stage={stage}"),"-o".into(),"-".into(),"-".into()])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        child.stdin.take().ok_or("missing compiler stdin")?.write_all(source)?;
+        let out=child.wait_with_output()?;
+        if !out.status.success(){return Err("graphics heap control compiler".into());}
+        Ok(ash::util::read_spv(&mut std::io::Cursor::new(out.stdout))?)
+    }
+    let vs=compile("vertex",br#"#version 450
+void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
+gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}
+"#)?;
+    let ps=compile("fragment",br#"#version 450
+layout(set=0,binding=16) uniform texture2D images[2];
+layout(set=0,binding=1) uniform sampler samplers[2];
+layout(set=0,binding=2,std430) readonly buffer Lookup {uint words[];} table;
+layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
+layout(push_constant,std430) uniform Push {uint words[32];} pc;
+layout(location=0) out vec4 color;
+void main(){
+uint key[8]=uint[8](1u,2u,3u,4u,0u,0u,0u,0u);
+uint h=2166136261u;
+for(int j=0;j<8;j++)h=(h^key[j])*16777619u;
+uint idx=0u;
+for(uint j=0u;j<8u;j++){uint at=1u+((h+j)&table.words[0])*10u;bool same=true;
+for(uint k=0u;k<8u;k++)same=same&&(key[k]==table.words[at+k]);
+if(same){idx=table.words[at+8u];break;}}
+float red=idx==1u?texelFetch(sampler2D(images[1],samplers[1]),ivec2(0),0).r:
+texelFetch(sampler2D(images[0],samplers[0]),ivec2(0),0).r;
+color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
+"#)?;
+    let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(4*1024*1024)).collect();
+    let mut r=Resources::new(d,memory,HeapLimits::new(caps),PlacementMode::Default);
+    let bank=SampledBank{binding:16,arrayed:false,scalar:1};
+    let key=[1,2,3,4,0,0,0,0];let sampler_key=[1,2,3,4];
+    let plan=GraphicsHeapPlan::new(&[bank],&[(key,bank)],&[sampler_key],
+        GraphicsHeapLimits{per_bank:2,total_sampled:2,samplers:2})?;
+    let layout=unsafe{GraphicsHeapLayout::new(d,&plan,&limits)?};
+    let pipeline=make_graphics_modules(&mut r,layout.pipeline_layout(),&vs,&ps,15,false)?;
+    let lookup_data=plan.lookup.bytes();
+    let lookup=r.staging_usage(lookup_data.len() as u64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let tails=[r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?,
+        r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?];
+    let readback=r.staging(128)?;
+    let upload=|buffer:&Buffer,data:&[u8]|->Result<()>{
+        unsafe{let ptr=d.map_memory(buffer.memory,0,data.len() as u64,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.cast::<u8>(),data.len());d.unmap_memory(buffer.memory);}
+        Ok(())
+    };
+    upload(&lookup,&lookup_data)?;
+    for (tail,value) in tails.iter().zip([32u32,224]) {
+        let bytes:Vec<_>=[value,0,0,0].into_iter().flat_map(u32::to_le_bytes).collect();upload(tail,&bytes)?;
+    }
+    let sources=make_persistent_images(&mut r,instance,physical,
+        &BTreeMap::from([(1,ImageDesc::new(1,1,1,1)?),(2,ImageDesc::new(1,1,1,1)?)]),&BTreeSet::from([1,2]))?;
+    let mut views=Vec::new();
+    for id in [1,2]{views.push(persistent_view(&mut r,sources[&id],Subresource{id,mip:0,layer:0},Format::Rgba8)?);}
+    let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
+        .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),None)?};r.samplers.push(sampler);
+    let targets=[r.color_image(4,4)?,r.color_image(4,4)?];
+    let mut batches=Vec::new();
+    // In this synchronous fixture Resources owns every native handle for
+    // both batches through queue idle. Production must supply real pins.
+    for (i,green) in [64u32,192].into_iter().enumerate(){
+        let mut push=[0u32;32];push[0]=green;
+        let resolve=|source|->Option<HeapResolved<()>>{
+            let view=match source{
+                HeapSource::Image{bank:b,key:k} if b==bank=>GraphicsView::Image{
+                    view:if k==Some(key){views[1]}else if k.is_none(){views[0]}else{return None;},
+                    layout:vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,usage:vk::ImageUsageFlags::SAMPLED},
+                HeapSource::Sampler{key:k} if k.is_none()||k==Some(sampler_key)=>GraphicsView::Sampler(sampler),
+                HeapSource::Lookup=>GraphicsView::Buffer{buffer:lookup.handle,offset:0,bytes:lookup.size,
+                    buffer_bytes:lookup.size,usage:vk::BufferUsageFlags::STORAGE_BUFFER},
+                HeapSource::UniformTail=>GraphicsView::Buffer{buffer:tails[i].handle,offset:0,bytes:16,
+                    buffer_bytes:16,usage:vk::BufferUsageFlags::UNIFORM_BUFFER},
+                _=>return None,
+            };
+            Some(HeapResolved{view,pin:Arc::new(())})
+        };
+        assert!(unsafe{layout.allocate(&plan,push,|s|if matches!(s,HeapSource::Image{key:None,..}){None}else{resolve(s)})}.is_err());
+        batches.push(unsafe{layout.allocate(&plan,push,resolve)?});
+    }
+    r.command_pool=unsafe{d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family),None)?};
+    let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(r.command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+    unsafe{d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default())?;}
+    global_barrier(d,cb);
+    for id in [1,2]{
+        let sub=Subresource{id,mip:0,layer:0};
+        transition_subresource(d,cb,sources[&id],sub,State::Undefined,State::TransferDst);
+        unsafe{d.cmd_clear_color_image(cb,sources[&id],vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &vk::ClearColorValue{float32:[if id==2{1.0}else{0.0},0.,0.,1.]},&[sub_range(sub)]);}
+        transition_subresource(d,cb,sources[&id],sub,State::TransferDst,State::Sampled);
+    }
+    let sub=Subresource{id:0,mip:0,layer:0};
+    for (i,((image,view),batch)) in targets.into_iter().zip(&batches).enumerate(){
+        transition_subresource(d,cb,image,sub,State::Undefined,State::Color);
+        unsafe{batch.bind(cb);}
+        draw_persistent_view(d,cb,view,pipeline,layout.pipeline_layout(),4,4,
+            DrawRect{x:0,y:0,width:4,height:4},&[],false,false,false,true);
+        transition_subresource(d,cb,image,sub,State::Color,State::TransferSrc);
+        let copy=[vk::BufferImageCopy::default().buffer_offset(i as u64*64)
+            .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+            .image_extent(vk::Extent3D{width:4,height:4,depth:1})];
+        unsafe{d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,readback.handle,&copy);}
+    }
+    global_barrier(d,cb);
+    unsafe{
+        d.end_command_buffer(cb)?;
+        let commands=[cb];let submits=[vk::SubmitInfo::default().command_buffers(&commands)];
+        r.submitted=true;
+        let submission=d.queue_submit(queue,&submits,vk::Fence::null()).and_then(|_|d.queue_wait_idle(queue));
+        if let Err(e)=submission{let _=d.device_wait_idle();return Err(e.into());}
+        r.submitted=false;
+        let ptr=d.map_memory(readback.memory,0,128,vk::MemoryMapFlags::empty())?;
+        let valid=std::slice::from_raw_parts(ptr.cast::<u8>(),128).chunks_exact(4).enumerate()
+            .all(|(i,p)|p==if i<16{[255,64,32,255]}else{[255,192,224,255]});
+        d.unmap_memory(readback.memory);
+        if !valid{return Err("graphics heap native readback mismatch".into());}
+    }
+    println!("V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2");
+    Ok(())
+}

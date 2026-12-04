@@ -5657,3 +5657,17 @@ void main(){imageStore(dst,ivec2(gl_GlobalInvocationID.xy),vec4(params.value));}
         println!("V07 INLINE_CONSTANT_DISPATCH_CONTROL PASS dispatches=2 pixels=16 missing_rejected=1 retirement=1 accounting=1");
     }
 }
+
+#[cfg(test)]
+mod native_graphics_heap_controls{
+    #[test]
+    #[ignore="requires Vulkan 1.3, validation and glslc"]
+    fn graphics_heap_native_vulkan(){
+        let mut context=crate::host::Context::session(32).unwrap();
+        context.buffer_op(|s|{
+            crate::gpu::qualify_graphics_heap_native(&s.instance,s.physical,&s.device,s.family,s.queue)
+                .map_err(|why|{eprintln!("graphics heap native control: {why}");super::Error::Backend})
+        }).unwrap();
+        context.close().unwrap();
+    }
+}
