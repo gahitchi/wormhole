@@ -469,6 +469,8 @@ impl Context {
     let independent_blend=retail_raster&&unsafe{instance.get_physical_device_features(physical)}.independent_blend==vk::TRUE;
     let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
         .independent_blend(independent_blend)
+        .fill_mode_non_solid(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.fill_mode_non_solid==vk::TRUE)
+        .depth_bias_clamp(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.depth_bias_clamp==vk::TRUE)
         .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
         .sparse_binding(sparse).sparse_residency_buffer(sparse);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
