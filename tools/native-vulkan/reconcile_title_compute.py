@@ -14,10 +14,13 @@ from pathlib import Path
 import stat
 import struct
 import subprocess
+import socket
+import time
+import re
 import sys
 import tempfile
 
-from replay_title_pipelines import load, shader_parts, root_inventory, require
+from replay_title_pipelines import load, shader_parts, root_inventory, require, call, reply
 from qualify_title_shader_corpus import module_execution_inventory, translator_error_signature
 
 MAX_BLOB = 1024*1024
@@ -59,14 +62,14 @@ def parse_package(raw):
     return entries
 
 def actual_requests(captures):
-    requests={};total=0;count=0;operations=Counter()
+    requests={};wire={};total=0;count=0;operations=Counter()
     for directory in captures:
         require(directory.is_dir() and not directory.is_symlink() and not directory.stat().st_mode&0o077,
                 "capture directory must be private")
         for path in sorted(directory.glob("*.whpc")):
             count+=1;total+=path.lstat().st_size
             require(count<=4096 and total<=256*MAX_BLOB,"capture budget")
-            _,_,op,body=load(path)
+            _,mask,op,body=load(path)
             if op not in (35,71):continue
             parts=shader_parts(op,body)
             require([x[0] for x in parts]==["root","cs"],"compute capture stage")
@@ -74,10 +77,11 @@ def actual_requests(captures):
             key=(digest(root),digest(shader))
             require(key not in requests or requests[key]==(root,shader),"capture digest collision")
             requests[key]=(root,shader);operations[str(op)]+=1
+            wire[(key,mask,op)]=body
     require(requests,"no captured original compute requests")
-    return requests,operations
+    return requests,operations,wire
 
-def check_manifest(index,entry,row):
+def check_manifest_identity(index,entry,row):
     key,root,shader,module,bindings=entry
     require(isinstance(row,dict) and row.get("index")==index and
             (row.get("root_sha256"),row.get("shader_sha256"))==key and
@@ -86,11 +90,15 @@ def check_manifest(index,entry,row):
     require(isinstance(reflect,list) and len(reflect)==len(bindings),"binding manifest count")
     require(sorted((v["set"],v["binding"],KINDS[v["kind"]]) for v in reflect)==sorted(bindings),
             "binding manifest namespace mismatch")
-    physical=row.get("physical_resources")
+    require("physical_resources" in row,"missing physical resources field")
+
+def check_physical_map(entry,row):
+    _,root,_,_,bindings=entry
+    physical=row["physical_resources"]
     if physical is None:return "absent"
     require(isinstance(physical,list) and len(physical)<=32,"physical resource count")
     root_info=root_inventory(root)
-    if root_info["flags"]!=0 or len(root_info["parameters"])!=1 or root_info["parameters"][0]["kind"]!=0:
+    if root_info["flags"]!=0 or len(root_info["parameters"])!=1 or root_info["parameters"][0]["kind"]!=0 or root_info["parameters"][0]["visibility"]!=0:
         return "runtime_root_profile_unresolved"
     expected={(s,b%1024,k) for s,b,k in bindings if k!=3}
     actual=set();offsets=set()
@@ -110,6 +118,98 @@ def check_manifest(index,entry,row):
     # Identity and consistency, not independent evidence that the historical
     # compiler's physical offsets are semantically correct.
     return "recorded_map_consistent"
+
+def expected_masks(physical):
+    require(isinstance(physical,list),"missing mask source")
+    masks=[0,0,0]
+    for p in physical:
+        k,offset=p["kind"],p["byte_offset"]
+        require(type(k) is int and 0<=k<3 and type(offset) is int and
+                0<=offset<1024 and offset%32==0,"mask source range")
+        bit=1<<(offset//32)
+        require(not any(m&bit for m in masks),"overlapping physical masks")
+        masks[k]|=bit
+    return masks
+
+def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out):
+    """Actual captured PSO create + query + destroy only; no dispatch or fabricated resources."""
+    host=host.resolve(strict=True)
+    require(host.is_file() and host.stat().st_size<=128*MAX_BLOB,"invalid native host")
+    with host.open("rb") as f:
+        require(hashlib.file_digest(f,"sha256").hexdigest()==host_sha,"native host hash mismatch")
+    require(re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}",device) is not None,"device identity")
+    by_key={(row["root_sha256"],row["shader_sha256"]):row for row in rows}
+    by_mask={}
+    for (key,mask,op),body in wire.items():
+        if key in by_key and by_key[key]["status"]=="exact_identity_and_module_validated" and by_key[key]["manifest_status"]=="identity_consistent":
+            by_mask.setdefault(mask,[]).append((key,op,body))
+    results=[];sessions=[]
+    with tempfile.TemporaryDirectory(prefix="private-compute-replay-",dir=out) as name:
+        work=Path(name);package=work/"original.whcso";bindings=work/"bindings.json"
+        package.write_bytes(package_raw);bindings.write_bytes(manifest_raw)
+        env={k:v for k,v in os.environ.items() if not k.startswith(("WORMHOLE_","WH_TEST_","WH_SYNTHETIC_"))}
+        env.update(WORMHOLE_REQUIRE_DEVICE_ID=device,WORMHOLE_NATIVE_RETAIL_COMPUTE=str(package),
+                   WORMHOLE_NATIVE_RETAIL_BINDINGS=str(bindings))
+        for mask,records in sorted(by_mask.items()):
+            ready=work/f"host-{mask}.ready";log=out/f"native-mask-{mask}.log"
+            session=dict(mask=mask,requests=len(records),host_exit=None,adapter_verified=False)
+            sessions.append(session)
+            with log.open("xb") as stream:
+                proc=subprocess.Popen([str(host),str(ready),str(work)],env=env,stdout=stream,stderr=subprocess.STDOUT)
+                try:
+                    deadline=time.monotonic()+60
+                    while not ready.is_file() or not ready.read_text().strip():
+                        require(proc.poll() is None and time.monotonic()<deadline,"host readiness failed")
+                        time.sleep(.025)
+                    port,token=ready.read_text().split()
+                    with socket.create_connection(("127.0.0.1",int(port)),timeout=60) as sock:
+                        sock.sendall(b"WHR2"+bytes.fromhex(token))
+                        require(reply(sock)==(0,b""),"host handshake")
+                        code,data=call(sock,1,struct.pack("<I",mask))
+                        session["open_status"]=code
+                        require(code==0 and not data,"native session rejected")
+                        for key,op,body in records:
+                            row=by_key[key]
+                            result=dict(index=row["index"],mask=mask,opcode=op,creation_status=None,
+                                        plan_status=None,mask_match=None)
+                            results.append(result)
+                            code,handle=call(sock,op,body);result["creation_status"]=code
+                            if code!=0:
+                                if code in (-3,-4):raise RuntimeError("native session failed during creation")
+                                continue
+                            require(len(handle)==8,"invalid pipeline handle")
+                            code,data=call(sock,87,handle);result["plan_status"]=code
+                            if code==0:
+                                require(len(data)==12,"invalid typed mask response")
+                                masks=list(struct.unpack("<3I",data))
+                                require(any(masks) and not (masks[0]&masks[1] or (masks[0]|masks[1])&masks[2]),
+                                        "invalid native descriptor masks")
+                                result["masks"]=masks
+                                if "expected_masks" in row:result["mask_match"]=masks==row["expected_masks"]
+                            require(call(sock,37,handle)==(0,b""),"pipeline cleanup failed")
+                        require(call(sock,2)==(0,b""),"native session close failed")
+                    proc.wait(timeout=60)
+                except (RuntimeError,ValueError,OSError,subprocess.TimeoutExpired) as exc:
+                    session["error"]=translator_error_signature(str(exc))
+                finally:
+                    if proc.poll() is None:proc.kill();proc.wait()
+                    session["host_exit"]=proc.returncode
+            with log.open("rb") as f:raw=f.read(4*MAX_BLOB+1)
+            require(len(raw)<=4*MAX_BLOB,"native replay log budget")
+            log_text=raw.decode("utf-8",errors="replace")
+            ids=re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)",log_text)
+            session["adapter_verified"]=bool(ids) and all(f"{v}:{d}"==device and t!="CPU" for v,d,t in ids)
+            session["validation_error"]="Vulkan validation ERROR" in log_text
+    verified_masks={s["mask"] for s in sessions if s["adapter_verified"] and s["host_exit"]==0 and not s["validation_error"] and "error" not in s}
+    confirmed=[r for r in results if r["mask"] in verified_masks]
+    return dict(host_sha256=host_sha,device=device,eligible_requests=sum(map(len,by_mask.values())),
+                creation_verified=sum(r["creation_status"]==0 for r in confirmed),
+                typed_plan_available=sum(r["plan_status"]==0 for r in confirmed),
+                exact_mask_matches=sum(r["mask_match"] is True for r in confirmed),
+                mask_mismatches=sum(r["mask_match"] is False for r in confirmed),
+                plan_rejections=dict(Counter(str(r["plan_status"]) for r in confirmed if r["plan_status"] not in (0,None))),
+                sessions=sessions,results=results,dispatch_verified=False)
+
 
 def metadata_by_shader(report):
     result={}
@@ -150,26 +250,51 @@ def main():
     p.add_argument("--corpus-receipt",type=Path,required=True)
     p.add_argument("--compiler-errors",type=Path)
     p.add_argument("--out",type=Path,required=True)
+    p.add_argument("--host",type=Path,help="optional exact previously qualified physical native host")
+    p.add_argument("--expect-host-sha")
+    p.add_argument("--device",default="10de:28e1")
     a=p.parse_args()
     os.umask(0o077)
     raw=private_read(a.package,MAX_PACKAGE)
     require(digest(raw)==a.expect_package_sha,"previous qualified package identity mismatch")
     entries=parse_package(raw)
-    manifest=json.loads(private_read(a.bindings,MAX_BLOB))
+    manifest_raw=private_read(a.bindings,MAX_BLOB)
+    manifest=json.loads(manifest_raw)
     require(isinstance(manifest,list) and len(manifest)==len(entries),"binding manifest inventory")
-    requests,operations=actual_requests(a.capture)
+    requests,operations,wire=actual_requests(a.capture)
+    require((a.host is None)==(a.expect_host_sha is None),"host and expected hash must be paired")
     metadata=metadata_by_shader(json.loads(private_read(a.corpus_receipt,64*MAX_BLOB)))
     out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
-    rows=[];status=Counter();maps=Counter();matched=set()
+    rows=[];status=Counter();maps=Counter();matched=set();manifest_status=Counter();reasons=Counter()
     for i,entry in enumerate(entries):
         key,root,shader,module,bindings=entry
         if key not in requests:continue
         require(requests[key]==(root,shader),"exact capture/library bytes differ")
         matched.add(key)
         row=dict(index=i,root_sha256=key[0],shader_sha256=key[1],module_sha256=digest(module))
+        # A physical-map rejection must not suppress independent SPIR-V
+        # validation or be mislabeled as a shader compiler failure.
         try:
-            row["physical_map"]=check_manifest(i,entry,manifest[i])
-            maps[row["physical_map"]]+=1
+            check_manifest_identity(i,entry,manifest[i])
+            row["manifest_status"]="identity_consistent"
+        except (RuntimeError,ValueError,TypeError,KeyError,struct.error) as e:
+            row["manifest_status"]="identity_rejected"
+            row["manifest_reason"]=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
+        manifest_status[row["manifest_status"]]+=1
+        if row["manifest_status"]=="identity_consistent":
+            try:
+                row["physical_map"]=check_physical_map(entry,manifest[i])
+                if row["physical_map"]=="recorded_map_consistent":
+                    row["expected_masks"]=expected_masks(manifest[i]["physical_resources"])
+            except (RuntimeError,ValueError,TypeError,KeyError,struct.error) as e:
+                row["physical_map"]="rejected"
+                row["physical_reason"]=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
+                reasons["physical: "+row["physical_reason"]]+=1
+        else:
+            row["physical_map"]="identity_unresolved"
+            reasons["manifest: "+row["manifest_reason"]]+=1
+        maps[row["physical_map"]]+=1
+        try:
             expected=metadata.get(key[1])
             require(expected is not None,"missing verified original group dimensions")
             row["execution_inventory"]=module_execution_inventory(module,"cs",expected)
@@ -183,18 +308,27 @@ def main():
             row["status"]="exact_identity_and_module_validated"
         except (RuntimeError,ValueError,TypeError,KeyError,struct.error,OSError,subprocess.TimeoutExpired) as e:
             row["status"]="revalidation_rejected";row["reason"]=translator_error_signature(str(e))
+            reasons["module: "+row["reason"]]+=1
         status[row["status"]]+=1;rows.append(row)
     report=dict(scope="original_capture_existing_compute_library_reconciliation",
                 package_sha256=digest(raw),package_entries=len(entries),captured_unique_requests=len(requests),
                 capture_operations=dict(operations),exact_identity_matches=len(matched),
                 unmatched_capture_requests=len(requests)-len(matched),
-                module_status=dict(status),physical_map_status=dict(maps),
+                module_status=dict(status),manifest_status=dict(manifest_status),physical_map_status=dict(maps),
+                rejection_reasons=dict(reasons),
                 previous_compiler_reasons=compiler_reasons(a.compiler_errors),
                 runtime_admitted=False,semantic_equivalence_verified=False,
                 compute_dispatch_verified=False,gameplay_verified=False,entries=rows)
+    if a.host is not None:
+        # Keep the qualified package/manifest intact. Creation/plan queries
+        # use the real captured bytes and native runtime; never submit work.
+        report["physical_plan_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,out)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
-    print(json.dumps({k:v for k,v in report.items() if k!="entries"},indent=2))
-    return 0 if len(matched)==len(requests) and status["exact_identity_and_module_validated"]==len(requests) else 1
+    summary={k:v for k,v in report.items() if k!="entries"}
+    if "physical_plan_replay" in summary:
+        summary["physical_plan_replay"]={k:v for k,v in summary["physical_plan_replay"].items() if k!="results"}
+    print(json.dumps(summary,indent=2))
+    return 0 if len(matched)==len(requests) and status["exact_identity_and_module_validated"]==len(requests) and manifest_status["identity_consistent"]==len(requests) and not maps["rejected"] and not maps["identity_unresolved"] and (a.host is None or report["physical_plan_replay"]["creation_verified"]==report["physical_plan_replay"]["eligible_requests"]==len(wire)) else 1
 
 def self_test():
     # Parser boundary checks, not synthetic GPU or shader qualification.
@@ -205,7 +339,14 @@ def self_test():
         try:parse_package(bad)
         except RuntimeError:continue
         raise RuntimeError("invalid library parser input admitted")
+    require(expected_masks([dict(kind=0,byte_offset=0),dict(kind=1,byte_offset=32),
+                            dict(kind=2,byte_offset=96)])==[1,2,8],"typed mask namespace regression")
+    for physical in ([dict(kind=0,byte_offset=1)],[dict(kind=0,byte_offset=32),dict(kind=2,byte_offset=32)]):
+        try:expected_masks(physical)
+        except RuntimeError:continue
+        raise RuntimeError("invalid physical mask admitted")
     print("V07 COMPUTE_LIBRARY_RECONCILIATION_PARSER PASS")
+    print("V07 COMPUTE_PLAN_MASK_CONTRACT PASS")
 
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:self_test()
