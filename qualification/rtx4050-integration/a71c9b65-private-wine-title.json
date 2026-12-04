@@ -40,5 +40,30 @@
   "gameplay_verified": false,
   "elapsed_seconds": 24,
   "root_cause": null,
-  "evidence": "User-reported local terminal output. Retail regression fully passed. The title log excerpt contains crash reporting, including local dump/log references and offline HTTP error 12007; original exception not captured in supplied tail. Host log excerpt empty. No raw diagnostics, private paths, URLs or proprietary inputs published."
+  "evidence": "User-reported local terminal output. Retail regression fully passed. The title log excerpt contains crash reporting, including local dump/log references and offline HTTP error 12007; original exception not captured in supplied tail. Host log excerpt empty. No raw diagnostics, private paths, URLs or proprietary inputs published. Follow-up identified breakpoint RVA 0x019f4f58, with no native host log bytes and local crash artifacts. Exact failing operation not established; unsupported runtime API messages are not proof of cause.",
+  "follow_up_diagnostic": {
+    "exception_code": "0x80000003",
+    "exception_module": "game_scarlett_master.exe",
+    "exception_rva": "0x019f4f58",
+    "unsupported_runtime_api_class_messages": 7,
+    "loaded_modules_observed": [
+      "xmem.dll",
+      "wh_actual_xmem.dll",
+      "xgameruntime.dll"
+    ],
+    "native_host_log_bytes": 0,
+    "guest_log_lines": 736,
+    "execution_seconds": 10.053,
+    "isolated_server_stopped": true,
+    "local_crash_log_bytes": 2301,
+    "local_minidump_bytes": 120831,
+    "sha256": {
+      "execution/guest.log": "b60459deb586558749dd98c9fe8af7bc1bcb2cd5017ee355b49ba7ae32c4fefd",
+      "execution/host.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "execution/wineboot.log": "3af836eb62a41db3dda3db14f512f4925e287c35cfdaa916f88aee0de416fdfe",
+      "execution/winepath-stderr.log": "e45dfbb1cff85eaaf4bb0b06eeaeedf0fc66ff91c1bd63ba54766c1650106343",
+      "execution/winepath.log": "5e7272d35a59e43a797feb5d677555565603d0aff304690c24111b396ff80f5a"
+    },
+    "root_cause_confirmed": false
+  }
 }
