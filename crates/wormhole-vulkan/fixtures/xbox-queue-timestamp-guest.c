@@ -901,12 +901,68 @@ static int addressed_color_control(Factory create){
     puts("V07 ADDRESSED_COLOR CONTROL PASS exact=2 srv=2 uav=1 invalid=7 reuse=2");
     return 0;
 }
+/* DESC1 and INFO1 use the measured Xbox x64 slot 108 ABI. */
+typedef struct {
+    D3D12_RESOURCE_DIMENSION Dimension;
+    UINT64 Alignment,Width;
+    UINT Height;
+    UINT16 DepthOrArraySize,MipLevels;
+    DXGI_FORMAT Format;
+    DXGI_SAMPLE_DESC SampleDesc;
+    D3D12_TEXTURE_LAYOUT Layout;
+    D3D12_RESOURCE_FLAGS Flags;
+    UINT FeedbackWidth,FeedbackHeight,FeedbackDepth;
+} MicrotileDesc1;
+typedef struct {UINT64 Offset,Alignment,SizeInBytes;} MicrotileInfo1;
+_Static_assert(sizeof(MicrotileDesc1)==64&&sizeof(MicrotileInfo1)==24,"microtile info2 ABI");
+typedef D3D12_RESOURCE_ALLOCATION_INFO *(WINAPI *MicrotileQuery2)(D3D12_RESOURCE_ALLOCATION_INFO *,void *,UINT,UINT,const MicrotileDesc1 *,MicrotileInfo1 *);
+static int microtile_query_control(Factory create){
+    uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
+    void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=1280,.Height=720,
+        .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R32_UINT,.SampleDesc={1,0},
+        .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300004u};
+    NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+    D3D12_RESOURCE_ALLOCATION_INFO info={0};
+    CHECK(query(&info,dev,1,1,&rd)==&info);
+    CHECK(info.SizeInBytes==3686400&&info.Alignment==256);
+    for(unsigned i=0;i<8;i++){
+        D3D12_RESOURCE_DESC invalid=rd;
+        switch(i){case 0:invalid.Width=0;break;case 1:invalid.Format=DXGI_FORMAT_R32_FLOAT;break;
+            case 2:invalid.Layout=(D3D12_TEXTURE_LAYOUT)257;break;case 3:invalid.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u;break;
+            case 4:invalid.Alignment=4096;break;case 5:invalid.DepthOrArraySize=2;break;
+            case 6:invalid.MipLevels=2;break;default:invalid.SampleDesc.Quality=1;break;}
+        D3D12_RESOURCE_ALLOCATION_INFO bad={0};
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX&&bad.Alignment==0);
+    }
+    MicrotileDesc1 batch[2]={{.Dimension=rd.Dimension,.Width=9,.Height=9,.DepthOrArraySize=1,.MipLevels=1,
+        .Format=rd.Format,.SampleDesc={1,0},.Layout=rd.Layout,.Flags=rd.Flags},
+        {.Dimension=rd.Dimension,.Width=1280,.Height=720,.DepthOrArraySize=1,.MipLevels=1,
+        .Format=rd.Format,.SampleDesc={1,0},.Layout=rd.Layout,.Flags=rd.Flags}};
+    MicrotileInfo1 details[2]={{0}};
+    MicrotileQuery2 query2=METHOD(dev,108,MicrotileQuery2);
+    CHECK(query2(&info,dev,1,2,batch,details)==&info);
+    CHECK(info.SizeInBytes==3687424&&info.Alignment==256);
+    CHECK(details[0].Offset==0&&details[0].Alignment==256&&details[0].SizeInBytes==1024);
+    CHECK(details[1].Offset==1024&&details[1].Alignment==256&&details[1].SizeInBytes==3686400);
+    void *base=VirtualAlloc(NULL,3686400,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(base);
+    void *image=NULL;
+    CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,3,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
+    CHECK(VirtualFree(base,0,MEM_RELEASE));
+    CHECK(!METHOD(dev,2,Release)(dev));
+    puts("V07 MICROTILE CONTROL PASS size=3686400 alignment=256 info2=2 invalid=8 creation_rejected=2");
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
     ConfigureVm configure=(ConfigureVm)(Slot)GetProcAddress(dll,"D3D12ConfigureVirtualMemoryX");
     uint32_t vm[8]={0,1};
     CHECK(create&&configure&&configure(vm)==(HRESULT)0x10000000);
+    if(getenv("WORMHOLE_TEST_MICROTILE"))return microtile_query_control(create);
     if(getenv("WORMHOLE_TEST_ADDRESSED_COLOR"))return addressed_color_control(create);
     if(getenv("WORMHOLE_TEST_NATIVE_COLOR_SRV"))return native_color_srv_control(create);
     if(getenv("WORMHOLE_TEST_TIMESTAMP_BASE"))return base_control(create);
