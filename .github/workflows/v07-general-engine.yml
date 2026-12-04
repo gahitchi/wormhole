@@ -20,6 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
+      - name: Hardware runner syntax
+        run: bash -n tools/native-vulkan/general-engine-hardware.sh
       - name: Native host
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 build --locked --release --bin native-host
@@ -49,3 +51,14 @@ jobs:
         run: |
           sha256sum crates/wormhole-vulkan/target/release/native-host /tmp/wh-build/d3d12_xs.dll /tmp/wh-build/control.exe
           echo "CPU build/test and software Vulkan rendering gate only; no physical GPU or title execution."
+      - name: Preserve synthetic qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v07-general-engine-${{ github.sha }}
+          path: |
+            /tmp/wh-general-raster/receipt.json
+            /tmp/wh-general-raster/s*-t*/*render.log
+            /tmp/wh-general-raster.log
+          if-no-files-found: warn
+          retention-days: 7
