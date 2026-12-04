@@ -521,7 +521,71 @@ def module_execution_inventory(module,role,expected_threads=None):
                 decorated_bindings=sorted([sets[k],v] for k,v in bindings.items() if k in sets),
                 incomplete_binding_decorations=len(set(sets)^set(bindings)))
 
-def translate(upstream,role,blob,code,listing,wave,work,source_meta):
+def original_root_profile(root):
+    # Mirror the already implemented Rust root layout contract, not a new
+    # claim about the console's native register assignment. Only offline
+    # candidate generation uses this result.
+    if root.get("flags")!=0 or root.get("static_samplers")!=0:
+        return dict(status="flags_or_static_samplers_unsupported")
+    params=root.get("parameters",[])
+    if not params or any(p.get("visibility")!=0 for p in params):
+        return dict(status="compute_visibility_or_empty_root")
+    p=params[0]
+    if (root.get("version")==1 and len(params)==1 and p.get("kind")==4 and
+        p.get("register")==0 and p.get("space")==0 and p.get("flags")==0):
+        return dict(status="legacy_root_uav",user_sgprs=2,root_kinds=None)
+    kinds="----";has_table=False
+    for p in params:
+        kind=p.get("kind")
+        if kind==1:
+            count=p.get("words",0)
+            if type(count) is not int or not 1<=count<=31:
+                return dict(status="invalid_root_constant_count")
+            entry="c"*count
+        elif kind in (2,3,4) and p.get("flags")==0:
+            entry="lh"
+        elif kind==0 and not has_table:
+            ranges=[r for r in root.get("ranges",[]) if r.get("parameter")==p.get("parameter")]
+            if (len(ranges)!=1 or ranges[0].get("kind")!=1 or ranges[0].get("count")!=1 or
+                ranges[0].get("flags")!=0 or ranges[0].get("offset") not in (0,0xffffffff)):
+                return dict(status="unsupported_descriptor_table")
+            entry="t";has_table=True
+        else:
+            return dict(status="root_parameter_unsupported")
+        kinds+=entry
+        if len(kinds)>31:return dict(status="root_spill_unimplemented")
+    return dict(status="inline_root_candidate",user_sgprs=len(kinds),root_kinds=kinds)
+
+def translator_error_signature(error):
+    # Keep useful diagnostic text without transmitting original instruction
+    # encodings, paths or operands. Full compiler messages stay local.
+    if isinstance(error,dict):
+        error=error.get("message",error.get("error",error.get("type","structured_error")))
+    if not isinstance(error,str):return "unspecified_error"
+    error=error.strip()
+    if not error:return "unspecified_error"
+    line=error.splitlines()[-1][:1024]
+    line=re.sub(r"0x[0-9a-fA-F]+","<hex>",line)
+    line=re.sub(r"\b[0-9a-fA-F]{8,}\b","<hex>",line)
+    line=re.sub(r"(?:[A-Za-z]:[\\/]|/)[^\s,;:]+","<path>",line)
+    line=re.sub(r"\[[^\]]*\]","<list>",line)
+    line=re.sub(r"\b(?:s|v)\d+\b","<reg>",line)
+    line=re.sub(r"\b\d+\b","<n>",line)
+    # Quoted values may contain an original assembly instruction.
+    line=re.sub(r"'[^']*'|\"[^\"]*\"","<quoted>",line)
+    return line[:256] or "unspecified_error"
+
+def record_translation_error(work,error,stdout=b"",stderr=b""):
+    # The per-attempt worktree is private and normally removed. Persist only
+    # the normalized reason in the corpus receipt.
+    if isinstance(error,str):detail=error
+    else:detail=json.dumps(error,ensure_ascii=True)
+    (work/"translator-failure.json").write_text(json.dumps(dict(error=detail[:16384],
+        stdout_tail=stdout[-8192:].decode("utf-8",errors="replace"),
+        stderr_tail=stderr[-8192:].decode("utf-8",errors="replace")),indent=2))
+    return translator_error_signature(error)
+
+def translate(upstream,role,blob,code,listing,wave,work,source_meta,root_profile=None):
     # The actual original DXBC and full byte-exact listing are used for every
     # stage. Do not construct a dummy compute DXBC or assume user-SGPR count.
     raw_listing=bounded(listing,8*MAX_BLOB)
@@ -538,8 +602,13 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta):
             expected_threads[0]*expected_threads[1]*expected_threads[2]>1024):
             return dict(translated=False,failure="compute_original_dispatch_metadata_unresolved")
         config["threads"]=expected_threads
-        # The FSSM user-data register count and wave selection have not yet
-        # been corroborated. Do not supply fabricated rsrc2 or LDS metadata.
+        # Use only an independently parsed, engine-supported original root
+        # layout for this optional offline ABI candidate. The count is still
+        # not proven against the original FSSM hardware register state.
+        if root_profile is not None:
+            require(root_profile.get("status") in ("legacy_root_uav","inline_root_candidate"),
+                    "unresolved root ABI")
+            config["rsrc2"]=root_profile["user_sgprs"]<<1
     src=work/"inputs";src.mkdir();dis=src/"disasm";dis.mkdir();meta=src/"fspx";meta.mkdir()
     name=role+"_actual"
     (dis/(name+".s")).write_bytes(raw_listing)
@@ -551,12 +620,17 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta):
                          "--assembler","python","--pc-tail-ubo"],
                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=180)
     if proc.returncode or not (out/"index.json").is_file():
-        return dict(translated=False,failure="translator_process_rejected",translator_exit=proc.returncode)
+        detail=proc.stderr.decode("utf-8",errors="replace").strip().splitlines()
+        reason=record_translation_error(work,detail[-1] if detail else "missing compiler index",
+                                        proc.stdout,proc.stderr)
+        return dict(translated=False,failure="translator_process_rejected",translator_exit=proc.returncode,
+                    translator_reason=reason)
     index=json.loads(bounded(out/"index.json",4*MAX_BLOB))
     m=index.get(name,{})
     mod=out/(name+".spv")
     if m.get("error") or not mod.is_file():
-        return dict(translated=False,failure="translator_instruction_or_abi_rejected")
+        reason=record_translation_error(work,m.get("error") or "missing shader module",proc.stdout,proc.stderr)
+        return dict(translated=False,failure="translator_instruction_or_abi_rejected",translator_reason=reason)
     module=bounded(mod,MAX_BLOB)
     if m.get("src_sha256")!=digest(raw_listing) or m.get("stage")!=role or m.get("wave64")!=(wave==64):
         return dict(translated=False,failure="translator_identity_or_stage_mismatch")
@@ -570,6 +644,7 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta):
                 compiler_user_sgpr_reads=m.get("user_sgpr_reads"),compiler_uses_code_base=m.get("uses_code_base"),
                 wave_explicit=source_meta.get("wave_explicit",False),
                 user_sgpr_metadata_verified=False,lds_metadata_verified=False,
+                root_profile_candidate=root_profile,
                 original_lds_bytes=source_meta.get("lds_bytes"),
                 runtime_admitted=False,semantic_equivalence_verified=False)
     if val.returncode:
@@ -584,6 +659,19 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta):
     if role=="cs" and (inventory["local_size_matches_original"] is not True or m.get("local_size")!=expected_threads):
         report["failure"]="compute_local_size_mismatch"
         return report
+    if root_profile is not None:
+        if m.get("user_sgprs")!=root_profile["user_sgprs"]:
+            report["failure"]="compute_root_user_sgpr_mismatch"
+            return report
+        if root_profile.get("root_kinds") is not None:
+            # Reuse the same root-read gate as the current runtime compiler.
+            # The root kinds are modeled, not proof of original guest ABI.
+            from compile_runtime_compute import validate_root_reads
+            try:validate_root_reads(m,root_profile["root_kinds"],raw_listing,code)
+            except (RuntimeError,ValueError,TypeError,KeyError) as exc:
+                report["failure"]="compute_root_reflection_rejected"
+                report["translator_reason"]=translator_error_signature(str(exc))
+                return report
     report["candidate_validated"]=True
     return report
 
@@ -603,6 +691,8 @@ def main():
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
     p.add_argument("--translate-compute",action="store_true",help="compile original compute stages using corroborated workgroup dimensions; no runtime admission")
+    p.add_argument("--root-profile-translation",action="store_true",help="use an existing engine ABI candidate derived from exact original compute root associations")
+    p.add_argument("--retain-compiler-errors",action="store_true",help="keep bounded full compiler diagnostics privately; never print them")
     p.add_argument("--retain-candidates",action="store_true",help="retain validated SPIR-V candidates only in the private output directory; no runtime packages")
     p.add_argument("--independent-llvm",action="store_true",help="attempt strict independent decoding of incomplete streams and adjacent spans; never replace source bytes")
     p.add_argument("--nop-literal-prefix",action="store_true",help="recover exact 96-bit literal-bearing VOP3 NOP entry prefixes for offline qualification")
@@ -614,6 +704,8 @@ def main():
     require(1<=a.limit<=4096,"invalid corpus limit")
     require(not(a.diagnose_metadata and (a.translate or a.translate_compute)),"diagnostic metadata extraction is not a translation admission path")
     require(not a.retain_candidates or a.translate or a.translate_compute,"candidate retention requires translation")
+    require(not a.root_profile_translation or a.translate_compute,"root profile requires compute translation")
+    require(not a.retain_compiler_errors or a.translate or a.translate_compute,"compiler error retention requires translation")
     require(a.capture or a.guest_capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) for h in a.expect_sha),"invalid expected SHA-256")
     a.source=a.source.resolve(strict=True)
@@ -621,6 +713,7 @@ def main():
     if a.xdat_receipt is not None:a.xdat_receipt=a.xdat_receipt.resolve(strict=True)
     os.umask(0o077)
     corpus={}
+    roots={};associations={}
     used=0
     def add(role,blob):
         nonlocal used
@@ -642,7 +735,18 @@ def main():
         require(0<len(records)<=4096 and sum(f.lstat().st_size for f in records)<=MAX_CORPUS,"capture budget")
         for record in records:
             _,_,op,body=load(record)
-            for role,blob in shader_parts(op,body):add(role,blob)
+            parts=shader_parts(op,body)
+            if op in (35,71):
+                root=parts[0][1];root_sha=digest(root);cs_sha=digest(parts[1][1])
+                if root_sha not in roots:
+                    from replay_title_pipelines import root_inventory
+                    try:
+                        info=root_inventory(root)
+                        roots[root_sha]=dict(inventory=info,profile=original_root_profile(info))
+                    except (RuntimeError,ValueError,struct.error):
+                        roots[root_sha]=dict(profile=dict(status="root_parse_rejected"))
+                associations.setdefault(cs_sha,set()).add(root_sha)
+            for role,blob in parts:add(role,blob)
     guest_census=Counter()
     for capture in a.guest_capture:
         require(capture.is_dir() and not capture.is_symlink() and not capture.stat().st_mode&0o077,
@@ -684,12 +788,25 @@ def main():
             "expected original shader identity absent")
     out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
     rows=[];families=Counter();retained=0;candidate_files=[]
+    translator_reasons=Counter();root_profile_counts=Counter();error_bytes=0
+    if a.retain_compiler_errors:(out/"compiler-errors").mkdir(mode=0o700)
     if a.retain_candidates:(out/"candidates").mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="wh-title-corpus-",dir=out) as name:
         work=Path(name);upstream=work/"upstream"
         export(a.source,upstream)
         for i,((role,sha),blob) in enumerate(sorted(corpus.items())[:a.limit]):
             row=dict(role=role,container_sha256=sha,container_bytes=len(blob),attempts=[])
+            root_profile=None
+            if role=="cs":
+                root_ids=sorted(associations.get(sha,set()))
+                row["original_root_identities"]=root_ids
+                profiles=[roots[k]["profile"] for k in root_ids]
+                if profiles and all(p==profiles[0] for p in profiles) and profiles[0]["status"] in ("legacy_root_uav","inline_root_candidate"):
+                    root_profile=profiles[0]
+                    root_profile_counts[root_profile["status"]]+=1
+                else:
+                    root_profile_counts["no_association" if not profiles else "unresolved_or_incompatible"]+=1
+                row["root_profile_candidate"]=root_profile
             target=work/str(i);target.mkdir()
             try:
                 extracted=variants(role,blob,target,a)
@@ -703,7 +820,18 @@ def main():
                                 attempt.update(result)
                                 if listing and ((a.translate and role in ("vs","ps")) or (a.translate_compute and role=="cs")):
                                     try:
-                                        translation=translate(upstream,role,blob,code,listing,wave,d,attempt)
+                                        selected_profile=root_profile if a.root_profile_translation and role=="cs" else None
+                                        translation=translate(upstream,role,blob,code,listing,wave,d,attempt,selected_profile)
+                                        translation["root_profile_requested"]=bool(a.root_profile_translation and role=="cs")
+                                        if "translator_reason" in translation:
+                                            translator_reasons[translation["translator_reason"]]+=1
+                                        if a.retain_compiler_errors and (d/"translator-failure.json").is_file():
+                                            data=bounded(d/"translator-failure.json",128*1024)
+                                            require(error_bytes+len(data)<=16*MAX_BLOB,"private compiler diagnostic budget")
+                                            name=f"{role}-{sha}-{meta['variant']}-{mcpu}-w{wave}.json"
+                                            with (out/"compiler-errors"/name).open("xb") as f:f.write(data)
+                                            error_bytes+=len(data)
+                                            translation["private_error"]="compiler-errors/"+name
                                         attempt["translation"]=translation
                                         translation["decoder_path"]=result.get("listing_path_kind","unknown")
                                         if a.retain_candidates and translation.get("candidate_validated"):
@@ -786,7 +914,10 @@ def main():
                 validated_stage_counts=dict(Counter(r["role"] for r in rows if any(a.get("translation",{}).get("candidate_validated") for a in r["attempts"]))),
                 validated_original_stage_shaders=sum(any(a.get("translation",{}).get("candidate_validated") for a in r["attempts"]) for r in rows),
                 compute_exact_local_size_attempts=sum(a.get("translation",{}).get("execution_inventory",{}).get("local_size_matches_original") is True for a in attempts),
-                private_candidate_modules=len(candidate_files),private_candidate_bytes=retained)
+                private_candidate_modules=len(candidate_files),private_candidate_bytes=retained,
+                compute_original_roots=len(roots),compute_root_profile_counts=dict(root_profile_counts),
+                translator_rejection_reasons=dict(translator_reasons),
+                private_compiler_error_bytes=error_bytes)
     report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
@@ -794,7 +925,7 @@ def main():
                 exact_decode_attempts=sum(a.get("exact",False) for a in attempts),
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
                 direct_title_scan=scan_summary,guest_capture_census=dict(guest_census),failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
-                gameplay_verified=False,shaders=rows)
+                gameplay_verified=False,original_compute_root_profiles=roots,shaders=rows)
     if a.retain_candidates:(out/"candidates"/"manifest.json").write_text(json.dumps(dict(scope="unadmitted_original_shader_candidates",runtime_admitted=False,modules=candidate_files),indent=2)+"\n")
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
@@ -844,5 +975,10 @@ def self_test_probe():
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:
         self_test_probe()
+        require(translator_error_signature("RuntimeError: missing rsrc2 at /tmp/x")=="RuntimeError: missing rsrc2 at <path>",
+                "compiler reason normalization")
+        require(original_root_profile(dict(flags=1,static_samplers=0))["status"]=="flags_or_static_samplers_unsupported",
+                "unsupported root not rejected")
+        print("V07 COMPILER_REASON_AND_ROOT_PROFILE PASS")
     else:
         raise SystemExit(main())

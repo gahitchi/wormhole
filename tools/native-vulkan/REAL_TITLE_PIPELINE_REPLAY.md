@@ -258,3 +258,18 @@ optional private bounded module inventory retains only validated candidate
 modules for later ABI review, not WHPSO runtime packages. Explicit wave
 selection, user-data mapping, LDS semantics, stage linkage and actual GPU
 execution remain separate gates. The runtime backend is unchanged.
+
+## Original compute translation rejection and root-aware bridge
+
+The full captured corpus retains complete recovered byte coverage. All 84
+compute translation attempts failed in the translator, before module
+validation; the four graphics candidates remain validated offline. The
+compiler bridge now retains normalized exact rejection reasons and optional
+bounded private full diagnostics. Captured compute RPCs retain exact root
+associations and independently parse their original RTS0 layouts. The optional
+root-profile compilation path mirrors the already implemented legacy root UAV
+and inline root-data ABI, supplying the modeled register count only when all
+associated roots admit the same layout. It validates reflected root reads
+against that modeled layout. This is an offline candidate, not an assertion
+that the root count has been corroborated with FSSM hardware state. Unknown
+root forms receive no invented count. Runtime admission remains unchanged.
