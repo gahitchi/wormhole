@@ -168,6 +168,41 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
                 expected=(bytes([255,0,0,255])*4+bytes([0,255,0,255])*4)*8
                 if pixels!=expected:
                     raise RuntimeError("input RPC pixel mismatch")
+                # Put input resources at distinct offsets in one native heap.
+                # Close the heap handle before drawing; its placed views own
+                # the backing until the last view retires.
+                heap=handle(25,struct.pack("<Q",3*65536))
+                pv=handle(27,struct.pack("<3Q",heap,65536,60))
+                pi=handle(27,struct.pack("<3Q",heap,131072,16))
+                po=handle(27,struct.pack("<3Q",heap,0,24))
+                call(26,struct.pack("<Q",heap))
+                # Selected indices begin at byte 2, not a 4-byte boundary.
+                # Negative base vertex is needed to address the correct four
+                # vertices. The unselected leading/trailing indices are invalid.
+                call(11,struct.pack("<QQ",indices,0)+struct.pack("<8H",99,1,2,3,3,2,4,99))
+                call(16,b"".join(struct.pack("<5Q",src,0,dst,0,size)
+                    for src,dst,size in [(vertices,pv,60),(indices,pi,16),(instances,po,24)]))
+                placed_rows=struct.pack("<II3Q",0,0,pv,12,48)+struct.pack("<II3Q",1,0,po,8,16)
+                def placed_draw(first=1,base=-1,instances_count=1,first_instance=1,index=pi):
+                    return struct.pack("<QQ3Ii4I3Q",image,pipeline,6,instances_count,first,base,2,0,57,first_instance,index,0,16)+placed_rows
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                call(101,placed_draw(first_instance=2),expected=-1)
+                call(101,placed_draw(base=-2),expected=-1)
+                call(101,placed_draw(first=0),expected=-1)
+                call(101,placed_draw(first_instance=0xffffffff,instances_count=2),expected=-1)
+                # Rejections must leave the previous clear intact.
+                call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                if call(12,struct.pack("<QQI",readback,0,256))!=bytes([0,0,255,255])*64:
+                    raise RuntimeError("rejected placed draw changed image")
+                call(101,placed_draw())
+                call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                placed_expected=(bytes([0,0,255,255])*4+bytes([0,255,0,255])*4)*8
+                if call(12,struct.pack("<QQI",readback,0,256))!=placed_expected:
+                    raise RuntimeError("placed input/base-instance pixel mismatch")
+                call(28,struct.pack("<Q",pi))
+                call(101,placed_draw(),expected=-1)
+                for ident in (pv,po):
+                    call(28,struct.pack("<Q",ident))
                 call(24,struct.pack("<Q",pipeline))
                 call(22,struct.pack("<Q",image))
                 for ident in (vertices,instances,indices,readback):
@@ -182,6 +217,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
     print("P1 INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
     print("P1 NAMED_INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
     print("P1 INPUT_SPECIALIZATION PASS variants=2 pixels=64 negatives=5 template_released=1",flush=True)
+    print("P1 PLACED_INPUT PASS draws=1 pixels=64 negatives=5 first_instance=1 base_vertex=-1 staged_indices=1",flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -507,6 +543,7 @@ void main() {{ color={ty}({value}); }}
                   input_rpc_draws=1,input_rpc_pixels=64,input_rpc_negatives=3,
                   named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
                   input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
+                  placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
