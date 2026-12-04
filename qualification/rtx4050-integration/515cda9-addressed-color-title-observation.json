@@ -1,0 +1,89 @@
+{
+  "scope": "user_reported_bounded_title_observation",
+  "date": "2026-12-04",
+  "revision": "515cda94a62e6dcdb645532375f46d0f7623a379",
+  "driver_revision": "0ef3368e69d82e2ce7062283c44e3a164f875a2f",
+  "provider_sha256": "be8d358cde0be392ba74ac22cfa2f3b2e7c1fdac7a5246d630e9d546852647a7",
+  "native_host_sha256": "d853589a3682fc51ff92d31bb6a7462a056f56b9b379f99323d85bed94cf8e25",
+  "integration_receipt_sha256": "e49da4b1f9eca748d635dd6e2fb1d513603125027c40c47a0e7b8e8de709adb4",
+  "retail_timestamp_passed": true,
+  "retail_device_passed": true,
+  "title_started": true,
+  "profiles": [
+    {
+      "dxgi": 87,
+      "width": 2048,
+      "height": 2048,
+      "created": 2,
+      "srv": 2
+    },
+    {
+      "dxgi": 10,
+      "width": 2560,
+      "height": 1440,
+      "created": 1,
+      "srv": 1,
+      "uav": 1
+    }
+  ],
+  "next_blocker": {
+    "slot": 25,
+    "format": 42,
+    "width": 1280,
+    "height": 720,
+    "layout": 258,
+    "flags": "00300004",
+    "alignment": 0,
+    "samples": 1,
+    "reason": "unsupported_descriptor",
+    "breakpoint_rva": "0x344196"
+  },
+  "guest_exit": 3,
+  "host_exit": -15,
+  "unsupported_vtable_calls": 0,
+  "successful_presents": 0,
+  "reported_vulkan_validation_errors": 0,
+  "retail_execute_frame_accept": 1,
+  "pipeline_trace_cap": 16384,
+  "pipeline_counts_are_lower_bounds": true,
+  "pipeline_results": [
+    {
+      "slot": 57,
+      "hr": "80004001",
+      "count": 10241
+    },
+    {
+      "slot": 62,
+      "hr": "00000000",
+      "count": 42
+    },
+    {
+      "slot": 67,
+      "hr": "80004001",
+      "count": 42
+    },
+    {
+      "slot": 86,
+      "hr": "00000000",
+      "count": 6
+    },
+    {
+      "slot": 86,
+      "hr": "80004001",
+      "count": 1
+    },
+    {
+      "slot": 86,
+      "hr": "80070057",
+      "count": 6052
+    }
+  ],
+  "host_log_bytes": 23135,
+  "local_receipts": "addressed-color-integrated.20261204-131609",
+  "reported_disk_free": "9.8 GiB",
+  "next_candidate": "b02f25de9e01b4d4455162490c489636f31e96e2",
+  "candidate_scope": "layout 258 metadata only; creation explicitly not admitted",
+  "candidate_hardware_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
