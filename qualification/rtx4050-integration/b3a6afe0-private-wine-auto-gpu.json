@@ -1,0 +1,30 @@
+{
+  "scope": "isolated_automatic_xmem_vulkan_qualification",
+  "revision": "b3a6afe0f15d246268e2afba090832187c532eee",
+  "bridge_revision": "782cc9ae649af005b6910d8aa28c0e053a3c684c",
+  "runtime_build_revision": "80568518cf10bbff4139e7a8d9f3db548288084d",
+  "native_host_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "device": "10de:28e1",
+  "explicit_enable_calls": 0,
+  "virtual_dword_writes": {
+    "direct": 4,
+    "compute": 4,
+    "deferred": 3
+  },
+  "host_requests": 83,
+  "reported_validation_errors": 0,
+  "elapsed_seconds": 5,
+  "passed": true,
+  "production_authorized": false,
+  "title_started": false,
+  "sha256": {
+    "guest/d3d12_xs.dll": "ee4a27d029b7a59ac094d1bf468a1f89247f8e96586041845407dae85e0cff13",
+    "guest/tuxbox_xhttp.dll": "e4cde1599338c305ff25979212603e91365fb780896db78b9e2aa090e70ed51d",
+    "guest/wh_actual_xmem.dll": "f261071a6334e593c4c8aad26c191c67b89bb7dc8475a963aea9a6b99afe2f17",
+    "guest/xmem.dll": "153de0cebbdac3cad037ccc5836bfb0c2df33685dd81cde44a205b6d12643805",
+    "guest/control.exe": "dfac1e22a6c3731d6dd907abf92cbac9523d6c43b206a0314a50584177d6a01a",
+    "result/guest.log": "051dc84d2fe184d0c22dea5a4cd4fee3f22ed0857bbc5a141751d791ed9ff79c",
+    "result/host.log": "355b212aaddfe4adfce0af90e19d73b24758278c561d760400baee227a5be093"
+  },
+  "evidence": "User-reported local terminal output. All isolated automatic activation and direct/compute/deferred controls passed. Host log digest matches prior explicit-enable qualification. No title execution or full production mutation coverage."
+}
