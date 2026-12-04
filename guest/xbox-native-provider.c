@@ -1822,6 +1822,14 @@ static int wh_retail_raster_candidate(const Root *r){
     if(wh_get32(root+p)!=3||visibility>1||at<24||at%4||at>bytes-stride)return 0;
     return wh_get32(root+at)==0&&wh_get32(root+at+4)==3&&(version==1||!wh_get32(root+at+8));
 }
+static int wh_raster_color_format(DXGI_FORMAT format){
+    switch((unsigned)format){
+    case 2:case 10:case 11:case 13:case 16:case 26:case 28:case 29:case 31:
+    case 34:case 35:case 37:case 41:case 49:case 51:case 54:case 56:
+    case 58:case 61:case 63:case 87:case 91:return 1;
+    default:return 0;
+    }
+}
 static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
     if(!p||extensions||ext)return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
@@ -1830,16 +1838,18 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     int retail_raster=child(r?&r->obj:NULL,d,ROOT)&&wh_retail_raster_candidate(r);
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
+    const D3D12_RENDER_TARGET_BLEND_DESC *blend=&p->BlendState.RenderTarget[0];
     if(p->DS.BytecodeLength||p->HS.BytecodeLength||p->GS.BytecodeLength||p->StreamOutput.NumEntries||
        p->StreamOutput.NumStrides||p->InputLayout.NumElements||p->IBStripCutValue||p->Flags||p->CachedPSO.CachedBlobSizeInBytes||
        p->NodeMask>1||p->NumRenderTargets!=1||
-       (retail_raster?((p->RTVFormats[0]!=26&&p->RTVFormats[0]!=28&&p->RTVFormats[0]!=29)||(p->DSVFormat!=0&&p->DSVFormat!=20)):
+       (retail_raster?(!wh_raster_color_format(p->RTVFormats[0])||(p->DSVFormat!=0&&p->DSVFormat!=20)):
           (!retail_legacy_color(p->RTVFormats[0])||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||
        p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Count!=1||p->SampleDesc.Quality||p->SampleMask!=UINT32_MAX||
-       p->BlendState.AlphaToCoverageEnable||p->BlendState.IndependentBlendEnable||p->BlendState.RenderTarget[0].BlendEnable||
-       p->BlendState.RenderTarget[0].LogicOpEnable||p->BlendState.RenderTarget[0].RenderTargetWriteMask!=15||
+       p->BlendState.AlphaToCoverageEnable||p->BlendState.IndependentBlendEnable||
+       blend->LogicOpEnable||(blend->RenderTargetWriteMask&~15u)||
+       (!retail_raster&&(blend->BlendEnable||blend->RenderTargetWriteMask!=15))||
        p->DepthStencilState.DepthEnable||p->DepthStencilState.StencilEnable||p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
-       p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||(retail_raster?!!p->RasterizerState.DepthClipEnable:!p->RasterizerState.DepthClipEnable)||
+       p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||(!retail_raster&&!p->RasterizerState.DepthClipEnable)||
        p->RasterizerState.DepthBias||p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||
        p->RasterizerState.MultisampleEnable||p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
        p->RasterizerState.ConservativeRaster){
@@ -1848,13 +1858,20 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             (unsigned)!!p->DS.BytecodeLength,(unsigned)!!p->HS.BytecodeLength,(unsigned)!!p->GS.BytecodeLength,(unsigned)p->StreamOutput.NumEntries,(unsigned)p->StreamOutput.NumStrides,(unsigned)p->InputLayout.NumElements,(unsigned)p->IBStripCutValue,(unsigned)p->Flags,(unsigned)!!p->CachedPSO.CachedBlobSizeInBytes,(unsigned)p->NodeMask,(unsigned)p->NumRenderTargets,(unsigned)p->PrimitiveTopologyType,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)!!p->BlendState.AlphaToCoverageEnable,(unsigned)!!p->BlendState.IndependentBlendEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)!!p->BlendState.RenderTarget[0].LogicOpEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->RasterizerState.DepthClipEnable,(unsigned)!!p->RasterizerState.DepthBias,(unsigned)!!p->RasterizerState.DepthBiasClamp,(unsigned)!!p->RasterizerState.SlopeScaledDepthBias,(unsigned)!!p->RasterizerState.MultisampleEnable,(unsigned)!!p->RasterizerState.AntialiasedLineEnable,(unsigned)p->RasterizerState.ForcedSampleCount,(unsigned)p->RasterizerState.ConservativeRaster);
         return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
     }
-    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=retail_raster?20:16,n=header+r->len+v+f;
+    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=retail_raster?56:16,n=header+r->len+v+f;
     uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
     wh_put32(b,(uint32_t)p->RTVFormats[0]);
-    if(retail_raster)wh_put32(b+4,(uint32_t)p->DSVFormat);
+    if(retail_raster){
+        const UINT state[10]={(UINT)p->DSVFormat,(UINT)!!p->RasterizerState.DepthClipEnable,
+            blend->RenderTargetWriteMask,(UINT)!!blend->BlendEnable,
+            blend->BlendEnable?(UINT)blend->SrcBlend:0,blend->BlendEnable?(UINT)blend->DestBlend:0,
+            blend->BlendEnable?(UINT)blend->BlendOp:0,blend->BlendEnable?(UINT)blend->SrcBlendAlpha:0,
+            blend->BlendEnable?(UINT)blend->DestBlendAlpha:0,blend->BlendEnable?(UINT)blend->BlendOpAlpha:0};
+        for(unsigned i=0;i<10;i++)wh_put32(b+4+4*i,state[i]);
+    }
     wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
-    hr=status(wh_rpc_call(&d->rpc,retail_raster?67:39,b,n,result,8));free(b);
+    hr=status(wh_rpc_call(&d->rpc,retail_raster?93:39,b,n,result,8));free(b);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
     if(FAILED(hr)){free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
     init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->retail_raster=retail_raster;addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
