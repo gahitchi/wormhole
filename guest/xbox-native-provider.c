@@ -668,7 +668,8 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
     const unsigned layout=(unsigned)d->Layout,flags=(unsigned)d->Flags;
     if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
     if(layout<256||layout>258)return 0;
-    return (!d->Alignment||d->Alignment==256)&&!(flags&~0x00300004u)&&
+    return (!d->Alignment||d->Alignment==256||
+        (d->Alignment==4096&&d->MipLevels>1&&(layout==257||layout==258)))&&!(flags&~0x00300004u)&&
         (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
 static int typed_mip_plane(const D3D12_RESOURCE_DESC *d){
@@ -678,7 +679,10 @@ static void typed_xg_wire(uint8_t b[36],const D3D12_RESOURCE_DESC *desc){
     wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
     wh_put32(b+8,desc->DepthOrArraySize);wh_put32(b+12,desc->MipLevels);
     wh_put32(b+16,(UINT)desc->Format);wh_put32(b+20,(UINT)desc->Layout);
-    wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
+    wh_put32(b+24,(UINT)desc->Flags);
+    /* Explicit small mip-chain alignment is a guest reservation envelope.
+     * The XG subresource offsets and native projection remain canonical. */
+    wh_put64(b+28,desc->Alignment==4096&&((UINT)desc->Layout==257||(UINT)desc->Layout==258)?256:desc->Alignment);
 }
 static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!typed_xg_query_desc(desc))return E_NOTIMPL;
@@ -694,6 +698,12 @@ static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t
     *size=wh_get64(result);*alignment=wh_get64(result+8);
     const uint64_t expected=(UINT)desc->Layout==261?4096:256;
     if(*size<minimum||*alignment!=expected||*size%expected)return E_FAIL;
+    if(desc->Alignment==4096&&expected==256){
+        /* Bounded small allocation profile only. Reserve the tail padding
+         * but do not expose it through projected subresource transfers. */
+        if(*size>65536)return E_INVALIDARG;
+        *size=(*size+4095)&~UINT64_C(4095);*alignment=4096;
+    }
     fprintf(stderr,"V07 GENERAL_XG_ALLOCATION format=%u layout=%u width=%llu height=%u layers=%u mips=%u size=%llu alignment=%llu metadata_only=1\n",
         (unsigned)desc->Format,(unsigned)desc->Layout,(unsigned long long)desc->Width,desc->Height,
         (unsigned)desc->DepthOrArraySize,(unsigned)desc->MipLevels,(unsigned long long)*size,(unsigned long long)*alignment);
@@ -785,12 +795,12 @@ static int texture_integer_clear(DXGI_FORMAT format,FLOAT value){
     return v>=lo&&v<=hi&&(double)(int64_t)v==v;
 }
 /* Existing native-opaque color attachment profile, previously limited
- * to RGBA16 float. Admit the exact observed modifier with RT-only usage
- * on registered float-clear formats. Never expose guest compression
+ * to RGBA16 float. Admit the exact observed modifier with RT or RT/UAV
+ * usage on registered float-clear formats. Never expose guest compression
  * metadata or silently mask additional flags. */
 static int opaque_float_attachment_profile(DXGI_FORMAT format,unsigned flags){
     unsigned bytes,components;
-    return flags==0x00c00001u&&retail_format_lookup(format,&bytes,&components,3)&&
+    return (flags==0x00c00001u||flags==0x00c00005u)&&retail_format_lookup(format,&bytes,&components,3)&&
         retail_format_lookup(format,&bytes,&components,4);
 }
 /* General native-owned typed texture contract.
@@ -811,7 +821,7 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
     /* 0x00300000 is the existing no-metadata profile. Normalize only
      * that exact modifier, only on the registry-backed native plane. */
     if((flags&~13u)==0x00300000u)flags&=13u;
-    else if(opaque_float_attachment_profile(d->Format,flags))flags=1;
+    else if(opaque_float_attachment_profile(d->Format,flags))flags&=13u;
     if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
         unsigned bits;int sign;
@@ -884,7 +894,7 @@ static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
        desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN)return depth;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if(texture_native_plane(desc)&&((guest&~13u)==0x00300000u))return guest&13u;
-    if(texture_native_plane(desc)&&opaque_float_attachment_profile(desc->Format,guest))return 1;
+    if(texture_native_plane(desc)&&opaque_float_attachment_profile(desc->Format,guest))return guest&13u;
     if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native
@@ -1155,6 +1165,8 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!heap||!desc)return E_INVALIDARG;
     if(typed_mip_plane(desc)){
+        uint64_t extent,alignment;
+        if(desc->Alignment==4096&&FAILED(typed_xg_query(d,desc,&extent,&alignment)))return E_INVALIDARG;
         if(flags||clear||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
            heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
            !texture_state_with_resolve(desc,state,0))return E_NOTIMPL;

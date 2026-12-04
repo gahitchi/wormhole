@@ -242,3 +242,19 @@ No unknown flag combinations, raw metadata mapping or compression semantics
 are inferred. Native-owned allocations, actual driver requirements, address
 range overlap rejection, RTV creation and exact R32_FLOAT clear/readback are
 checked across the new guest matrix. The host source remains unchanged.
+
+## Opaque storage usage and aligned mip-chain reservation
+Operator receipt 8d166f0: 20/20 float attachments and 18/18 integer formats
+qualified. New title descriptor rejections: R16_FLOAT 160x90 five mips,
+layout 258 requested alignment 4096; and R32G32_FLOAT 2560x1440 flags
+0x00c00005. The exact existing opaque color modifier now preserves either
+RT or RT+UAV low flags on registry-backed float-clear formats. Driver
+capability validation remains mandatory; no metadata interpretation or
+new shader execution claim. A bounded small mip-chain reservation on
+layouts 257/258 accepts explicit 4096 alignment with canonical 256-byte
+XG subresource geometry and a rounded guest reservation extent (<=64KiB).
+No subresource offsets are changed. This is a conservative outer-alignment
+candidate, not independently verified console packing semantics. Guest
+qualification checks 40 format/usage combinations, exact RG32 allocation,
+R32 clear/readback for both usages, and all five aligned R16 mips with tail
+padding preserved. Prior tests retained. Host source unchanged.
