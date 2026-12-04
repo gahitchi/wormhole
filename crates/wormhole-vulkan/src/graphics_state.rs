@@ -132,6 +132,31 @@ impl Raster{
             .depth_bias_constant_factor(self.depth_bias).depth_bias_clamp(self.bias_clamp).depth_bias_slope_factor(self.slope_bias))
     }
 }
+/// D3D viewport and signed scissor are snapshotted at draw recording.
+#[derive(Clone,Copy,Debug,PartialEq)]
+pub(crate) struct DrawState{pub viewport:[f32;6],pub scissor:[i32;4]}
+impl DrawState{
+    pub(crate) fn decode(bytes:&[u8])->Result<Self>{
+        if bytes.len()!=40{return Err("invalid dynamic draw state extent".into());}
+        let at=|i:usize|u32::from_le_bytes(bytes[4*i..4*i+4].try_into().unwrap());
+        Ok(Self{viewport:std::array::from_fn(|i|f32::from_bits(at(i))),scissor:std::array::from_fn(|i|at(i+6) as i32)})
+    }
+    pub(crate) fn lower(self,width:u32,height:u32,limits:&vk::PhysicalDeviceLimits)->Result<(vk::Viewport,vk::Rect2D)>{
+        let [x,y,w,h,near,far]=self.viewport;
+        let [left,top,right,bottom]=self.scissor;
+        let [lo,hi]=limits.viewport_bounds_range;
+        if !self.viewport.iter().all(|n|n.is_finite())||w<=0.||h<=0.||
+            w>limits.max_viewport_dimensions[0] as f32||h>limits.max_viewport_dimensions[1] as f32||
+            x<lo||y<lo||x+w>hi||y+h>hi||near<0.||far>1.||near>far||left>right||top>bottom||
+            width>i32::MAX as u32||height>i32::MAX as u32{
+            return Err("invalid viewport or scissor".into());
+        }
+        let x0=left.clamp(0,width as i32);let x1=right.clamp(0,width as i32);
+        let y0=top.clamp(0,height as i32);let y1=bottom.clamp(0,height as i32);
+        Ok((vk::Viewport{x,y:y+h,width:w,height:-h,min_depth:near,max_depth:far},
+            vk::Rect2D{offset:vk::Offset2D{x:x0,y:y0},extent:vk::Extent2D{width:(x1-x0) as u32,height:(y1-y0) as u32}}))
+    }
+}
 /// A native dynamic-rendering graphics pipeline request. Shader translation,
 /// stage-interface linkage, descriptor layouts and enabled device features
 /// must be validated by the caller before constructing this request.
@@ -224,6 +249,19 @@ impl PipelineDesc<'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn dynamic_draw_bounds(){
+        let limits=vk::PhysicalDeviceLimits{max_viewport_dimensions:[4096,4096],viewport_bounds_range:[-8192.,8191.],..Default::default()};
+        let state=DrawState{viewport:[2.,3.,5.,4.,0.2,0.8],scissor:[-1,2,100,6]};
+        let (v,r)=state.lower(8,8,&limits).unwrap();
+        assert_eq!((v.x,v.y,v.width,v.height,v.min_depth,v.max_depth),(2.,7.,5.,-4.,0.2,0.8));
+        assert_eq!((r.offset.x,r.offset.y,r.extent.width,r.extent.height),(0,2,8,4));
+        let outside=DrawState{scissor:[20,20,30,30],..state}.lower(8,8,&limits).unwrap().1;
+        assert_eq!(outside.extent.width,0);assert_eq!(outside.extent.height,0);
+        for (i,n) in [(0,f32::NAN),(1,-8193.),(2,0.),(3,4097.),(4,0.9),(5,1.1)]{
+            let mut bad=state;bad.viewport[i]=n;assert!(bad.lower(8,8,&limits).is_err());
+        }
+        assert!(DrawState{scissor:[2,0,1,1],..state}.lower(8,8,&limits).is_err());
+    }
     #[test]fn depth_execution_contract(){
         let words=[1,1,2,1,255,255,1,1,3,8,1,1,3,8];
         let d=DepthStencil::decode(words,vk::Format::D32_SFLOAT_S8_UINT).unwrap();
