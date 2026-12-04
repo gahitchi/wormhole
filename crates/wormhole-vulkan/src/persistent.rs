@@ -688,6 +688,7 @@ pub(crate) struct Store{
     draw_samplers:Vec<crate::retail_compute::NativeSampler>,
     retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
+    inline_constant_buffers:BTreeMap<u64,Buffer>,
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
@@ -782,7 +783,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -801,7 +802,7 @@ impl Store{
         Ok(())
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -816,7 +817,7 @@ impl Store{
             logical=logical.checked_add(bytes).ok_or(Error::Backend)?;Ok(())
         };
         if let Some(arena)=&self.arena{charge(arena.backing.heap,arena.backing.allocated)?;}
-        for b in self.live.values().chain(self.retired_buffers.iter().map(|(_,b)|b)){add_logical(b.size)?;charge(b.heap,b.allocated)?;}
+        for b in self.live.values().chain(self.inline_constant_buffers.values()).chain(self.retired_buffers.iter().map(|(_,b)|b)){add_logical(b.size)?;charge(b.heap,b.allocated)?;}
         for &(_,_,_,slot) in self.table_snapshots.values(){add_logical(slot.size)?;}
         let mut evicted=0u64;
         for bytes in self.evicted.values(){
@@ -2480,7 +2481,7 @@ impl Store{
         let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
         let mut masks=[0;3];
         for r in plan.requirements(){
-            if matches!(r.source,crate::retail_descriptor::Source::StaticSampler{..}){continue;}
+            if matches!(r.source,crate::retail_descriptor::Source::StaticSampler{..}|crate::retail_descriptor::Source::RootConstant{..}){continue;}
             let crate::retail_descriptor::Source::Table{root_parameter:0,byte_offset}=r.source else{return Err(Error::Invalid)};
             let access=match r.binding.kind{
                 crate::retail_descriptor::Kind::SampledImage=>0,
@@ -2494,11 +2495,46 @@ impl Store{
     }
 
     pub(crate) fn capture_image_table(&mut self,pipeline:u64,table:&[crate::descriptor::Key])->Result<u64>{
+        self.capture_image_table_impl(pipeline,table,None)
+    }
+    /// The current admitted native inline ABI consumes one DWORD. The wire
+    /// reserves a complete root snapshot, but unsupported masks cannot
+    /// introduce dummy values or table-backed aliases.
+    pub(crate) fn capture_image_table_constants(&mut self,pipeline:u64,table:&[crate::descriptor::Key],
+        mask:u64,words:&[u32;64])->Result<u64>{
+        use crate::retail_descriptor::Source;
+        if !self.bda||mask!=1||words[1..].iter().any(|&v|v!=0){return Err(Error::Invalid);}
+        let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
+        let plan=self.retail_compute.as_ref().and_then(|lib|lib.dispatch_plan(index)).ok_or(Error::Invalid)?;
+        if plan.requirements().iter().filter(|r|matches!(r.source,Source::RootConstant{..})).count()!=1{
+            return Err(Error::Invalid);
+        }
+        let masks=self.typed_binding_masks(pipeline)?;
+        if table.len()!=(32-(masks[0]|masks[1]|masks[2]).leading_zeros()) as usize{return Err(Error::Invalid);}
+        if self.image_batches.len()>=256||self.logical.checked_add(4).is_none_or(|v|v>self.logical_limit)||
+            !slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+        let b=self.allocate_backing(4,false,false)?;
+        let ptr=match b.mapping(){Ok(p)=>p,Err(e)=>{unsafe{b.free_owned(&self.device);}return Err(e);}};
+        unsafe{std::ptr::copy_nonoverlapping(words[0].to_le_bytes().as_ptr(),ptr,4);}
+        // Publish the private backing only after the descriptor snapshot
+        // succeeds. No guest buffer handle is issued for this allocation.
+        let id=match self.capture_image_table_impl(pipeline,table,Some(&b)){
+            Ok(id)=>id,Err(e)=>{unsafe{b.free_owned(&self.device);}return Err(e);},
+        };
+        self.logical+=b.size;self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;
+        self.inline_constant_buffers.insert(id,b);
+        println!("V07 RETAIL_INLINE_CONSTANT_CAPTURED batch={id} words=1");
+        Ok(id)
+    }
+    fn capture_image_table_impl(&mut self,pipeline:u64,table:&[crate::descriptor::Key],inline:Option<&Buffer>)->Result<u64>{
         use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
         if self.image_batches.len()>=256{return Err(Error::Limit);}
         let index=*self.retail_compute_handles.get(&pipeline).ok_or(Error::Invalid)?;
         let lib=self.retail_compute.as_ref().ok_or(Error::Invalid)?;
         let plan=lib.dispatch_plan(index).ok_or(Error::Invalid)?;
+        if plan.requirements().iter().any(|r|matches!(r.source,rd::Source::RootConstant{..}))!=inline.is_some(){
+            return Err(Error::Invalid);
+        }
         let native=lib.pipeline(index).ok_or(Error::Invalid)?;
         let masks=self.typed_binding_masks(pipeline)?;
         if table.len()!=(32-(masks[0]|masks[1]|masks[2]).leading_zeros()) as usize{return Err(Error::Invalid);}
@@ -2512,6 +2548,14 @@ impl Store{
         });
         let mut owners=BTreeMap::new();
         let batch=unsafe{layout.allocate::<dyn Send+Sync>(id,|source|{
+            if let rd::Source::RootConstant{..}=source{
+                let b=inline?;
+                // This buffer belongs exclusively to this batch, and is
+                // retained in Store until the batch's final GPU ticket retires.
+                return Some(vd::Resolved{view:rd::View::Uniform{resource:rd::Resource{id,generation:1},
+                    offset:0,bytes:4,resource_bytes:4},native:vd::NativeView::Uniform{buffer:b.handle,base:0,buffer_bytes:4},
+                    pin:std::sync::Arc::new(())});
+            }
             if let rd::Source::StaticSampler{space,register}=source{
                 let pin=lib.sampler(index,space,register)?;
                 // Pipeline identity + register namespace, never a guest address.
@@ -2555,7 +2599,11 @@ impl Store{
     pub(crate) fn release_image_table(&mut self,id:u64)->Result<()>{
         let last=self.image_batches.get(&id).ok_or(Error::Invalid)?.last_use.load(std::sync::atomic::Ordering::Relaxed);
         if last>self.progress.completed.unwrap_or(0){self.wait_ticket(last)?;}
-        self.image_batches.remove(&id).map(|_|()).ok_or(Error::Invalid)
+        self.image_batches.remove(&id).ok_or(Error::Invalid)?;
+        if let Some(b)=self.inline_constant_buffers.remove(&id){
+            self.logical-=b.size;self.release_physical_buffer(b);
+        }
+        Ok(())
     }
     pub(crate) fn compute_destroy(&mut self,id:u64)->Result<()>{
         if self.image_batches.values().any(|b|b.pipeline==id){return Err(Error::Invalid);}
@@ -3861,7 +3909,12 @@ impl Store{
                     for w in batch.batch.snapshot().writes(){
                         let ok=match w.view{
                             View::Sampler{..}=>true,
-                            View::Uniform{resource,offset,bytes,..}=>self.physical_accesses(resource.id,offset,bytes,false,&mut out)?,
+                            View::Uniform{resource,offset,bytes,..}=>{
+                                if resource.id==row[1]&&self.inline_constant_buffers.contains_key(&resource.id){
+                                    // Immutable private backing cannot alias any guest operation.
+                                    true
+                                }else{self.physical_accesses(resource.id,offset,bytes,false,&mut out)?}
+                            },
                             View::Image{resource,writable,..}=>self.image_physical_access(resource.id,writable,&mut out)?,
                         };
                         if !ok{return Ok(None);}
@@ -3985,6 +4038,11 @@ impl Store{
                         for w in batch.batch.snapshot().writes(){
                             if matches!(w.view,crate::retail_descriptor::View::Sampler{..}){continue;}
                             if let crate::retail_descriptor::View::Uniform{resource,offset,bytes,..}=w.view{
+                                if resource.id==row[1]{
+                                    let b=self.inline_constant_buffers.get(&resource.id).ok_or(Error::Invalid)?;
+                                    if offset!=0||bytes!=4||b.size!=4||resource.generation!=1{return Err(Error::Backend);}
+                                    continue;
+                                }
                                 let placed=self.placed.get(&resource.id).ok_or(Error::Invalid)?;
                                 if offset.checked_add(bytes).is_none_or(|end|end>placed.size)||std::sync::Arc::strong_count(&placed.pin)<2{return Err(Error::Backend);}
                                 continue;
@@ -4476,6 +4534,7 @@ impl Drop for Store{
             self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
+            for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
             for (_,b) in &self.retired_buffers{b.free_owned(&self.device);}
             for b in self.sparse.values(){

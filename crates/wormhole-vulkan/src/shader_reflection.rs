@@ -219,7 +219,7 @@ pub(crate) fn singleton_root_uniform(words:&[u32],set:u32,binding:u32)->bool{
         }
         i+=n;
     }
-    let mut matching=variables.iter().filter(|(v,_)|sets.get(v)==Some(&set)&&binds.get(v)==Some(&binding));
+    let mut matching=variables.iter().filter(|(v,_)|sets.get(*v)==Some(&set)&&binds.get(*v)==Some(&binding));
     let Some((_,ptr))=matching.next() else{return false;};
     if matching.next().is_some(){return false;}
     let Some(block)=pointers.get(ptr) else{return false;};

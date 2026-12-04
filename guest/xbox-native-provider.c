@@ -3297,9 +3297,6 @@ static int reserve_dispatch(List *l){
  * Descriptor writes/recording obey external synchronization. */
 static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch **out){
     *out=NULL;Device *d=l->obj.parent;Heap *h=l->bound_heaps[0];
-    /* Constants are now retained but have no admitted GPU materialization.
-     * Never silently discard a recorded root argument during dispatch. */
-    if(l->args.retail_mask)return E_NOTIMPL;
     if(!x||!y||!z||x>65535||y>65535||z>65535||!root_equal(l->pipeline->root,l->compute_root)||!h||!l->args.table_handle)return E_INVALIDARG;
     uint64_t base=gpu_handle(h),handle=l->args.table_handle;
     if(!base||handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
@@ -3343,7 +3340,13 @@ static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch
         if(!image_dimension(r->desc.Dimension)||r->mapped||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed||!resource_resident(r))hr=E_NOTIMPL;
     }
     if(SUCCEEDED(hr)){
-        hr=status(wh_rpc_call(&d->rpc,80,input,8+slots*32,result,8));
+        if(l->args.retail_mask){
+            uint8_t packet[272+32*32]={0};
+            wh_put64(packet,l->pipeline->id);wh_put64(packet+8,l->args.retail_mask);
+            for(unsigned k=0;k<64;k++)wh_put32(packet+16+4*k,l->args.retail_values[k]);
+            memcpy(packet+272,input+8,slots*32);
+            hr=status(wh_rpc_call(&d->rpc,114,packet,272+slots*32,result,8));
+        }else hr=status(wh_rpc_call(&d->rpc,80,input,8+slots*32,result,8));
         if(SUCCEEDED(hr)){t->id=wh_get64(result);if(!t->id)hr=E_FAIL;}
     }
     if(FAILED(hr)){typed_release(t);return hr;}

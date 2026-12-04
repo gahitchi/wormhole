@@ -222,6 +222,15 @@ mod tests {
             first_mip:0,mips:1,total_mips:1,first_layer:0,layers:2,total_layers:2};
         assert_eq!(p.snapshot(1,LIMITS,|_|Some(v)).unwrap_err(),Error::Format);
     }
+    #[test] fn inline_constant_uses_exact_immutable_word() {
+        let r=Requirement{binding:Binding{set:0,register:17,kind:Kind::UniformBuffer},
+            source:Source::RootConstant{root_parameter:1},shape:Shape::Uniform};
+        let p=Plan::new(vec![r]).unwrap();
+        let value=View::Uniform{resource:resource(9),offset:0,bytes:4,resource_bytes:4};
+        assert_eq!(p.snapshot(1,LIMITS,|_|Some(value)).unwrap().writes()[0].binding,2065);
+        assert_eq!(p.snapshot(1,LIMITS,|_|Some(uniform(0,4))).unwrap_err(),Error::Range);
+        assert_eq!(p.snapshot(1,LIMITS,|_|None).unwrap_err(),Error::Missing);
+    }
     #[test] fn static_sampler_must_match_root_register() {
         let mut r=Requirement{binding:Binding{set:1,register:3,kind:Kind::Sampler},
             source:Source::StaticSampler{space:1,register:3},shape:Shape::Sampler};

@@ -286,6 +286,12 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=[0;3];let code=p::retail_typed_masks(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
+        114 if (304..=1296).contains(&b.len())&&(b.len()-272)%32==0=>{
+            let words=std::array::from_fn(|i|u32_at(b,16+i*4));
+            let table:Vec<_>=b[272..].chunks_exact(32).map(|v|std::array::from_fn(|i|u32_at(v,i*4))).collect();
+            let mut out=0;let code=p::retail_capture_images_constants(id,u64_at(b,0),&table,u64_at(b,8),&words,&mut out);
+            result(code,out.to_le_bytes().to_vec())
+        },
         80 if (40..=1032).contains(&b.len())&&(b.len()-8)%32==0=>{
             let table:Vec<_>=b[8..].chunks_exact(32).map(|v|std::array::from_fn(|i|u32_at(v,i*4))).collect();
             let mut out=0;let code=p::retail_capture_images(id,u64_at(b,0),&table,&mut out);result(code,out.to_le_bytes().to_vec())
