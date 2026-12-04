@@ -766,6 +766,24 @@ static int texture_float_plane(const D3D12_RESOURCE_DESC *d){
         d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&d->Width&&d->Width<=4096&&d->Height&&
         d->Width*d->Height<=4096&&(!d->Flags||d->Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 }
+static int texture_integer_color(DXGI_FORMAT format,unsigned *bits,int *signed_value){
+    unsigned bytes,components;
+    if(!retail_format_lookup(format,&bytes,&components,3))return 0;
+    switch((unsigned)format){
+    case 3:case 12:case 17:case 30:case 36:case 42:case 50:case 57:case 62:*signed_value=0;break;
+    case 4:case 14:case 18:case 32:case 38:case 43:case 52:case 59:case 64:*signed_value=1;break;
+    default:return 0;
+    }
+    *bits=bytes*8/components;return 1;
+}
+static int texture_integer_clear(DXGI_FORMAT format,FLOAT value){
+    unsigned bits;int sign;
+    if(!texture_integer_color(format,&bits,&sign))return value>=0&&value<=1;
+    const int64_t lo=sign?-(INT64_C(1)<<(bits-1)):0;
+    const int64_t hi=sign?(INT64_C(1)<<(bits-1))-1:(INT64_C(1)<<bits)-1;
+    const double v=value;
+    return v>=lo&&v<=hi&&(double)(int64_t)v==v;
+}
 /* General native-owned typed texture contract.
  * Typed format recognition is independent of dimensions. Do not mask
  * unknown Xbox flag bits or reinterpret explicit guest tiled layouts. The
@@ -780,12 +798,15 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
        d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
        (d->Alignment&&d->Alignment!=65536)||
        !retail_format_lookup(d->Format,&bytes,&components,3))return 0;
-    const unsigned flags=(unsigned)d->Flags;
+    unsigned flags=(unsigned)d->Flags;
+    /* 0x00300000 is the existing no-metadata profile. Normalize only
+     * that exact modifier, only on the registry-backed native plane. */
+    if((flags&~13u)==0x00300000u)flags&=13u;
     if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
-        /* Float/normalized clear values use the Vulkan float clear union.
-         * Integer RTs require a separate typed clear conversion. */
-        return retail_format_lookup(d->Format,&bytes,&components,4)!=0;
+        unsigned bits;int sign;
+        return retail_format_lookup(d->Format,&bytes,&components,4)!=0||
+            texture_integer_color(d->Format,&bits,&sign);
     }
     return 1;
 }
@@ -841,7 +862,8 @@ static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
         d->DepthOrArraySize==1&&d->MipLevels==1&&d->SampleDesc.Count==1&&
         !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
         (!d->Alignment||d->Alignment==65536)&&
-        ((d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
+        ((texture_native_plane(d)&&((UINT)d->Flags&~13u)==0x00300000u&&((UINT)d->Flags&1u))||
+         (d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
          ((d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT||d->Format==DXGI_FORMAT_B5G5R5A1_UNORM)&&(UINT)d->Flags==0x00300005u));
 }
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
@@ -850,6 +872,7 @@ static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     if(depth!=UINT32_MAX&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
        desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN)return depth;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if(texture_native_plane(desc)&&((guest&~13u)==0x00300000u))return guest&13u;
     if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native
@@ -3130,7 +3153,7 @@ static void WINAPI clear_rtv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,const FL
     Resource **slot=rtv_slot(l->obj.parent,handle.ptr);
     if(!slot||!*slot||!color||count||rects){l->error=E_INVALIDARG;return;}
     uint64_t words[6]={1,(*slot)->id,0,0,0,0};
-    for(unsigned i=0;i<4;i++){uint32_t bits;memcpy(&bits,&color[i],4);if(!(color[i]>=0&&color[i]<=1)){l->error=E_INVALIDARG;return;}words[i+2]=bits;}
+    for(unsigned i=0;i<4;i++){uint32_t bits;memcpy(&bits,&color[i],4);if(!texture_integer_clear((*slot)->desc.Format,color[i])){l->error=E_INVALIDARG;return;}words[i+2]=bits;}
     image_record(l,*slot,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
 /* Slot 146 measured enhanced-barrier ABI, independent of MinGW headers.

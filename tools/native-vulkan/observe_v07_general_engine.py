@@ -134,7 +134,7 @@ def hardware_inputs(hardware, checkout, revision):
     evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,hdr,packed,mip,projected,*render_logs,*binaries]
     return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
 
-def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence, depth_candidate=False):
+def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence, depth_candidate=False, integer_candidate=False):
     module=runpy.run_path(str(observer),run_name="wh_prior_observer")
     a=SimpleNamespace(**{key:Path(cfg0[key]) for key in KEYS})
     old=module["modules"](a.observer)
@@ -151,6 +151,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     verified(stage/"d3d12_xs.dll",evidence[str(provider)])
     fixture=stage/"control.exe"
     flags=["-DWH_ENABLE_OPAQUE_DEPTH_HINT=1"] if depth_candidate else []
+    if integer_candidate:flags.append("-DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1")
     subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp","-std=c11","-O2","-Wall","-Wextra","-Werror",*flags,
         "-static-libgcc",str(checkout/"crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c"),"-luuid","-o",str(fixture)],check=True)
     wine=a.runtime/"runtime/bin/wine"
@@ -192,6 +193,10 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
     for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",13),("V07 MICROTILE_UPLOAD",8),("V07 MICROTILE_READBACK",4)):
         require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
+    if integer_candidate:
+        require("V07 GUEST INTEGER_ATTACHMENT PASS formats=2 addressed=2 pixels=128 negatives=4" in (control/"guest.log").read_text(errors="replace"),
+                "integer attachment candidate not qualified")
+        print("V07 GUEST INTEGER_ATTACHMENT HARDWARE PASS formats=2 addressed=2 pixels=128 negatives=4",flush=True)
     if depth_candidate:
         require("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=16 views=28 addressed=4 negatives=36" in (control/"guest.log").read_text(errors="replace"),
                 "depth attachment candidate not qualified")
@@ -218,6 +223,7 @@ def main():
         parser.add_argument("--"+key,type=Path,required=True)
     parser.add_argument("--revision",required=True)
     parser.add_argument("--core-hardware",action="store_true",help="reuse exact b3223a0 core runner receipts; compile its guest provider and qualify it before title")
+    parser.add_argument("--integer-candidate",action="store_true",help="build and qualify matching new host, retaining historical core evidence")
     parser.add_argument("--depth-candidate-revision",help="explicit pinned guest-only candidate revision; host remains hardware qualified b3223a0")
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--authorize-initialization",action="store_true")
@@ -263,6 +269,34 @@ def main():
     for key in KEYS: argv+=["--"+key,cfg0[key]]
     subprocess.run(argv+["--check-inputs"],check=True)
     out.mkdir(mode=0o700)
+    host_revision=revision
+    if a.integer_candidate:
+        require(a.core_hardware and a.depth_candidate_revision,"integer candidate needs pinned candidate checkout")
+        # A new host is NOT covered by the old hardware receipt. Build and
+        # run a fresh physical control before selecting its actual binary.
+        host_revision=guest_revision
+        target=out/"candidate-target"
+        env={k:v for k,v in os.environ.items() if not k.startswith("WORMHOLE_")}
+        env.update(CARGO_TARGET_DIR=str(target),CARGO_BUILD_JOBS="4",
+            WORMHOLE_REQUIRE_DEVICE_ID=DEVICE,WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING="1")
+        cargo=["cargo","+1.85.1"]
+        manifest=["--manifest-path","crates/wormhole-vulkan/Cargo.toml","--locked","--release"]
+        with (out/"candidate-build.log").open("w") as log:
+            subprocess.run(cargo+["build",*manifest,"--bin","native-host"],cwd=guest_checkout,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+        control=out/"candidate-integer.log"
+        with control.open("w") as log:
+            subprocess.run(cargo+["test",*manifest,"--lib","general_integer_attachment_vulkan","--","--ignored","--nocapture","--test-threads=1"],
+                cwd=guest_checkout,env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+        from core_hardware_receipt import validate_gpu_log
+        data=control.read_text(errors="replace")
+        validate_gpu_log(data,"candidate integer attachment")
+        match=re.search(r"^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=([0-9]+) unsupported=([0-9]+) pixels=([0-9]+) exact_r32=1$",data,re.M)
+        require(match and int(match[1])+int(match[2])==18 and int(match[1])>=2 and int(match[3])>=921753,"incomplete integer matrix")
+        host=target/"release/native-host"
+        require(os.access(host,os.X_OK),"candidate host missing")
+        evidence[str(host)]=digest(host);evidence[str(control)]=digest(control)
+        print(match[0],flush=True)
+        print("CORE CANDIDATE_HOST sha256="+evidence[str(host)],flush=True)
     if a.core_hardware:
         # Original core runner built only host binaries. Build the matching
         # guest source in fresh private storage and qualify the exact DLL.
@@ -278,10 +312,10 @@ def main():
         evidence[str(provider)]=digest(provider)
         for name,sha in evidence.items():verified(Path(name),sha)
         print("CORE CANDIDATE_PROVIDER sha256="+evidence[str(provider)],flush=True)
-    guest_microtile_control(guest_checkout,out,cfg0,observer,host,provider,evidence,bool(a.depth_candidate_revision))
+    guest_microtile_control(guest_checkout,out,cfg0,observer,host,provider,evidence,bool(a.depth_candidate_revision),a.integer_candidate)
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
-        revision=revision,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
+        revision=revision,host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
         prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
@@ -348,7 +382,7 @@ def main():
                 for fragment in fragments:row[fragment]+=line.count(fragment)
         counts[name]=row
     result=dict(scope="bounded_general_engine_title_observation",revision=revision,
-                guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),
+                host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),
                 integration_receipt_sha256=receipt_sha,exit=proc.returncode,
                 gameplay_verified=False,production_authorized=False,markers=counts)
     (out/"general-engine-observation.json").write_text(json.dumps(result,indent=2)+"\n")

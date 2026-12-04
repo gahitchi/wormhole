@@ -13,10 +13,25 @@ pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_st
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.binary_search_by_key(&dxgi,|f|f.dxgi).ok().map(|i|FORMATS[i])}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
 /// Native typed colors whose Vulkan clear union uses float32 components.
-/// Integer render targets need typed clear conversion and are deliberately
-/// not admitted through this float-clear contract.
 pub(crate) fn float_color(dxgi:u32)->bool{
     info(dxgi).is_some_and(|f|f.float_clear)
+}
+/// Integer attachment type and component width. Only registered typed
+/// formats, never typeless, depth or packed floating-point formats.
+pub(crate) fn integer_color(dxgi:u32)->Option<(bool,u32)>{
+    let f=info(dxgi)?;
+    let signed=match dxgi{
+        3|12|17|30|36|42|50|57|62=>false,
+        4|14|18|32|38|43|52|59|64=>true,
+        _=>return None,
+    };
+    Some((signed,f.typed.bytes*8/f.components))
+}
+pub(crate) fn integer_clear(dxgi:u32,rgba:[f32;4])->Option<vk::ClearColorValue>{
+    let (signed,bits)=integer_color(dxgi)?;
+    let (lo,hi)=if signed{(-(1i64<<(bits-1)),(1i64<<(bits-1))-1)}else{(0,(1i64<<bits)-1)};
+    if !rgba.iter().all(|v|v.is_finite()&&v.fract()==0.0&&f64::from(*v)>=lo as f64&&f64::from(*v)<=hi as f64){return None;}
+    Some(if signed{vk::ClearColorValue{int32:rgba.map(|v|v as i32)}}else{vk::ClearColorValue{uint32:rgba.map(|v|v as u32)}})
 }
 /// Semantic usage for native-owned typed 2D images. Actual format support,
 /// dimensions and memory limits remain physical Vulkan queries.
@@ -26,7 +41,7 @@ pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     let f=info(dxgi).filter(|f|f.general)?.typed;
     if width==0||height==0||flags&!13!=0||flags==8||(dxgi==67&&flags!=0){return None;}
     if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
-    if flags&1!=0&&!float_color(dxgi){return None;}
+    if flags&1!=0&&!float_color(dxgi)&&integer_color(dxgi).is_none(){return None;}
     let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
     let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
     if flags&8==0{usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
@@ -68,7 +83,7 @@ mod tests {
                 }
                 for flags in [1,5,9,13]{
                     let got=native_plane_usage(f.dxgi,flags,w,h);
-                    let legal=float_color(f.dxgi)&&!(f.dxgi==29&&flags&4!=0);
+                    let legal=(float_color(f.dxgi)||integer_color(f.dxgi).is_some())&&!(f.dxgi==29&&flags&4!=0);
                     assert_eq!(got.is_some(),legal);
                     if let Some((u,p))=got{
                         assert!(u.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT));
@@ -86,6 +101,23 @@ mod tests {
         assert!(native_plane_usage(42,4,1,0).is_none());
         assert!(native_plane_usage(27,0,1,1).is_none());
         assert!(native_plane_usage(55,0,1,1).is_none());
+    }
+    #[test] fn integer_clear_exact_union_and_bounds(){
+        for f in ALL_FORMATS{
+            let dxgi=f.typed.dxgi;
+            if let Some((signed,bits))=integer_color(dxgi){
+                let val=if signed{-7.0}else{7.0};
+                let c=integer_clear(dxgi,[val;4]).unwrap();
+                unsafe{if signed{assert_eq!(c.int32,[-7;4]);}else{assert_eq!(c.uint32,[7;4]);}}
+                let bound=if signed{(1u64<<(bits-1)) as f32}else{(1u64<<bits) as f32};
+                for invalid in [bound,0.5,f32::NAN,f32::INFINITY]{
+                    assert!(integer_clear(dxgi,[invalid;4]).is_none());
+                }
+                if !signed{assert!(integer_clear(dxgi,[-1.0;4]).is_none());}
+            }
+        }
+        assert!(integer_clear(28,[0.0;4]).is_none());
+        assert!(integer_clear(67,[0.0;4]).is_none());
     }
     #[test] fn retail_typed_registry_exact_and_unique(){
         let mut d=std::collections::BTreeSet::new();let mut v=std::collections::BTreeSet::new();

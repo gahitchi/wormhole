@@ -184,7 +184,7 @@ enum ImageCommand{
     PlaneCopy{src:LineSlice,dst:LineSlice,height:u32,old:bool},
     LineBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,x:u32,width:u32,upload:bool,old:bool},
     LineCopy{src:LineSlice,dst:LineSlice,src_x:u32,dst_x:u32,width:u32,old:bool},
-    Clear(vk::ImageView,u32,u32,[f32;4],bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
+    Clear(vk::ImageView,u32,u32,vk::ClearColorValue,bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,u32,u32,bool),
     Resolve(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
@@ -2848,9 +2848,15 @@ impl Store{
                     if !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let rgba=[a,b,c,e].map(|x|u32::try_from(x).map(f32::from_bits));
                     let [Ok(r),Ok(g),Ok(b),Ok(alpha)]=rgba else{return Err(Error::Invalid);};
-                    if ![r,g,b,alpha].iter().all(|v|v.is_finite()&&*v>=0.0&&*v<=1.0){return Err(Error::Invalid);}
+                    let rgba=[r,g,b,alpha];
+                    let color=if let Some(f)=crate::retail_format::by_vk(img.format).filter(|f|crate::retail_format::integer_color(f.dxgi).is_some()){
+                        crate::retail_format::integer_clear(f.dxgi,rgba).ok_or(Error::Invalid)?
+                    }else{
+                        if !rgba.iter().all(|v|v.is_finite()&&*v>=0.0&&*v<=1.0){return Err(Error::Invalid);}
+                        vk::ClearColorValue{float32:rgba}
+                    };
                     let old=img.initialized||initialized.whole.contains(&id);
-                    native.push(ImageCommand::Clear(img.view,img.width,img.height,[r,g,b,alpha],old,img.handle));
+                    native.push(ImageCommand::Clear(img.view,img.width,img.height,color,old,img.handle));
                     initialized.whole.insert(id);
                 },
                 2=>{
@@ -3030,7 +3036,7 @@ impl Store{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                         let attachment=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                             .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
-                            .clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:rgba}})];
+                            .clear_value(vk::ClearValue{color:rgba})];
                         d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}})
                             .layer_count(1).color_attachments(&attachment));
                         d.cmd_end_rendering(cb);
@@ -4927,5 +4933,51 @@ mod core_managed_residency_tests{
         }).unwrap();
         context.close().unwrap();
         println!("CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536");
+    }
+}
+
+#[cfg(test)]
+mod integer_attachment_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn general_integer_attachment_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let mut supported=0;let mut unsupported=0;let mut pixels=0u64;
+            for dxgi in [3,4,12,14,17,18,30,32,36,38,42,43,50,52,57,59,62,64]{
+                let (signed,bits)=crate::retail_format::integer_color(dxgi).unwrap();
+                let f=crate::retail_format::info(dxgi).unwrap();
+                let (w,h) = if dxgi==42{(640u32,1440u32)}else{(17,9)};
+                let (bytes,align)=match s.image_requirements_with_usage(w,h,dxgi,Some(5)){
+                    Ok(v)=>v,Err(Error::Invalid) if !matches!(dxgi,42|43)=>{unsupported+=1;continue;},Err(e)=>return Err(e)
+                };
+                let n=u64::from(w)*u64::from(h)*u64::from(f.typed.bytes);
+                assert!(bytes>=n&&align==65536&&bytes%align==0);
+                let image=s.image_create_with_usage(w,h,dxgi,5,None)?;
+                let srv=s.retail_native_view(image,1,dxgi,5768,9,None,(0,1))?;
+                let uav=s.retail_native_view(image,2,dxgi,5768,9,None,(0,1))?;
+                assert!(s.resolve_descriptor_view(&srv,1).is_some());
+                assert!(s.resolve_descriptor_view(&uav,2).is_some());
+                // Buffer-image offsets and row pitch are texel multiples.
+                let staging=s.create(n)?;
+                let invalid=u64::from(0.5f32.to_bits());
+                assert!(s.image_batch(&[[1,image,invalid,invalid,invalid,invalid]]).is_err());
+                assert!(!s.images[&image].initialized);
+                let value=if signed{-7i32}else{7};
+                let wire=u64::from((value as f32).to_bits());
+                s.image_batch(&[[1,image,wire,wire,wire,wire],[2,image,staging,0,u64::from(w)*u64::from(f.typed.bytes),0]])?;
+                let component=value.to_le_bytes();
+                let expected=&component[..(bits/8) as usize];
+                let data=s.read(staging,0,n as usize)?;
+                assert!(data.chunks_exact(expected.len()).all(|v|v==expected));
+                s.destroy(staging)?;s.image_destroy(image)?;
+                supported+=1;pixels+=u64::from(w)*u64::from(h);
+            }
+            assert_eq!(supported+unsupported,18);
+            println!("V07 INTEGER_ATTACHMENT_MATRIX PASS supported={supported} unsupported={unsupported} pixels={pixels} exact_r32=1");
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
     }
 }

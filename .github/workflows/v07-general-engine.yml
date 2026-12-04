@@ -47,6 +47,7 @@ jobs:
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs-depth-candidate.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/depth-candidate.exe
+          x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/integer-candidate.exe
       - name: Software Vulkan raster rendering
         run: |
           cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin wormhole-vulkan
@@ -58,6 +59,80 @@ jobs:
             exit 1
           fi
           echo "Lavapipe ICD: $VK_DRIVER_FILES"
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib general_integer_attachment_vulkan -- --ignored --nocapture | tee /tmp/wh-integer-attachment.log
+          grep -E '^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=[0-9]+ unsupported=[0-9]+ pixels=[0-9]+ exact_r32=1 -- --ignored --nocapture | tee /tmp/wh-microtile.log
+          grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400" /tmp/wh-microtile.log
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_hdr_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-packed-hdr.log
+          grep -Fx "V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6" /tmp/wh-packed-hdr.log
+          grep -Fx "V07 PACKED_HDR_MICROTILE_TRANSFER PASS width=1280 height=720 bytes=3686400" /tmp/wh-packed-hdr.log
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_5551_vulkan -- --ignored --nocapture | tee /tmp/wh-packed-5551.log
+          grep -Fx "V07 PACKED_5551_PLACEMENT PASS overlap_rejected=1 reuse=1 stale_view_rejected=1" /tmp/wh-packed-5551.log
+          grep -Fx "V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134" /tmp/wh-packed-5551.log
+          set -o pipefail
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib generic_mip_plane_vulkan -- --ignored --nocapture | tee /tmp/wh-mip-plane.log
+          grep -E '^G03 MIP_PLANE_CONTROL PASS cases=19 subresources=228 pixels=[0-9]+$' /tmp/wh-mip-plane.log
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib generic_projected_mip_vulkan -- --ignored --nocapture | tee /tmp/wh-projected-mip.log
+          grep -E '^G05 PROJECTED_MIP_CONTROL PASS cases=3 subresources=30 pixels=[0-9]+$' /tmp/wh-projected-mip.log
+          set -o pipefail
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_deferred_buffer_retirement_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement.log
+          grep -Fx "CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1" /tmp/wh-core-retirement.log
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_independent_sessions_vulkan -- --ignored --nocapture | tee /tmp/wh-core-sessions.log
+          grep -Fx "CORE INDEPENDENT_SESSIONS PASS sessions=2 stale_rejected=1" /tmp/wh-core-sessions.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_range_hazards_vulkan -- --ignored --nocapture | tee /tmp/wh-core-hazards.log
+          grep -Fx "CORE RANGE_HAZARDS PASS independent=3 dependent=2 bytes=128" /tmp/wh-core-hazards.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_physical_access_vulkan -- --ignored --nocapture | tee /tmp/wh-core-physical.log
+          grep -Fx "CORE PHYSICAL_ACCESS PASS placed=2 addressable=1 independent=1 bytes=128" /tmp/wh-core-physical.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_resource_retirement_order_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement-order.log
+          grep -Fx "CORE RESOURCE_RETIRE_ORDER PASS tickets=2 immediate=1 bytes=128" /tmp/wh-core-retirement-order.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_image_transfers_vulkan -- --ignored --nocapture | tee /tmp/wh-core-async-images.log
+          grep -Fx "CORE ASYNC_IMAGES PASS submissions=2 copies=3 bytes=256 independent=256 invalid=1" /tmp/wh-core-async-images.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-descriptor-async.log
+          grep -Fx "CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128" /tmp/wh-core-descriptor-async.log
+          WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-mixed-lane.log
+          grep -Fx "CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64" /tmp/wh-core-mixed-lane.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_reclamation_vulkan -- --ignored --nocapture | tee /tmp/wh-core-reclaim.log
+          grep -Fx "CORE ASYNC_RECLAIM PASS image_retirement=1 pressure_reclaim=1 independent_allocation=1 bytes=512" /tmp/wh-core-reclaim.log
+          WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_parallel_copy_join_vulkan -- --ignored --nocapture | tee /tmp/wh-core-copy-join.log
+          grep -Fx "CORE COPY_JOIN PASS split_batches=2 dependent_fallback=1 verified_bytes=1310720" /tmp/wh-core-copy-join.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_managed_residency_vulkan -- --ignored --nocapture | tee /tmp/wh-core-managed.log
+          grep -Fx "CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536" /tmp/wh-core-managed.log
+          python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
+          python3 -c 'import json; r=json.load(open("/tmp/wh-general-raster/receipt.json")); assert r["scope"]=="synthetic_vulkan_raster_matrix"; assert [(c["space"],c["register"]) for c in r["coordinates"]]==[(3,0),(1,7),(0,19)]; assert all(c["draws"]==7 and c["pixels"]==448 and c["validation_errors"]==0 for c in r["coordinates"]); assert (r["draws"],r["pixels"],r["negatives"],r["validation_errors"])==(21,1344,2,0); assert (r["shared_srv_draws"],r["access_negatives"])==(3,2); assert (r["mixed_draws"],r["mixed_pixels"],r["mixed_missing_rejections"],r["additional_control_draws"],r["additional_control_pixels"])==(3,192,3,21,1344); assert (r["wire_draws"],r["wire_pixels"],r["wire_negatives"])==(3,192,18); assert (r["ordered_draws"],r["ordered_pixels"],r["ordered_split_rejections"])==(3,192,3); assert (r["jit_draws"],r["jit_pixels"],r["jit_negatives"],r["jit_translation_verified"])==(6,384,1,False); assert (r["descriptor_free_draws"],r["descriptor_free_pixels"],r["descriptor_free_negatives"])==(1,64,2); print("RASTER_RECEIPT_VERIFIED")'
+      - name: Evidence
+        run: |
+          sha256sum crates/wormhole-vulkan/target/release/native-host /tmp/wh-build/d3d12_xs.dll /tmp/wh-build/control.exe
+          echo "CPU build/test and software Vulkan rendering gate only; no physical GPU or title execution."
+      - name: Preserve synthetic qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v07-general-engine-${{ github.sha }}
+          path: |
+            /tmp/wh-general-raster/receipt.json
+            /tmp/wh-general-raster/s*-t*/*render.log
+            /tmp/wh-general-raster/descriptor-free/render.log
+            /tmp/wh-general-raster.log
+            /tmp/wh-microtile.log
+            /tmp/wh-packed-hdr.log
+            /tmp/wh-packed-5551.log
+            /tmp/wh-mip-plane.log
+            /tmp/wh-projected-mip.log
+            /tmp/wh-core-retirement.log
+            /tmp/wh-core-sessions.log
+            /tmp/wh-core-hazards.log
+            /tmp/wh-core-physical.log
+            /tmp/wh-core-retirement-order.log
+            /tmp/wh-core-async-images.log
+            /tmp/wh-core-descriptor-async.log
+            /tmp/wh-core-mixed-lane.log
+            /tmp/wh-guest-async-policy.log
+            /tmp/wh-core-reclaim.log
+            /tmp/wh-core-copy-join.log
+            /tmp/wh-core-managed.log
+            /tmp/wh-general-raster/descriptor-free/*cache-render.log
+          if-no-files-found: warn
+          retention-days: 7
+ /tmp/wh-integer-attachment.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_microtile_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-microtile.log
           grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400" /tmp/wh-microtile.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_hdr_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-packed-hdr.log

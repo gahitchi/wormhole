@@ -213,3 +213,22 @@ b3223a0; the observer records the separate pinned candidate guest revision,
 compiles the matching fixture, checks the original qualification and new
 depth attachment controls, and hashes actual DLL/fixture outputs.
 The default build continues to reject the unknown high bit.
+
+## Launch-critical integer attachment family
+Title observation c1ea812: depth candidate controls passed 16/28/4/36;
+title depth allocation format 19 size 31457280 passed; next rejection
+format 42 (R32_UINT), 640x1440, UNKNOWN, flags 0x00300005.
+Separate format/usage capability from clear union: 18 registered signed
+and unsigned integer color formats can request render-target/storage
+usage subject to actual device format features. Clear wire floats are
+converted only when exact integral values in component range; reject
+fractional, nonfinite or out-of-range values. Do not claim full D3D12
+integer conversion rules or integer pixel-shader support.
+The existing 0x00300000 no-metadata modifier is normalized only on
+registry-backed native planes, with original guest flags preserved.
+Candidate host must be newly built and physically pass the integer
+matrix (required R32_UINT exact dimensions and R32_SINT; other formats
+may fail capability queries), then matching guest clear/readback and
+addressed lifetime controls plus all previous guest controls before
+title observation. Original 18/18 evidence remains historical baseline,
+not certification of the new binary. No general integer draw claim.
