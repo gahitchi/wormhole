@@ -2069,11 +2069,15 @@ fn retail_srv_range(offset:u64,range:u64,size:u64,alignment:u64,limit:u64)->Resu
     Ok(())
 }
 fn retail_root(root:&[u8])->Result<()> {
-    use crate::rootsig::{Binding,Parameter};
+    use crate::rootsig::Binding;
     let s=crate::containers::root_signature(root)?;
-    if s.version!=2 || s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.as_slice()!=[
-        Parameter{visibility:0,binding:Binding::Address{kind:3,register:0,space:3,flags:0}}
-    ]{return Err("unsupported retail raster root".into());}
+    // Admit the actual executable binding contract independently of the
+    // DXBC envelope size, version and stage visibility encoding.
+    if s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.len()!=1 ||
+        !matches!(s.parameters[0].visibility,0|1) ||
+        s.parameters[0].binding!=(Binding::Address{kind:3,register:0,space:3,flags:0}){
+        return Err("unsupported retail raster root".into());
+    }
     use crate::rootsig::{RegisterClass,BindingLocation};
     if s.resolve_register(RegisterClass::Srv,3,0,1)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
         return Err("retail vertex register resolution failed".into());
