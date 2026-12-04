@@ -874,3 +874,38 @@ pub unsafe extern "C" fn wh_native_core_stats_v2(id:u64,out:*mut u64,words:usize
         Ok(())
     })
 }
+
+/// Enroll an independently owned, non-addressable transfer buffer in
+/// bounded automatic residency. Disabling restores resident backing first.
+#[no_mangle]
+pub extern "C" fn wh_native_manage_buffer_v2(id:u64,buffer:u64,enabled:u32)->i32{
+    if enabled>1{return INVALID;}
+    status(||coherent_call(id,|s|s.manage_buffer(buffer,enabled==1)))
+}
+/// # Safety
+/// out points to a writable array of six u64 words, exclusive for the call.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_managed_stats_v2(id:u64,out:*mut u64,words:usize)->i32{
+    if out.is_null()||words!=6{return INVALID;}
+    status(||{
+        let stats=metadata_call(id,|s|Ok(s.managed_stats()))?;
+        for (i,value) in stats.into_iter().enumerate(){unsafe{out.add(i).write_unaligned(value)};}
+        Ok(())
+    })
+}
+/// Read-only failure status, deliberately available even for a poisoned
+/// session. Never enters the driver or resumes work on a failed device.
+/// # Safety
+/// out points to one writable u32.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_session_health_v2(id:u64,out:*mut u32)->i32{
+    if out.is_null(){return INVALID;}
+    status(||{
+        let slot=session_slot(id)?;
+        let value=match slot.lock(){
+            Ok(guard)=>if guard.as_ref().ok_or(INVALID)?.failed{1}else{0},
+            Err(poison)=>{if poison.into_inner().is_none(){return Err(INVALID);}2},
+        };
+        unsafe{out.write_unaligned(value)};Ok(())
+    })
+}

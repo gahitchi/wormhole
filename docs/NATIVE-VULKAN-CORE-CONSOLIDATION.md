@@ -134,3 +134,25 @@ This is an implementation checkpoint, not a declaration of full core closure.
   execution or a speedup. Two real queues require physical qualification.
 - Cross-submission independent scheduling and general graphics/compute
   queue lanes remain distinct future work.
+
+## Ninth increment — explicit managed residency and health inspection
+- New native-only wh_native_manage_buffer_v2 enrollment for dedicated
+  coherent non-BDA transfer buffers. No enrollment of addressable, aliased,
+  raytracing or explicitly residency-pinned resources. No guest RPC change.
+- On allocation pressure, after retirement/arena reclamation, choose the
+  least-recently-used eligible same-heap backing. A bounded 16 MiB combined
+  host snapshot budget applies. Unknown or unfinished access excludes a
+  candidate; no prediction of GPU completion. CPU reads/writes work on
+  snapshots; fill/copy/image-transfer and ordered submission restore
+  operands with the complete operand set protected. No logical data changes
+  on unsuccessful restore; residency placement may change on rejection.
+- The existing read-only timestamp/copy preflight still requires resident
+  resources; native managed callers must unenroll/restore before this
+  preflight. Existing guest calls never enroll resources.
+- wh_native_managed_stats_v2(id,out,6) gives version, enrolled count,
+  snapshot count, combined snapshot bytes, automatic evictions, restores.
+- wh_native_session_health_v2(id,out) reports 0 healthy, 1 failed, 2
+  poisoned. Inspection of failed sessions is permitted; execution is not.
+  It is diagnostic state, not hardware device-loss detection/recovery.
+- Vulkan pressure test checks eviction, CPU access while evicted, automatic
+  restore, in-flight protection and content/accounting preservation.

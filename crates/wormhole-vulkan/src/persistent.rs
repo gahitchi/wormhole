@@ -11,6 +11,9 @@ const MAX_RUNTIME_RESOURCE:u64=1024*MIB;
 // Driver usage is an estimate of this process, not incremental memory.
 // Keep at least our independently accounted backing bytes in the estimate.
 // Never subtract our allocations a second time from driver headroom.
+fn heap_for_type(props:&vk::PhysicalDeviceMemoryProperties,ty:u32)->usize{
+    props.memory_types[ty as usize].heap_index as usize
+}
 fn live_headroom(budget:u64,usage:u64,accounted:u64,reserve:u64)->u64{
     budget.saturating_sub(usage.max(accounted)).saturating_sub(reserve)
 }
@@ -692,6 +695,9 @@ pub(crate) struct Store{
     retired_images:VecDeque<(u64,Image)>,
     core_stats:CoreStats,
     copy_lane:Option<CopyLane>,
+    managed:BTreeMap<u64,u64>,managed_clock:u64,
+    managed_protected:std::collections::BTreeSet<u64>,
+    managed_evictions:u64,managed_restores:u64,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -775,7 +781,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -834,6 +840,9 @@ impl Store{
             }
         }
         let physical=heaps.iter().try_fold(0u64,|sum,&n|sum.checked_add(n).ok_or(Error::Backend))?;
+        if self.managed.keys().any(|id|self.live.contains_key(id)==self.evicted.contains_key(id)||self.residency_refs.contains_key(id)){
+            return Err(Error::Backend);
+        }
         if logical!=self.logical||physical!=self.allocated||heaps!=self.heap_usage||
             evicted!=self.evicted_bytes||pages!=self.sparse_pages||self.allocation_slots()>self.max_count{
             eprintln!("V02 MEMORY ACCOUNTING MISMATCH logical={logical}/{} physical={physical}/{} pages={pages}/{}",self.logical,self.allocated,self.sparse_pages);
@@ -890,6 +899,7 @@ impl Store{
                 Err(Error::Limit)=>{
                     if self.reclaim_one()?{continue;}
                     if self.trim_idle_arena()?{continue;}
+                    if self.evict_managed(heap_for_type(&self.props,ty))?{continue;}
                     self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
                     return Err(Error::Limit);
                 },
@@ -903,6 +913,86 @@ impl Store{
         unsafe{b.free_owned(&self.device);}
         self.allocated-=b.allocated;self.heap_usage[b.heap]-=b.allocated;
     }
+    fn touch_managed(&mut self,id:u64){
+        if let Some(age)=self.managed.get_mut(&id){
+            self.managed_clock=self.managed_clock.saturating_add(1);*age=self.managed_clock;
+        }
+    }
+    // Explicit enrollment only: no guest addresses, heaps, ray-tracing
+    // storage, aliased resources or manually pinned residency records.
+    pub(crate) fn manage_buffer(&mut self,id:u64,enabled:bool)->Result<()>{
+        if self.bda||self.raytrace.is_some()||self.residency_refs.contains_key(&id){return Err(Error::Invalid);}
+        if enabled{
+            if !self.direct_host_buffer(id)||self.evicted.contains_key(&id){return Err(Error::Invalid);}
+            if self.managed.len()>=4096&&!self.managed.contains_key(&id){return Err(Error::Limit);}
+            self.managed.entry(id).or_insert(0);self.touch_managed(id);
+        }else{
+            if !self.managed.contains_key(&id){return Err(Error::Invalid);}
+            self.prepare_managed([id])?;
+            self.managed.remove(&id);
+        }
+        Ok(())
+    }
+    fn evict_managed(&mut self,heap:usize)->Result<bool>{
+        const SNAPSHOT_LIMIT:u64=16*MIB;
+        let candidate=self.managed.iter().filter_map(|(&id,&age)|{
+            let b=self.live.get(&id)?;
+            if b.heap!=heap||self.managed_protected.contains(&id)||!self.direct_host_buffer(id)||
+               self.residency_refs.contains_key(&id)||self.evicted_bytes.checked_add(b.size)?>SNAPSHOT_LIMIT{return None;}
+            let access=crate::hazards::Access::new(b.memory.as_raw(),0,b.size,true)?;
+            if self.pending_access.conflict(access).is_some(){return None;}
+            Some((age,id))
+        }).min().map(|(_,id)|id);
+        let Some(id)=candidate else{return Ok(false);};
+        let b=self.live.get(&id).ok_or(Error::Backend)?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(b.size as usize).map_err(|_|Error::Limit)?;
+        bytes.resize(b.size as usize,0u8);
+        unsafe{std::ptr::copy_nonoverlapping(b.mapping()?,bytes.as_mut_ptr(),bytes.len());}
+        let b=self.live.remove(&id).ok_or(Error::Backend)?;
+        self.release_physical_buffer(b);
+        self.evicted_bytes+=bytes.len() as u64;
+        self.evicted.insert(id,bytes);
+        self.managed_evictions=self.managed_evictions.saturating_add(1);
+        println!("CORE MANAGED_EVICT id={id} snapshot_bytes={}",self.evicted_bytes);
+        Ok(true)
+    }
+    // Protect every requested buffer during restoration so one operand
+    // cannot evict another operand of the same batch. Residency changes
+    // may survive a rejected operation, but logical contents do not change.
+    fn prepare_managed(&mut self,ids:impl IntoIterator<Item=u64>)->Result<()>{
+        if self.managed.is_empty(){return Ok(());}
+        debug_assert!(self.managed_protected.is_empty());
+        let requested:std::collections::BTreeSet<_>=ids.into_iter().filter(|id|self.managed.contains_key(id)).collect();
+        self.managed_protected=requested.clone();
+        let result=(||->Result<()>{
+            for id in requested{
+                if let Some(size)=self.evicted.get(&id).map(|v|v.len() as u64){
+                    let b=self.allocate_backing(size,false,false)?;
+                    let copied=(||->Result<()>{
+                        let bytes=self.evicted.get(&id).ok_or(Error::Backend)?;
+                        if bytes.len() as u64!=b.size{return Err(Error::Backend);}
+                        unsafe{std::ptr::copy_nonoverlapping(bytes.as_ptr(),b.mapping()?,bytes.len());}
+                        Ok(())
+                    })();
+                    if let Err(e)=copied{unsafe{b.free_owned(&self.device);}return Err(e);}
+                    self.allocated+=b.allocated;self.heap_usage[b.heap]+=b.allocated;
+                    self.evicted_bytes-=size;self.evicted.remove(&id);
+                    self.live.insert(id,b);
+                    self.managed_restores=self.managed_restores.saturating_add(1);
+                    println!("CORE MANAGED_RESTORE id={id} bytes={size}");
+                }
+                self.touch_managed(id);
+            }
+            Ok(())
+        })();
+        self.managed_protected.clear();
+        result
+    }
+    pub(crate) fn managed_stats(&self)->[u64;6]{
+        [1,self.managed.len() as u64,self.managed.keys().filter(|id|self.evicted.contains_key(id)).count() as u64,
+         self.evicted_bytes,self.managed_evictions,self.managed_restores]
+    }
     pub(crate) fn buffer_residency(&mut self,ids:&[u64],make:bool)->Result<()>{
         if ids.is_empty(){return Ok(());}
         if self.bda||std::env::var("WORMHOLE_NATIVE_RESIDENCY").as_deref()!=Ok("1")||ids.len()>64{return Err(Error::Invalid);}
@@ -911,7 +1001,7 @@ impl Store{
         let mut transitions=Vec::new();
         let mut snapshot_bytes=self.evicted_bytes;
         for &id in ids{
-            if !unique.insert(id)||self.heaps.contains_key(&id){return Err(Error::Invalid);}
+            if !unique.insert(id)||self.heaps.contains_key(&id)||self.managed.contains_key(&id){return Err(Error::Invalid);}
             let evicted=self.evicted.get(&id);
             let b=self.live.get(&id);
             let size=match (b,evicted){
@@ -1522,12 +1612,18 @@ impl Store{
         Ok(())
     }
     pub(crate) fn write_coherent(&mut self,id:u64,offset:u64,data:&[u8])->Result<()>{
-        self.host_access(id,offset,data.len() as u64,true)?;
-        self.write(id,offset,data)
+        if !(self.managed.contains_key(&id)&&self.evicted.contains_key(&id)){
+            self.host_access(id,offset,data.len() as u64,true)?;
+        }
+        self.write(id,offset,data)?;
+        self.touch_managed(id);Ok(())
     }
     pub(crate) fn read_coherent(&mut self,id:u64,offset:u64,bytes:usize)->Result<Vec<u8>>{
-        self.host_access(id,offset,bytes as u64,false)?;
-        self.read(id,offset,bytes)
+        if !(self.managed.contains_key(&id)&&self.evicted.contains_key(&id)){
+            self.host_access(id,offset,bytes as u64,false)?;
+        }
+        let result=self.read(id,offset,bytes)?;
+        self.touch_managed(id);Ok(result)
     }
     fn copy_accesses(&self,items:&[[u64;5]])->Result<Option<Vec<crate::hazards::Access>>>{
         let mut accesses=Vec::new();
@@ -1539,12 +1635,29 @@ impl Store{
         Ok(Some(accesses))
     }
     pub(crate) fn write(&mut self,id:u64,offset:u64,data:&[u8])->Result<()>{
+        if self.managed.contains_key(&id){
+            if let Some(bytes)=self.evicted.get_mut(&id){
+                let start=usize::try_from(offset).map_err(|_|Error::Invalid)?;
+                let end=start.checked_add(data.len()).filter(|&n|n<=bytes.len()).ok_or(Error::Invalid)?;
+                if data.is_empty(){return Err(Error::Invalid);}
+                bytes[start..end].copy_from_slice(data);return Ok(());
+            }
+        }
         let b=self.range(id,offset,data.len() as u64)?;
         let ptr=b.mapping()?;
         unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),ptr.add(offset as usize),data.len());}
         Ok(())
     }
     pub(crate) fn read(&self,id:u64,offset:u64,size:usize)->Result<Vec<u8>>{
+        if self.managed.contains_key(&id){
+            if let Some(bytes)=self.evicted.get(&id){
+                let start=usize::try_from(offset).map_err(|_|Error::Invalid)?;
+                let end=start.checked_add(size).filter(|&n|n<=bytes.len()).ok_or(Error::Invalid)?;
+                if size==0{return Err(Error::Invalid);}
+                let mut out=Vec::new();out.try_reserve_exact(size).map_err(|_|Error::Limit)?;
+                out.extend_from_slice(&bytes[start..end]);return Ok(out);
+            }
+        }
         let b=self.range(id,offset,size as u64)?;
         let ptr=b.mapping()?;
         let mut data=Vec::new();
@@ -1710,6 +1823,7 @@ impl Store{
     }
     pub(crate) fn fill(&mut self,id:u64,offset:u64,size:u64,value:u32)->Result<()>{
         if offset%4!=0||size%4!=0{return Err(Error::Invalid);}
+        self.prepare_managed([id])?;
         let handle=self.range(id,offset,size)?.handle;
         self.submit(|d,cb|unsafe{d.cmd_fill_buffer(cb,handle,offset,size,value)})
     }
@@ -1824,6 +1938,7 @@ impl Store{
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
+        self.prepare_managed(items.iter().flat_map(|r|[r[0],r[2]]))?;
         let access=if asynchronous{
             self.pending_access.reserve().map_err(|_|Error::Limit)?;
             self.copy_accesses(items)?
@@ -2997,6 +3112,8 @@ impl Store{
         Ok(())
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
+        if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
+        self.prepare_managed(items.iter().filter(|r|matches!(r[0],2|4|8|9|13|14)).map(|r|r[2]))?;
         let draws=items.iter().filter(|r|matches!(r[0],6|12)).count();
         if draws!=0{self.prepare_retail_draw_batch()?;}
         let mut initialized=ImageWrites::default();
@@ -3233,7 +3350,15 @@ impl Store{
         }
         Ok(())
     }
+    fn prepare_ordered_managed(&mut self,items:&[[u64;7]])->Result<()>{
+        if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
+        self.prepare_managed(items.iter().flat_map(|r|match r[0]{
+            16=>[r[1],r[3]],21 if matches!(r[1],2|4|8|9|13|14)=>[r[3],0],
+            84=>[r[4],0],87=>[r[1],0],_=>[0,0],
+        }))
+    }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
+        self.prepare_ordered_managed(items)?;
         self.ordered_batch_inner(items,false).map(|_|())
     }
     fn image_physical_access(&self,id:u64,write:bool,out:&mut Vec<crate::hazards::Access>)->Result<bool>{
@@ -3305,6 +3430,7 @@ impl Store{
             21=>matches!(r[1],1|2|4|5|7|8|9|10|13|14|15),
             _=>false,
         }){return Err(Error::Invalid);}
+        self.prepare_ordered_managed(items)?;
         self.pending_access.reserve().map_err(|_|Error::Limit)?;
         let accesses=self.ordered_accesses(items)?;
         let ticket=self.ordered_batch_inner(items,true)?;
@@ -3817,7 +3943,7 @@ impl Store{
             if let Some(ticket)=self.pending_access.conflict(access){
                 self.retired_buffers.try_reserve(1).map_err(|_|Error::Limit)?;
                 let b=self.live.remove(&id).ok_or(Error::Backend)?;
-                self.residency_refs.remove(&id);
+                self.residency_refs.remove(&id);self.managed.remove(&id);
                 // Resource-specific last-use tickets need not follow destroy order.
                 let at=self.retired_buffers.partition_point(|(n,_)|*n<=ticket);
                 self.retired_buffers.insert(at,(ticket,b));
@@ -3835,7 +3961,7 @@ impl Store{
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
-        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);return Ok(());}
+        if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);self.managed.remove(&id);return Ok(());}
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
         if let Some(slot)=slot{
             self.drain()?;
@@ -3844,7 +3970,7 @@ impl Store{
             arena.ranges.release_completed(slot,done).map_err(|_|Error::Backend)?;
         }
         let b=self.live.remove(&id).ok_or(Error::Invalid)?;
-        self.residency_refs.remove(&id);
+        self.residency_refs.remove(&id);self.managed.remove(&id);
         if b.arena_slot.is_none(){unsafe{b.free_owned(&self.device);}}
         else{println!("V06 GPU_ARENA_RETIRE id={id} offset={}",b.offset);}
         self.logical-=b.size;self.allocated-=b.allocated;self.heap_usage[b.heap]-=b.allocated;Ok(())
@@ -4699,5 +4825,47 @@ mod core_copy_lane_tests{
         }).unwrap();
         context.close().unwrap();
         println!("CORE COPY_JOIN PASS split_batches=2 dependent_fallback=1 verified_bytes=1310720");
+    }
+}
+
+#[cfg(test)]
+mod core_managed_residency_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_managed_residency_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.coherent_buffer_op(|s|{
+            let n=65536u64;
+            let a=s.create_coherent(n)?;let b=s.create_coherent(n)?;
+            s.write_coherent(a,0,&vec![0x31;n as usize])?;
+            s.write_coherent(b,0,&vec![0x42;n as usize])?;
+            s.manage_buffer(a,true)?;s.manage_buffer(b,true)?;
+            let original_limit=s.allocation_limit;
+            s.allocation_limit=s.allocated;
+            let c=s.create_coherent(n)?;
+            assert!(s.evicted.contains_key(&a));assert!(s.live.contains_key(&b));
+            s.write_coherent(a,8,&[0x76;4])?;
+            assert_eq!(s.read_coherent(a,8,4)?,vec![0x76;4]);
+            assert!(s.evicted.contains_key(&a));
+            let ticket=s.copy_many_async(&[[a,0,c,0,n]])?;
+            assert!(s.live.contains_key(&a));assert!(s.evicted.contains_key(&b));
+            // In-flight operands are not eviction candidates, even when
+            // the actual GPU may already have completed unobserved work.
+            assert!(matches!(s.create_coherent(n),Err(Error::Limit)));
+            assert_eq!(s.progress.pending,Some(ticket));
+            let mut expected=vec![0x31;n as usize];expected[8..12].fill(0x76);
+            assert_eq!(s.read_coherent(c,0,n as usize)?,expected);
+            assert_eq!(s.read_coherent(b,0,n as usize)?,vec![0x42;n as usize]);
+            assert_eq!(s.managed_stats()[4..],[2,1]);
+            s.allocation_limit=original_limit;
+            s.manage_buffer(b,false)?;
+            assert_eq!(s.read_coherent(b,0,n as usize)?,vec![0x42;n as usize]);
+            s.retire_buffer(a)?;s.retire_buffer(b)?;s.retire_buffer(c)?;
+            assert_eq!(s.logical,0);assert_eq!(s.allocated,0);
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536");
     }
 }
