@@ -1,0 +1,73 @@
+{
+  "scope": "user_reported_bounded_title_observation_analysis",
+  "revision": "44f8158d9a9d0762d23a2fa595bd10f2015236b4",
+  "date": "2026-12-04",
+  "observation": "barrier146-integrated.20261204-123743/title",
+  "analysis": "frame-assertion-analysis.KcY3126Z",
+  "guest_log_sha256": "6e7e4a9ba8287d8f640d051fb956a899f94b62034c11319bb74bd1390e5cb4e5",
+  "host_log_sha256": "5bb1f6afd1c2e006288df69b57492d5fd105ddc9a831e80c172bf06c8d14bef0",
+  "breakpoint_rva": "0x344196",
+  "allocation_query_slot": 25,
+  "allocation_query_offset": "0xc8",
+  "rejections": [
+    {
+      "seq": 49,
+      "dimension": 3,
+      "width": 3840,
+      "height": 2160,
+      "depth": 1,
+      "mips": 1,
+      "format": 65,
+      "flags": "0x00300001",
+      "alignment": 0,
+      "samples": 1,
+      "quality": 0,
+      "layout": 0,
+      "reason": "unsupported_descriptor",
+      "returned_size": "18446744073709551615",
+      "returned_alignment": 0
+    },
+    {
+      "seq": 50,
+      "dimension": 3,
+      "width": 1280,
+      "height": 720,
+      "depth": 1,
+      "mips": 1,
+      "format": 10,
+      "flags": "0x00c00001",
+      "alignment": 0,
+      "samples": 1,
+      "quality": 0,
+      "layout": 0,
+      "reason": "unsupported_descriptor",
+      "returned_size": "18446744073709551615",
+      "returned_alignment": 0
+    }
+  ],
+  "serialized_graphics": {
+    "slot": 57,
+    "return_rva": "0x247757e",
+    "observed_hresult": "0x80004001",
+    "last_observed_sequence": 10331,
+    "exact_failure_count_verified": false
+  },
+  "frame_submission_accept": 1,
+  "additional_host_mixed_submission": {
+    "groups": 1,
+    "dispatches": 0,
+    "copies": 0,
+    "image_ops": 0,
+    "submissions": 1
+  },
+  "successful_presents": 0,
+  "slot74_title_completion_verified": false,
+  "slot146_title_completion_verified": false,
+  "host_support_audit": {
+    "dxgi10": "existing native FP16 mapping; new Xbox flag profile not admitted",
+    "dxgi65": "no current native format mapping; need capability-gated alpha-only semantics",
+    "high_flag_semantics_verified": false
+  },
+  "gameplay_verified": false,
+  "production_authorized": false
+}
