@@ -359,6 +359,18 @@ pub fn retail_xg_array_create(id:u64,width:u32,height:u32,layers:u32,format:u32,
 pub fn retail_volume_create(id:u64,width:u32,height:u32,depth:u32,format:u32,out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.retail_volume_create(width,height,depth,format))?;Ok(())})
 }
+pub fn retail_microtile_create(id:u64,width:u32,height:u32,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.retail_microtile_create(width,height))?;Ok(())})
+}
+pub fn retail_microtile_upload(id:u64,image:u64,data:&[u8])->i32{
+    if !(256..=4*1024*1024).contains(&data.len())||data.len()%256!=0{return INVALID;}
+    status(||buffer_call(id,|s|s.retail_microtile_upload(image,data)))
+}
+pub fn retail_microtile_read(id:u64,image:u64,original:&[u8],out:&mut [u8])->i32{
+    if !(256..=4*1024*1024).contains(&out.len())||out.len()%256!=0||original.len()!=out.len(){return INVALID;}
+    status(||{let bytes=buffer_call(id,|s|s.retail_microtile_read(image,original))?;
+        if bytes.len()!=out.len(){return Err(INVALID);}out.copy_from_slice(&bytes);Ok(())})
+}
 pub fn retail_xg_upload(id:u64,image:u64,data:&[u8])->i32{
     if !(4096..=64*32768).contains(&data.len())||data.len()%4096!=0{return INVALID;}
     status(||buffer_call(id,|s|s.retail_xg_upload(image,data)))
