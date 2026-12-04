@@ -203,6 +203,17 @@ fn sampler_info(s:[u32;13],limits:&vk::PhysicalDeviceLimits)->Option<vk::Sampler
         .mip_lod_bias(bias).min_lod(lo).max_lod(hi).border_color(border))
 }
 pub(crate) struct NativeSampler{device:Device,pub(crate) handle:vk::Sampler,pub(crate) linear:bool}
+impl NativeSampler{
+    /// Shared sampler materialization, after stage visibility was validated
+    /// by the graphics root-signature resolver. The same supported filter,
+    /// border, address and LOD semantics apply at either bind point.
+    pub(crate) fn graphics(device:&Device,mut words:[u32;13],limits:&vk::PhysicalDeviceLimits)->Result<Self,Box<dyn std::error::Error>>{
+        words[12]=0;
+        let info=sampler_info(words,limits).ok_or("unsupported graphics sampler state")?;
+        let handle=unsafe{device.create_sampler(&info,None)?};
+        Ok(Self{device:device.clone(),handle,linear:words[0]&0x15!=0})
+    }
+}
 impl Drop for NativeSampler{fn drop(&mut self){unsafe{self.device.destroy_sampler(self.handle,None);}}}
 struct Pipeline{device:Device,sets:Vec<vk::DescriptorSetLayout>,layout:vk::PipelineLayout,pipeline:vk::Pipeline,shared_layout:Option<Arc<vd::Layout>>,samplers:BTreeMap<(u32,u32),Arc<NativeSampler>>}
 impl Drop for Pipeline{fn drop(&mut self){unsafe{
