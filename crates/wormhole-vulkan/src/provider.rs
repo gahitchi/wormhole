@@ -334,9 +334,9 @@ pub fn typed_xg_upload(id:u64,image:u64,sub:u32,data:&[u8])->i32{
     status(||{buffer_call(id,|s|s.typed_xg_transfer(image,sub,data,false))?;Ok(())})
 }
 pub fn typed_xg_read(id:u64,image:u64,sub:u32,data:&[u8],out:&mut [u8])->i32{
-    status(||{if data.len()!=out.len(){return Err(crate::persistent::Error::Invalid);}
+    status(||{if data.len()!=out.len(){return Err(INVALID);}
         let bytes=buffer_call(id,|s|s.typed_xg_transfer(image,sub,data,true))?;
-        if bytes.len()!=out.len(){return Err(crate::persistent::Error::Backend);}
+        if bytes.len()!=out.len(){return Err(BACKEND);}
         out.copy_from_slice(&bytes);Ok(())})
 }
 pub fn typed_xg_create(id:u64,desc:crate::xg::TypedLayout,out:&mut u64)->i32{
