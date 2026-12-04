@@ -2462,6 +2462,13 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
         .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
     let width=8;let height=8;let readback=r.staging(u64::from(width*height*4))?;
     let root_buffer=r.staging_usage(64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let uniform=r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?;
+    unsafe{
+        let ptr=d.map_memory(uniform.memory,0,16,vk::MemoryMapFlags::empty())?;
+        let tint:[f32;4]=[-1.,1.,0.,0.];
+        std::ptr::copy_nonoverlapping(tint.as_ptr().cast::<u8>(),ptr.cast::<u8>(),16);
+        d.unmap_memory(uniform.memory);
+    }
     let (image,view)=r.color_image(width,height)?;
     let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
     let mut previous_layout=vk::ImageLayout::UNDEFINED;
@@ -2470,7 +2477,24 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
         let fragment=if family_index==0{ps}else{ps2};
         raster.ensure_variant(instance,physical,None,vs,fragment,key)?;
         raster.reset_draw_pool()?;
-        let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,root_buffer.handle,0,64,64)?;
+        use crate::rootsig::DescriptorKind;
+        use crate::retail_vk_descriptor::GraphicsView;
+        let (pipeline,layout,sets,set_index)=if raster.plan.len()==1{
+            let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,root_buffer.handle,0,64,64)?;
+            (pipeline,layout,vec![set],set_index)
+        }else{
+            let buffer=|b:&Buffer,usage|GraphicsView::Buffer{buffer:b.handle,offset:0,bytes:b.size,buffer_bytes:b.size,usage};
+            let srv=buffer(&root_buffer,vk::BufferUsageFlags::STORAGE_BUFFER);
+            let cbv=buffer(&uniform,vk::BufferUsageFlags::UNIFORM_BUFFER);
+            if raster.draw_snapshot_views(key,|b| (b.kind==DescriptorKind::ReadBuffer).then_some(srv)).is_ok(){
+                return Err("missing mixed resource was accepted".into());
+            }
+            let (pipeline,layout,sets)=raster.draw_snapshot_views(key,|b|match b.kind{
+                DescriptorKind::ReadBuffer=>Some(srv),DescriptorKind::ConstantBuffer=>Some(cbv),_=>None,
+            })?;
+            println!("V07 MIXED_RASTER_SNAPSHOT bindings={} sets={} missing_rejected=1",raster.plan.len(),sets.len());
+            (pipeline,layout,sets,0)
+        };
         let words:[f32;16]=[-1.,-1.,z,1.,3.,-1.,z,1.,-1.,3.,z,1.,1.,0.,0.,1.];
         unsafe{
             let ptr=d.map_memory(root_buffer.memory,0,64,vk::MemoryMapFlags::empty())?;
@@ -2495,7 +2519,7 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
             d.cmd_end_rendering(cb);
         }
         global_barrier(d,cb);
-        RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,set_index,3,0,true);
+        RetailRaster::record_draw_sets(d,cb,view,width,height,pipeline,layout,&sets,set_index,3,0,true);
         let to_copy=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
