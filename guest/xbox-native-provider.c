@@ -670,6 +670,46 @@ static HRESULT retail_microtile_query(Device *d,const D3D12_RESOURCE_DESC *desc,
         (unsigned long long)desc->Width,desc->Height,(unsigned long long)*size,(unsigned long long)*alignment);
     return S_OK;
 }
+/* Metadata admission does not authorize creation, aliasing or GPU access.
+ * Preserve all qualified XG execution routes and use the general backing
+ * query for additional legal typed 2D shapes. */
+static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
+    unsigned bytes,components;
+    if(!d||d->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
+       !d->Width||d->Width>16384||!d->Height||d->Height>16384||
+       !d->DepthOrArraySize||d->DepthOrArraySize>2048||!d->MipLevels||d->MipLevels>15||
+       ((d->Width>>(d->MipLevels-1))==0&&(d->Height>>(d->MipLevels-1))==0)||
+       d->SampleDesc.Count!=1||d->SampleDesc.Quality||
+       !retail_typed_format(d->Format,&bytes,&components))return 0;
+    const unsigned layout=(unsigned)d->Layout,flags=(unsigned)d->Flags;
+    if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
+    if(layout<256||layout>258)return 0;
+    return (!d->Alignment||d->Alignment==256)&&!(flags&~0x00300004u)&&
+        !((flags&4u)&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+}
+static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
+    if(!typed_xg_query_desc(desc))return E_NOTIMPL;
+    uint8_t b[36],result[16];
+    wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
+    wh_put32(b+8,desc->DepthOrArraySize);wh_put32(b+12,desc->MipLevels);
+    wh_put32(b+16,(UINT)desc->Format);wh_put32(b+20,(UINT)desc->Layout);
+    wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,92,b,sizeof(b),result,sizeof(result)));
+    if(FAILED(hr))return hr;
+    unsigned texel,components;retail_typed_format(desc->Format,&texel,&components);
+    uint64_t minimum=0;
+    for(UINT mip=0;mip<desc->MipLevels;mip++){
+        uint64_t w=desc->Width>>mip,h=(uint64_t)desc->Height>>mip;
+        minimum+=(w?w:1)*(h?h:1)*texel*desc->DepthOrArraySize;
+    }
+    *size=wh_get64(result);*alignment=wh_get64(result+8);
+    const uint64_t expected=(UINT)desc->Layout==261?4096:256;
+    if(*size<minimum||*alignment!=expected||*size%expected)return E_FAIL;
+    fprintf(stderr,"V07 GENERAL_XG_ALLOCATION format=%u layout=%u width=%llu height=%u layers=%u mips=%u size=%llu alignment=%llu metadata_only=1\n",
+        (unsigned)desc->Format,(unsigned)desc->Layout,(unsigned long long)desc->Width,desc->Height,
+        (unsigned)desc->DepthOrArraySize,(unsigned)desc->MipLevels,(unsigned long long)*size,(unsigned long long)*alignment);
+    return S_OK;
+}
 static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!retail_xg_desc(desc))return E_NOTIMPL;
     if(retail_linear_desc(desc)){
@@ -935,6 +975,9 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
             if(descs[i].Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D)fprintf(stderr,"V07 XG_VOLUME_ALLOCATION format=%u width=%llu height=%u depth=%u requested=%llu size=%llu alignment=%llu\n",(unsigned)descs[i].Format,(unsigned long long)descs[i].Width,descs[i].Height,(unsigned)descs[i].DepthOrArraySize,(unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
             if(descs[i].Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&descs[i].Format==DXGI_FORMAT_R8G8B8A8_UNORM)fprintf(stderr,"V07 XG_RGBA_ALLOCATION requested=%llu size=%llu alignment=%llu\n",
                 (unsigned long long)descs[i].Alignment,(unsigned long long)reserved,(unsigned long long)alignment);
+        }else if(typed_xg_query_desc(&descs[i])){
+            HRESULT hr=typed_xg_query(d,&descs[i],&reserved,&alignment);
+            if(FAILED(hr)){allocation_rejected("general_xg_requirements",visible,i,&descs[i],hr);return out;}
         }else if(retail_attachment_desc(&descs[i])){
             HRESULT hr=retail_msaa_requirements(d,&descs[i],&reserved,&alignment);
             if(FAILED(hr)){allocation_rejected("msaa_requirements",visible,i,&descs[i],hr);return out;}
