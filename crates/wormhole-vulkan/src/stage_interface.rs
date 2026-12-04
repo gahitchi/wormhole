@@ -160,7 +160,7 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
 }
 /// The current draw route has no vertex input bindings and one color
 /// attachment. Reflect its output class independently of the PSO format.
-fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::Layout>)->Result<Option<Scalar>>{
+fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::Layout>,package_only:bool)->Result<Option<Scalar>>{
     let v=reflect(vs,0)?;let p=reflect(ps,4)?;
     if let Some(layout)=layout{
         use crate::vertex_input::Numeric;
@@ -172,7 +172,7 @@ fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::L
                 return Err("vertex input numeric class or shape mismatch".into());
             }
         }
-    }else if !v.inputs.is_empty(){return Err("vertex input binding not implemented".into());}
+    }else if !package_only&&!v.inputs.is_empty(){return Err("vertex input binding not implemented".into());}
     for (loc,input) in &p.inputs{
         let output=v.outputs.get(loc).ok_or_else(||format!("stage linkage missing vertex output {loc:?}"))?;
         if output.shape!=input.shape{return Err(format!("stage linkage type mismatch {loc:?}"));}
@@ -189,7 +189,9 @@ fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::L
 }
 /// Structural validation independent of a particular attachment variant.
 pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
-    raster_output_class(vs,ps,None).map(|_|())
+    // Package validation establishes inter-stage linkage only. Pipeline
+    // admission still requires a matching concrete input layout.
+    raster_output_class(vs,ps,None,true).map(|_|())
 }
 /// Validate the actual numeric class at variant creation and cache reuse.
 pub(crate) fn link_raster_attachment(vs:&[u32],ps:&[u32],format:u32)->Result<()>{
@@ -200,7 +202,7 @@ pub fn link_raster_vertex_attachment(vs:&[u32],ps:&[u32],format:u32,layout:Optio
         if signed{Scalar::Signed}else{Scalar::Unsigned}
     }else if crate::retail_format::float_color(format){Scalar::Float}
     else{return Err("unsupported raster attachment class".into());};
-    if raster_output_class(vs,ps,layout)?.is_some_and(|c|c!=expected){
+    if raster_output_class(vs,ps,layout,false)?.is_some_and(|c|c!=expected){
         return Err("fragment output numeric class does not match attachment".into());
     }
     Ok(())
