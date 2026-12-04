@@ -367,7 +367,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 tex=handle(20,struct.pack("<4I",2,1,28,1))
                 staging=handle(10,struct.pack("<Q",8))
                 call(11,struct.pack("<QQ",staging,0)+bytes([255,0,0,255,0,255,0,255]))
-                call(21,struct.pack("<6Q",3,tex,staging,0,8,0))
+                call(21,struct.pack("<6Q",4,tex,staging,0,8,0))
                 sample_body=struct.pack("<QQ3Ii4I3Q",image,sp,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
                 def sample_draw(mode,bias=0,lods=0,reserved=0,expected=0):
                     rows=[(0,7,tex,0,0),(1,4,mode|(bias<<32),lods,reserved)]
