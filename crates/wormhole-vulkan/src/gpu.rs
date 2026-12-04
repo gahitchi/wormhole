@@ -2090,13 +2090,13 @@ fn retail_srv_range(offset:u64,range:u64,size:u64,alignment:u64,limit:u64)->Resu
         offset.checked_add(range).is_none_or(|end|end>size){return Err("invalid retail root SRV range".into());}
     Ok(())
 }
-fn retail_root(root:&[u8])->Result<(u32,u32)> {
+fn retail_root(root:&[u8])->Result<(u32,u32,u32)> {
     use crate::rootsig::Binding;
     let s=crate::containers::root_signature(root)?;
     // Admit the actual executable binding contract independently of the
     // DXBC envelope size, version and stage visibility encoding.
     if s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.len()!=1 ||
-        !matches!(s.parameters[0].visibility,0|1){
+        !matches!(s.parameters[0].visibility,0|1|5){
         return Err("unsupported retail raster root".into());
     }
     let Binding::Address{kind:3,register,space,flags:0}=s.parameters[0].binding else{
@@ -2106,16 +2106,22 @@ fn retail_root(root:&[u8])->Result<(u32,u32)> {
     // descriptor set is the register space. Match both against reflection.
     if space>=32||register>=1024{return Err("retail descriptor coordinate limit".into());}
     use crate::rootsig::{RegisterClass,BindingLocation};
-    if s.resolve_register(RegisterClass::Srv,space,register,1)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
-        return Err("retail vertex register resolution failed".into());
+    let visibility=s.parameters[0].visibility;
+    for stage in [1,5]{
+        if (visibility==0||visibility==stage) &&
+            s.resolve_register(RegisterClass::Srv,space,register,stage)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
+            return Err("retail stage register resolution failed".into());
+        }
     }
-    Ok((space,register))
+    Ok((space,register,visibility))
 }
 // Check the small reflected resource contract before creating driver objects.
 // The pinned local inputs must also pass spirv-val; this is not a full validator.
-fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<()> {
+fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<bool> {
     if words.len()<5 || words[0]!=0x07230203{return Err("invalid retail SPIR-V".into());}
-    let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();let mut storage=BTreeSet::new();
+    let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();let mut storage=BTreeMap::new();
+    let mut pointers=BTreeMap::new();let mut structs=BTreeMap::new();
+    let mut readonly=BTreeSet::new();let mut readonly_members=BTreeSet::new();
     let mut i=5;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
@@ -2130,8 +2136,12 @@ fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<()
                 let m=if a[2]==33{&mut bindings}else{&mut sets};
                 if m.insert(a[1],a[3]).is_some(){return Err("duplicate retail descriptor decoration".into());}
             },
+            30 if n>=2=>{structs.insert(a[1],(n-2) as u32);},
+            32 if n==4&&a[2]==12=>{pointers.insert(a[1],a[3]);},
+            71 if n==3&&a[2]==24=>{readonly.insert(a[1]);},
+            72 if n==4&&a[3]==24=>{readonly_members.insert((a[1],a[2]));},
             59 if n>=4=>match a[3]{
-                12=>{storage.insert(a[2]);},
+                12=>{if storage.insert(a[2],a[1]).is_some(){return Err("duplicate retail storage variable".into());}},
                 0|2|9=>return Err("unsupported retail variable storage".into()),
                 _=>{},
             },
@@ -2140,13 +2150,21 @@ fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<()
         i+=n;
     }
     if entries!=1{return Err("retail entry count".into());}
-    if model==0{
-        let (space,register)=coordinate.ok_or("missing vertex descriptor coordinate")?;
-        if storage.len()!=1 || sets.len()!=1 || bindings.len()!=1 || storage.iter().any(|id|sets.get(id)!=Some(&space)||bindings.get(id)!=Some(&register)){
-            return Err("retail vertex root SRV mismatch".into());
-        }
-    }else if !storage.is_empty() || !sets.is_empty() || !bindings.is_empty(){return Err("unexpected fragment descriptors".into());}
-    Ok(())
+    if storage.is_empty()&&sets.is_empty()&&bindings.is_empty(){return Ok(false);}
+    let (space,register)=coordinate.ok_or("retail root SRV stage visibility mismatch")?;
+    if storage.len()!=1||sets.len()!=1||bindings.len()!=1||
+        storage.keys().any(|id|sets.get(id)!=Some(&space)||bindings.get(id)!=Some(&register)){
+        return Err(if model==0{"retail vertex root SRV mismatch"}else{"retail fragment root SRV mismatch"}.into());
+    }
+    let (&id,&ptr)=storage.iter().next().ok_or("missing retail storage variable")?;
+    let base=*pointers.get(&ptr).ok_or("invalid retail storage pointer")?;
+    let members=*structs.get(&base).ok_or("retail storage block must be a struct")?;
+    // NonWritable on the variable or every block member is an explicit SRV
+    // contract. Do not silently interpret an arbitrary UAV as read-only.
+    if members==0||(!readonly.contains(&id)&&!(0..members).all(|m|readonly_members.contains(&(base,m)))){
+        return Err("retail root SRV missing read-only contract".into());
+    }
+    Ok(true)
 }
 
 // Ownership is separate from PersistentGraphics, whose record_images path
@@ -2162,8 +2180,14 @@ impl RetailRaster{
         Self::new_with_keys(instance,physical,d,cache,root,vs,ps,&keys)
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
-        let (set_index,register)=retail_root(root)?;
-        retail_module(vs,0,Some((set_index,register)))?;retail_module(ps,4,None)?;
+        let (set_index,register,visibility)=retail_root(root)?;
+        let coordinate=Some((set_index,register));
+        let vertex=retail_module(vs,0,if visibility==0||visibility==1{coordinate}else{None})?;
+        let fragment=retail_module(ps,4,if visibility==0||visibility==5{coordinate}else{None})?;
+        if !vertex&&!fragment{return Err("retail root SRV not used by either stage".into());}
+        let mut stage_flags=vk::ShaderStageFlags::empty();
+        if vertex{stage_flags|=vk::ShaderStageFlags::VERTEX;}
+        if fragment{stage_flags|=vk::ShaderStageFlags::FRAGMENT;}
         crate::stage_interface::link_root_srv_raster(vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
         if props.limits.max_bound_descriptor_sets<=set_index || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
@@ -2176,7 +2200,7 @@ impl RetailRaster{
         if let Some(cache)=cache{r.cache=cache;}
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
         let binding=[vk::DescriptorSetLayoutBinding::default().binding(register).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX)];
+            .descriptor_count(1).stage_flags(stage_flags)];
         let srv=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None)?};r.set_layouts.push(srv);
         let mut layouts=vec![empty;set_index as usize];layouts.push(srv);
         let layout=r.layout(&layouts,&[])?;
@@ -2423,6 +2447,27 @@ mod retail_raster_tests{
         assert_eq!(keys.len(),64);
         assert!(RetailRasterKey{mask:16,..base}.formats().is_err());
         assert!(RetailRasterKey{blend:Some([14,1,1,2,1,1]),..base}.formats().is_err());
+    }
+    #[test]fn retail_srv_stage_and_access_contract(){
+        fn op(w:&mut Vec<u32>,code:u32,args:&[u32]){
+            w.push((((args.len()+1) as u32)<<16)|code);w.extend(args);
+        }
+        for model in [0,4]{
+            let mut w=vec![0x07230203,0x00010300,0,16,0];
+            op(&mut w,17,&[1]);op(&mut w,15,&[model,1,u32::from_le_bytes(*b"main"),0]);
+            assert!(!retail_module(&w,model,None).unwrap());
+            op(&mut w,30,&[2,5,5]);op(&mut w,32,&[3,12,2]);op(&mut w,59,&[3,4,12]);
+            op(&mut w,71,&[4,33,7]);op(&mut w,71,&[4,34,1]);
+            assert!(retail_module(&w,model,Some((1,7))).is_err());
+            op(&mut w,72,&[2,0,24]);
+            assert!(retail_module(&w,model,Some((1,7))).is_err());
+            let mut variable=w.clone();op(&mut variable,71,&[4,24]);
+            assert!(retail_module(&variable,model,Some((1,7))).unwrap());
+            op(&mut w,72,&[2,1,24]);
+            assert!(retail_module(&w,model,Some((1,7))).unwrap());
+            assert!(retail_module(&w,model,Some((1,8))).is_err());
+            assert!(retail_module(&w,model,None).is_err());
+        }
     }
     #[test]fn retail_root_buffer_ranges(){
         assert!(retail_srv_range(256,64,320,256,1024).is_ok());
