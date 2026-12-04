@@ -768,6 +768,10 @@ pub unsafe extern "C" fn wh_native_inline_layout_v2(id:u64,input:*const u8,len:u
     })
 }
 
+pub fn retail_constant_profile(id:u64,input:&[u8],out:&mut [u32;64])->i32{
+    if input.is_empty()||input.len()>1024*1024{return INVALID;}
+    status(||{*out=metadata_call(id,|s|s.retail_constant_profile(input))?;Ok(())})
+}
 pub fn retail_root_profile(id:u64,input:&[u8],out:&mut [u32;32])->i32{
     if input.is_empty()||input.len()>1024*1024{return INVALID;}
     status(||{*out=metadata_call(id,|s|s.retail_root_profile(input))?;Ok(())})

@@ -3684,6 +3684,10 @@ impl Store{
         for (i,&(kind,start,count)) in layout.parameters.iter().enumerate(){result[i+2]=(kind<<16)|(start<<8)|count;}
         Ok(result)
     }
+    pub(crate) fn retail_constant_profile(&self,data:&[u8])->Result<[u32;64]>{
+        let signature=crate::containers::root_signature(data).map_err(|_|Error::Invalid)?;
+        crate::rootsig::retail_constant_profile(&signature).map_err(|_|Error::Invalid)
+    }
     pub(crate) fn retail_root_profile(&self,data:&[u8])->Result<[u32;32]>{
         let signature=crate::containers::root_signature(data).map_err(|why|{
             eprintln!("V07 ROOT_REJECT bytes={} reason={}",data.len(),why);Error::Invalid

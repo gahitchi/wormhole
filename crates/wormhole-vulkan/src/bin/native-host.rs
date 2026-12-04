@@ -343,6 +343,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         57 if b.len()==24=>{let mut h=0;let code=unsafe{p::wh_native_tile_view_create_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut h)};result(code,h.to_le_bytes().to_vec())},
         58 if b.len()>8&&b.len()<=8+64*32&&(b.len()-8)%32==0=>result(unsafe{p::wh_native_sparse_regions_v2(id,u64_at(b,0),b[8..].as_ptr(),b.len()-8)},vec![]),
         44 if b.len()==24=>{let mut table=0;let code=unsafe{p::wh_native_table_snapshot_v2(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),&mut table)};result(code,table.to_le_bytes().to_vec())},
+        113 if !b.is_empty()&&b.len()<=1024*1024=>{
+            let mut profile=[0u32;64];let code=p::retail_constant_profile(id,b,&mut profile);
+            result(code,profile.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
         63 if !b.is_empty()&&b.len()<=1024*1024=>{let mut layout=[0u32;32];let code=p::retail_root_profile(id,b,&mut layout);result(code,layout.iter().flat_map(|v|v.to_le_bytes()).collect())},
         41 if !b.is_empty()&&b.len()<=1024*1024=>{let mut layout=vec![0u8;128];let code=unsafe{p::wh_native_inline_layout_v2(id,b.as_ptr(),b.len(),layout.as_mut_ptr())};result(code,layout)},
         40 if !b.is_empty()&&b.len()%56==0&&b.len()<=6464*56=>result(unsafe{p::wh_native_ordered_batch_v2(id,b.as_ptr(),b.len())},vec![]),

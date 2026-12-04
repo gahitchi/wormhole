@@ -83,7 +83,10 @@ typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6];
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
 #define WH_TIMESTAMP_OPS 63u
-typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing; } RootArgs;
+typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets[32],table_handle; Resource *table_backing;
+    /* Independent metadata-only root constants; never overlay table SGPRs. */
+    uint32_t retail_values[64]; uint64_t retail_mask;
+} RootArgs;
 typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask,uniform_mask; Resource *images[32]; UINT groups[3]; } TypedDispatch;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; TypedDispatch *typed; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
@@ -3254,6 +3257,23 @@ static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){bind_g
 static void WINAPI bind_graphics_cbv(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,2);}
 static void WINAPI compute_constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!state_recording(l,1))return;
+    if(l->compute_root&&l->compute_root->metadata_only&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")){
+        Root *r=l->compute_root;Device *d=l->obj.parent;
+        if(index>=64||!data||!count){l->error=E_INVALIDARG;return;}
+        uint8_t profile[64*4];HRESULT hr=status(wh_rpc_call(&d->rpc,113,r->bytes,r->len,profile,sizeof(profile)));
+        if(FAILED(hr)){l->error=hr;return;}
+        unsigned start=0,total=0,n=wh_get32(profile+4*index);
+        for(unsigned i=0;i<64;i++){
+            unsigned words=wh_get32(profile+4*i);
+            if(words>64-total){l->error=E_INVALIDARG;return;}
+            if(i<index)start+=words;
+            total+=words;
+        }
+        if(!n||offset>n||count>n-offset){l->error=E_INVALIDARG;return;}
+        memcpy(l->args.retail_values+start+offset,data,count*4);
+        for(unsigned i=0;i<count;i++)l->args.retail_mask|=UINT64_C(1)<<(start+offset+i);
+        return;
+    }
     unsigned start=0,n=0;
     if(!inline_param(l,index,1,&start,&n)||!data||!count||offset>n||count>n-offset){l->error=E_INVALIDARG;return;}
     memcpy(l->args.values+start+offset,data,count*4);
@@ -3277,6 +3297,9 @@ static int reserve_dispatch(List *l){
  * Descriptor writes/recording obey external synchronization. */
 static HRESULT capture_typed_dispatch(List *l,UINT x,UINT y,UINT z,TypedDispatch **out){
     *out=NULL;Device *d=l->obj.parent;Heap *h=l->bound_heaps[0];
+    /* Constants are now retained but have no admitted GPU materialization.
+     * Never silently discard a recorded root argument during dispatch. */
+    if(l->args.retail_mask)return E_NOTIMPL;
     if(!x||!y||!z||x>65535||y>65535||z>65535||!root_equal(l->pipeline->root,l->compute_root)||!h||!l->args.table_handle)return E_INVALIDARG;
     uint64_t base=gpu_handle(h),handle=l->args.table_handle;
     if(!base||handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;

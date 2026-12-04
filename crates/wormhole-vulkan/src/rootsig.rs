@@ -654,3 +654,33 @@ mod root_constant_state_tests{
         assert_eq!(s.snapshot(1).unwrap(),[42]);
     }
 }
+
+/// Fixed-size wire profile for the metadata-only compute root path. Each
+/// parameter has its own count; non-constant parameters have zero. The
+/// total root cost bounds the flattened storage to 64 DWORDs.
+pub(crate) fn retail_constant_profile(signature:&Signature)->Result<[u32;64],String>{
+    retained_root_cost(signature)?;
+    if signature.parameters.len()>64{return Err("root parameter limit".into());}
+    let mut profile=[0u32;64];
+    for (i,p) in signature.parameters.iter().enumerate(){
+        if let Binding::Constants{words,..}=&p.binding{
+            if p.visibility==0{profile[i]=*words;}
+        }
+    }
+    Ok(profile)
+}
+#[cfg(test)]
+mod retail_constant_profile_tests{
+    use super::*;
+    #[test]fn profile_preserves_parameter_indices(){
+        let sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:1,count:1,register:5,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:7,space:0,words:3}},
+            Parameter{visibility:0,binding:Binding::Constants{register:8,space:0,words:2}},
+        ]};
+        let profile=retail_constant_profile(&sig).unwrap();
+        assert_eq!(&profile[..4],&[0,3,2,0]);
+        let mut bad=sig.clone();bad.parameters[1].binding=Binding::Constants{register:7,space:0,words:64};
+        assert!(retail_constant_profile(&bad).is_err());
+    }
+}
