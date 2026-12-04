@@ -1,0 +1,46 @@
+{
+  "scope": "synthetic_vulkan_general_engine_hardware",
+  "source": "user-provided terminal log, 2026-12-04; summarized, not a cryptographically authenticated local receipt",
+  "revision": "3279f8b00e93f463128aa62c2ea199d70ec5327e",
+  "device": "10de:28e1",
+  "device_name": "NVIDIA GeForce RTX 4050 Laptop GPU",
+  "driver_version_raw": 2601664768,
+  "kernel": "7.3.6-arch1-2",
+  "rustc": "1.85.1",
+  "unit_tests": {
+    "passed": 122,
+    "failed": 0,
+    "ignored": 3
+  },
+  "render": {
+    "draws": 48,
+    "pixels": 3072,
+    "validation_errors": 0,
+    "coordinates": [
+      [
+        3,
+        0
+      ],
+      [
+        1,
+        7
+      ],
+      [
+        0,
+        19
+      ]
+    ],
+    "persistent_draws": 3,
+    "ordered_copy_draws": 3,
+    "wire_negatives": 18,
+    "split_rejections": 3
+  },
+  "exit": 0,
+  "passed": true,
+  "guest_provider_compiled": true,
+  "wine_guest_execution_verified": false,
+  "retail_shader_execution_verified": false,
+  "title_started": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
