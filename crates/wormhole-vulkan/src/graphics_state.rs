@@ -189,7 +189,11 @@ impl PipelineDesc<'_>{
         let targets=self.blend.iter().map(|b|b.lower(features.dual_source_blend)).collect::<Result<Vec<_>>>()?;
         let mut blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&targets);
         if let Some(op)=self.logic{blend=blend.logic_op_enable(true).logic_op(logic_op(op)?);}
-        let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR,vk::DynamicState::BLEND_CONSTANTS,vk::DynamicState::STENCIL_REFERENCE];
+        let mut dynamics=vec![vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR];
+        if self.blend.iter().any(|b|b.enabled&&[b.src,b.dst,b.src_alpha,b.dst_alpha].iter().any(|n|matches!(*n,14|15))){
+            dynamics.push(vk::DynamicState::BLEND_CONSTANTS);
+        }
+        if self.depth.stencil_test{dynamics.push(vk::DynamicState::STENCIL_REFERENCE);}
         let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
         let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(self.color)
             .depth_attachment_format(self.depth_format).stencil_attachment_format(self.stencil_format);
