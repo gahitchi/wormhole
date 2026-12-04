@@ -12,6 +12,7 @@ mod retail_compute;
 pub mod containers;
 pub mod rootsig;
 pub mod graphics_state;
+pub mod stage_interface;
 mod presentation;
 pub mod memory;
 pub mod suballoc;
