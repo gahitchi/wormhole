@@ -2741,6 +2741,27 @@ impl Store{
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
         Ok(id)
     }
+    /// Specialize a live input pipeline for the actual bound vertex strides.
+    /// The exact source package, render state and semantics remain immutable.
+    /// An independent handle owns the selected family; no mutable PSO state.
+    pub(crate) fn retail_input_specialize(&mut self,template:u64,data:&[u8])->Result<u64>{
+        let (family,key)=*self.retail_handles.get(&template).ok_or(Error::Invalid)?;
+        let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+        let spec=raster.input_spec.as_ref().ok_or(Error::Invalid)?.specialize(data).map_err(|_|Error::Invalid)?;
+        // Validate guest state before creating a native family; invalid
+        // layouts are nonfatal input errors, not driver/session failures.
+        let props=unsafe{self.instance.get_physical_device_properties(self.physical)};
+        crate::vertex_input::Layout::new(&spec.bindings,&spec.attributes,&props.limits,|format|
+            unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))
+            .map_err(|_|Error::Invalid)?;
+        let mut request=Vec::new();
+        let parts=[&package.root,&package.vs_code,&package.ps_code];
+        let size=12+parts.iter().map(|p|p.len()).sum::<usize>();
+        request.try_reserve_exact(size).map_err(|_|Error::Limit)?;
+        for p in parts{request.extend((p.len() as u32).to_le_bytes());}
+        for p in parts{request.extend(p);}
+        self.retail_graphics_create_input(&request,key,Some(spec))
+    }
     /// Synchronous normalized draw. A validated translated input layout is
     /// part of the family identity. Index bytes are inspected after draining,
     /// so same-batch GPU-generated indices cannot bypass bounds checks.
