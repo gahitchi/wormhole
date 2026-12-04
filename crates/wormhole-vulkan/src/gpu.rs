@@ -2221,7 +2221,7 @@ impl RetailRaster{
                             samplers.insert(index,crate::retail_compute::NativeSampler::graphics(d,words,&limits)?);
                         }
                     },
-                    BindingLocation::Table{flags:0,..} if binding.kind!=DescriptorKind::Sampler=>{},
+                    BindingLocation::Table{flags:0,..}=>{},
                     BindingLocation::Address{flags:0,..}=>{},
                     _=>return Err("unsupported graphics descriptor source or flags".into()),
                 }
