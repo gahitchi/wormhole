@@ -45,6 +45,22 @@ pub(crate) const FORMATS:[Typed;37]=[
 ];
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.iter().copied().find(|f|f.dxgi==dxgi)}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
+/// General native-owned, single-layer, single-mip sampled/storage plane.
+/// The guest ABI owns layout and flag normalization; the backend owns the
+/// actual format feature and extent checks. No dimensions from title traces
+/// or per-format allocation thresholds are needed for this contract.
+/// Explicit Xbox tiled backing, render-target clears, depth and MSAA are
+/// separate operation/ownership contracts, not implicitly enabled here.
+pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
+    -> Option<(vk::ImageUsageFlags,vk::FormatFeatureFlags)> {
+    let f=by_dxgi(dxgi)?;
+    if width==0||height==0||!matches!(flags,0|4){return None;}
+    if flags==4&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
+    let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST|vk::ImageUsageFlags::SAMPLED;
+    let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST|vk::FormatFeatureFlags::SAMPLED_IMAGE;
+    if flags==4{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
+    Some((usage,features))
+}
 impl Typed {
     pub(crate) fn small_native(self,width:u32,height:u32)->bool {
         width>0&&height>0&&width<=16384&&height<=16384&&
@@ -62,6 +78,31 @@ impl Typed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn general_native_plane_usage_matrix(){
+        for f in FORMATS {
+            // Different sizes, including odd extents and planes larger than
+            // the former 64 KiB restriction. Hardware bounds are separate.
+            for (w,h) in [(1,1),(17,31),(257,513),(1920,1080),(4096,4096)]{
+                let (u,p)=native_plane_usage(f.dxgi,0,w,h).unwrap();
+                assert!(u.contains(vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST));
+                assert!(p.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST));
+                assert!(!u.intersects(vk::ImageUsageFlags::STORAGE|vk::ImageUsageFlags::COLOR_ATTACHMENT));
+                let storage=native_plane_usage(f.dxgi,4,w,h);
+                if f.dxgi==29{assert!(storage.is_none());}else{
+                    let (u,p)=storage.unwrap();
+                    assert!(u.contains(vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::STORAGE));
+                    assert!(p.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::STORAGE_IMAGE));
+                }
+                for flags in [1,2,8,0x00300004,0x80000000]{
+                    assert!(native_plane_usage(f.dxgi,flags,w,h).is_none());
+                }
+            }
+        }
+        assert!(native_plane_usage(42,4,0,1).is_none());
+        assert!(native_plane_usage(42,4,1,0).is_none());
+        assert!(native_plane_usage(27,0,1,1).is_none());
+        assert!(native_plane_usage(55,0,1,1).is_none());
+    }
     #[test] fn retail_typed_registry_exact_and_unique(){
         let mut d=std::collections::BTreeSet::new();let mut v=std::collections::BTreeSet::new();
         for f in FORMATS{assert!(d.insert(f.dxgi));assert!(v.insert(f.vk.as_raw()));
