@@ -50,6 +50,16 @@ def root_file(directory, space, register, visibility=0):
     root.write_bytes(struct.pack("<23I", *words))
     return root
 
+def mixed_root_file(directory, space, register, uniform_space, uniform_register):
+    # Two distinct root addresses: SRV visible to VS/PS, CBV visible to PS.
+    words = [0x43425844, 0, 0, 0, 0, 1, 116, 1, 36,
+             0x30535452, 72, 2, 2, 24, 0, 72, 0,
+             3, 0, 48, 2, 5, 60,
+             register, space, 0, uniform_register, uniform_space, 0]
+    root = directory / "mixed-root.dxbc"
+    root.write_bytes(struct.pack("<29I", *words))
+    return root
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=pathlib.Path, required=True)
@@ -60,6 +70,7 @@ def main():
     receipts = []
     negatives = 0
     access_negatives = 0
+    mixed_draws = 0
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
         directory.mkdir()
@@ -97,6 +108,28 @@ def main():
         if sum(line.startswith("V07 GENERAL_RASTER_DRAW PASS ") for line in lines) != 7:
             raise RuntimeError("unexpected draw marker count")
         receipts.append(dict(space=space, register=register, draws=7, pixels=448, validation_errors=0))
+        uniform_space = (space + 1) % 4
+        uniform_register = 5
+        mixed_root = mixed_root_file(directory, space, register, uniform_space, uniform_register)
+        mixed_source = PS2.replace("set=3,binding=0", f"set={space},binding={register}").replace(
+            "void main() { color = root.rgba.grba; }",
+            f"layout(set={uniform_space},binding={uniform_register},std140) uniform Tint {{ vec4 rgba; }} tint;\n"
+            "void main() { color = root.rgba + tint.rgba; }")
+        mixed = compile_module(directory, "mixed.frag", mixed_source)
+        result = subprocess.run([host, "--general-raster-control", str(mixed_root), str(vs), str(ps), str(mixed)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        print(result.stdout, end="", flush=True)
+        (directory / "mixed-render.log").write_text(result.stdout)
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        expected = [
+            f"V07 MIXED_RASTER_SNAPSHOT bindings=2 sets={max(space,uniform_space)+1} missing_rejected=1",
+            "V07 GENERAL_RASTER_DRAW PASS case=6 family=1 mask=15 clip=false blend=false pixels=64",
+            "V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448",
+            "V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0",
+        ]
+        if result.returncode or any(lines.count(marker)!=1 for marker in expected):
+            raise RuntimeError(f"mixed raster qualification failed: {result.returncode}")
+        mixed_draws += 1
         if space == 3:
             bad = compile_module(directory, "mismatch.frag",
                 PS.replace("in vec4 value", "in vec3 value").replace("color = value;", "color = vec4(value,1);"))
@@ -127,12 +160,14 @@ def main():
             access_negatives = 2
             print("V07 GENERAL_RASTER ACCESS NEGATIVE PASS visibility=1 writable=1", flush=True)
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
-    if len(receipts) != 3 or negatives != 2 or access_negatives != 2:
+    if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3:
         raise RuntimeError("incomplete matrix")
     report = dict(scope="synthetic_vulkan_raster_matrix", coordinates=receipts,
                   families_per_coordinate=2, draws=sum(r["draws"] for r in receipts),
                   pixels=sum(r["pixels"] for r in receipts), negatives=negatives,
                   shared_srv_draws=len(receipts), access_negatives=access_negatives,
+                  mixed_draws=mixed_draws, mixed_pixels=64*mixed_draws, mixed_missing_rejections=mixed_draws,
+                  additional_control_draws=7*mixed_draws, additional_control_pixels=448*mixed_draws,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
