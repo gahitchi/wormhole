@@ -200,6 +200,102 @@ pub(crate) fn lower_graphics_sampled_banks(words:&[u32],model:u32)->Result<(Vec<
     Ok((lowered,banks.into_iter().collect()))
 }
 
+/// Adapt the compiler's 32-DWORD vertex push block to the split native
+/// graphics ABI. Preserve the actual access chains and shader operations;
+/// change only pointer storage classes and descriptor decorations.
+/// Only a proven tightly packed block is accepted. Call spirv-val on the
+/// returned module before pipeline construction; this is not a verifier
+/// of pointer provenance or original guest resource semantics.
+pub(crate) fn lower_split_vertex_arguments(words:&[u32])->Result<Vec<u32>>{
+    let mut vars=BTreeMap::new();
+    let inv=reflect_impl(words,0,true,Some(&mut vars))?;
+    if words[1]<0x00010300||!inv.push_constants||vars.len()!=1{
+        return Err("unsupported split vertex module profile".into());
+    }
+    let (&tail,b)=vars.iter().next().ok_or("missing vertex tail")?;
+    if (b.set,b.binding,b.kind,b.count)!=(1,0,DescriptorKind::ConstantBuffer,1){
+        return Err("unexpected vertex tail descriptor".into());
+    }
+    let mut ptrs=BTreeMap::new();let mut structs=BTreeMap::new();
+    let mut arrays=BTreeMap::new();let mut ints=BTreeSet::new();
+    let mut constants=BTreeMap::new();let mut strides=BTreeMap::new();
+    let mut offsets=BTreeMap::new();let mut blocks=BTreeSet::new();
+    let mut push=None;let mut annotation=None;let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;let a=&words[i..i+n];
+        match op{
+            21 if n==4&&a[2]==32=>{ints.insert(a[1]);},
+            28 if n==4=>{arrays.insert(a[1],(a[2],a[3]));},
+            30 if n>=2=>{structs.insert(a[1],a[2..].to_vec());},
+            32 if n==4&&a[2]==9=>{ptrs.insert(a[1],a[3]);},
+            43 if n==4=>{constants.insert(a[2],(a[1],a[3]));},
+            59 if n>=4&&a[3]==9=>{
+                if n!=4||push.replace((a[1],a[2])).is_some(){return Err("ambiguous vertex push variable".into());}
+            },
+            71 if n>=3=>{
+                annotation.get_or_insert(i);
+                match (a[2],n){
+                    (2,3)=>{blocks.insert(a[1]);},
+                    (6,4)=>{if strides.insert(a[1],a[3]).is_some(){return Err("duplicate vertex array stride".into());}},
+                    _=>{}
+                }
+            },
+            72 if n>=4=>{
+                annotation.get_or_insert(i);
+                if a[3]==35&&n==5&&offsets.insert((a[1],a[2]),a[4]).is_some(){
+                    return Err("duplicate vertex member offset".into());
+                }
+            },
+            _=>{}
+        }
+        i+=n;
+    }
+    let (ptr,var)=push.ok_or("missing vertex push variable")?;
+    let block=*ptrs.get(&ptr).ok_or("missing vertex push pointer")?;
+    let members=structs.get(&block).ok_or("missing vertex push structure")?;
+    if !blocks.contains(&block)||members.len()!=1||offsets.get(&(block,0))!=Some(&0){
+        return Err("unsupported vertex push block layout".into());
+    }
+    let array=members[0];
+    let (element,length)=*arrays.get(&array).ok_or("missing vertex push array")?;
+    let (length_ty,count)=*constants.get(&length).ok_or("nonliteral vertex push array length")?;
+    if count!=32||!ints.contains(&element)||!ints.contains(&length_ty)||strides.get(&array)!=Some(&4){
+        return Err("unsupported vertex push extent".into());
+    }
+    let at=annotation.ok_or("missing vertex annotation section")?;
+    let mut out=words[..5].to_vec();let mut rebound=false;i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;
+        let mut a=words[i..i+n].to_vec();
+        if i==at{
+            out.extend([(4<<16)|71,var,34,1,(4<<16)|71,var,33,1,(3<<16)|71,var,24]);
+        }
+        match op{
+            32 if n==4&&a[2]==9=>{a[2]=12;},
+            59 if n==4&&a[2]==var=>{a[3]=12;},
+            71 if n==4&&a[1]==tail&&a[2]==33=>{
+                if a[3]!=0||rebound{return Err("vertex tail binding mismatch".into());}
+                a[3]=2;rebound=true;
+            },
+            // SPIR-V 1.3 only permits input/output variables in entry
+            // interfaces. Later versions include the resource variables.
+            15 if words[1]<0x00010400=>{
+                if a[5..].contains(&var){return Err("unsupported legacy vertex entry interface".into());}
+            },
+            _=>{}
+        }
+        out.extend(a);i+=n;
+    }
+    if !rebound{return Err("missing vertex tail binding".into());}
+    let actual=reflect_graphics(&out,0)?;
+    if actual.push_constants||actual.bindings.len()!=2||
+        !actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,1,DescriptorKind::ReadBuffer,1))||
+        !actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1)){
+        return Err("split vertex reflection mismatch".into());
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
