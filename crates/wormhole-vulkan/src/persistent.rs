@@ -1900,8 +1900,11 @@ impl Store{
         self.image_create_internal(width,height,dxgi,Some(flags),place,true)
     }
     pub(crate) fn retail_microtile_create(&mut self,width:u32,height:u32)->Result<u64>{
-        let plan=crate::xg::CopyPlan::microtile(width,height).map_err(|_|Error::Invalid)?;
-        let id=self.image_create_internal(width,height,42,Some(4),None,false)?;
+        self.retail_typed_microtile_create(width,height,42,0x00300004)
+    }
+    pub(crate) fn retail_typed_microtile_create(&mut self,width:u32,height:u32,format:u32,flags:u32)->Result<u64>{
+        let plan=crate::xg::CopyPlan::typed_microtile(width,height,format,flags).map_err(|_|Error::Invalid)?;
+        let id=self.image_create_internal(width,height,format,Some(flags&4),None,false)?;
         self.images.get_mut(&id).ok_or(Error::Backend)?.microtile=true;
         println!("V07 MICROTILE_NATIVE_CREATE width={width} height={height} bytes={} id={id}",plan.source_bytes);
         Ok(id)
@@ -2627,8 +2630,10 @@ impl Store{
     }
     fn microtile_plan(&self,id:u64)->Result<crate::xg::CopyPlan>{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
-        if !img.microtile||img.format!=vk::Format::R32_UINT||img.dimension!=Plane||img.depth!=1||img.samples!=1{return Err(Error::Invalid);}
-        crate::xg::CopyPlan::microtile(img.width,img.height).map_err(|_|Error::Invalid)
+        if !img.microtile||img.dimension!=Plane||img.depth!=1||img.samples!=1{return Err(Error::Invalid);}
+        let format=crate::retail_format::by_vk(img.format).ok_or(Error::Invalid)?.dxgi;
+        let flags=0x00300000|if img.usage.contains(vk::ImageUsageFlags::STORAGE){4}else{0};
+        crate::xg::CopyPlan::typed_microtile(img.width,img.height,format,flags).map_err(|_|Error::Invalid)
     }
     pub(crate) fn retail_microtile_upload(&mut self,id:u64,tiled:&[u8])->Result<()>{
         let plan=self.microtile_plan(id)?;

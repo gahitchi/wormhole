@@ -374,6 +374,9 @@ pub fn retail_volume_create(id:u64,width:u32,height:u32,depth:u32,format:u32,out
 pub fn retail_microtile_create(id:u64,width:u32,height:u32,out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.retail_microtile_create(width,height))?;Ok(())})
 }
+pub fn retail_typed_microtile_create(id:u64,width:u32,height:u32,format:u32,flags:u32,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.retail_typed_microtile_create(width,height,format,flags))?;Ok(())})
+}
 pub fn retail_microtile_upload(id:u64,image:u64,data:&[u8])->i32{
     if !(256..=4*1024*1024).contains(&data.len())||data.len()%256!=0{return INVALID;}
     status(||buffer_call(id,|s|s.retail_microtile_upload(image,data)))

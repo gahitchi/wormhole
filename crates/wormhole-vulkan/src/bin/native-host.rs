@@ -155,6 +155,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         68 if b.len()==36&&u32_at(b,32)==2=>{let mut out=[0u64;2];let code=p::retail_xg_array_requirements(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),u32_at(b,12),u32_at(b,16),u32_at(b,20),u64_at(b,24),&mut out);result(code,out.into_iter().flat_map(u64::to_le_bytes).collect())},
         72 if b.len()==20&&u32_at(b,16)==2=>{let mut out=0;let code=p::retail_xg_array_create(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),u32_at(b,12),&mut out);result(code,out.to_le_bytes().to_vec())},
         72 if b.len()==16=>{let mut out=0;let code=p::retail_volume_create(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),u32_at(b,12),&mut out);result(code,out.to_le_bytes().to_vec())},
+        88 if b.len()==16=>{let mut out=0;let code=p::retail_typed_microtile_create(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),u32_at(b,12),&mut out);result(code,out.to_le_bytes().to_vec())},
         88 if b.len()==8=>{let mut out=0;let code=p::retail_microtile_create(id,u32_at(b,0),u32_at(b,4),&mut out);result(code,out.to_le_bytes().to_vec())},
         89 if (264..=4*1024*1024+8).contains(&b.len())&&(b.len()-8)%256==0=>
             result(p::retail_microtile_upload(id,u64_at(b,0),&b[8..]),vec![]),

@@ -659,10 +659,12 @@ static int retail_xg_desc(const D3D12_RESOURCE_DESC *d){
 /* Layout 258 uses its own bounded addressed projection and transfer path.
  * Metadata queries may describe larger images than execution supports. */
 static int retail_microtile_query_desc(const D3D12_RESOURCE_DESC *d){
+    unsigned bytes,components;
     return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d->Width&&d->Width<=16384&&
         d->Height&&d->Height<=16384&&d->DepthOrArraySize==1&&d->MipLevels==1&&
-        d->Format==DXGI_FORMAT_R32_UINT&&d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&
-        (UINT)d->Layout==258&&(UINT)d->Flags==0x00300004u&&(!d->Alignment||d->Alignment==256);
+        retail_typed_format(d->Format,&bytes,&components)&&bytes==4&&d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&
+        (UINT)d->Layout==258&&(!d->Alignment||d->Alignment==256)&&
+        ((UINT)d->Flags==0x00300000u||((UINT)d->Flags==0x00300004u&&d->Format!=29&&d->Format!=67));
 }
 static int retail_microtile_execution_desc(const D3D12_RESOURCE_DESC *d){
     return retail_microtile_query_desc(d)&&((d->Width+7)/8)*(((uint64_t)d->Height+7)/8)<=16384;
@@ -678,8 +680,8 @@ static HRESULT retail_microtile_query(Device *d,const D3D12_RESOURCE_DESC *desc,
     uint64_t expected=((desc->Width+7)/8)*(((uint64_t)desc->Height+7)/8)*256;
     *size=wh_get64(result);*alignment=wh_get64(result+8);
     if(*size!=expected||*alignment!=256)return E_FAIL;
-    fprintf(stderr,"V07 MICROTILE_ALLOCATION format=42 layout=258 width=%llu height=%u size=%llu alignment=%llu metadata_only=1\n",
-        (unsigned long long)desc->Width,desc->Height,(unsigned long long)*size,(unsigned long long)*alignment);
+    fprintf(stderr,"V07 MICROTILE_ALLOCATION format=%u layout=258 width=%llu height=%u size=%llu alignment=%llu metadata_only=1\n",
+        (UINT)desc->Format,(unsigned long long)desc->Width,desc->Height,(unsigned long long)*size,(unsigned long long)*alignment);
     return S_OK;
 }
 /* Metadata admission does not authorize creation, aliasing or GPU access.
@@ -743,7 +745,8 @@ static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,
 }
 static HRESULT retail_xg_create_native(Device *d,const D3D12_RESOURCE_DESC *desc,uint8_t result[8]){
     if(retail_microtile_execution_desc(desc)){
-        uint8_t b[8];wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
+        uint8_t b[16];wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
+        wh_put32(b+8,(UINT)desc->Format);wh_put32(b+12,(UINT)desc->Flags);
         return status(wh_rpc_call(&d->rpc,88,b,sizeof(b),result,8));
     }
     if(retail_linear_desc(desc)){
@@ -5019,9 +5022,10 @@ static int retail_cube_range(UINT total,UINT base,UINT cubes,UINT *faces){
 }
 static const char *retail_xg_srv_words(const D3D12_RESOURCE_DESC *shape,uint64_t address,UINT mapping,UINT kind,UINT base,UINT count,uint32_t record[8]){
     const uint64_t limit=UINT64_C(1)<<48;
-    const size_t bytes=retail_xg_bytes(shape);
+    const int micro=retail_microtile_execution_desc(shape);
+    const size_t bytes=micro?(size_t)((shape->Width+7)/8)*((shape->Height+7)/8)*256:retail_xg_bytes(shape);
     if(!bytes)return "xg-resource-profile";
-    if(!address||address%4096||address>=limit||bytes>limit-address)return "address-range";
+    if(!address||address%(micro?256:4096)||address>=limit||bytes>limit-address)return "address-range";
     if((mapping&~0xfffu)!=0x1000u)return "component-mapping";
     unsigned element_bytes,components;
     const uint32_t format=retail_typed_format(shape->Format,&element_bytes,&components);
@@ -5039,7 +5043,7 @@ static const char *retail_xg_srv_words(const D3D12_RESOURCE_DESC *shape,uint64_t
     const uint32_t layerword=(kind==10||kind==11||kind==13)?(base+count-1u)|(base<<16):0u;
     const uint32_t w=(uint32_t)shape->Width-1,h=shape->Height-1;
     uint32_t words[8]={(uint32_t)(address>>8),((uint32_t)(address>>40)&255u)|(format<<20)|((w&3u)<<30),
-        0x80000000u|(h<<14)|(w>>2),(kind<<28)|(5u<<20)|select,layerword,4u<<20,0,0};
+        0x80000000u|(h<<14)|(w>>2),(kind<<28)|((micro?2u:5u)<<20)|select,layerword,4u<<20,0,0};
     memcpy(record,words,sizeof(words));return NULL;
 }
 static void retail_xg_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape,const XboxAddressSrv *desc,
@@ -5061,14 +5065,16 @@ static void retail_xg_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape,con
             (unsigned)shape->Format,(unsigned)shape->Layout,(unsigned)shape->Flags,(unsigned long long)shape->Alignment,
             desc->view.Shader4ComponentMapping,first,levels,plane,(double)lod);fflush(stderr);
     }
-    if(!shape_ok||!retail_xg_desc(shape)||desc->view.Format!=shape->Format||shape->Dimension!=(volume?D3D12_RESOURCE_DIMENSION_TEXTURE3D:D3D12_RESOURCE_DIMENSION_TEXTURE2D))reason="xg-resource-profile";
+    const int micro=retail_microtile_execution_desc(shape);
+    if(!shape_ok||(!retail_xg_desc(shape)&&!micro)||desc->view.Format!=shape->Format||shape->Dimension!=(volume?D3D12_RESOURCE_DIMENSION_TEXTURE3D:D3D12_RESOURCE_DIMENSION_TEXTURE2D))reason="xg-resource-profile";
     else if(first||(levels!=1&&levels!=UINT32_MAX)||plane||lod!=0.0f)reason="xg-view-profile";
     else if((reason=retail_xg_srv_words(shape,desc->address,desc->view.Shader4ComponentMapping,kind,base,count,record))!=NULL){}
-    else if(FAILED(retail_xg_requirements(d,shape,&bytes,&alignment))||bytes!=retail_xg_bytes(shape)||alignment!=4096)reason="xg-requirements";
+    else if(FAILED(retail_xg_requirements(d,shape,&bytes,&alignment))||
+        bytes!=(micro?((shape->Width+7)/8)*((shape->Height+7)/8)*256:retail_xg_bytes(shape))||alignment!=(micro?256:4096))reason="xg-requirements";
     else reason=retail_mapping_error(desc->address,bytes,&checked);
     if(reason){reject_retail_view(70,desc->view.ViewDimension,desc->view.Format,desc->address!=0,0,reason);return;}
     store_retail_view(d,70,desc->view.ViewDimension,desc->view.Format,1,dst,record);
-    fprintf(stderr,"V07 XG_ADDRESS_SRV_CREATED bytes=%llu alignment=4096 execution_qualified=0\n",(unsigned long long)bytes);
+    fprintf(stderr,"V07 XG_ADDRESS_SRV_CREATED bytes=%llu alignment=%llu execution_qualified=0\n",(unsigned long long)bytes,(unsigned long long)alignment);
     if(volume)fprintf(stderr,"V07 XG_VOLUME_ADDRESS_SRV format=%u width=%llu height=%u depth=%u execution_qualified=0\n",(unsigned)shape->Format,(unsigned long long)shape->Width,shape->Height,(unsigned)shape->DepthOrArraySize);
     if(!volume&&shape->DepthOrArraySize==1&&shape->Format==DXGI_FORMAT_R8G8B8A8_UNORM)fprintf(stderr,"V07 XG_RGBA_ADDRESS_SRV_CREATED bytes=4096 alignment=4096 execution_qualified=0\n");
     if(!volume&&shape->DepthOrArraySize>1)fprintf(stderr,"V07 ADDRESS_LAYER_VIEW format=%u kind=%u dimension=%u base=%u count=%u total=%u execution_qualified=0\n",(UINT)shape->Format,kind,(UINT)desc->view.ViewDimension,base,count,(UINT)shape->DepthOrArraySize);

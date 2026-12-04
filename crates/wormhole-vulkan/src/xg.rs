@@ -96,9 +96,10 @@ pub fn retail_requirements(width:u32,height:u32,format:u32,layout:u32,flags:u32,
     Ok((p.size,p.alignment))
 }
 fn retail_microtile_requirements(width:u32,height:u32,format:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
-    if format!=42||flags!=0x00300004||!matches!(alignment,0|256)||
+    if !crate::retail_format::by_dxgi(format).is_some_and(|f|f.bytes==4)||
+        !(flags==0x00300000||(flags==0x00300004&&!matches!(format,29|67)))||!matches!(alignment,0|256)||
         !(1..=16384).contains(&width)||!(1..=16384).contains(&height){
-        return Err("unsupported R32_UINT microtile profile".into());
+        return Err("unsupported typed four-byte microtile profile".into());
     }
     let p=TypedLayout{width,height,layers:1,mips:1,format,layout:258,flags,alignment}.plane()?;
     // Swizzle 2 for four-byte elements occupies an 8x8, 256-byte tile.
@@ -106,7 +107,7 @@ fn retail_microtile_requirements(width:u32,height:u32,format:u32,flags:u32,align
     let expected=u64::from(width.div_ceil(8))*u64::from(height.div_ceil(8))*256;
     if p.size!=expected||p.alignment!=256||p.element_bytes()!=4||p.array_size()!=1||p.mip_count()!=1||
         p.mip_extent(0)!=Some((width,height,1,false)){
-        return Err("R32_UINT microtile extent mismatch".into());
+        return Err("typed microtile extent mismatch".into());
     }
     println!("V07 MICROTILE_REQUIREMENTS format={format} layout=258 width={width} height={height} bytes={} alignment={}",p.size,p.alignment);
     Ok((p.size,p.alignment))
@@ -221,9 +222,13 @@ impl CopyPlan{
     }
     // Bounded addressed microtile execution uses the existing general typed
     // layout planner, preserving its independent run budget.
+    #[cfg(test)]
     pub(crate) fn microtile(width:u32,height:u32)->Result<Self>{
-        let d=TypedLayout{width,height,layers:1,mips:1,format:42,layout:258,flags:0x00300004,alignment:0};
-        let (bytes,_)=d.requirements()?;
+        Self::typed_microtile(width,height,42,0x00300004)
+    }
+    pub(crate) fn typed_microtile(width:u32,height:u32,format:u32,flags:u32)->Result<Self>{
+        let (bytes,_)=retail_microtile_requirements(width,height,format,flags,0)?;
+        let d=TypedLayout{width,height,layers:1,mips:1,format,layout:258,flags,alignment:0};
         if bytes>4*1024*1024{return Err("microtile transfer extent limit".into());}
         d.subresource_plan(0,0)
     }
@@ -389,10 +394,16 @@ mod tests{
             }
         }
         for (w,h,f,l,flags,a) in [(0,720,42,258,0x00300004,0),(1280,0,42,258,0x00300004,0),
-            (16385,720,42,258,0x00300004,0),(1280,720,41,258,0x00300004,0),
-            (1280,720,42,257,0x00300004,0),(1280,720,42,258,0x00300000,0),
+            (16385,720,42,258,0x00300004,0),(1280,720,67,258,0x00300004,0),
+            (1280,720,42,257,0x00300004,0),(1280,720,61,258,0x00300000,0),
             (1280,720,42,258,0x00300005,0),(1280,720,42,258,0x00300004,4096)]{
             assert!(retail_requirements(w,h,f,l,flags,a).is_err());
+        }
+        for f in crate::retail_format::FORMATS.into_iter().filter(|f|f.bytes==4){
+            assert_eq!(retail_requirements(1280,720,f.dxgi,258,0x00300000,0).unwrap(),(3686400,256));
+            assert_eq!(retail_requirements(9,9,f.dxgi,258,0x00300004,0).is_ok(),!matches!(f.dxgi,29|67));
+            let p=CopyPlan::typed_microtile(9,9,f.dxgi,0x00300000).unwrap();
+            assert_eq!((p.source_bytes,p.linear_bytes),(1024,324));
         }
         assert!(CopyPlan::retail(1280,720,42).is_err());
     }
