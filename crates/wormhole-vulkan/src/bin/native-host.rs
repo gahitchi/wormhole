@@ -134,6 +134,13 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let code=p::retail_named_input_pipeline_create(id,&b[48+size..],state,&b[48..48+size],&mut pipeline);
             result(code,pipeline.to_le_bytes().to_vec())
         },
+        // Draw-time stride and topology specialization. No shader or
+        // root bytes are retransmitted, and the original PSO is unchanged.
+        103 if (24..=272).contains(&b.len())=>{
+            let mut pipeline=0;
+            let code=p::retail_input_specialize(id,u64_at(b,0),&b[8..],&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
