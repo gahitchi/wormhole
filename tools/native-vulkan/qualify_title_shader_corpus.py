@@ -365,6 +365,61 @@ def gap_inventory(raw,segments):
         at=pos+len(s)
     return dict(status="unique_alignment",gaps=gaps)
 
+def nop_literal_prefix(raw):
+    # GFX10 VOP3 V_NOP (VOP1 opcode 0 + 0x180). The console's
+    # instruction fetch consumes a literal when any source field is
+    # 255, even though V_NOP has no semantic operand. Restrict recovery
+    # to an entry prefix of exact no-op encodings, never arbitrary gaps.
+    # Preserve the entire 96-bit instruction and original PC offsets.
+    # This candidate remains offline until hardware semantics are proven.
+    at=0;lines=[];literals=[];starts=[]
+    def encoded(text):
+        found=re.findall(r"encoding:\s*\[([^]]+)\]",text)
+        return b"".join(bytes(int(x.strip(),16) for x in item.split(",")) for item in found)
+    while at+8<=len(raw):
+        header=int.from_bytes(raw[at:at+4],"little")
+        if header&0xffff0000!=0xd5800000:break
+        selectors=int.from_bytes(raw[at+4:at+8],"little")
+        if 255 not in [(selectors>>(9*j))&511 for j in range(3)]:break
+        if at+12>len(raw):return dict(status="truncated_literal"),None
+        if len(literals)>=64:return dict(status="prefix_budget"),None
+        base=raw[at:at+8]
+        text,bad=rdna2_decode.disasm_bytes(base,mcpu=sys.argv[3],wave32=sys.argv[4]=="32",code_start=at)
+        match=list(re.finditer(r"encoding:\s*\[([^]]+)\]",text))
+        if bad or len(match)!=1 or encoded(text)!=base or not re.search(r"\bv_nop_e64\b",text):
+            return dict(status="base_nop_not_verified"),None
+        m=match[0]
+        enc=",".join(f"0x{x:02x}" for x in raw[at:at+12])
+        lines.append(text[:m.start(1)]+enc+text[m.end(1):])
+        starts.append(at);literals.append(at+8);at+=12
+    if not literals:return dict(status="no_literal_nop_prefix"),None
+    if at==len(raw):return dict(status="missing_executable_suffix"),None
+    suffix=raw[at:]
+    text,bad=rdna2_decode.disasm_bytes(suffix,mcpu=sys.argv[3],wave32=sys.argv[4]=="32",code_start=at)
+    if bad or not text.strip() or encoded(text)!=suffix:
+        return dict(status="suffix_not_exact",prefix_literals=len(literals),prefix_bytes=at),None
+    # Verify the original code is unchanged and that direct SOPP branches
+    # cannot target any of the recovered literal/extension words.
+    # The candidate is not a proof of indirect control-flow semantics.
+    combined="".join(lines)+text
+    if encoded(combined)!=raw:return dict(status="reconstruction_mismatch"),None
+    boundary=set(starts);pc=at;branches=[]
+    for item in re.findall(r"encoding:\s*\[([^]]+)\]",text):
+        ins=bytes(int(x.strip(),16) for x in item.split(","))
+        if len(ins) not in (4,8,12,16):return dict(status="invalid_suffix_extent"),None
+        boundary.add(pc)
+        w=int.from_bytes(ins[:4],"little");op=(w>>16)&0xffff
+        if op==0xbf82 or 0xbf84<=op<=0xbf89:
+            delta=w&65535
+            if delta>=32768:delta-=65536
+            branches.append(pc+4+4*delta)
+        pc+=len(ins)
+    if pc!=len(raw) or any(t not in boundary for t in branches):
+        return dict(status="direct_branch_target_not_boundary",prefix_literals=len(literals)),None
+    return dict(status="exact_prefix_recovery",prefix_literals=len(literals),prefix_bytes=at,
+                encoded_bytes=len(raw),direct_branches_checked=len(branches),
+                hardware_semantics_verified=False),combined
+
 prefix=0
 for a,b in zip(actual,raw):
     if a!=b:break
@@ -376,18 +431,22 @@ independent=dict(status="not_requested")
 if not exact and sys.argv[6]=="1":
     independent,recovered=independent_full(raw,segments,mnemonics,sys.argv[4])
     if recovered is not None:pathlib.Path(sys.argv[5]+".llvm").write_text(recovered)
+nop_recovery=dict(status="not_requested")
+if sys.argv[7]=="1":
+    nop_recovery,recovered=nop_literal_prefix(raw)
+    if recovered is not None:pathlib.Path(sys.argv[5]+".nop").write_text(recovered)
 # Byte offsets/counts are evidence; no original instruction bytes are printed.
 print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,
                       first_mismatch_offset=None if actual==raw else prefix,
-                      instructions=len(matches),independent_decode=independent,
+                      instructions=len(matches),independent_decode=independent,nop_prefix_recovery=nop_recovery,
                       gap_inventory=gap_inventory(raw,segments) if not exact else
                       dict(status="complete",gaps=[]))))"""
 
-def probe(upstream,code,mcpu,wave,work,*,independent=False):
+def probe(upstream,code,mcpu,wave,work,*,independent=False,nop_prefix=False):
     src=work/"code.bin";src.write_bytes(code)
     listing=work/"exact.s"
     proc=subprocess.run([sys.executable,"-I","-B","-c",PROBE,str(upstream/"tools"),str(src),
-                         mcpu,str(wave),str(listing),str(int(independent))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
+                         mcpu,str(wave),str(listing),str(int(independent)),str(int(nop_prefix))],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=120)
     if proc.returncode:
         # Do not expose instruction bytes or full tracebacks in receipts.
         stderr=proc.stderr.decode("utf-8",errors="replace")
@@ -397,13 +456,24 @@ def probe(upstream,code,mcpu,wave,work,*,independent=False):
                     decoder_exception=match.group(1) if match else None,
                     undefined_name=undefined.group(1) if undefined else None),None
     report=json.loads(proc.stdout)
+    if report.get("nop_prefix_recovery",{}).get("status")=="exact_prefix_recovery":
+        recovered=listing.with_suffix(listing.suffix+".nop")
+        require(recovered.is_file(),"literal prefix decoder omitted exact listing")
+        report["listing_path_kind"]="literal_nop_prefix"
+        if not report["exact"]:report["failure"]="invalid_instruction" if report["invalid_count"] else "encoding_coverage_mismatch"
+        return report,recovered
+    if nop_prefix and report.get("nop_prefix_recovery",{}).get("status") not in ("no_literal_nop_prefix","not_requested"):
+        report["failure"]="literal_nop_prefix_unresolved"
+        return report,None
     if report["exact"]:
+        report["listing_path_kind"]="pinned"
         require(listing.is_file(),"decoder exact result omitted listing")
         return report,listing
     report["failure"]="invalid_instruction" if report["invalid_count"] else "encoding_coverage_mismatch"
     if report.get("independent_decode",{}).get("status")=="exact_agreement":
         recovered=listing.with_suffix(listing.suffix+".llvm")
         require(recovered.is_file(),"independent decoder omitted exact listing")
+        report["listing_path_kind"]="independent_exact"
         return report,recovered
     return report,None
 
@@ -452,6 +522,7 @@ def main():
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
     p.add_argument("--independent-llvm",action="store_true",help="attempt strict independent decoding of incomplete streams and adjacent spans; never replace source bytes")
+    p.add_argument("--nop-literal-prefix",action="store_true",help="recover exact 96-bit literal-bearing VOP3 NOP entry prefixes for offline qualification")
     p.add_argument("--diagnose-metadata",action="store_true",help="use diagnostic helper to extract structurally verified code despite unresolved compute launch metadata")
     p.add_argument("--summary-only",action="store_true",help="print aggregate original-data evidence; detailed local receipt remains private")
     p.add_argument("--limit",type=int,default=128)
@@ -543,12 +614,12 @@ def main():
                             d=target/f"{meta['variant']}-{mcpu}-{wave}";d.mkdir()
                             attempt=dict(**meta,isa_sha256=digest(code),wave=wave,wave_explicit=w is not None,mcpu=mcpu)
                             try:
-                                result,listing=probe(upstream,code,mcpu,wave,d,independent=a.independent_llvm)
+                                result,listing=probe(upstream,code,mcpu,wave,d,independent=a.independent_llvm,nop_prefix=a.nop_literal_prefix)
                                 attempt.update(result)
                                 if listing and a.translate and role in ("vs","ps"):
                                     try:
                                         attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
-                                        attempt["translation"]["decoder_path"]="pinned" if result.get("exact") else "independent_exact"
+                                        attempt["translation"]["decoder_path"]=result.get("listing_path_kind","unknown")
                                     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
                                         attempt["translation"]=dict(translated=False,failure="translator_error",error_type=type(exc).__name__)
                             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
@@ -569,11 +640,14 @@ def main():
     # Do not count the same original program twice merely because both
     # speculative wave sizes produced identical observations.
     gaps=Counter();alignments=Counter();metadata=Counter();dimensions=Counter();contexts=Counter();classes=Counter();independent=Counter();shifted_matches=Counter()
-    independent_status=Counter();gap_spans=Counter();nop_selectors=Counter();gap_offsets=Counter()
+    independent_status=Counter();gap_spans=Counter();nop_selectors=Counter();gap_offsets=Counter();prefix_status=Counter()
     for row in rows:
-        observed=set();profiles=set();independent_observed=set()
+        observed=set();profiles=set();independent_observed=set();prefix_observed=set()
         for attempt in row["attempts"]:
             inv=attempt.get("gap_inventory",{})
+            prefix_key=(attempt.get("isa_sha256"),attempt.get("nop_prefix_recovery",{}).get("status","not_requested"))
+            if prefix_key not in prefix_observed:
+                prefix_observed.add(prefix_key);prefix_status[prefix_key[1]]+=1
             independent_key=(attempt.get("isa_sha256"),attempt.get("independent_decode",{}).get("status","not_requested"))
             if independent_key not in independent_observed:
                 independent_observed.add(independent_key);independent_status[independent_key[1]]+=1
@@ -606,7 +680,10 @@ def main():
                 gap_classifications=dict(classes),independent_literal_checks=dict(independent),
                 shifted_dimension_matches=dict(shifted_matches),independent_decoder_status=dict(independent_status),
                 independently_recovered_shaders=sum(not any(a.get("exact") for a in r["attempts"]) and any(a.get("independent_decode",{}).get("status")=="exact_agreement" for a in r["attempts"]) for r in rows),
-                independent_gap_spans=dict(gap_spans),nop_literal_selectors=dict(nop_selectors),gap_offsets=dict(gap_offsets))
+                independent_gap_spans=dict(gap_spans),nop_literal_selectors=dict(nop_selectors),gap_offsets=dict(gap_offsets),
+                literal_prefix_status=dict(prefix_status),
+                literal_prefix_exact_shaders=sum(any(a.get("nop_prefix_recovery",{}).get("status")=="exact_prefix_recovery" for a in r["attempts"]) for r in rows),
+                original_byte_coverage_shaders=sum(any(a.get("listing_path_kind") in ("pinned","independent_exact","literal_nop_prefix") for a in r["attempts"]) for r in rows))
     report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
@@ -640,7 +717,22 @@ def self_test_probe():
         report,listing=probe(up,bytes.fromhex("000080bf"),"gfx1013",32,d)
         require(report.get("decoder_exception")=="NameError" and report.get("undefined_name")=="missing_name"
                 and listing is None,"subprocess error plumbing")
-    print("V07 CORPUS_PROBE_PLUMBING PASS exact=1 gap=1 error=1")
+        # Isolated plumbing regression: verify the prefix path retains every
+        # byte, even if a literal would itself resemble a valid opcode.
+        stub.write_text("def disasm_bytes(raw, **kw):\n"
+                        "    text='v_nop_e64' if len(raw)==8 else 's_nop 0'\n"
+                        "    return text+' ; encoding: ['+','.join('0x%02x'%x for x in raw)+']\\n',0\n")
+        d=t/"literal";d.mkdir()
+        raw=bytes.fromhex("000080d5ff00010212345678000080bf")
+        report,listing=probe(up,raw,"gfx1013",32,d,nop_prefix=True)
+        require(report.get("nop_prefix_recovery",{}).get("status")=="exact_prefix_recovery" and
+                listing is not None and report.get("listing_path_kind")=="literal_nop_prefix","literal prefix plumbing")
+        enc=re.findall(r"encoding:\s*\[([^]]+)\]",listing.read_text())
+        require(bytes(int(x.strip(),16) for v in enc for x in v.split(","))==raw,"literal recovery changed bytes")
+        d=t/"truncated";d.mkdir()
+        report,listing=probe(up,raw[:8],"gfx1013",32,d,nop_prefix=True)
+        require(report.get("nop_prefix_recovery",{}).get("status")=="truncated_literal" and listing is None,"truncated literal admitted")
+    print("V07 CORPUS_PROBE_PLUMBING PASS exact=1 gap=1 error=1 literal=1 truncated=1")
 
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:

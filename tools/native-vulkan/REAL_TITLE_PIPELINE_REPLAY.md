@@ -227,3 +227,18 @@ offline graphics translation only; it is not runtime admission. Separate
 metrics preserve the pinned exact-decoding baseline. Gap span validation
 and non-sensitive operand-selector summaries expose the actual boundary
 failure without altering executable bytes or treating unknown words as NOPs.
+
+## Literal-bearing no-op prefix candidate
+
+The physical strict corpus reported 38 missing words, all at offsets 8 or 20;
+36 follow VOP3 V_NOP and all 36 have source selector 255. LLVM rejected all
+incomplete streams. Public RDNA2 ISA and independent console instruction
+research motivate an entry-prefix recovery path for exact GFX10 VOP3 NOP
+encodings with literal selectors. It retains all 12 instruction bytes,
+requires exact pinned decoding of the 8-byte base and the unchanged suffix,
+and validates direct SOPP branch destinations against original instruction
+boundaries. It also examines previously exact streams, since a literal can
+coincidentally decode as an instruction. No runtime gate is relaxed. The
+receipt distinguishes pinned byte coverage, independent decoder agreement,
+and recovered literal prefixes; semantic equivalence requires additional
+qualification. No proprietary instruction bytes are published.
