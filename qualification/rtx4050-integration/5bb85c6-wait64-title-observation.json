@@ -1,0 +1,33 @@
+{
+  "scope": "user_reported_bounded_title_observation",
+  "revision": "5bb85c601235c847c673a9b1c01ef95dc3d0b19d",
+  "driver_revision": "dd1b6d3e1970c2668ac845278a7f35d91f606aba",
+  "date": "2026-12-04",
+  "provider_sha256": "680279ab7b8d5b45d697d1b85d01d052b36d40043172adc895bbfde2f6fd6cce",
+  "integration_receipt_sha256": "61295ed24368b9f1458276f6c688a457fd28022fb2680c2af498587c0dc9aea5",
+  "retail_timestamp_passed": true,
+  "retail_device_passed": true,
+  "title_preflight_passed": true,
+  "title_started": true,
+  "guest_exit": 1,
+  "host_exit": -15,
+  "native_rtx_workload_observed": true,
+  "host_log_bytes": 19985,
+  "virtual_dword_records": 1,
+  "unknown_dword_rejections": 0,
+  "successful_presents": 0,
+  "reported_vulkan_validation_errors": 0,
+  "unsupported": {
+    "interface": "GraphicsCommandList",
+    "slot": 146,
+    "return_rva": "0x32113"
+  },
+  "slot74_call_progress": true,
+  "title_wait_execution_verified": false,
+  "general_unsatisfied_wait_supported": false,
+  "gameplay_verified": false,
+  "production_authorized": false,
+  "local_receipts": "wait64-integrated.20261204-122301",
+  "disk_free_reported": "11 GiB",
+  "next": "Identify slot 146 signature and semantics; preserve previous qualification; inventory disk use before further builds."
+}
