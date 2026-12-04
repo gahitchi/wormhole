@@ -200,10 +200,12 @@ def main():
     for key in ("hardware","checkout","prior","prior-observer","out"):
         parser.add_argument("--"+key,type=Path,required=True)
     parser.add_argument("--revision",required=True)
-    parser.add_argument("--authorize-initialization",action="store_true")
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--authorize-initialization",action="store_true")
+    mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
     parser.add_argument("--timeout",type=int,default=120)
     a=parser.parse_args()
-    require(a.authorize_initialization,"explicit bounded initialization authorization required")
+    require(a.qualify_only or a.authorize_initialization,"explicit qualification mode required")
     require(10<=a.timeout<=300,"invalid timeout")
     hw,checkout,prior,observer=(p.resolve(strict=True) for p in (a.hardware,a.checkout,a.prior,a.prior_observer))
     out=a.out.resolve()
@@ -235,6 +237,10 @@ def main():
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
     receipt_sha=digest(receipt)
+    if a.qualify_only:
+        print("G08 QUALIFICATION_ONLY PASS receipt="+receipt_sha,flush=True)
+        print("TITLE_STARTED=0",flush=True)
+        return 0
     anchor="    return cfg,records,hashes,bundle,compiler"
     require(source.count(anchor)==1,"observer admission anchor not unique")
     addition=f'''
