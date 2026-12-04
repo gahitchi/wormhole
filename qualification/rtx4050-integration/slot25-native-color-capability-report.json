@@ -1,0 +1,55 @@
+{
+  "scope": "user_reported_physical_capability_inventory",
+  "date": "2026-12-04",
+  "device": "10de:28e1",
+  "vulkan_api": "1.4.357",
+  "maintenance5_extension": true,
+  "maintenance5_supported": true,
+  "optimal_tiling": {
+    "A8_UNORM": {
+      "sampled": true,
+      "storage": true,
+      "color_attachment": true,
+      "blend": true,
+      "transfer_src": true,
+      "transfer_dst": true
+    },
+    "R16G16B16A16_SFLOAT": {
+      "sampled": true,
+      "storage": true,
+      "color_attachment": true,
+      "blend": true,
+      "transfer_src": true,
+      "transfer_dst": true
+    }
+  },
+  "pipeline_results": [
+    {
+      "slot": 57,
+      "hr": "80004001",
+      "count": 10241
+    },
+    {
+      "slot": 62,
+      "hr": "00000000",
+      "count": 42
+    },
+    {
+      "slot": 67,
+      "hr": "80004001",
+      "count": 42
+    },
+    {
+      "slot": 86,
+      "hr": "00000000",
+      "count": 6
+    }
+  ],
+  "unique_sequences": 10331,
+  "native_color_candidate": "d49935ef7b94e404a3445744afc4bd9d801d91e5",
+  "candidate_compiled": false,
+  "candidate_gpu_verified": false,
+  "full_xbox_flag_semantics_verified": false,
+  "production_authorized": false,
+  "local_receipts": "slot25-color-capabilities.B7o1CYsq"
+}
