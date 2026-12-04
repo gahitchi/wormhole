@@ -1274,9 +1274,11 @@ impl Store{
             self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit{return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=&self.device;
+        let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
+        if self.graphics{usage|=vk::BufferUsageFlags::VERTEX_BUFFER|vk::BufferUsageFlags::INDEX_BUFFER;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size)
             .flags(vk::BufferCreateFlags::SPARSE_BINDING|vk::BufferCreateFlags::SPARSE_RESIDENCY)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
         let req=unsafe{d.get_buffer_memory_requirements(handle)};
         let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&
@@ -2762,6 +2764,39 @@ impl Store{
         for p in parts{request.extend(p);}
         self.retail_graphics_create_input(&request,key,Some(spec))
     }
+    /// Resolve guest logical extent separately from native backing extent.
+    /// Placed buffers may share one VkBuffer (including an arena offset).
+    fn input_extent(&self,id:u64)->Result<(u64,u64)>{
+        if let Some(p)=self.placed.get(&id){
+            let heap=self.live.get(&p.heap).ok_or(Error::Backend)?;
+            let physical=if heap.arena_slot.is_some(){self.arena.as_ref().ok_or(Error::Backend)?.backing.size}else{heap.size};
+            return Ok((p.size,physical));
+        }
+        if let Some(b)=self.sparse.get(&id){return Ok((b.size,b.size));}
+        let b=self.range(id,0,1)?;
+        if b.arena_slot.is_some()||b.offset!=0{return Err(Error::Invalid);}
+        Ok((b.size,b.size))
+    }
+    /// Read only the selected index interval. Vulkan buffer copies require
+    /// four-byte alignment in the existing transfer profile; round outward
+    /// within the resource, not the guest view, then discard padding.
+    fn input_indices(&mut self,resource:u64,offset:u64,bytes:u64)->Result<Vec<u8>>{
+        let (size,_)=self.input_extent(resource)?;
+        self.transfer_range(resource,offset,bytes)?;
+        if self.direct_host_buffer(resource){return self.read(resource,offset,bytes as usize);}
+        let start=offset&!3;
+        let end=offset.checked_add(bytes).and_then(|n|n.checked_add(3)).ok_or(Error::Invalid)?&!3;
+        if end>size||end<=start||end-start>4*1048576+4{return Err(Error::Invalid);}
+        // Temporary coherent staging follows normal budget and retirement
+        // rules; no persistent mirror of the entire device-local resource.
+        let staging=self.create(end-start)?;
+        let result=(||->Result<Vec<u8>>{
+            self.copy(resource,start,staging,0,end-start)?;
+            self.read(staging,offset-start,bytes as usize)
+        })();
+        let cleanup=self.destroy(staging);
+        match (result,cleanup){(Ok(data),Ok(()))=>Ok(data),(Err(e),_)|(_,Err(e))=>Err(e)}
+    }
     /// Synchronous normalized draw. A validated translated input layout is
     /// part of the family identity. Index bytes are inspected after draining,
     /// so same-batch GPU-generated indices cannot bypass bounds checks.
@@ -2773,6 +2808,29 @@ impl Store{
             u64::from(request.count)*u64::from(request.instances)>1048576{return Err(Error::Invalid);}
         self.drain()?;
         let (family,key)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
+        if self.retail_rasters.get(&family).and_then(|(_,r)|r.input_layout.as_ref()).is_none(){return Err(Error::Invalid);}
+        // Resolve selected indices before borrowing the pipeline or image:
+        // staging can submit and retire a transfer on this same Store.
+        let mut draw=Draw{first_vertex:request.first,vertices:request.count,first_instance:request.first_instance,instances:request.instances};
+        let index=if let Some(v)=request.index{
+            let (width,ty)=match v.dxgi{42=>(4u64,vk::IndexType::UINT32),57=>(2u64,vk::IndexType::UINT16),_=>return Err(Error::Invalid)};
+            let (size,_)=self.input_extent(v.resource)?;
+            if v.offset%width!=0||v.bytes%width!=0||v.offset.checked_add(v.bytes).is_none_or(|end|end>size){return Err(Error::Invalid);}
+            let start=u64::from(request.first)*width;
+            let bytes=u64::from(request.count)*width;
+            if start.checked_add(bytes).is_none_or(|end|end>v.bytes){return Err(Error::Invalid);}
+            let data=self.input_indices(v.resource,v.offset+start,bytes)?;
+            let (min,max)=index_bounds(&data,v.dxgi,request.base_vertex).map_err(|_|Error::Invalid)?;
+            draw.first_vertex=min;draw.vertices=max.checked_sub(min).and_then(|n|n.checked_add(1)).ok_or(Error::Invalid)?;
+            // Bound view can contain unmapped pages outside the selected
+            // index span. Require only the actual fetch to be resident.
+            let (buffer,selected)=self.transfer_range(v.resource,v.offset+start,bytes)?;
+            let offset=selected.checked_sub(start).ok_or(Error::Invalid)?;
+            if offset%width!=0{return Err(Error::Invalid);}
+            Some((buffer,offset,ty,request.base_vertex))
+        }else{
+            if request.base_vertex!=0{return Err(Error::Invalid);}None
+        };
         let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
         let layout=raster.input_layout.as_ref().ok_or(Error::Invalid)?;
         let img=self.images.get(&request.image).ok_or(Error::Invalid)?;
@@ -2780,33 +2838,20 @@ impl Store{
             key.formats().map_err(|_|Error::Invalid)?.0!=img.format||
             !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
         let mut views=Vec::new();let mut buffers=Vec::new();
-        // Direct owned resources only until placed/sparse usage and
-        // physical alias accounting are qualified for input assembly.
-        let direct=|id:u64,offset:u64,bytes:u64|->Result<&Buffer>{
-            let b=self.range(id,offset,bytes)?;
-            if b.arena_slot.is_some()||b.offset!=0{return Err(Error::Invalid);}Ok(b)
-        };
         for v in &request.vertices{
-            let b=direct(v.resource,v.offset,v.bytes)?;
-            views.push(View{slot:v.slot,offset:v.offset,bytes:v.bytes,buffer_bytes:b.size});
-            buffers.push((v.slot,b.handle,v.offset));
+            let (size,_)=self.input_extent(v.resource)?;
+            views.push(View{slot:v.slot,offset:v.offset,bytes:v.bytes,buffer_bytes:size});
         }
-        let mut draw=Draw{first_vertex:request.first,vertices:request.count,first_instance:0,instances:request.instances};
-        let index=if let Some(v)=request.index{
-            let (width,ty)=match v.dxgi{42=>(4u64,vk::IndexType::UINT32),57=>(2u64,vk::IndexType::UINT16),_=>return Err(Error::Invalid)};
-            let b=direct(v.resource,v.offset,v.bytes)?;
-            if v.offset%width!=0||v.bytes%width!=0{return Err(Error::Invalid);}
-            let start=u64::from(request.first)*width;
-            let size=u64::from(request.count)*width;
-            if start.checked_add(size).is_none_or(|end|end>v.bytes){return Err(Error::Invalid);}
-            let data=self.read(v.resource,v.offset+start,size as usize)?;
-            let (min,max)=index_bounds(&data,v.dxgi,request.base_vertex).map_err(|_|Error::Invalid)?;
-            draw.first_vertex=min;draw.vertices=max.checked_sub(min).and_then(|n|n.checked_add(1)).ok_or(Error::Invalid)?;
-            Some((b.handle,v.offset,ty,request.base_vertex))
-        }else{
-            if request.base_vertex!=0{return Err(Error::Invalid);}None
-        };
-        layout.ranges(&views,draw).map_err(|_|Error::Invalid)?;
+        let ranges=layout.ranges(&views,draw).map_err(|_|Error::Invalid)?;
+        let mut accesses=Vec::new();
+        for v in &request.vertices{
+            let (begin,end)=ranges[&v.slot];
+            if !self.physical_accesses(v.resource,begin,end-begin,false,&mut accesses)?{return Err(Error::Limit);}
+            let (buffer,selected)=self.transfer_range(v.resource,begin,end-begin)?;
+            let offset=selected.checked_sub(begin-v.offset).ok_or(Error::Invalid)?;
+            // Resource bases are 64 KiB aligned for placed/sparse resources.
+            buffers.push((v.slot,buffer,offset));
+        }
         let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
         let mut roots=BTreeMap::new();
         if request.roots.len()>32||request.roots.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
@@ -2814,12 +2859,16 @@ impl Store{
             let p=signature.parameters.get(parameter).ok_or(Error::Invalid)?;
             let Binding::Address{kind,flags:0,..}=p.binding else{return Err(Error::Invalid);};
             if !matches!(kind,2|3)||start%(if kind==2{256}else{4})!=0{return Err(Error::Invalid);}
-            let b=direct(resource,start,1)?;
-            let remaining=b.size.checked_sub(start).ok_or(Error::Invalid)?;
+            // Sparse allocations currently have only transfer/input usage,
+            // not descriptor usage. Keep them out of root descriptors.
+            if self.sparse.contains_key(&resource){return Err(Error::Invalid);}
+            let (size,physical_size)=self.input_extent(resource)?;
+            let remaining=size.checked_sub(start).filter(|n|*n>0).ok_or(Error::Invalid)?;
             let bytes=if kind==2{remaining.min(65536)}else{remaining};
             if kind==3&&bytes%4!=0{return Err(Error::Invalid);}
+            let (buffer,offset)=self.transfer_range(resource,start,bytes)?;
             let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
-            if roots.insert(parameter,GraphicsView::Buffer{buffer:b.handle,offset:start,bytes,buffer_bytes:b.size,usage}).is_some(){return Err(Error::Invalid);}
+            if roots.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage}).is_some(){return Err(Error::Invalid);}
         }
         if raster.root_bindings().iter().any(|b|!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer)){return Err(Error::Invalid);}
         raster.reset_draw_pool().map_err(|_|Error::Backend)?;
@@ -2838,7 +2887,7 @@ impl Store{
             };
             transition(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
             crate::gpu::RetailRaster::record_input_draw(d,cb,view,width,height,pipeline,pipeline_layout,&sets,
-                &buffers,index,request.count,request.instances,request.first,old);
+                &buffers,index,request.count,request.instances,request.first,request.first_instance,old);
             transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
         })?;
         let img=self.images.get_mut(&request.image).ok_or(Error::Backend)?;
