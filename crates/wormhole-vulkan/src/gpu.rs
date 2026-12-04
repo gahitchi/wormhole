@@ -2507,9 +2507,16 @@ mod retail_raster_tests{
         for model in [0,4]{
             let mut w=vec![0x07230203,0x00010300,0,16,0];
             op(&mut w,17,&[1]);op(&mut w,15,&[model,1,u32::from_le_bytes(*b"main"),0]);
+            // Reflection requires one memory model even for a descriptor-free
+            // structural fixture. The old fixture predated that requirement.
+            assert!(retail_module(&w,model,None).is_err());
+            op(&mut w,14,&[0,1]);
             assert!(!retail_module(&w,model,None).unwrap());
+            op(&mut w,21,&[5,32,0]);
             op(&mut w,30,&[2,5,5]);op(&mut w,32,&[3,12,2]);op(&mut w,59,&[3,4,12]);
             op(&mut w,71,&[4,33,7]);op(&mut w,71,&[4,34,1]);
+            assert!(retail_module(&w,model,Some((1,7))).is_err());
+            op(&mut w,71,&[2,2]); // Block, required for StorageBuffer.
             assert!(retail_module(&w,model,Some((1,7))).is_err());
             op(&mut w,72,&[2,0,24]);
             assert!(retail_module(&w,model,Some((1,7))).is_err());
