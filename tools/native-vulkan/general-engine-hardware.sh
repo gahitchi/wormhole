@@ -41,7 +41,8 @@ grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=368640
 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_hdr_transfer_vulkan -- --ignored --nocapture | tee "$out/packed-hdr.log"
 grep -Fx "V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6" "$out/packed-hdr.log"
 grep -Fx "V07 PACKED_HDR_MICROTILE_TRANSFER PASS width=1280 height=720 bytes=3686400" "$out/packed-hdr.log"
-cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_5551_vulkan -- --ignored --nocapture | tee "$out/packed-5551.log"
+WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_5551_vulkan -- --ignored --nocapture | tee "$out/packed-5551.log"
+grep -Fx "V07 PACKED_5551_PLACEMENT PASS overlap_rejected=1 reuse=1 stale_view_rejected=1" "$out/packed-5551.log"
 grep -Fx "V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134" "$out/packed-5551.log"
 cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin native-host --bin wormhole-vulkan
 mkdir "$out/guest"
