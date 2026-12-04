@@ -191,6 +191,144 @@ mod general_binding_tests {
     }
 }
 
+/// Descriptor type and D3D register class are distinct from the physical
+/// Vulkan set/binding. The translator supplies both coordinates explicitly;
+/// the root signature resolves only the logical register to its source.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum DescriptorKind {
+    ConstantBuffer, ReadBuffer, WriteBuffer, SampledImage, StorageImage, Sampler,
+}
+impl DescriptorKind {
+    fn class(self)->RegisterClass {
+        match self {
+            Self::ConstantBuffer=>RegisterClass::Cbv,
+            Self::ReadBuffer|Self::SampledImage=>RegisterClass::Srv,
+            Self::WriteBuffer|Self::StorageImage=>RegisterClass::Uav,
+            Self::Sampler=>RegisterClass::Sampler,
+        }
+    }
+    fn accepts(self,source:BindingLocation)->bool {
+        match source {
+            BindingLocation::Table{..}=>true,
+            BindingLocation::Address{..}=>matches!(self,Self::ConstantBuffer|Self::ReadBuffer|Self::WriteBuffer),
+            BindingLocation::StaticSampler{..}=>self==Self::Sampler,
+            // Root constants require an explicit push-constant/inline ABI.
+            BindingLocation::Constants{..}=>false,
+        }
+    }
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DescriptorUse {
+    pub stage:u32, pub kind:DescriptorKind,
+    pub space:u32, pub register:u32, pub set:u32, pub binding:u32,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct DescriptorBinding {
+    pub set:u32, pub binding:u32, pub kind:DescriptorKind,
+    pub space:u32, pub register:u32, pub source:BindingLocation,
+    /// Bit N corresponds to D3D shader visibility N. Bit zero is compute.
+    pub stages:u32,
+}
+/// Canonical cross-stage layout plan. This deliberately does not infer a
+/// descriptor-table byte stride, array extent, resource lifetime or driver
+/// feature. Those contracts are enforced by the subsequent native materializer.
+pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<DescriptorBinding>,String>{
+    use std::collections::BTreeMap;
+    if signature.flags!=0{return Err("descriptor plan requires explicit root flag semantics".into());}
+    retained_root_cost(signature)?;
+    if uses.len()>128{return Err("descriptor use budget".into());}
+    let mut result=BTreeMap::<(u32,u32),DescriptorBinding>::new();
+    for (i,u) in uses.iter().enumerate(){
+        if u.stage>7||u.set>=32{return Err("descriptor stage or set limit".into());}
+        // Compute and graphics are separate pipeline bind points.
+        if (u.stage==0)!=(uses[0].stage==0){return Err("mixed compute and graphics stages".into());}
+        if uses[..i].iter().any(|v|v.stage==u.stage&&v.kind.class()==u.kind.class()&&
+            v.space==u.space&&v.register==u.register){
+            return Err("duplicate logical descriptor use in stage".into());
+        }
+        let source=signature.resolve_register(u.kind.class(),u.space,u.register,u.stage)?
+            .ok_or("missing or invisible root descriptor")?;
+        if !u.kind.accepts(source){return Err("root descriptor kind/source mismatch".into());}
+        let bit=1u32<<u.stage;
+        let binding=DescriptorBinding{set:u.set,binding:u.binding,kind:u.kind,
+            space:u.space,register:u.register,source,stages:bit};
+        match result.entry((u.set,u.binding)){
+            std::collections::btree_map::Entry::Vacant(e)=>{e.insert(binding);},
+            std::collections::btree_map::Entry::Occupied(mut e)=>{
+                let old=e.get_mut();
+                if old.kind!=binding.kind||old.space!=binding.space||old.register!=binding.register||
+                    old.source!=binding.source||old.stages&bit!=0{
+                    return Err("incompatible native descriptor coordinate alias".into());
+                }
+                old.stages|=bit;
+            },
+        }
+    }
+    Ok(result.into_values().collect())
+}
+#[cfg(test)]
+mod descriptor_plan_tests {
+    use super::*;
+    fn signature()->Signature{
+        let mut sampler=[0;13];sampler[10]=6;sampler[11]=2;sampler[12]=5;
+        Signature{version:2,flags:0,static_samplers:vec![sampler],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Address{kind:3,register:0,space:2,flags:0}},
+            Parameter{visibility:1,binding:Binding::Address{kind:2,register:0,space:2,flags:0}},
+            Parameter{visibility:5,binding:Binding::Table(vec![
+                Range{kind:0,count:4,register:1,space:2,flags:0,offset:8},
+                Range{kind:1,count:4,register:1,space:2,flags:0,offset:u32::MAX}])},
+            Parameter{visibility:5,binding:Binding::Table(vec![
+                Range{kind:3,count:4,register:8,space:2,flags:0,offset:2}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:7,space:2,words:4}},
+        ]}
+    }
+    fn use_at(stage:u32,kind:DescriptorKind,register:u32,binding:u32)->DescriptorUse{
+        DescriptorUse{stage,kind,space:2,register,set:2,binding}
+    }
+    #[test]fn mixed_descriptor_classes_and_shared_stages(){
+        use DescriptorKind::*;
+        let s=signature();
+        let uses=[
+            use_at(5,ReadBuffer,0,20),use_at(1,ReadBuffer,0,20),
+            use_at(1,ConstantBuffer,0,10),use_at(5,SampledImage,2,30),
+            use_at(5,StorageImage,2,40),use_at(5,Sampler,6,50),
+            use_at(5,Sampler,9,60),use_at(5,WriteBuffer,3,70),
+        ];
+        let p=descriptor_plan(&s,&uses).unwrap();
+        assert_eq!(p.iter().map(|b|b.binding).collect::<Vec<_>>(),[10,20,30,40,50,60,70]);
+        assert_eq!(p[1].stages,(1<<1)|(1<<5));
+        assert_eq!(p[0].source,BindingLocation::Address{parameter:1,flags:0});
+        assert_eq!(p[2].source,BindingLocation::Table{parameter:2,descriptor:9,flags:0});
+        assert_eq!(p[3].source,BindingLocation::Table{parameter:2,descriptor:13,flags:0});
+        assert_eq!(p[4].source,BindingLocation::StaticSampler{index:0});
+        assert_eq!(p[5].source,BindingLocation::Table{parameter:3,descriptor:3,flags:0});
+        assert_eq!(p[6].source,BindingLocation::Table{parameter:2,descriptor:14,flags:0});
+        let mut reversed=uses;reversed.reverse();
+        assert_eq!(p,descriptor_plan(&s,&reversed).unwrap());
+    }
+    #[test]fn rejects_alias_visibility_and_unsupported_source(){
+        use DescriptorKind::*;
+        let s=signature();
+        let read=use_at(1,ReadBuffer,0,20);
+        for uses in [
+            vec![read,read],
+            vec![read,use_at(1,ConstantBuffer,0,20)],
+            vec![use_at(5,ConstantBuffer,0,10)],
+            vec![use_at(1,SampledImage,0,20)],
+            vec![use_at(1,ConstantBuffer,7,10)],
+            vec![read,use_at(0,ReadBuffer,0,20)],
+            vec![use_at(8,ReadBuffer,0,20)],
+            vec![DescriptorUse{set:32,..read}],
+        ]{assert!(descriptor_plan(&s,&uses).is_err());}
+        assert!(descriptor_plan(&s,&[]).unwrap().is_empty());
+        let mut split=s.clone();
+        split.parameters[0].visibility=1;
+        split.parameters.push(Parameter{visibility:5,binding:Binding::Address{kind:3,register:0,space:2,flags:0}});
+        assert!(descriptor_plan(&split,&[read,use_at(5,ReadBuffer,0,20)]).is_err());
+        assert_eq!(descriptor_plan(&split,&[read,use_at(5,ReadBuffer,0,21)]).unwrap().len(),2);
+    }
+}
+
 /// Bounded metadata profile for root objects that have not yet been lowered
 /// to a native pipeline layout. Never authorizes GPU execution.
 pub(crate) fn retained_root_cost(s:&Signature)->Result<u32,String>{
