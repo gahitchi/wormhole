@@ -809,6 +809,12 @@ fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
         use crate::persistent::Error;
         let key=gpu::RetailRasterKey::legacy(28,0);
         let pipeline=store.retail_graphics_create(&request,key)?;
+        // A second exact request must reuse the admitted family, whether
+        // originally loaded or compiled. Its handle is independently owned.
+        let second=store.retail_graphics_create(&request,key)?;
+        if second==pipeline{return Err(Error::Backend);}
+        store.graphics_destroy(second)?;
+        println!("G07 GRAPHICS_FAMILY_REUSE_CONTROL PASS");
         let srv=store.create(64)?;let cbv=store.create(256)?;let readback=store.create(256)?;
         let target=store.image_create(8,8,28)?;
         let vertices:[f32;16]=[-1.,-1.,0.,1.,3.,-1.,0.,1.,-1.,3.,0.,1.,1.,0.,0.,1.];

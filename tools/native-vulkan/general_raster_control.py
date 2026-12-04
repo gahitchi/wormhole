@@ -73,6 +73,25 @@ def main():
     access_negatives = 0
     mixed_draws = 0
     wire_draws = 0
+    jit_draws = 0
+    jit_negatives = 0
+    # A deliberately synthetic protocol peer, NOT an ISA translator.
+    # The original stage bytes in this control are already valid SPIR-V.
+    compiler = args.out / "synthetic-graphics-compiler.py"
+    compiler.write_text("""import os, struct, sys
+data = sys.stdin.buffer.read(3*1024*1024+13)
+if len(data) < 12:
+    raise SystemExit(2)
+sizes = struct.unpack_from('<3I', data)
+if not all(0 < n <= 1024*1024 for n in sizes) or sum(sizes)+12 != len(data):
+    raise SystemExit(2)
+r, v, p = sizes
+root, vs, ps = data[12:12+r], data[12+r:12+r+v], data[12+r+v:]
+if os.environ.get('WH_SYNTHETIC_JIT_WRONG_ID') == '1':
+    root = b'wrong-root'
+blobs = [root, vs, ps, vs, ps]
+sys.stdout.buffer.write(b'WHPSO1\\0\\0'+struct.pack('<5I', *(len(b) for b in blobs))+b''.join(blobs))
+""")
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
         directory.mkdir()
@@ -149,7 +168,31 @@ def main():
         if result.returncode or result.stdout.splitlines().count(marker)!=1 or result.stdout.splitlines().count(ordered)!=1:
             raise RuntimeError(f"persistent multi-root wire qualification failed: {result.returncode}")
         wire_draws += 1
+        # Run the identical native draw/readback controls without a library.
+        env.pop("WORMHOLE_NATIVE_RETAIL_PSO", None)
+        env["WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT"] = str(compiler.resolve())
+        env.pop("WH_SYNTHETIC_JIT_WRONG_ID", None)
+        command = [host, "--multi-root-wire-control", str(mixed_root), str(vs), str(mixed)]
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=220, env=env)
+        print(result.stdout, end="", flush=True)
+        (directory / "jit-render.log").write_text(result.stdout)
+        lines = result.stdout.splitlines()
+        if (result.returncode or lines.count(marker)!=1 or lines.count(ordered)!=1 or
+                lines.count("G07 GRAPHICS_JIT_ADMITTED family=0")!=1 or
+                lines.count("G07 GRAPHICS_FAMILY_REUSE_CONTROL PASS")!=1):
+            raise RuntimeError(f"runtime compiler wire qualification failed: {result.returncode}")
+        jit_draws += 2
         if space == 3:
+            env["WH_SYNTHETIC_JIT_WRONG_ID"] = "1"
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True, timeout=220, env=env)
+            (directory / "jit-wrong-identity-render.log").write_text(result.stdout)
+            if (not result.returncode or "G07 GRAPHICS_JIT_REJECT runtime graphics identity mismatch" not in result.stdout
+                    or "G07 GRAPHICS_JIT_ADMITTED" in result.stdout):
+                raise RuntimeError("runtime compiler identity mutation not rejected")
+            jit_negatives += 1
+
             bad = compile_module(directory, "mismatch.frag",
                 PS.replace("in vec4 value", "in vec3 value").replace("color = value;", "color = vec4(value,1);"))
             mismatch = subprocess.run([host, "--general-raster-control", str(root), str(vs), str(bad), str(ps2)],
@@ -181,6 +224,8 @@ def main():
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
     if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3 or wire_draws != 3:
         raise RuntimeError("incomplete matrix")
+    if (jit_draws, jit_negatives) != (6, 1):
+        raise RuntimeError("incomplete runtime compiler control")
     report = dict(scope="synthetic_vulkan_raster_matrix", coordinates=receipts,
                   families_per_coordinate=2, draws=sum(r["draws"] for r in receipts),
                   pixels=sum(r["pixels"] for r in receipts), negatives=negatives,
@@ -189,6 +234,8 @@ def main():
                   additional_control_draws=7*mixed_draws, additional_control_pixels=448*mixed_draws,
                   wire_draws=wire_draws, wire_pixels=64*wire_draws, wire_negatives=6*wire_draws,
                   ordered_draws=wire_draws, ordered_pixels=64*wire_draws, ordered_split_rejections=wire_draws,
+                  jit_draws=jit_draws, jit_pixels=64*jit_draws, jit_negatives=jit_negatives,
+                  jit_translation_verified=False,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
