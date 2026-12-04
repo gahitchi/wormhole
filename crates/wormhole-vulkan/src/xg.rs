@@ -15,6 +15,71 @@ pub fn plane(desc:ImageDesc,layout:u32)->Result<Plane>{
         p.array_size()!=desc.layers || p.mip_count()!=desc.mips{return Err("XG plane size or geometry mismatch".into());}
     Ok(p)
 }
+/// Canonical typed guest backing geometry, independent of native VkImage
+/// memory requirements. The pinned XG library is the address authority.
+/// This does not claim that CPU-visible backing is coherent with Vulkan.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct TypedLayout {
+    pub width:u32,pub height:u32,pub layers:u32,pub mips:u32,
+    pub format:u32,pub layout:u32,pub flags:u32,pub alignment:u64,
+}
+impl TypedLayout {
+    fn plane(self)->Result<Plane>{
+        let f=crate::retail_format::by_dxgi(self.format).ok_or("unsupported typed XG format")?;
+        if !(1..=16384).contains(&self.width)||!(1..=16384).contains(&self.height)||
+            !(1..=2048).contains(&self.layers)||self.mips==0||
+            self.mips>32-self.width.max(self.height).leading_zeros(){
+            return Err("invalid XG geometry".into());
+        }
+        let flags=match self.layout{
+            256|257|258 if self.flags&!0x0030_0004==0&&!(self.flags&4!=0&&self.format==29)=>self.flags,
+            261 if matches!(self.flags,0|0x0030_0000)=>0,
+            _=>return Err("unsupported typed XG layout/flags".into()),
+        };
+        let alignment=match self.layout{
+            256|257|258=>256,261=>4096,_=>unreachable!(),
+        };
+        if self.alignment!=0&&self.alignment!=alignment{return Err("unsupported XG alignment".into());}
+        let d=Desc{dimension:3,alignment:self.alignment,width:u64::from(self.width),height:self.height,
+            slices:self.layers as u16,mips:self.mips as u16,format:self.format,samples:1,quality:0,layout:self.layout,flags};
+        let p=if matches!(self.layout,257|258){Plane::compute_microtile(&d)}else{Plane::compute(&d)}
+            .map_err(|e|format!("typed XG HRESULT={e:#x}"))?;
+        if p.size==0||p.size%alignment!=0||p.alignment!=alignment||p.element_bytes()!=f.bytes||
+            p.array_size()!=self.layers||p.mip_count()!=self.mips{
+            return Err("XG backing geometry mismatch".into());
+        }
+        let mut ranges=Vec::new();
+        for layer in 0..self.layers{for mip in 0..self.mips{
+            let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
+            let (pw,ph,_,_)=p.mip_extent(mip).ok_or("missing mip")?;
+            let range=p.mip_range_in_slice(layer,mip).ok_or("missing mip backing")?;
+            if pw!=w||ph!=h||range.end>p.size||range.end<range.start||
+                range.end-range.start<u64::from(w)*u64::from(h)*u64::from(f.bytes){
+                return Err("invalid typed XG mip extent".into());
+            }
+            ranges.push((range.start,range.end));
+        }}
+        ranges.sort_unstable();
+        if ranges.windows(2).any(|w|w[0].1>w[1].0){return Err("overlapping XG mip backing".into());}
+        Ok(p)
+    }
+    pub fn requirements(self)->Result<(u64,u64)>{
+        let p=self.plane()?;Ok((p.size,p.alignment))
+    }
+    /// Build a checked transfer plan for one subresource. A full allocation
+    /// can exceed a transfer budget; do not allocate temporary buffers
+    /// merely to answer a metadata query.
+    pub fn subresource_plan(self,mip:u32,layer:u32)->Result<CopyPlan>{
+        let p=self.plane()?;
+        if mip>=self.mips||layer>=self.layers||p.size>u64::from(u32::MAX){
+            return Err("XG transfer address space or subresource limit".into());
+        }
+        let f=crate::retail_format::by_dxgi(self.format).ok_or("typed format")?;
+        let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
+        let linear=w.checked_mul(h).and_then(|n|n.checked_mul(f.bytes)).ok_or("XG transfer size overflow")?;
+        CopyPlan::from_plane_limit(p,self.layout,mip,layer,w,h,f.bytes,linear,MAX_TOTAL_RUNS)
+    }
+}
 /// Guest backing requirements are independent of Vulkan optimal-image requirements.
 /// This does not authorize an Xbox descriptor or normalize its flags.
 /// Reviewed TuxBox 11a278a color_plane rule allows 0x300000 on layout 0x105.
@@ -35,9 +100,7 @@ fn retail_microtile_requirements(width:u32,height:u32,format:u32,flags:u32,align
         !(1..=16384).contains(&width)||!(1..=16384).contains(&height){
         return Err("unsupported R32_UINT microtile profile".into());
     }
-    let d=Desc{dimension:3,alignment,width:u64::from(width),height,slices:1,mips:1,
-        format,samples:1,quality:0,layout:258,flags};
-    let p=Plane::compute_microtile(&d).map_err(|e|format!("XG microtile HRESULT={e:#x}"))?;
+    let p=TypedLayout{width,height,layers:1,mips:1,format,layout:258,flags,alignment}.plane()?;
     // Swizzle 2 for four-byte elements occupies an 8x8, 256-byte tile.
     // Validate the independent extent formula against the pinned XG table.
     let expected=u64::from(width.div_ceil(8))*u64::from(height.div_ceil(8))*256;
@@ -190,6 +253,9 @@ impl CopyPlan{
         Ok(Self{layout:261,source_bytes:4096,linear_bytes,runs})
     }
     fn from_plane(p:Plane,layout:u32,mip:u32,layer:u32,cols:u32,rows:u32,elem:u32,linear_bytes:u32)->Result<Self>{
+        Self::from_plane_limit(p,layout,mip,layer,cols,rows,elem,linear_bytes,MAX_RUNS)
+    }
+    fn from_plane_limit(p:Plane,layout:u32,mip:u32,layer:u32,cols:u32,rows:u32,elem:u32,linear_bytes:u32,run_limit:usize)->Result<Self>{
         let row=cols as u64*elem as u64;
         let (pw,ph,_,_)=p.mip_extent(mip).ok_or("XG mip out of range")?;
         if pw!=cols || ph!=rows{return Err("XG visible extent mismatch".into());}
@@ -210,7 +276,7 @@ impl CopyPlan{
             if let Some(last)=runs.last_mut(){
                 if last.source+last.bytes==source && last.dest+last.bytes==dest{last.bytes+=bytes;return Ok(());}
             }
-            if runs.len()>=MAX_RUNS{return Err("XG per-mip run budget exceeded".into());}
+            if runs.len()>=run_limit{return Err("XG per-mip run budget exceeded".into());}
             runs.push(Run{source,dest,bytes});Ok(())
         })?;
         if end!=linear_bytes as u64{return Err("XG destination coverage mismatch".into());}
@@ -249,6 +315,45 @@ mod tests{
         assert_eq!(&tiled[255..260],&[0xa7,4,5,6,0xa7]);
         let mut result=[0;6];p.copy(&tiled,&mut result).unwrap();assert_eq!(result,data);
         assert!(p.retile(&data[..5],&mut tiled).is_err());
+    }
+    #[test]fn general_typed_layout_roundtrip_matrix(){
+        for f in crate::retail_format::FORMATS {
+            for layout in [256,257,258,261]{
+                // Exercise odd extents, mip chains and multiple slices.
+                let d=TypedLayout{width:33,height:19,layers:3,mips:3,format:f.dxgi,layout,flags:0,alignment:0};
+                let p=d.plane().unwrap();let (bytes,alignment)=d.requirements().unwrap();
+                assert_eq!(alignment,if layout==261{4096}else{256});
+                assert_eq!(bytes,p.size);
+                let mut tiled=vec![0xa7;bytes as usize];
+                let mut expected=tiled.clone();
+                let mut inputs=Vec::new();
+                for layer in 0..3{for mip in 0..3{
+                    let plan=d.subresource_plan(mip,layer).unwrap();
+                    let w=(33u32>>mip).max(1);let h=(19u32>>mip).max(1);
+                    let input:Vec<u8>=(0..plan.linear_bytes).map(|i|((i*37+layer*11+mip*19)%251) as u8).collect();
+                    // Cross-check the accelerated run table against each
+                    // independently addressed element, preserving padding.
+                    for y in 0..h{for x in 0..w{
+                        let off=p.element_offset_in_slice(layer,mip,u64::from(x),y).unwrap() as usize;
+                        let n=f.bytes as usize;let at=((y*w+x)*f.bytes) as usize;
+                        expected[off..off+n].copy_from_slice(&input[at..at+n]);
+                    }}
+                    plan.retile(&input,&mut tiled).unwrap();
+                    inputs.push((plan,input));
+                }}
+                assert_eq!(tiled,expected);
+                for (plan,input) in inputs{
+                    let mut decoded=vec![0;input.len()];plan.copy(&tiled,&mut decoded).unwrap();assert_eq!(decoded,input);
+                }
+            }
+        }
+        let d=TypedLayout{width:1280,height:720,layers:1,mips:1,format:42,layout:258,flags:0x00300004,alignment:0};
+        assert_eq!(d.requirements().unwrap(),(3686400,256));
+        let plan=d.subresource_plan(0,0).unwrap();
+        assert_eq!(plan.linear_bytes,3686400);assert!(plan.runs.len()<=MAX_TOTAL_RUNS);
+        assert!(TypedLayout{mips:32,..d}.requirements().is_err());
+        assert!(TypedLayout{flags:0x80000000,..d}.requirements().is_err());
+        assert!(TypedLayout{layout:0,..d}.requirements().is_err());
     }
     #[test]fn retail_microtile_metadata_contract(){
         for (w,h,size) in [(1,1,256),(8,8,256),(9,9,1024),(1280,720,3686400)]{
