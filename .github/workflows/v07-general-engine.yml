@@ -125,6 +125,7 @@ jobs:
           grep -Fx "V07 INLINE_CONSTANT_DISPATCH_CONTROL PASS dispatches=2 pixels=16 missing_rejected=1 retirement=1 accounting=1" /tmp/wh-inline-constant.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_heap_native_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-heap.log
           grep -Fx "V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2" /tmp/wh-graphics-heap.log
+          grep -Fx "V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1" /tmp/wh-graphics-heap.log
           WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-mixed-lane.log
           grep -Fx "CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64" /tmp/wh-core-mixed-lane.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_reclamation_vulkan -- --ignored --nocapture | tee /tmp/wh-core-reclaim.log

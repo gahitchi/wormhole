@@ -2886,6 +2886,12 @@ mod retail_raster_tests{
 #[cfg(test)]
 pub(crate) fn qualify_graphics_heap_native(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,
     family:u32,queue:vk::Queue)->Result<()>{
+    qualify_graphics_heap_mode(instance,physical,d,family,queue,false)?;
+    qualify_graphics_heap_mode(instance,physical,d,family,queue,true)
+}
+#[cfg(test)]
+fn qualify_graphics_heap_mode(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,
+    family:u32,queue:vk::Queue,split:bool)->Result<()>{
     use crate::{descriptor::{GraphicsHeapPlan,GraphicsHeapLimits},shader_reflection::SampledBank,
         retail_vk_descriptor::{GraphicsHeapLayout,GraphicsView,HeapResolved,HeapSource}};
     use std::{io::Write,process::{Command,Stdio},sync::Arc};
@@ -2897,11 +2903,18 @@ pub(crate) fn qualify_graphics_heap_native(instance:&Instance,physical:vk::Physi
         if !out.status.success(){return Err("graphics heap control compiler".into());}
         Ok(ash::util::read_spv(&mut std::io::Cursor::new(out.stdout))?)
     }
-    let vs=compile("vertex",br#"#version 450
+    let vs=compile("vertex",if split{br#"#version 450
+layout(set=1,binding=1,std430) readonly buffer Words {uint words[32];} vpc;
+layout(set=1,binding=2,std140) uniform Tail {uvec4 words;} vtail;
+layout(location=0) flat out float alpha;
+void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
+gl_Position=vec4(xy*2.0-1.0,0.0,1.0);
+alpha=float(vpc.words[0]+vtail.words.x)/255.0;}
+"#}else{br#"#version 450
 void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}
-"#)?;
-    let ps=compile("fragment",br#"#version 450
+"#})?;
+    let source=r#"#version 450
 layout(set=0,binding=16) uniform texture2D images[2];
 layout(set=0,binding=1) uniform sampler samplers[2];
 layout(set=0,binding=2,std430) readonly buffer Lookup {uint words[];} table;
@@ -2919,7 +2932,10 @@ if(same){idx=table.words[at+8u];break;}}
 float red=idx==1u?texelFetch(sampler2D(images[1],samplers[1]),ivec2(0),0).r:
 texelFetch(sampler2D(images[0],samplers[0]),ivec2(0),0).r;
 color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
-"#)?;
+"#;
+    let ps_source=if split{source.replace("layout(location=0) out vec4 color;","layout(location=0) flat in float alpha;\nlayout(location=0) out vec4 color;")
+        .replace("float(tail.words.x)/255.0,1.0","float(tail.words.x)/255.0,alpha")}else{source.to_owned()};
+    let ps=compile("fragment",ps_source.as_bytes())?;
     let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
     let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
     let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(4*1024*1024)).collect();
@@ -2928,12 +2944,16 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     let key=[1,2,3,4,0,0,0,0];let sampler_key=[1,2,3,4];
     let plan=GraphicsHeapPlan::new(&[bank],&[(key,bank)],&[sampler_key],
         GraphicsHeapLimits{per_bank:2,total_sampled:2,samplers:2})?;
-    let layout=unsafe{GraphicsHeapLayout::new(d,&plan,&limits)?};
+    let layout=unsafe{if split{GraphicsHeapLayout::new_split(d,&plan,&limits)?}else{GraphicsHeapLayout::new(d,&plan,&limits)?}};
     let pipeline=make_graphics_modules(&mut r,layout.pipeline_layout(),&vs,&ps,15,false)?;
     let lookup_data=plan.lookup.bytes();
     let lookup=r.staging_usage(lookup_data.len() as u64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
     let tails=[r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?,
         r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?];
+    let vertex_words=if split{Some([r.staging_usage(128,vk::BufferUsageFlags::STORAGE_BUFFER)?,
+        r.staging_usage(128,vk::BufferUsageFlags::STORAGE_BUFFER)?])}else{None};
+    let vertex_tails=if split{Some([r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?,
+        r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?])}else{None};
     let readback=r.staging(128)?;
     let upload=|buffer:&Buffer,data:&[u8]|->Result<()>{
         unsafe{let ptr=d.map_memory(buffer.memory,0,data.len() as u64,vk::MemoryMapFlags::empty())?;
@@ -2943,6 +2963,13 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     upload(&lookup,&lookup_data)?;
     for (tail,value) in tails.iter().zip([32u32,224]) {
         let bytes:Vec<_>=[value,0,0,0].into_iter().flat_map(u32::to_le_bytes).collect();upload(tail,&bytes)?;
+    }
+    if let (Some(words),Some(tails))=(&vertex_words,&vertex_tails){
+        for i in 0..2{
+            let mut payload=crate::rootsig::GraphicsAbiPayload{push:[0;32],tail:[0;4]};
+            payload.push[0]=[17,35][i];payload.tail[0]=[79,125][i];
+            upload(&words[i],&payload.push_bytes())?;upload(&tails[i],&payload.tail_bytes())?;
+        }
     }
     let sources=make_persistent_images(&mut r,instance,physical,
         &BTreeMap::from([(1,ImageDesc::new(1,1,1,1)?),(2,ImageDesc::new(1,1,1,1)?)]),&BTreeSet::from([1,2]))?;
@@ -2968,6 +2995,10 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
                     buffer_bytes:lookup.size,usage:vk::BufferUsageFlags::STORAGE_BUFFER},
                 HeapSource::UniformTail=>GraphicsView::Buffer{buffer:tails[i].handle,offset:0,bytes:16,
                     buffer_bytes:16,usage:vk::BufferUsageFlags::UNIFORM_BUFFER},
+                HeapSource::VertexWords=>GraphicsView::Buffer{buffer:vertex_words.as_ref()?[i].handle,
+                    offset:0,bytes:128,buffer_bytes:128,usage:vk::BufferUsageFlags::STORAGE_BUFFER},
+                HeapSource::VertexTail=>GraphicsView::Buffer{buffer:vertex_tails.as_ref()?[i].handle,
+                    offset:0,bytes:16,buffer_bytes:16,usage:vk::BufferUsageFlags::UNIFORM_BUFFER},
                 _=>return None,
             };
             Some(HeapResolved{view,pin:Arc::new(())})
@@ -3009,10 +3040,11 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
         r.submitted=false;
         let ptr=d.map_memory(readback.memory,0,128,vk::MemoryMapFlags::empty())?;
         let valid=std::slice::from_raw_parts(ptr.cast::<u8>(),128).chunks_exact(4).enumerate()
-            .all(|(i,p)|p==if i<16{[255,64,32,255]}else{[255,192,224,255]});
+            .all(|(i,p)|p==if i<16{[255,64,32,if split{96}else{255}]}else{[255,192,224,if split{160}else{255}]});
         d.unmap_memory(readback.memory);
         if !valid{return Err("graphics heap native readback mismatch".into());}
     }
-    println!("V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2");
+    if split{println!("V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1");}
+    else{println!("V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2");}
     Ok(())
 }
