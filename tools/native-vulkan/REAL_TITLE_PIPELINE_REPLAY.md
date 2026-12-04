@@ -84,3 +84,11 @@ sizes are probed only when metadata does not establish one. Optional
 proof that a target architecture or ABI is correct. Valid SPIR-V is not
 equivalent to a verified title shader; no module is admitted automatically.
 Temporary copies of original bytes, ISA, listings and modules are removed.
+
+For previously observed title shader identities, the tool can extract exact
+matching containers directly from local EXE/DLL files without another game
+launch. Supply repeated `--expect-sha` values from prior title receipts and
+`--scan-file /path/to/actual-game.exe` or `--scan-pe-dir /path/to/local/game`.
+The scanner maps the files read-only, checks complete DXBC lengths and hashes,
+and accepts only the requested SHA-256 identities with explicit stage tags.
+It does not publish or retain extracted raw bytes in the output report.

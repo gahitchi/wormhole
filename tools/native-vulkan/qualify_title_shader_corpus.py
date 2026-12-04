@@ -9,7 +9,9 @@ import argparse
 from collections import Counter
 import hashlib
 import json
+import mmap
 import os
+import stat
 from pathlib import Path
 import re
 import struct
@@ -56,6 +58,48 @@ def package_shaders(path):
     else:
         raise RuntimeError("unsupported exact local shader package")
     return list(zip(("vs","ps"),parts[1:3]))
+
+def scan_exact_title_inputs(paths,expected):
+    # Read-only search of explicitly selected PE files. No whole-file copies,
+    # no discovery by approximate length, and no acceptance by magic alone.
+    require(expected,"direct title scan needs expected original SHA-256 identities")
+    remaining=set(expected);found=[]
+    require(0<len(paths)<=128,"title file count budget")
+    total=0;scanned=0;candidates=0
+    for path in paths:
+        if not remaining:break
+        meta=path.lstat()
+        require(stat.S_ISREG(meta.st_mode),"title scan needs regular files")
+        total+=meta.st_size
+        require(0<meta.st_size and total<=8*1024**3,"title scan size budget")
+        with path.open("rb") as file:
+            require(file.read(2)==b"MZ","title scan accepts PE files only")
+            with mmap.mmap(file.fileno(),0,access=mmap.ACCESS_READ) as data:
+                at=0
+                while remaining:
+                    offset=data.find(b"DXBC",at)
+                    if offset<0:break
+                    at=offset+4
+                    if offset+32>len(data):continue
+                    version,n,count=struct.unpack_from("<3I",data,offset+20)
+                    if version!=1 or not 1<=count<=4096 or not 32+4*count<=n<=MAX_BLOB or offset+n>len(data):
+                        continue
+                    candidates+=1
+                    require(candidates<=100000,"title container candidate budget")
+                    blob=data[offset:offset+n]
+                    sha=digest(blob)
+                    if sha not in remaining:continue
+                    parts=chunks(blob)
+                    dxil=parts.get(b"DXIL",b"")
+                    require(len(dxil)>=28 and dxil[8:12]==b"DXIL","matched original lacks identified DXIL stage")
+                    stage=word(dxil,0)>>16
+                    roles=[role for role,value in ROLE_STAGE.items() if value==stage]
+                    require(len(roles)==1,"matched original shader stage unsupported")
+                    found.append((roles[0],blob))
+                    remaining.remove(sha)
+        scanned+=1
+    return found,dict(files_scanned=scanned,candidates=candidates,matched=len(found),
+                      remaining_sha256=sorted(remaining))
 
 def chunks(blob):
     describe_container(blob)  # validates entire DXBC directory
@@ -218,13 +262,16 @@ def main():
     p.add_argument("--package",type=Path,action="append",default=[])
     p.add_argument("--shader",action="append",default=[],help="vs=PATH, ps=PATH or cs=PATH to original title container")
     p.add_argument("--expect-sha",action="append",default=[],help="require a particular original container SHA-256 in corpus")
+    p.add_argument("--scan-file",type=Path,action="append",default=[],help="scan an actual local game PE file for expected exact shader hashes")
+    p.add_argument("--scan-pe-dir",type=Path,action="append",default=[],help="scan top-level EXE/DLL files in an explicitly selected local game directory")
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
     p.add_argument("--limit",type=int,default=128)
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
     require(1<=a.limit<=4096,"invalid corpus limit")
-    require(a.capture or a.package or a.shader,"no original local shader inputs")
+    require(a.capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
+    require(all(re.fullmatch(r"[a-f0-9]{64}",h) for h in a.expect_sha),"invalid expected SHA-256")
     a.source=a.source.resolve(strict=True)
     if a.xdat_helper is not None:a.xdat_helper=a.xdat_helper.resolve(strict=True)
     if a.xdat_receipt is not None:a.xdat_receipt=a.xdat_receipt.resolve(strict=True)
@@ -252,6 +299,18 @@ def main():
         for record in records:
             _,_,op,body=load(record)
             for role,blob in shader_parts(op,body):add(role,blob)
+    scan_summary=None
+    if a.scan_file or a.scan_pe_dir:
+        require(a.expect_sha,"direct PE scan requires --expect-sha identities from the title")
+        expected=set(a.expect_sha)-{k[1] for k in corpus}
+        if expected:
+            paths=list(a.scan_file)
+            for directory in a.scan_pe_dir:
+                require(directory.is_dir(),"invalid title PE directory")
+                paths.extend(p for p in sorted(directory.iterdir()) if p.suffix.lower() in (".exe",".dll") and p.is_file() and not p.is_symlink())
+            paths=list(dict.fromkeys(p.resolve(strict=True) for p in paths))
+            matched,scan_summary=scan_exact_title_inputs(paths,expected)
+            for role,blob in matched:add(role,blob)
     require(corpus,"no original shader blobs")
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) and h in {k[1] for k in corpus} for h in a.expect_sha),
             "expected original shader identity absent")
@@ -274,9 +333,12 @@ def main():
                                 result,listing=probe(upstream,code,mcpu,wave,d)
                                 attempt.update(result)
                                 if listing and a.translate and role in ("vs","ps"):
-                                    attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
+                                    try:
+                                        attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
+                                    except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
+                                        attempt["translation"]=dict(translated=False,failure="translator_error",error_type=type(exc).__name__)
                             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
-                                attempt.update(exact=False,failure="decoder_or_translator_error",error_type=type(exc).__name__)
+                                attempt.update(exact=False,failure="decoder_error",error_type=type(exc).__name__)
                             if attempt.get("failure"):families[attempt["failure"]]+=1
                             if attempt.get("translation",{}).get("failure"):families[attempt["translation"]["failure"]]+=1
                             row["attempts"].append(attempt)
@@ -293,7 +355,7 @@ def main():
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
                 exact_decode_attempts=sum(a.get("exact",False) for a in attempts),
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
-                failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
+                direct_title_scan=scan_summary,failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
                 gameplay_verified=False,shaders=rows)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
