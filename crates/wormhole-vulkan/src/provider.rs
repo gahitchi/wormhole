@@ -518,6 +518,25 @@ pub fn retail_named_input_pipeline_create(id:u64,data:&[u8],state:[u32;11],spec:
 pub fn retail_input_specialize(id:u64,template:u64,data:&[u8],out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.retail_input_specialize(template,data))?;Ok(())})
 }
+pub fn retail_depth_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words:[u32;14],spec:&[u8],out:&mut u64)->i32{
+    let [color,depth_stencil,clip,mask,blend,src,dst,op,sa,da,oa]=state;
+    if clip>1||blend>1||depth_stencil==0||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6]){return INVALID;}
+    let key=crate::gpu::RetailRasterKey{color,depth_stencil,depth_clip:clip!=0,mask,
+        blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
+    let Ok((_,format))=key.formats()else{return INVALID;};
+    let Ok(depth)=crate::graphics_state::DepthStencil::decode(depth_words,format)else{return INVALID;};
+    let input=if spec.is_empty(){None}else{
+        let Ok(input)=crate::vertex_input::NamedSpec::decode(spec)else{return INVALID;};Some(input)
+    };
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create_depth(data,key,input,depth))?;Ok(())})
+}
+pub fn retail_depth_clear(id:u64,image:u64,depth:f32,stencil:u32)->i32{
+    status(||buffer_call(id,|s|s.retail_depth_clear(image,depth,stencil)))
+}
+pub fn retail_depth_draw(id:u64,image:u64,reference:u32,data:&[u8])->i32{
+    let Ok(request)=crate::vertex_input::DrawRequest::decode_profile(data,true)else{return INVALID;};
+    status(||buffer_call(id,|s|s.retail_input_draw_depth(&request,Some((image,reference)))))
+}
 pub fn retail_input_draw(id:u64,data:&[u8])->i32{
     let Ok(request)=crate::vertex_input::DrawRequest::decode(data)else{return INVALID;};
     status(||buffer_call(id,|s|s.retail_input_draw(&request)))
