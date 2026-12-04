@@ -3377,13 +3377,15 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             if(!count)fatal("invalid multi-root draw signature");
             for(unsigned slot=0;slot<count;slot++){
                 Resource *r=op->graphics.views[slot];if(!r)continue;bound++;
-                UINT state=r->state;
+                size_t sr=0;while(sr<used&&resources[sr]!=r)sr++;
+                if(sr==used){if(used==256)fatal("too many multi-root resources");resources[used]=r;states[used++]=r->state;}
+                UINT state=states[sr];
                 UINT required=kinds[slot]==2?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     visibility[slot]==5?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
                     visibility[slot]==1?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 if(r->mapped||!resource_resident(r)||!backing_live(r)||r->reserved||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
-                    (state!=D3D12_RESOURCE_STATE_COMMON&&!(state&required)))fatal("multi-root resource state or backing mismatch");
+                    (state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("multi-root resource state or backing mismatch");
             }
             if(bound!=op->words[5])fatal("multi-root binding count mismatch");
         }
@@ -3682,10 +3684,17 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     }
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
-    int external=0;
+    int external=0;size_t multi_rows=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
         ImageOp *op=&lists[i]->images[j];
-        if(op->words[0]==12||op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
+        if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
+        if(op->words[0]==12){
+            multi_rows+=(size_t)op->words[5];
+            for(unsigned slot=0;slot<32;slot++){
+                Resource *r=op->graphics.views[slot];
+                if(r&&(r->retail_addressed||r->xg_addressed))external=1;
+            }
+        }
     }
     if(external){
         if(total_dispatch||total_copy||total_timestamps||enhanced_count)fatal("external texture/root mixed submission unsupported");
@@ -3736,8 +3745,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
-    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count){
-        size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps;
+    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows){
+        size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps+multi_rows;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
         // Every transmitted record, including unused wire words, is zeroed.
@@ -3779,7 +3788,18 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }else if(kind==38){
                 ComputeDispatch *c=&l->dispatches[op-64];wh_put64(p,c->pipeline->id);wh_put64(p+8,c->uav->id);wh_put64(p+16,c->offset);
             }else if(kind==21){
-                ImageOp *c=&l->images[op-128];for(unsigned v=0;v<6;v++)wh_put64(p+8*v,c->words[v]);
+                ImageOp *c=&l->images[op-128];
+                if(c->words[0]==12){
+                    unsigned rows=0;
+                    for(unsigned slot=0;slot<32;slot++){
+                        Resource *r=c->graphics.views[slot];if(!r)continue;
+                        uint64_t binding[6]={11,c->image->id,c->pipeline->id,slot,r->id,c->graphics.offsets[slot]};
+                        for(unsigned v=0;v<6;v++)wh_put64(p+8*v,binding[v]);
+                        rows++;p=packet+(++n)*56;wh_put64(p,21);p+=8;
+                    }
+                    if(rows!=c->words[5])fatal("ordered multi-root binding count mismatch");
+                }
+                for(unsigned v=0;v<6;v++)wh_put64(p+8*v,c->words[v]);
             }else{
                 Copy *c=&l->copies[op];wh_put64(p,c->src->id);wh_put64(p+8,c->so);wh_put64(p+16,c->dst->id);wh_put64(p+24,c->doff);wh_put64(p+32,c->n);
             }
