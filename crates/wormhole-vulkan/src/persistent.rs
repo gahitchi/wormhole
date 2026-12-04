@@ -1084,6 +1084,7 @@ impl Store{
     fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
+        if self.graphics{usage|=vk::BufferUsageFlags::VERTEX_BUFFER|vk::BufferUsageFlags::INDEX_BUFFER;}
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::UNIFORM_BUFFER;}
         if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
         let handle=unsafe{d.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
@@ -2664,13 +2665,16 @@ impl Store{
     }
     // Distinct handles cannot enter the fixture draw path or its push-constant ABI.
     pub(crate) fn retail_graphics_create(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey)->Result<u64>{
+        self.retail_graphics_create_input(data,key,None)
+    }
+    pub(crate) fn retail_graphics_create_input(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::Spec>)->Result<u64>{
         if !self.graphics || key.formats().is_err(){return Err(Error::Invalid);}
         let color=key.color;let depth_stencil=key.depth_stencil;
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
         let id=self.next;let next_id=id.checked_add(1).ok_or(Error::Limit)?;
-        let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,_))|matches(p).then_some(i)){
+        let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|(matches(p)&&r.input_spec==input).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2706,7 +2710,7 @@ impl Store{
             self.reserve_raster_family(bytes)?;
             let index=self.retail_next_family;
             let next=index.checked_add(1).ok_or(Error::Limit)?;
-            let raster=crate::gpu::RetailRaster::new_with_keys(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key])
+            let raster=crate::gpu::RetailRaster::new_with_input(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key],input)
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
             self.retail_rasters.insert(index,(package,raster));
             self.retail_next_family=next;self.retail_bytes+=bytes;
@@ -2722,6 +2726,90 @@ impl Store{
         self.retail_idle.retain(|&i|i!=family);
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
         Ok(id)
+    }
+    /// Synchronous normalized draw. A validated translated input layout is
+    /// part of the family identity. Index bytes are inspected after draining,
+    /// so same-batch GPU-generated indices cannot bypass bounds checks.
+    pub(crate) fn retail_input_draw(&mut self,request:&crate::vertex_input::DrawRequest)->Result<()>{
+        use crate::vertex_input::{View,Draw,index_bounds};
+        use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
+        use crate::retail_vk_descriptor::GraphicsView;
+        if !self.graphics||!self.bda||request.count==0||request.instances==0||
+            u64::from(request.count)*u64::from(request.instances)>1048576{return Err(Error::Invalid);}
+        self.drain()?;
+        let (family,key)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
+        let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+        let layout=raster.input_layout.as_ref().ok_or(Error::Invalid)?;
+        let img=self.images.get(&request.image).ok_or(Error::Invalid)?;
+        if img.dimension!=Plane||img.depth!=1||img.samples!=1||key.depth_stencil!=0||
+            key.formats().map_err(|_|Error::Invalid)?.0!=img.format||
+            !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
+        let mut views=Vec::new();let mut buffers=Vec::new();
+        // Direct owned resources only until placed/sparse usage and
+        // physical alias accounting are qualified for input assembly.
+        let direct=|id:u64,offset:u64,bytes:u64|->Result<&Buffer>{
+            let b=self.range(id,offset,bytes)?;
+            if b.arena_slot.is_some()||b.offset!=0{return Err(Error::Invalid);}Ok(b)
+        };
+        for v in &request.vertices{
+            let b=direct(v.resource,v.offset,v.bytes)?;
+            views.push(View{slot:v.slot,offset:v.offset,bytes:v.bytes,buffer_bytes:b.size});
+            buffers.push((v.slot,b.handle,v.offset));
+        }
+        let mut draw=Draw{first_vertex:request.first,vertices:request.count,first_instance:0,instances:request.instances};
+        let index=if let Some(v)=request.index{
+            let (width,ty)=match v.dxgi{42=>(4u64,vk::IndexType::UINT32),57=>(2u64,vk::IndexType::UINT16),_=>return Err(Error::Invalid)};
+            let b=direct(v.resource,v.offset,v.bytes)?;
+            if v.offset%width!=0||v.bytes%width!=0{return Err(Error::Invalid);}
+            let start=u64::from(request.first)*width;
+            let size=u64::from(request.count)*width;
+            if start.checked_add(size).is_none_or(|end|end>v.bytes){return Err(Error::Invalid);}
+            let data=self.read(v.resource,v.offset+start,size as usize)?;
+            let (min,max)=index_bounds(&data,v.dxgi,request.base_vertex).map_err(|_|Error::Invalid)?;
+            draw.first_vertex=min;draw.vertices=max.checked_sub(min).and_then(|n|n.checked_add(1)).ok_or(Error::Invalid)?;
+            Some((b.handle,v.offset,ty,request.base_vertex))
+        }else{
+            if request.base_vertex!=0{return Err(Error::Invalid);}None
+        };
+        layout.ranges(&views,draw).map_err(|_|Error::Invalid)?;
+        let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
+        let mut roots=BTreeMap::new();
+        if request.roots.len()>32||request.roots.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
+        for &(parameter,resource,start) in &request.roots{
+            let p=signature.parameters.get(parameter).ok_or(Error::Invalid)?;
+            let Binding::Address{kind,flags:0,..}=p.binding else{return Err(Error::Invalid);};
+            if !matches!(kind,2|3)||start%(if kind==2{256}else{4})!=0{return Err(Error::Invalid);}
+            let b=direct(resource,start,1)?;
+            let remaining=b.size.checked_sub(start).ok_or(Error::Invalid)?;
+            let bytes=if kind==2{remaining.min(65536)}else{remaining};
+            if kind==3&&bytes%4!=0{return Err(Error::Invalid);}
+            let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
+            if roots.insert(parameter,GraphicsView::Buffer{buffer:b.handle,offset:start,bytes,buffer_bytes:b.size,usage}).is_some(){return Err(Error::Invalid);}
+        }
+        if raster.root_bindings().iter().any(|b|!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer)){return Err(Error::Invalid);}
+        raster.reset_draw_pool().map_err(|_|Error::Backend)?;
+        let (pipeline,pipeline_layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
+            BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),_=>None,
+        }).map_err(|_|Error::Invalid)?;
+        let (image,view,width,height,old)=(img.handle,img.view,img.width,img.height,img.initialized);
+        self.submit(|d,cb|{
+            let transition=|from,to|{
+                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+                    .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(if from==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::ALL_COMMANDS})
+                    .src_access_mask(if from==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+            };
+            transition(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            crate::gpu::RetailRaster::record_input_draw(d,cb,view,width,height,pipeline,pipeline_layout,&sets,
+                &buffers,index,request.count,request.instances,request.first,old);
+            transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+        })?;
+        let img=self.images.get_mut(&request.image).ok_or(Error::Backend)?;
+        img.initialized=true;img.retail_drawn=true;
+        println!("P1 INPUT_DRAW_COMPLETED indexed={} instances={}",index.is_some(),request.instances);
+        Ok(())
     }
     // Retired families remain reusable until pressure, but cannot accumulate
     // forever. Never evict a family with a live guest handle. The queue is
@@ -2951,6 +3039,7 @@ impl Store{
                     let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(b,c,range)?;
                     let (_,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+                    if raster.input_layout.is_some(){return Err(Error::Invalid);}
                     let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,buf,offset,range,physical_size)
                         .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
                     let old=img.initialized||initialized.whole.contains(&id);
@@ -2969,7 +3058,7 @@ impl Store{
                     let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
                     if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
                     let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-                    if pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
+                    if raster.input_layout.is_some()||pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
                     let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
                     use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
                     use crate::retail_vk_descriptor::GraphicsView;
