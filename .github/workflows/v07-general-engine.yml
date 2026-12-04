@@ -44,8 +44,13 @@ jobs:
           echo "Lavapipe ICD: $VK_DRIVER_FILES"
           set -o pipefail
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
-          grep -Fx 'V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448' /tmp/wh-general-raster.log
-          grep -Fx 'V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0' /tmp/wh-general-raster.log
+          test "$(grep -Fxc 'V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448' /tmp/wh-general-raster.log)" = 3
+          test "$(grep -Fxc 'V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0' /tmp/wh-general-raster.log)" = 3
+          grep -Fx 'V07 GENERAL_RASTER BINDINGS set=3 binding=0' /tmp/wh-general-raster.log
+          grep -Fx 'V07 GENERAL_RASTER BINDINGS set=1 binding=7' /tmp/wh-general-raster.log
+          grep -Fx 'V07 GENERAL_RASTER BINDINGS set=0 binding=19' /tmp/wh-general-raster.log
+          grep -Fx 'V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1' /tmp/wh-general-raster.log
+          grep -Fx 'V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2' /tmp/wh-general-raster.log
       - name: Evidence
         run: |
           sha256sum crates/wormhole-vulkan/target/release/native-host /tmp/wh-build/d3d12_xs.dll /tmp/wh-build/control.exe
