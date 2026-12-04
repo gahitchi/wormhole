@@ -168,6 +168,31 @@ def main():
     print("TITLE_RECEIPTS="+str(title),flush=True)
     if (title/"initialization.json").is_file():print((title/"initialization.json").read_text())
     else:print("\n".join((out/"launch.log").read_text(errors="replace").splitlines()[-25:]))
+    # Keep counters separate from the initialization observer's verdict.
+    # No raw title shaders, paths inside the guest or proprietary bytes enter
+    # the summary. A rejected call is not a successful pipeline or draw.
+    markers={
+        "guest.log":("V07 RETAIL_RUNTIME_PSO_RESULT","V07 MULTI_ROOT_DRAW_RECORDED",
+                     "V07 RETAIL_DRAW_RECORDED","V07 RETAIL_EXECUTE_FRAME_ACCEPT",
+                     "WORMHOLE_NATIVE_UNSUPPORTED","EXCEPTION_BREAKPOINT"),
+        "host.log":("V07 RETAIL_RUNTIME_PSO ","V07 RETAIL_RASTER_FAMILY_CREATED",
+                    "V07 RETAIL_DRAW_COMPLETED","V07 MULTI_ROOT_DRAW_REJECT",
+                    "V06S PRESENT PASS","Vulkan validation ERROR"),
+    }
+    counts={}
+    for name,fragments in markers.items():
+        p=title/"execution"/name
+        if not p.is_file():continue
+        row=dict.fromkeys(fragments,0)
+        with p.open(errors="replace") as log:
+            for line in log:
+                for fragment in fragments:row[fragment]+=line.count(fragment)
+        counts[name]=row
+    result=dict(scope="bounded_general_engine_title_observation",revision=REV,
+                integration_receipt_sha256=receipt_sha,exit=proc.returncode,
+                gameplay_verified=False,production_authorized=False,markers=counts)
+    (out/"general-engine-observation.json").write_text(json.dumps(result,indent=2)+"\n")
+    print(json.dumps(result,indent=2),flush=True)
     return proc.returncode
 
 if __name__=="__main__":
