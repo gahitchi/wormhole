@@ -189,7 +189,7 @@ enum ImageCommand{
     Resolve(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
     RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,u32,bool),
-    RetailMultiDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[vk::DescriptorSet;32],usize,u32,u32,bool)}
+    RetailMultiDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[vk::DescriptorSet;32],usize,u32,u32,u32,bool)}
 // Dynamic state reuse is limited to the exact same persistent pipeline.
 // A pipeline change or non-draw command resets every tracked value.
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -2960,14 +2960,16 @@ impl Store{
                     initialized.whole.insert(id);
                 },
                 12=>{
-                    // [12, target, PSO, vertex count, first vertex, binding rows]
+                    // [12, target, PSO, vertex count | instance count << 32, first vertex, binding rows]
+                    // Zero upper word preserves the original one-instance wire contract.
                     if pending_draw.is_some_and(|p|p!=(id,a))||e!=pending.len() as u64||!self.bda||
                         !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let (family,key)=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
                     if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
-                    let count=u32::try_from(b).map_err(|_|Error::Invalid)?;
+                    let count=b as u32;
+                    let instances=((b>>32) as u32).max(1);
                     let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
-                    if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
+                    if count==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
                     let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
                     if pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
                     let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
@@ -3004,7 +3006,7 @@ impl Store{
                     if sets.len()>32{return Err(Error::Limit);}
                     let mut handles=[vk::DescriptorSet::null();32];handles[..sets.len()].copy_from_slice(&sets);
                     let old=img.initialized||initialized.whole.contains(&id);
-                    native.push(ImageCommand::RetailMultiDraw(img.handle,img.view,img.width,img.height,pipeline,layout,handles,sets.len(),count,first,old));
+                    native.push(ImageCommand::RetailMultiDraw(img.handle,img.view,img.width,img.height,pipeline,layout,handles,sets.len(),count,first,instances,old));
                     initialized.whole.insert(id);
                     pending.clear();pending_draw=None;
                 },
@@ -3115,9 +3117,9 @@ impl Store{
                         crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,set_index,count,first,old);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     },
-                    ImageCommand::RetailMultiDraw(image,view,width,height,pipeline,layout,sets,n,count,first,old)=>{
+                    ImageCommand::RetailMultiDraw(image,view,width,height,pipeline,layout,sets,n,count,first,instances,old)=>{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                        crate::gpu::RetailRaster::record_draw_sets(d,cb,view,width,height,pipeline,layout,&sets[..n],0,count,first,old);
+                        crate::gpu::RetailRaster::record_draw_instances(d,cb,view,width,height,pipeline,layout,&sets[..n],0,count,first,instances,old);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
