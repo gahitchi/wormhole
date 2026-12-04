@@ -2668,13 +2668,28 @@ impl Store{
         self.retail_graphics_create_input(data,key,None)
     }
     pub(crate) fn retail_graphics_create_input(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::Spec>)->Result<u64>{
+        self.retail_graphics_create_request(data,key,input.map(crate::vertex_input::InputRequest::Explicit))
+    }
+    pub(crate) fn retail_graphics_create_named(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:crate::vertex_input::NamedSpec)->Result<u64>{
+        self.retail_graphics_create_request(data,key,Some(crate::vertex_input::InputRequest::Named(input)))
+    }
+    fn retail_graphics_create_request(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::InputRequest>)->Result<u64>{
         if !self.graphics || key.formats().is_err(){return Err(Error::Invalid);}
         let color=key.color;let depth_stencil=key.depth_stencil;
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
+        let normalize=|p:&crate::programs::Package|input.as_ref().map(|spec|spec.resolve(&p.semantics)).transpose()
+            .map_err(|why|{eprintln!("P1 INPUT_SEMANTIC_REJECT {why}");Error::Invalid});
         let id=self.next;let next_id=id.checked_add(1).ok_or(Error::Limit)?;
-        let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|(matches(p)&&r.input_spec==input).then_some(i)){
+        let existing=self.retail_rasters.iter().find(|(_, (p,_))|matches(p));
+        // Resolve against an already admitted package first. Never invoke
+        // the compiler again just because a vertex stride/offset differs.
+        let (cached_package,normalized)=if let Some((_,(p,_)))=existing{
+            (Some(p.clone()),normalize(p)?)
+        }else{(None,None)};
+        let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|
+            (cached_package.is_some()&&matches(p)&&r.input_spec==normalized).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2682,7 +2697,7 @@ impl Store{
             // Exact cache hits retain the old behavior. On an exact miss,
             // a configured host compiler can produce a new pair; its result
             // must pass the same root, interface and native driver gates.
-            let cached=if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+            let cached=if cached_package.is_some(){cached_package}else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
                 let dir=std::path::Path::new(&dir);
                 if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
                 if self.retail_library.is_none(){
@@ -2706,6 +2721,7 @@ impl Store{
                 }
             };
             if !matches(&package){return Err(Error::Invalid);}
+            let input=normalize(&package)?;
             let bytes=package.retained_bytes();
             self.reserve_raster_family(bytes)?;
             let index=self.retail_next_family;
