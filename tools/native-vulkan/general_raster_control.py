@@ -42,6 +42,19 @@ def compile_module(directory, name, source):
     subprocess.run(["spirv-val", "--target-env", "vulkan1.2", str(module)], check=True)
     return module
 
+def assert_spirv_capability(module, capability):
+    raw=module.read_bytes()
+    words=struct.unpack("<"+"I"*(len(raw)//4),raw)
+    i=5
+    while i<len(words):
+        count=words[i]>>16
+        if not count or i+count>len(words):
+            raise RuntimeError("invalid SPIR-V instruction extent")
+        if words[i]&65535==17 and count==2 and words[i+1]==capability:
+            return
+        i+=count
+    raise RuntimeError(f"fixture lacks expected SPIR-V capability {capability}")
+
 def root_file(directory, space, register, visibility=0):
     # DXBC envelope carrying an RTS0 v1.1 root SRV.
     words = [0x43425844, 0, 0, 0, 0, 1, 92, 1, 36,
@@ -61,7 +74,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None, nonuniform_ps=None, nonuniform_texture_ps=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -71,6 +84,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
     env=dict(env,WH_SYNTHETIC_INPUT_MAP="1")
     if sparse_input:
         env["WORMHOLE_NATIVE_SPARSE_BUFFERS"]="1"
+    nonuniform_draws=nonuniform_unsupported=0
     with log.open("wb") as output:
         child = subprocess.Popen([str(native), str(ready.resolve()), str(directory.resolve())],
                                  stdout=output, stderr=subprocess.STDOUT, env=env)
@@ -440,6 +454,43 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 array_draw(rows[2:3],expected=-1)
                 call(24,struct.pack("<Q",ip))
                 print("P1 DYNAMIC_DESCRIPTOR_INDEX PASS draws=2 pixels=128 negatives=1",flush=True)
+                # Read enabled features from this authenticated session's
+                # own host log. Unsupported indexing must fail before driver
+                # pipeline creation; supported indexing must actually render.
+                feature_lines=[l for l in log.read_text(errors="replace").splitlines()
+                               if l.startswith("V07 GRAPHICS_DESCRIPTOR_INDEXING ")]
+                if not feature_lines:
+                    raise RuntimeError("missing indexing feature negotiation receipt")
+                features=dict(pair.split("=",1) for pair in feature_lines[-1].split()[2:])
+                cases=[
+                    ("nonuniform_uniform",nonuniform_ps,rows[2:],(2,0,9,0,32,0,10,0,32)),
+                    ("nonuniform_sampled",nonuniform_texture_ps,rows[:2],(2,0,7,2,32,0,8,2,32)),
+                ]
+                for feature,module,selected,expected_plan in cases:
+                    parts=[array_root.read_bytes(),vs.read_bytes(),module.read_bytes()]
+                    shader_wire=struct.pack("<3I",*(len(b) for b in parts))+b"".join(parts)
+                    create_wire=state+struct.pack("<I",len(named))+named+shader_wire
+                    if features.get(feature)=="false":
+                        call(102,create_wire,expected=-1)
+                        nonuniform_unsupported+=1
+                        print(f"P1 NONUNIFORM_INDEX UNSUPPORTED feature={feature} rejected=1",flush=True)
+                        continue
+                    if features.get(feature)!="true":
+                        raise RuntimeError(f"missing negotiated feature {feature}")
+                    np=handle(102,create_wire)
+                    plan=struct.unpack("<513I",call(111,struct.pack("<Q",np)))
+                    if plan[:9]!=expected_plan or any(plan[9:]):
+                        raise RuntimeError(f"nonuniform descriptor plan mismatch {feature}")
+                    array_body=struct.pack("<QQ3Ii4I3Q",image,np,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                    array_draw(selected)
+                    colors(red,green)
+                    swapped=[(selected[0][0],selected[0][1],*selected[1][2:]),
+                             (selected[1][0],selected[1][1],*selected[0][2:])]
+                    array_draw(swapped)
+                    colors(green,red)
+                    nonuniform_draws+=2
+                    call(24,struct.pack("<Q",np))
+                    print(f"P1 NONUNIFORM_INDEX PASS feature={feature} draws=2 pixels=128",flush=True)
                 for t in (t0,t1): call(22,struct.pack("<Q",t))
                 for c in (c0,c1): call(15,struct.pack("<Q",c))
                 print("P1 FIXED_DESCRIPTOR_ARRAY PASS draws=3 pixels=192 negatives=3",flush=True)
@@ -528,6 +579,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
     print("P1 NAMED_INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
     print("P1 INPUT_SPECIALIZATION PASS variants=2 pixels=64 negatives=5 template_released=1",flush=True)
     print("P1 PLACED_INPUT PASS draws=1 pixels=64 negatives=5 first_instance=1 base_vertex=-1 staged_indices=1",flush=True)
+    return nonuniform_draws,nonuniform_unsupported
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -846,7 +898,30 @@ void main(){
     color=tints[index].value;
 }
 """)
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps)
+    nonuniform_ps=compile_module(empty,"graphics-nonuniform-cbv.frag","""#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set=0,binding=3) uniform Tint { vec4 value; } tints[2];
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){
+    int index=gl_FragCoord.x<4.0?0:1;
+    color=tints[nonuniformEXT(index)].value;
+}
+""")
+    nonuniform_texture_ps=compile_module(empty,"graphics-nonuniform-texture.frag","""#version 450
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set=0,binding=1) uniform texture2D sourceTextures[2];
+layout(set=0,binding=5) uniform sampler sourceSampler;
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){
+    int index=gl_FragCoord.x<4.0?0:1;
+    color=texture(sampler2D(sourceTextures[nonuniformEXT(index)],sourceSampler),vec2(0.5));
+}
+""")
+    assert_spirv_capability(nonuniform_ps,5306)
+    assert_spirv_capability(nonuniform_texture_ps,5307)
+    nonuniform_draws,nonuniform_unsupported=qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps,nonuniform_ps,nonuniform_texture_ps)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -923,6 +998,8 @@ void main() {{ color={ty}({value}); }}
                   dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,
                   fixed_array_draws=3,fixed_array_pixels=192,fixed_array_negatives=3,
                   dynamic_index_draws=2,dynamic_index_pixels=128,dynamic_index_negatives=1,
+                  nonuniform_index_draws=nonuniform_draws,nonuniform_index_pixels=64*nonuniform_draws,
+                  nonuniform_index_unsupported=nonuniform_unsupported,
                   raster_msaa_draws=4,raster_msaa_pixels=256,raster_msaa_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
