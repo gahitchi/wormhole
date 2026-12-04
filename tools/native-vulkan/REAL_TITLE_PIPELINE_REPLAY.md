@@ -155,3 +155,18 @@ root flags. Its deduplicated root census reports the largest actual finite
 range and how many ranges exceed the current snapshot budget. This is the
 basis for selecting the next heap-capacity ABI changes without assuming a
 descriptor count or using invented title layouts.
+
+## Physical title evidence and pre-RPC capture
+
+The 2026-12-04 physical observation captured 48 exact requests and 47 unique
+role/byte identities. Its decoded root census contained three roots, no
+unbounded ranges, and a largest finite range of one. Six graphics stream
+creations succeeded; more than 19,537 returned E_INVALIDARG. Host capture
+alone misses guest-side validation failures. The observer now enables the
+existing private guest raster capture as well, and the corpus analyzer
+accepts these inputs with --guest-capture. The provider records bounded
+validation failure reasons and captures available original root/VS/PS bytes
+from rejected streams. These are diagnostic changes, not permission to
+execute invalid streams. The actual terminating allocation request has
+format 19, flags 0x80300006 (depth/stencil plus UAV low bits and unverified
+console modifiers); no depth UAV or console metadata semantics are inferred.

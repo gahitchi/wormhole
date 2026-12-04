@@ -259,6 +259,7 @@ def main():
     p.add_argument("--xdat-helper",type=Path)
     p.add_argument("--xdat-receipt",type=Path)
     p.add_argument("--capture",type=Path,action="append",default=[])
+    p.add_argument("--guest-capture",type=Path,action="append",default=[],help="private guest-side raster captures before native RPC admission")
     p.add_argument("--package",type=Path,action="append",default=[])
     p.add_argument("--shader",action="append",default=[],help="vs=PATH, ps=PATH or cs=PATH to original title container")
     p.add_argument("--expect-sha",action="append",default=[],help="require a particular original container SHA-256 in corpus")
@@ -270,7 +271,7 @@ def main():
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
     require(1<=a.limit<=4096,"invalid corpus limit")
-    require(a.capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
+    require(a.capture or a.guest_capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) for h in a.expect_sha),"invalid expected SHA-256")
     a.source=a.source.resolve(strict=True)
     if a.xdat_helper is not None:a.xdat_helper=a.xdat_helper.resolve(strict=True)
@@ -299,6 +300,30 @@ def main():
         for record in records:
             _,_,op,body=load(record)
             for role,blob in shader_parts(op,body):add(role,blob)
+    guest_census=Counter()
+    for capture in a.guest_capture:
+        require(capture.is_dir() and not capture.is_symlink() and not capture.stat().st_mode&0o077,
+                "guest capture directory must be private")
+        records=sorted(capture.glob("pso-*-*"))
+        require(0<len(records)<=512,"guest capture directory budget")
+        for record in records:
+            require(record.is_dir() and not record.is_symlink(),"invalid guest record")
+            names=("root.dxbc","vs.dxbc","ps.dxbc","state.json")
+            if not all((record/name).is_file() and not (record/name).is_symlink() for name in names):
+                guest_census["incomplete"]+=1
+                continue
+            root,vs,ps=(bounded(record/name,MAX_BLOB) for name in names[:3])
+            try:
+                from replay_title_pipelines import root_inventory
+                meta=root_inventory(root)
+                guest_census["root_flags_"+hex(meta["flags"])]+=1
+                guest_census["unbounded_ranges"]+=sum(r["unbounded"] for r in meta["ranges"])
+            except (ValueError,RuntimeError,struct.error):
+                guest_census["root_parse_rejected"]+=1
+            state=json.loads(bounded(record/"state.json",4096))
+            guest_census["complete"]+=1
+            guest_census["phase_"+str(state.get("phase","graphics_constructor"))]+=1
+            add("vs",vs);add("ps",ps)
     scan_summary=None
     if a.scan_file or a.scan_pe_dir:
         require(a.expect_sha,"direct PE scan requires --expect-sha identities from the title")
@@ -355,7 +380,7 @@ def main():
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
                 exact_decode_attempts=sum(a.get("exact",False) for a in attempts),
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
-                direct_title_scan=scan_summary,failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
+                direct_title_scan=scan_summary,guest_capture_census=dict(guest_census),failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
                 gameplay_verified=False,shaders=rows)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))

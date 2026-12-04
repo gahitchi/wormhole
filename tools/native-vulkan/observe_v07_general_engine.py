@@ -81,9 +81,13 @@ def capture_environment(source):
     execution=ast.get_source_segment(source,call.args[3])
     original=ast.get_source_segment(source,env)
     require(execution and original,"cannot identify observer execution directory or environment")
-    replacement=('(lambda wh_env, wh_dir: (wh_dir.mkdir(mode=0o700,exist_ok=False),'
-                 'dict(wh_env,WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR=str(wh_dir)))[1])'
-                 f'(({original}),Path({execution}).parent/"private-pipeline-captures")')
+    replacement=('(lambda wh_env, wh_dir, wh_guest: ('
+                 'wh_dir.mkdir(mode=0o700,exist_ok=False),'
+                 'wh_guest.mkdir(mode=0o700,exist_ok=False),'
+                 'dict(wh_env,WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR=str(wh_dir),'
+                 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
+                 f'(({original}),Path({execution}).parent/"private-pipeline-captures",'
+                 f'Path({execution}).parent/"private-guest-pipeline-captures")')
     offsets=[0]
     for line in source.splitlines(keepends=True):offsets.append(offsets[-1]+len(line.encode("utf-8")))
     start=offsets[env.lineno-1]+env.col_offset

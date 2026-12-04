@@ -1886,7 +1886,7 @@ static int wh_raster_capture_blob(const char *dir,const char *name,const void *p
     }
     free(bytes);return ok;
 }
-static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p){
+static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,const char *phase){
     char base[1024],dir[1200],state[1024];
     DWORD n=GetEnvironmentVariableA("WORMHOLE_NATIVE_RASTER_CAPTURE_DIR",base,sizeof(base));
     if(n<3||n>=sizeof(base)||base[1]!=':'||(base[2]!='\\'&&base[2]!='/'))return;
@@ -1896,8 +1896,8 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
     int len=snprintf(dir,sizeof(dir),"%s\\pso-%lu-%ld",base,(unsigned long)GetCurrentProcessId(),(long)seq);
     if(len<0||(size_t)len>=sizeof(dir)||!CreateDirectoryA(dir,NULL))return;
     if(!wh_raster_capture_blob(dir,"root.dxbc",r->bytes,r->len)||!wh_raster_capture_blob(dir,"vs.dxbc",p->VS.pShaderBytecode,p->VS.BytecodeLength)||!wh_raster_capture_blob(dir,"ps.dxbc",p->PS.pShaderBytecode,p->PS.BytecodeLength))return;
-    len=snprintf(state,sizeof(state),"{\"targets\":%u,\"rtv0\":%u,\"dsv\":%u,\"input_count\":%u,\"sample_count\":%u,\"sample_quality\":%u,\"sample_mask\":%u,\"topology\":%u,\"fill\":%u,\"cull\":%u,\"depth\":%u,\"stencil\":%u,\"blend\":%u,\"write_mask\":%u,\"root_metadata_only\":%u}\n",
-        (unsigned)p->NumRenderTargets,(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)p->InputLayout.NumElements,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)p->PrimitiveTopologyType,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!r->metadata_only);
+    len=snprintf(state,sizeof(state),"{\"phase\":\"%s\",\"targets\":%u,\"rtv0\":%u,\"dsv\":%u,\"input_count\":%u,\"sample_count\":%u,\"sample_quality\":%u,\"sample_mask\":%u,\"topology\":%u,\"fill\":%u,\"cull\":%u,\"depth\":%u,\"stencil\":%u,\"blend\":%u,\"write_mask\":%u,\"root_metadata_only\":%u}\n",
+        phase,(unsigned)p->NumRenderTargets,(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)p->InputLayout.NumElements,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)p->PrimitiveTopologyType,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!r->metadata_only);
     if(len>0&&(size_t)len<sizeof(state)&&wh_raster_capture_blob(dir,"state.json",state,(SIZE_T)len))fprintf(stderr,"V07 PRIVATE_RASTER_CAPTURE complete seq=%ld\n",(long)seq);
 }
 /* Select by the implemented binding ABI, not a title hash. The Rust host
@@ -1990,7 +1990,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
     if(!p||extensions||ext)return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
     Root *r=(Root *)p->pRootSignature;
-    if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p);
+    if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p,"graphics_constructor");
     int retail_raster=child(r?&r->obj:NULL,d,ROOT)&&wh_retail_raster_candidate(r);
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
@@ -2218,6 +2218,18 @@ typedef struct { UINT count; const void *locations; UINT flags; } WhViewInstance
 typedef struct { D3D12_GRAPHICS_PIPELINE_STATE_DESC g; D3D12_SHADER_BYTECODE cs,as,ms; UINT64 seen; } WhParsedStream;
 _Static_assert(sizeof(WhPipelineStream)==16 && sizeof(void*)==8,"x64 stream ABI");
 _Static_assert(sizeof(WhStreamFormats)==36 && sizeof(WhDepth1)==56,"stream payload ABI");
+/* Report a bounded sample of each failed stream validation. The game makes
+ * thousands of requests, so logging every rejected field obscures causality. */
+static HRESULT wh_stream_validation_failure(const char *reason,UINT detail,HRESULT hr,int trace){
+    static volatile LONG sequence;
+    if(trace){
+        LONG seq=InterlockedIncrement(&sequence);
+        if(seq<=64||(seq>0&&(seq%1024)==0))
+            fprintf(stderr,"V07 STREAM_VALIDATION_FAILURE seq=%ld reason=%s detail=%u hr=%08lx\n",
+                (long)seq,reason,detail,(unsigned long)(uint32_t)hr);
+    }
+    return hr;
+}
 static HRESULT wh_parse_pipeline_stream(const uint8_t *b,SIZE_T n,WhParsedStream *p,int trace){
     memset(p,0,sizeof(*p));
     p->g.SampleMask=UINT32_MAX;p->g.SampleDesc.Count=1;
@@ -2248,7 +2260,9 @@ static HRESULT wh_parse_pipeline_stream(const uint8_t *b,SIZE_T n,WhParsedStream
         SIZE_T record=(off+bytes+7)&~(SIZE_T)7;
         if(trace)fprintf(stderr,"V07 STREAM_SUBOBJECT tag=%u offset=%llu bytes=%llu\n",tag,(unsigned long long)at,(unsigned long long)record);
         UINT64 bit=UINT64_C(1)<<tag;
-        if((p->seen&bit)||record>n-at||((tag==11||tag==21)&&(p->seen&((UINT64_C(1)<<11)|(UINT64_C(1)<<21)))))return E_INVALIDARG;
+        if(p->seen&bit)return wh_stream_validation_failure("duplicate_subobject",tag,E_INVALIDARG,trace);
+        if(record>n-at)return wh_stream_validation_failure("truncated_subobject",tag,E_INVALIDARG,trace);
+        if((tag==11||tag==21)&&(p->seen&((UINT64_C(1)<<11)|(UINT64_C(1)<<21))))return wh_stream_validation_failure("conflicting_depth_state",tag,E_INVALIDARG,trace);
         memcpy(dst,b+at+off,bytes);p->seen|=bit;at+=record;
         if(tag==15){if(formats.count>8)return E_INVALIDARG;p->g.NumRenderTargets=formats.count;memcpy(p->g.RTVFormats,formats.formats,sizeof(formats.formats));}
         if(tag==21){if(depth.bounds)return E_NOTIMPL;p->g.DepthStencilState=depth.common;}
@@ -2256,9 +2270,13 @@ static HRESULT wh_parse_pipeline_stream(const uint8_t *b,SIZE_T n,WhParsedStream
     }
     if(!(p->seen&((UINT64_C(1)<<11)|(UINT64_C(1)<<21)))&&p->g.DSVFormat==DXGI_FORMAT_UNKNOWN)p->g.DepthStencilState.DepthEnable=FALSE;
     const D3D12_SHADER_BYTECODE *stages[]={&p->g.VS,&p->g.PS,&p->g.DS,&p->g.HS,&p->g.GS,&p->cs,&p->as,&p->ms};
-    for(unsigned i=0;i<sizeof(stages)/sizeof(stages[0]);i++)if((stages[i]->pShaderBytecode==NULL)!=(stages[i]->BytecodeLength==0)||stages[i]->BytecodeLength>1048576)return E_INVALIDARG;
+    for(unsigned i=0;i<sizeof(stages)/sizeof(stages[0]);i++){
+        if(stages[i]->BytecodeLength>1048576)return wh_stream_validation_failure("shader_extent",i,E_INVALIDARG,trace);
+        if((stages[i]->pShaderBytecode==NULL)!=(stages[i]->BytecodeLength==0))return wh_stream_validation_failure(stages[i]->BytecodeLength?"missing_shader_pointer":"non_null_empty_shader",i,E_INVALIDARG,trace);
+    }
     unsigned active=(p->g.VS.BytecodeLength!=0)+(p->cs.BytecodeLength!=0)+(p->ms.BytecodeLength!=0);
-    if(active!=1||!p->g.pRootSignature)return E_INVALIDARG;
+    if(active!=1)return wh_stream_validation_failure("active_stage_count",active,E_INVALIDARG,trace);
+    if(!p->g.pRootSignature)return wh_stream_validation_failure("missing_root",0,E_INVALIDARG,trace);
     if(p->ms.BytecodeLength||p->as.BytecodeLength)return E_NOTIMPL;
     return S_OK;
 }
@@ -2273,6 +2291,12 @@ static HRESULT WINAPI native_create_pipeline_stream_impl(Device *d,const WhPipel
     WhParsedStream p;
     if(!ReadProcessMemory(GetCurrentProcess(),s.stream,b,s.SizeInBytes,&read)||read!=s.SizeInBytes){free(b);return E_INVALIDARG;}
     hr=wh_parse_pipeline_stream(b,s.SizeInBytes,&p,trace);free(b);
+    if(FAILED(hr)&&getenv("WORMHOLE_NATIVE_RASTER_CAPTURE_DIR")&&p.g.pRootSignature&&p.g.VS.BytecodeLength&&p.g.PS.BytecodeLength){
+        Root *root=(Root*)p.g.pRootSignature;Root snapshot;SIZE_T got=0;
+        if(ReadProcessMemory(GetCurrentProcess(),root,&snapshot,sizeof(snapshot),&got)&&got==sizeof(snapshot)&&
+           child(&snapshot.obj,d,ROOT)&&snapshot.len&&snapshot.len<=1048576)
+            wh_capture_raster(root,&p.g,"stream_validation_failed");
+    }
     if(SUCCEEDED(hr)){
         if(trace)fprintf(stderr,"V07 STREAM_PROFILE vs=%llu ps=%llu cs=%llu node=%u flags=%u targets=%u topology=%u depth=%u cull=%u\n",(unsigned long long)p.g.VS.BytecodeLength,(unsigned long long)p.g.PS.BytecodeLength,(unsigned long long)p.cs.BytecodeLength,p.g.NodeMask,(unsigned)p.g.Flags,p.g.NumRenderTargets,(unsigned)p.g.PrimitiveTopologyType,(unsigned)p.g.DepthStencilState.DepthEnable,(unsigned)p.g.RasterizerState.CullMode);
         if(p.cs.BytecodeLength){D3D12_COMPUTE_PIPELINE_STATE_DESC c={0};c.pRootSignature=p.g.pRootSignature;c.CS=p.cs;c.NodeMask=p.g.NodeMask;c.CachedPSO=p.g.CachedPSO;c.Flags=p.g.Flags;hr=create_compute_pipeline(d,&c,0,NULL,iid,out);}
