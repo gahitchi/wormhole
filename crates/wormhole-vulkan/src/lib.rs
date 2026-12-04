@@ -10,6 +10,7 @@ mod raytrace;
 mod programs;
 mod pipeline_cache;
 mod compiler_scheduler;
+mod hazards;
 mod retail_compute;
 pub mod containers;
 pub mod rootsig;

@@ -654,6 +654,22 @@ impl Context {
         }
         result
     }
+    // Callers of this path may only perform the explicitly tracked host
+    // accesses below. General mutations still require buffer_op.
+    pub(crate) fn coherent_buffer_op<T>(&mut self,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=(||{
+            let buffers=self.buffers.as_mut().ok_or(Error::Backend)?;
+            let result=f(buffers);
+            if !matches!(&result,Err(Error::Backend)){buffers.audit_memory_accounting()?;}
+            result
+        })();
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
     pub(crate) fn retire_buffer(&mut self,id:u64)->std::result::Result<(),crate::persistent::Error>{
         use crate::persistent::Error;
         if self.failed{return Err(Error::Backend);}

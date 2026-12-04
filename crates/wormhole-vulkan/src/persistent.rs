@@ -674,6 +674,7 @@ pub(crate) struct Store{
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
+    pending_access:crate::hazards::PendingAccesses,
     retired_buffers:VecDeque<(u64,Buffer)>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
@@ -758,7 +759,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,retired_buffers:VecDeque::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.retired_buffers.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1398,6 +1399,41 @@ impl Store{
         if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>b.size{return Err(Error::Invalid);}
         Ok(b)
     }
+    fn direct_host_buffer(&self,id:u64)->bool{
+        !self.bda&&!self.heaps.contains_key(&id)&&self.live.get(&id).is_some_and(|b|
+            b.arena_slot.is_none()&&b.address==0&&b.mapped.is_some())
+    }
+    // Only independently owned coherent buffers qualify. For all other
+    // ownership classes, keep the full queue drain. No alias inference
+    // from guest handles is permitted.
+    fn host_access(&mut self,id:u64,offset:u64,bytes:u64,write:bool)->Result<()>{
+        self.range(id,offset,bytes)?.mapping()?;
+        if !self.direct_host_buffer(id){return self.drain();}
+        let access=crate::hazards::Access::new(id,offset,bytes,write).ok_or(Error::Invalid)?;
+        if let Some(ticket)=self.pending_access.conflict(access){
+            self.wait_through(ticket)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn write_coherent(&mut self,id:u64,offset:u64,data:&[u8])->Result<()>{
+        self.host_access(id,offset,data.len() as u64,true)?;
+        self.write(id,offset,data)
+    }
+    pub(crate) fn read_coherent(&mut self,id:u64,offset:u64,bytes:usize)->Result<Vec<u8>>{
+        self.host_access(id,offset,bytes as u64,false)?;
+        self.read(id,offset,bytes)
+    }
+    fn copy_accesses(&self,items:&[[u64;5]])->Result<Option<Vec<crate::hazards::Access>>>{
+        use crate::hazards::Access;
+        if items.iter().any(|r|!self.direct_host_buffer(r[0])||!self.direct_host_buffer(r[2])){return Ok(None);}
+        let mut accesses=Vec::new();
+        accesses.try_reserve_exact(items.len()*2).map_err(|_|Error::Limit)?;
+        for &[src,so,dst,doff,size] in items{
+            accesses.push(Access::new(src,so,size,false).ok_or(Error::Invalid)?);
+            accesses.push(Access::new(dst,doff,size,true).ok_or(Error::Invalid)?);
+        }
+        Ok(Some(accesses))
+    }
     pub(crate) fn write(&mut self,id:u64,offset:u64,data:&[u8])->Result<()>{
         let b=self.range(id,offset,data.len() as u64)?;
         let ptr=b.mapping()?;
@@ -1442,6 +1478,7 @@ impl Store{
     }
     fn collect_retired_buffers(&mut self)->Result<()>{
         let done=self.progress.completed.unwrap_or(0);
+        self.pending_access.retire(done);
         while self.retired_buffers.front().is_some_and(|(ticket,_)|*ticket<=done){
             let (_,b)=self.retired_buffers.pop_front().ok_or(Error::Backend)?;
             self.logical=self.logical.checked_sub(b.size).ok_or(Error::Backend)?;
@@ -1591,8 +1628,13 @@ impl Store{
         });
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
+        if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
+        let access=if asynchronous{
+            self.pending_access.reserve().map_err(|_|Error::Limit)?;
+            self.copy_accesses(items)?
+        }else{None};
         let policy=self.copy_policy;
-        // A common one-region upload/copy needs neither a heap allocation
+        // A common synchronous one-region upload/copy needs neither a heap allocation
         // nor a dependency scan. Use the same preflight as larger batches.
         let ticket=if let [item]=items{
             let (src,dst,region)=self.plan_copy(*item)?;
@@ -1602,6 +1644,7 @@ impl Store{
             self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
         };
         if asynchronous{
+            self.pending_access.issued(ticket,access);
             let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
             println!("V06R COPY_ASYNC ticket={ticket} count={}",items.len());
             println!("V07 SUBMISSION_RING issued={ticket} unretired={unretired} slots={SUBMISSION_SLOTS}");
@@ -2996,7 +3039,12 @@ impl Store{
         // Admit only non-inline compute/copy packets in this gate. Images
         // and inline table updates keep their synchronous path.
         if !items.iter().any(|r|r[0]==38)||items.iter().any(|r|r[0]!=16&&r[0]!=38){return Err(Error::Invalid);}
-        self.ordered_batch_inner(items,true)
+        // Device-addressed compute has unknown access until full resource
+        // reflection is connected to its actual bound addresses.
+        self.pending_access.reserve().map_err(|_|Error::Limit)?;
+        let ticket=self.ordered_batch_inner(items,true)?;
+        self.pending_access.issued(ticket,None);
+        Ok(ticket)
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
@@ -4114,5 +4162,42 @@ mod core_retirement_tests{
         }).unwrap();
         context.close().unwrap();
         println!("CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1");
+    }
+}
+
+#[cfg(test)]
+mod core_hazard_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_range_hazards_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (src,dst,other)=context.buffer_op(|s|{
+            let src=s.create(128)?;let dst=s.create(128)?;let other=s.create(64)?;
+            s.write(src,0,&[0x5a;128])?;
+            Ok((src,dst,other))
+        }).unwrap();
+        let ticket=context.copy_async_op(&[[src,0,dst,0,64]]).unwrap();
+        context.coherent_buffer_op(|s|{
+            s.write_coherent(other,0,&[0x33;64])?;
+            s.write_coherent(dst,64,&[0x44;64])?;
+            assert_eq!(s.read_coherent(src,0,64)?,vec![0x5a;64]);
+            // These operations must not drain or logically retire the copy.
+            assert_eq!(s.progress.pending,Some(ticket));
+            assert_eq!(s.read_coherent(dst,0,64)?,vec![0x5a;64]);
+            assert_eq!(s.progress.pending,None);
+            assert_eq!(s.read_coherent(dst,64,64)?,vec![0x44;64]);
+            Ok(())
+        }).unwrap();
+        let ticket=context.copy_async_op(&[[src,0,dst,0,64]]).unwrap();
+        context.coherent_buffer_op(|s|{
+            s.write_coherent(src,0,&[0x66;64])?;
+            assert_eq!(s.progress.completed,Some(ticket));
+            assert_eq!(s.read_coherent(dst,0,64)?,vec![0x5a;64]);
+            Ok(())
+        }).unwrap();
+        context.buffer_op(|s|{s.destroy(src)?;s.destroy(dst)?;s.destroy(other)}).unwrap();
+        context.close().unwrap();
+        println!("CORE RANGE_HAZARDS PASS independent=3 dependent=2 bytes=128");
     }
 }

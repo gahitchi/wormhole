@@ -198,6 +198,17 @@ fn metadata_call<T>(id:u64,f:impl FnOnce(&crate::persistent::Store)->std::result
         Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
     }
 }
+fn coherent_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{
+    use crate::persistent::Error;
+    let slot=session_slot(id)?;
+    let mut guard=slot.lock().map_err(|_|PANIC)?;
+    let session=guard.as_mut().ok_or(INVALID)?;
+    if session.failed{return Err(BACKEND);}
+    match session.context.coherent_buffer_op(f){
+        Ok(value)=>Ok(value),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
+        Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
+    }
+}
 /// # Safety
 /// out points to writable storage for one u64.
 #[no_mangle]
@@ -210,14 +221,14 @@ pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_write_v2(id:u64,buffer:u64,offset:u64,data:*const u8,n:usize)->i32{
     if data.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
-    status(||buffer_call(id,|s|s.write(buffer,offset,unsafe{slice::from_raw_parts(data,n)})))
+    status(||coherent_call(id,|s|s.write_coherent(buffer,offset,unsafe{slice::from_raw_parts(data,n)})))
 }
 /// # Safety
 /// out points to n exclusively writable bytes for this call.
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_read_v2(id:u64,buffer:u64,offset:u64,out:*mut u8,n:usize)->i32{
     if out.is_null()||n==0||n>crate::persistent::MAX_BYTES as usize{return INVALID;}
-    status(||{let data=buffer_call(id,|s|s.read(buffer,offset,n))?;
+    status(||{let data=coherent_call(id,|s|s.read_coherent(buffer,offset,n))?;
         unsafe{slice::from_raw_parts_mut(out,n)}.copy_from_slice(&data);Ok(())})
 }
 #[no_mangle]

@@ -49,3 +49,13 @@ This is an implementation checkpoint, not a declaration of full core closure.
   that holds one session lock while exercising the other.
 - No within-session parallel compilation, independent GPU queues or
   generic task DAG is claimed.
+
+## Fourth increment
+- Pending asynchronous transfer operations record exact direct-owned buffer
+  access intervals and read/write intent, retired only from real timeline
+  completion. Host access to disjoint ranges or read/read overlap bypasses
+  queue waits; conflicting access waits through its latest conflicting ticket.
+- Production read/write entry points use this path for coherent non-BDA
+  owned buffers. Aliases, sparse or addressed buffers and opaque compute
+  remain conservative. No change to GPU barrier or cross-queue semantics.
+- Added differential interval tests and software Vulkan readback controls.
