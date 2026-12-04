@@ -4959,8 +4959,11 @@ mod integer_attachment_controls{
                 let uav=s.retail_native_view(image,2,dxgi,5768,9,None,(0,1))?;
                 assert!(s.resolve_descriptor_view(&srv,1).is_some());
                 assert!(s.resolve_descriptor_view(&uav,2).is_some());
-                // Buffer-image offsets and row pitch are texel multiples.
-                let staging=s.create(n)?;
+                // The buffer allocator requires four-byte size alignment;
+                // image transfer length still follows the exact texel extent.
+                let staging_bytes=n.checked_add(3).ok_or(Error::Limit)?&!3;
+                let staging=s.create(staging_bytes)?;
+                s.write(staging,0,&vec![0xa5;staging_bytes as usize])?;
                 let invalid=u64::from(0.5f32.to_bits());
                 assert!(s.image_batch(&[[1,image,invalid,invalid,invalid,invalid]]).is_err());
                 assert!(!s.images[&image].initialized);
@@ -4970,7 +4973,11 @@ mod integer_attachment_controls{
                 let component=value.to_le_bytes();
                 let expected=&component[..(bits/8) as usize];
                 let data=s.read(staging,0,n as usize)?;
-                assert!(data.chunks_exact(expected.len()).all(|v|v==expected));
+                assert!(data.chunks_exact(expected.len()).all(|v|v==expected),"integer readback dxgi={dxgi}");
+                if staging_bytes>n{
+                    assert_eq!(s.read(staging,n,(staging_bytes-n) as usize)?,vec![0xa5;(staging_bytes-n) as usize],"staging tail dxgi={dxgi}");
+                }
+                println!("V07 INTEGER_ATTACHMENT_CASE PASS format={dxgi} pixels={} staging_bytes={staging_bytes}",u64::from(w)*u64::from(h));
                 s.destroy(staging)?;s.image_destroy(image)?;
                 supported+=1;pixels+=u64::from(w)*u64::from(h);
             }
