@@ -155,6 +155,24 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         105 if b.len()==16=>result(p::retail_depth_clear(id,u64_at(b,0),f32::from_bits(u32_at(b,8)),u32_at(b,12)),vec![]),
         106 if (88..=1880).contains(&b.len())&&u32_at(b,12)==0=>
             result(p::retail_depth_draw(id,u64_at(b,0),u32_at(b,8),&b[16..]),vec![]),
+        // MRT PSO: count, primary state, depth state, layout length,
+        // per-target states, optional named input layout, exact shader request.
+        107 if (159..=3*1024*1024+3456).contains(&b.len())=>{
+            let count=u32_at(b,0) as usize;let size=u32_at(b,104) as usize;
+            if !(2..=8).contains(&count)||(size!=0&&!(108..=3084).contains(&size)){return Err(INVALID);}
+            let start=108+36*(count-1);let end=start+size;
+            if end>=b.len(){return Err(INVALID);}
+            let state=std::array::from_fn(|i|u32_at(b,4+i*4));
+            let depth=std::array::from_fn(|i|u32_at(b,48+i*4));let mut pipeline=0;
+            let code=p::retail_mrt_pipeline_create(id,&b[end..],state,depth,&b[108..start],&b[start..end],&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
+        108 if (96..=1936).contains(&b.len())=>{
+            let count=u32_at(b,12) as usize;
+            if !(1..=7).contains(&count)||16+8*count+72>b.len(){return Err(INVALID);}
+            let end=16+8*count;
+            result(p::retail_mrt_draw(id,u64_at(b,0),u32_at(b,8),&b[16..end],&b[end..]),vec![])
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
