@@ -13,6 +13,7 @@
 #include "timestamp-writeback.h"
 #include "cpu-clzero.h"
 #include "allocator-callback.h"
+#include "ordered-async-policy.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -38,7 +39,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
+struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,async_ordered,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; WhVirtualDwordLease virtual_dword; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
@@ -311,7 +312,7 @@ static void typed_release(TypedDispatch *t){
     LONG refs=InterlockedDecrement(&t->refs);
     if(refs<0)fatal("typed snapshot reference underflow");if(refs)return;
     /* Host descriptor sets/pins must retire before their guest images and
-     * pipeline are released. Typed submission is always synchronous. */
+     * pipeline are released. Host release waits its actual last-use ticket. */
     if(t->id){uint8_t b[8];wh_put64(b,t->id);if(wh_rpc_call(&t->device->rpc,81,b,8,NULL,0))fatal("typed descriptor snapshot release failed");}
     for(unsigned i=0;i<32;i++)if(t->images[i])release(&t->images[i]->obj);
     free(t);
@@ -3762,8 +3763,25 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // External memory cannot be treated as a coherent native alias. In the
     // initial copy-only/draw profile, synchronize exactly at each use.
     int external=0;size_t multi_rows=0;
+    int async_native_only=1,async_images_ok=1,async_work=(total_copy||total_dispatch);
+    for(UINT i=0;i<count;i++){
+        List *l=lists[i];
+        for(unsigned j=0;j<l->count;j++){
+            Copy *c=&l->copies[j];
+            if(!timestamp_native_operand(c->src)||!timestamp_native_operand(c->dst))async_native_only=0;
+        }
+        for(unsigned j=0;j<l->dispatch_count;j++){
+            ComputeDispatch *c=&l->dispatches[j];
+            if(!timestamp_native_operand(c->uav))async_native_only=0;
+            if(c->typed)for(unsigned k=0;k<32;k++)
+                if(!timestamp_native_operand(c->typed->images[k]))async_native_only=0;
+        }
+    }
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->image_count;j++){
         ImageOp *op=&lists[i]->images[j];
+        if(op->words[0])async_work=1;
+        if(!wh_async_image_op(op->words[0]))async_images_ok=0;
+        if(!timestamp_native_operand(op->image)||!timestamp_native_operand(op->buffer))async_native_only=0;
         if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
         if(op->words[0]==12){
             multi_rows+=(size_t)op->words[5];
@@ -3826,6 +3844,8 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
+    if(wh_async_ordered_allowed(d->async_ordered,async_work,async_native_only,async_images_ok,
+        inline_count!=0,total_barriers!=0,total_timestamps!=0,enhanced_count!=0))asynchronous=1;
     if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps+multi_rows;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
@@ -3890,7 +3910,10 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         int32_t rc=n?wh_rpc_call(&d->rpc,asynchronous?59:40,packet,n*56,asynchronous?reply:NULL,asynchronous?sizeof(reply):0):0;
         if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
-        if(typed_count)printf("V07 RETAIL_TYPED_DISPATCH_COMPLETED count=%llu\n",(unsigned long long)typed_count);
+        if(typed_count){
+            if(asynchronous)printf("CORE RETAIL_TYPED_DISPATCH_ISSUED count=%llu ticket=%llu\n",(unsigned long long)typed_count,(unsigned long long)wh_get64(reply));
+            else printf("V07 RETAIL_TYPED_DISPATCH_COMPLETED count=%llu\n",(unsigned long long)typed_count);
+        }
         if(enhanced_count)printf("V07 BARRIER146_COMPLETED count=%u segmented=0\n",enhanced_count);
         if(timestamp_backing){
             unsigned written=0,dwords=0;
@@ -3907,7 +3930,11 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
-        queue->ticket=asynchronous&&n?wh_get64(reply):0;return;
+        if(n){
+            queue->ticket=asynchronous?wh_get64(reply):0;
+            if(asynchronous)printf("CORE GUEST_ORDERED_ASYNC ticket=%llu rows=%llu\n",(unsigned long long)queue->ticket,(unsigned long long)n);
+        }
+        return;
     }
     uint8_t b[256*48];size_t n=0;unsigned kind=0,groups=0;
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
@@ -3935,7 +3962,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     for(size_t k=0;k<used;k++)resources[k]->state=states[k];
     if(total_copy&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
     if(total_dispatch&&queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
-    queue->ticket=0;
+    if(groups)queue->ticket=0;
 }
 static int virtual_batch_live(UINT count,List *const *lists){
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
@@ -5582,7 +5609,7 @@ static int mvp_profile_ok(void){
     };
     static const char *const incompatible[]={
         "WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE","WORMHOLE_NATIVE_RESIDENCY",
-        "WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE",
+        "WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE","WORMHOLE_NATIVE_ASYNC_ORDERED",
         "WORMHOLE_NATIVE_XDAT_HELPER"
     };
     for(size_t i=0;i<sizeof(required)/sizeof(required[0]);i++){
@@ -5623,7 +5650,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
         }
         fputs("WORMHOLE_NATIVE_RETAIL_DEVICE Vulkan session created\n",stderr);
     }
-    init_obj(&d->obj,retail?retail_device_vt:dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *async_compute=getenv("WORMHOLE_NATIVE_ASYNC_COMPUTE");d->async_compute=d->compute_enabled&&async_compute&&strcmp(async_compute,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;vm_device_created();*out=d;return S_OK;
+    init_obj(&d->obj,retail?retail_device_vt:dev_vt,DEV,NULL);d->next_descriptor=0x10000;const char *descriptor_heaps=getenv("WORMHOLE_NATIVE_DESCRIPTOR_HEAPS");d->descriptor_heaps=descriptor_heaps&&strcmp(descriptor_heaps,"1")==0;const char *tables=getenv("WORMHOLE_NATIVE_BUFFER_TABLES");d->buffer_tables=d->descriptor_heaps&&d->inline_roots&&tables&&strcmp(tables,"1")==0;const char *async=getenv("WORMHOLE_NATIVE_ASYNC_COPY");d->async_copy=async&&strcmp(async,"1")==0;const char *async_compute=getenv("WORMHOLE_NATIVE_ASYNC_COMPUTE");d->async_compute=d->compute_enabled&&async_compute&&strcmp(async_compute,"1")==0;const char *async_ordered=getenv("WORMHOLE_NATIVE_ASYNC_ORDERED");d->async_ordered=async_ordered&&strcmp(async_ordered,"1")==0;const char *writeback=getenv("WORMHOLE_NATIVE_XMEM_WRITEBACK");d->xmem_writeback=writeback&&strcmp(writeback,"1")==0;const char *access=getenv("WORMHOLE_NATIVE_XMEM_ACCESS");d->xmem_access=access&&strcmp(access,"1")==0;vm_device_created();*out=d;return S_OK;
 }
 /* Explicit CPU-only serialization service. The reference export delegates
  * to this same standard ABI. Never create a desktop device or use a

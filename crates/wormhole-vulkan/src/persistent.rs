@@ -1896,6 +1896,14 @@ impl Store{
         Ok((!crate::hazards::overlap(&first,&second)).then_some(split))
     }
     fn enqueue_parallel_copy(&mut self,native:&[NativeCopy],split:usize,policy:CopyPolicy)->Result<u64>{
+        let ticket=self.enqueue_joined(
+            |d,cb|Self::record_copies(d,cb,&native[..split],policy),
+            |d,cb|Self::record_copies(d,cb,&native[split..],policy))?;
+        println!("CORE COPY_LANE_SPLIT ticket={ticket} first={split} second={}",native.len()-split);
+        Ok(ticket)
+    }
+    fn enqueue_joined(&mut self,primary:impl FnOnce(&Device,vk::CommandBuffer),
+        secondary:impl FnOnce(&Device,vk::CommandBuffer))->Result<u64>{
         self.completed_timeline()?;
         let (current,next)=self.progress.next()?;
         if let Some(old)=self.progress.slot_wait(next)?{self.wait_through(old)?;}
@@ -1904,8 +1912,8 @@ impl Store{
         let d=&self.device;
         // Both command buffers must be completely recorded before either
         // queue receives work. The public timeline only signals after join.
-        Self::record_submission(d,self.cbs[slot],|d,cb|Self::record_copies(d,cb,&native[..split],policy))?;
-        Self::record_submission(d,lane.cbs[slot],|d,cb|Self::record_copies(d,cb,&native[split..],policy))?;
+        Self::record_submission(d,self.cbs[slot],primary)?;
+        Self::record_submission(d,lane.cbs[slot],secondary)?;
         let semaphore_info=|semaphore,value|vk::SemaphoreSubmitInfo::default()
             .semaphore(semaphore).value(value).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
         let prior=[semaphore_info(self.timeline,current)];
@@ -1933,7 +1941,6 @@ impl Store{
         self.progress.issued(next);
         self.core_stats.submissions=self.core_stats.submissions.saturating_add(1);
         self.core_stats.parallel_batches=self.core_stats.parallel_batches.saturating_add(1);
-        println!("CORE COPY_LANE_SPLIT ticket={next} first={split} second={}",native.len()-split);
         Ok(next)
     }
     fn copy_many_inner(&mut self,items:&[[u64;5]],asynchronous:bool)->Result<u64>{
@@ -3421,6 +3428,25 @@ impl Store{
         }
         Ok(Some(out))
     }
+    // Two contiguous groups, one copy run and one immutable logical
+    // descriptor-compute run. Keep explicit barriers, image transitions,
+    // device pointers, sparse/tile aliases and interleaved runs serialized.
+    // The returned index is in the fully preflighted OrderedGroup list.
+    fn mixed_lane_split(&self,items:&[[u64;7]])->Result<Option<usize>>{
+        if self.copy_lane.is_none()||items.len()<2||!items.iter().all(|r|matches!(r[0],16|79)){
+            return Ok(None);
+        }
+        let first=items[0][0];
+        let Some(split)=items.iter().position(|r|r[0]!=first)else{return Ok(None);};
+        if items[split..].iter().any(|r|r[0]==first){return Ok(None);}
+        if items.iter().filter(|r|r[0]==16).any(|r|[r[1],r[3]].iter().any(|id|
+            self.sparse.contains_key(id)||self.tile_views.contains_key(id))){return Ok(None);}
+        let (Some(mut a),Some(mut b))=(self.ordered_accesses(&items[..split])?,self.ordered_accesses(&items[split..])?)else{return Ok(None);};
+        a.sort_unstable_by_key(|r|(r.backing,r.start,r.end));
+        b.sort_unstable_by_key(|r|(r.backing,r.start,r.end));
+        if crate::hazards::overlap(&a,&b){return Ok(None);}
+        Ok(Some(if first==16{1}else{split}))
+    }
     pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
         // Same ABI and ordered queue, now with immutable descriptor dispatch
         // and image transfers. Draw pools, inline table mutation, query
@@ -3439,6 +3465,34 @@ impl Store{
             self.image_batches.get(&row[1]).ok_or(Error::Backend)?.last_use.store(ticket,std::sync::atomic::Ordering::Relaxed);
         }
         Ok(ticket)
+    }
+    fn record_ordered_groups(d:&Device,cb:vk::CommandBuffer,native:&[OrderedGroup],policy:CopyPolicy){
+            for (i,group) in native.iter().enumerate(){
+                if i!=0 || matches!(group,OrderedGroup::GlobalBarrier|OrderedGroup::Typed(..)){
+                    let barriers=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
+                }
+                match group{
+                    OrderedGroup::Typed(b,g)=>unsafe{b.batch.dispatch(cb,b.native,*g).expect("preflighted pipeline and group dimensions");},
+                    OrderedGroup::GlobalBarrier=>{},
+                    OrderedGroup::WriteDword(buffer,offset,value)=>unsafe{d.cmd_fill_buffer(cb,*buffer,*offset,4,*value);},
+                    OrderedGroup::Timestamp(TimestampCommand::Write{pool,index})=>unsafe{
+                        d.cmd_reset_query_pool(cb,*pool,*index,1);
+                        d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::ALL_COMMANDS,*pool,*index);
+                    },
+                    OrderedGroup::Timestamp(TimestampCommand::Resolve{pool,first,count,buffer,offset})=>unsafe{
+                        d.cmd_copy_query_pool_results(cb,*pool,*first,*count,*buffer,*offset,8,
+                            vk::QueryResultFlags::TYPE_64|vk::QueryResultFlags::WAIT);
+                    },
+                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
+                    OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
+                    OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
+                }
+            }
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
@@ -3555,7 +3609,15 @@ impl Store{
         }).collect::<Result<Vec<_>>>()?;
         let table_buffer=if table_uploads.is_empty(){None}else{Some(self.arena.as_ref().ok_or(Error::Backend)?.backing.handle)};
         let policy=self.copy_policy;
-        let ticket=self.enqueue(|d,cb|{
+        let split=if asynchronous&&table_buffer.is_none(){self.mixed_lane_split(items)?}else{None};
+        let ticket=if let Some(split)=split{
+            let ticket=self.enqueue_joined(
+                |d,cb|Self::record_ordered_groups(d,cb,&native[..split],policy),
+                |d,cb|Self::record_ordered_groups(d,cb,&native[split..],policy))?;
+            println!("CORE MIXED_LANE_JOIN ticket={ticket} first={split} second={}",native.len()-split);
+            ticket
+        }else{
+            self.enqueue(|d,cb|{
             if let Some(buffer)=table_buffer{
                 unsafe{
                     for (&offset,data) in &table_uploads{d.cmd_update_buffer(cb,buffer,offset,data);}
@@ -3567,33 +3629,9 @@ impl Store{
                     d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
                 }
             }
-            for (i,group) in native.iter().enumerate(){
-                if i!=0 || matches!(group,OrderedGroup::GlobalBarrier|OrderedGroup::Typed(..)){
-                    let barriers=[vk::MemoryBarrier2::default()
-                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
-                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                        .dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
-                    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));}
-                }
-                match group{
-                    OrderedGroup::Typed(b,g)=>unsafe{b.batch.dispatch(cb,b.native,*g).expect("preflighted pipeline and group dimensions");},
-                    OrderedGroup::GlobalBarrier=>{},
-                    OrderedGroup::WriteDword(buffer,offset,value)=>unsafe{d.cmd_fill_buffer(cb,*buffer,*offset,4,*value);},
-                    OrderedGroup::Timestamp(TimestampCommand::Write{pool,index})=>unsafe{
-                        d.cmd_reset_query_pool(cb,*pool,*index,1);
-                        d.cmd_write_timestamp2(cb,vk::PipelineStageFlags2::ALL_COMMANDS,*pool,*index);
-                    },
-                    OrderedGroup::Timestamp(TimestampCommand::Resolve{pool,first,count,buffer,offset})=>unsafe{
-                        d.cmd_copy_query_pool_results(cb,*pool,*first,*count,*buffer,*offset,8,
-                            vk::QueryResultFlags::TYPE_64|vk::QueryResultFlags::WAIT);
-                    },
-                    OrderedGroup::Copy(p)=>Self::record_copies(d,cb,p,policy),
-                    OrderedGroup::Image(p)=>Self::record_images(d,cb,p),
-                    OrderedGroup::Compute(p)=>Self::record_compute(d,cb,p),
-                }
-            }
-        })?;
+            Self::record_ordered_groups(d,cb,&native,policy);
+        })?
+        };
         if asynchronous{
             if ticket!=expected{return Err(Error::Backend);}
             let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
@@ -4514,6 +4552,28 @@ void main(){
             let expected=input.iter().flat_map(|i|(3*i+7).to_le_bytes()).collect::<Vec<_>>();
             assert_eq!(s.read_coherent(staging,256,128)?,expected);
             assert_eq!(s.progress.completed,Some(ticket));
+            if s.copy_lane.is_some(){
+                let extra=s.create(128)?;
+                let prior=s.core_stats.parallel_batches;
+                // Two independent groups in both orderings. The image
+                // readback remains ordered after the joined ticket.
+                for records in [[[16,staging,128,extra,0,128,0],[79,id,32,1,1,0,0]],
+                                [[79,id,32,1,1,0,0],[16,staging,128,extra,0,128,0]]]{
+                    let t=s.ordered_compute_async(&records)?;
+                    s.wait_ticket(t)?;
+                    assert_eq!(s.read(extra,0,128)?,vec![0x4c;128]);
+                    s.image_batch(&[[8,dst,staging,256,32,0]])?;
+                    assert_eq!(s.read(staging,256,128)?,expected);
+                }
+                assert_eq!(s.core_stats.parallel_batches,prior+2);
+                // Mixed image transitions deliberately stay on the
+                // serial path, even if a copy lane is available.
+                let t=s.ordered_compute_async(&[[79,id,32,1,1,0,0],[21,8,dst,staging,256,32,0]])?;
+                s.wait_ticket(t)?;
+                assert_eq!(s.core_stats.parallel_batches,prior+2);
+                s.destroy(extra)?;
+                println!("CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64");
+            }
             s.release_image_table(id)?;
             unsafe{s.device.destroy_pipeline(pipeline,None);}
             println!("CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128");

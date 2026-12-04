@@ -164,3 +164,21 @@ Two distinct physical Vulkan queues were enabled and both split batches
 and dependent fallback passed. See [operator-supplied receipts](../qualification/rtx4050-integration/CORE-HARDWARE-20261204.md).
 This is the hardware-qualified synthetic core baseline, not a title-launch
 or performance acceptance. Subsequent code revisions need their own gates.
+
+## Tenth increment — mixed queues and guest async admission
+- Reuse the qualified two-lane join for asynchronous ordered batches with
+  two contiguous runs: native buffer copies and immutable logical-address
+  descriptor dispatches. Physical interval conflicts, unknown dependencies,
+  sparse/tile buffers, image layout transitions and explicit barriers keep
+  the serial route. Existing copy split thresholds are unchanged.
+- Opt-in guest `WORMHOLE_NATIVE_ASYNC_ORDERED=1` routes native-only image
+  transfers, typed dispatches, ordinary compute and copies through existing
+  RPC 59. External backing, draw pools, inline roots, explicit barriers,
+  timestamp writes and enhanced barriers stay synchronous. MVP rejects
+  the new flag until integrated qualification. Metadata-only submissions
+  preserve previous pending queue tickets instead of falsely clearing them.
+- CPU policy matrix exercises all 256 boolean combinations and 128 image
+  op values; synthetic Vulkan fixture verifies both copy/compute orderings
+  and serialized image-readback fallback with actual computed bytes.
+- Default behavior unchanged except ticket preservation. Guest execution
+  and physical mixed-queue execution require separate acceptance.

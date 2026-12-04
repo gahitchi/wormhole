@@ -35,6 +35,9 @@ jobs:
       - name: Guest provider and fixture compilation
         run: |
           mkdir -p /tmp/wh-build
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
+          /tmp/wh-build/ordered-async-policy | tee /tmp/wh-guest-async-policy.log
+          grep -Fx "CORE GUEST_ASYNC_POLICY PASS image_ops=128 combinations=256" /tmp/wh-guest-async-policy.log
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
       - name: Software Vulkan raster rendering
@@ -76,6 +79,8 @@ jobs:
           grep -Fx "CORE ASYNC_IMAGES PASS submissions=2 copies=3 bytes=256 independent=256 invalid=1" /tmp/wh-core-async-images.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-descriptor-async.log
           grep -Fx "CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128" /tmp/wh-core-descriptor-async.log
+          WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-mixed-lane.log
+          grep -Fx "CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64" /tmp/wh-core-mixed-lane.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_reclamation_vulkan -- --ignored --nocapture | tee /tmp/wh-core-reclaim.log
           grep -Fx "CORE ASYNC_RECLAIM PASS image_retirement=1 pressure_reclaim=1 independent_allocation=1 bytes=512" /tmp/wh-core-reclaim.log
           WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_parallel_copy_join_vulkan -- --ignored --nocapture | tee /tmp/wh-core-copy-join.log
@@ -110,6 +115,8 @@ jobs:
             /tmp/wh-core-retirement-order.log
             /tmp/wh-core-async-images.log
             /tmp/wh-core-descriptor-async.log
+            /tmp/wh-core-mixed-lane.log
+            /tmp/wh-guest-async-policy.log
             /tmp/wh-core-reclaim.log
             /tmp/wh-core-copy-join.log
             /tmp/wh-core-managed.log
