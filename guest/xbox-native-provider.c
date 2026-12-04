@@ -1109,7 +1109,7 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_info2(D3D12_RES
         if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))fprintf(stderr,"V07 INFO2_ITEM index=%u dim=%u width=%llu height=%u depth=%u mips=%u format=%u layout=%u samples=%u flags=%08x requested=%llu offset=%llu size=%llu alignment=%llu\n",i,(unsigned)v.Dimension,(unsigned long long)v.Width,v.Height,(unsigned)v.DepthOrArraySize,(unsigned)v.MipLevels,(unsigned)v.Format,(unsigned)v.Layout,v.SampleDesc.Count,(unsigned)v.Flags,(unsigned long long)v.Alignment,(unsigned long long)placements[i].Offset,(unsigned long long)placements[i].SizeInBytes,(unsigned long long)placements[i].Alignment);
     }
     uint64_t total;
-    if(!wh_resource_finish(end,maximum,&total)){allocation_rejected("info2_aggregate_overflow",visible,count,NULL,0);return out;
+    if(!wh_resource_finish(end,maximum,&total)){allocation_rejected("info2_aggregate_overflow",visible,count,NULL,0);return out;}
     if(details)memcpy(details,placements,count*sizeof(*details));
     *out=(D3D12_RESOURCE_ALLOCATION_INFO){total,maximum};
     fprintf(stderr,"V07 INFO2_ADMITTED count=%u details=%u size=%llu alignment=%llu\n",count,(unsigned)(details!=NULL),(unsigned long long)total,(unsigned long long)maximum);fflush(stderr);
