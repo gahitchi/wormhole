@@ -792,12 +792,64 @@ static int base_control(Factory create){
     puts("V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2");
     return 0;
 }
+/* Independent retail Device11 addressed attachment and SRV control.
+ * The record is a GFX10 T# key, not the Vulkan component mapping. */
+typedef HRESULT (WINAPI *NativeColorPlaceLayout)(void *,UINT64,const D3D12_RESOURCE_DESC *,UINT,const D3D12_CLEAR_VALUE *,const GUID *,void **);
+typedef void (WINAPI *NativeColorSrv)(void *,void *,const D3D12_SHADER_RESOURCE_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+static int native_color_srv_control(Factory create){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
+    void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
+    for(unsigned i=0;i<2;i++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=i?1280:3840,.Height=i?720:2160,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=i?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_A8_UNORM,
+            .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags=(D3D12_RESOURCE_FLAGS)(i?0x00c00001u:0x00300001u)};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes==(i?7864320u:8388608u)&&info.Alignment==65536);
+        void *base=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(base&&((uintptr_t)base%info.Alignment)==0);
+        void *image=NULL,*heap=NULL;
+        CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,6,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=3};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+        D3D12_CPU_DESCRIPTOR_HANDLE h={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        CHECK(h.ptr);
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+        NativeColorSrv srv=METHOD(dev,18,NativeColorSrv);
+        srv(dev,image,&sd,h);
+        uint32_t first[8];memcpy(first,(const void *)h.ptr,sizeof(first));
+        CHECK(first[0]&&((first[1]>>20)&511)==(i?71u:1u));
+        CHECK((first[3]>>28)==9&&(first[3]&4095)==(i?(4u|(5u<<3)|(6u<<6)|(7u<<9)):(4u<<9)));
+        D3D12_CPU_DESCRIPTOR_HANDLE h2={.ptr=h.ptr+32};
+        srv(dev,image,&sd,h2);
+        CHECK(!memcmp(first,(const void *)h2.ptr,sizeof(first)));
+        sd.Shader4ComponentMapping=0x1000u|3u|(4u<<3)|(5u<<6)|(3u<<9);
+        D3D12_CPU_DESCRIPTOR_HANDLE h3={.ptr=h.ptr+64};
+        srv(dev,image,&sd,h3);
+        uint32_t custom[8];memcpy(custom,(const void *)h3.ptr,sizeof(custom));
+        UINT a=i?7u:4u;
+        CHECK(custom[0]==first[0]&&(custom[3]&4095)==(a|(1u<<6)|(a<<9)));
+        CHECK(memcmp(first,custom,sizeof(first)));
+        CHECK(!METHOD(heap,2,Release)(heap));
+        CHECK(!METHOD(image,2,Release)(image));
+        CHECK(VirtualFree(base,0,MEM_RELEASE));
+        printf("V07 NATIVE_COLOR_SRV PASS format=%u addressed=1 default=1 custom=1 reuse=1\n",(unsigned)rd.Format);
+    }
+    CHECK(!METHOD(dev,2,Release)(dev));
+    FreeLibrary(xm);
+    puts("V07 NATIVE_COLOR_SRV CONTROL PASS formats=2 addressed=2 views=4 reuse=2");
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
     ConfigureVm configure=(ConfigureVm)(Slot)GetProcAddress(dll,"D3D12ConfigureVirtualMemoryX");
     uint32_t vm[8]={0,1};
     CHECK(create&&configure&&configure(vm)==(HRESULT)0x10000000);
+    if(getenv("WORMHOLE_TEST_NATIVE_COLOR_SRV"))return native_color_srv_control(create);
     if(getenv("WORMHOLE_TEST_TIMESTAMP_BASE"))return base_control(create);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
     void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
