@@ -2504,6 +2504,101 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
     Ok(())
 }
 
+/// Exercise the same native pipeline state builder with real vertex and
+/// instance-rate bindings and an indexed draw. No guest ABI is inferred.
+pub(crate) fn qualify_vertex_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,family:u32,queue:vk::Queue,
+    vs:&[u32],ps:&[u32])->Result<()>{
+    use crate::vertex_input::{Layout,Binding,Attribute,View,Draw};
+    if !raster_inventory(vs,0)?.bindings.is_empty()||!raster_inventory(ps,4)?.bindings.is_empty(){return Err("unexpected vertex control descriptors".into());}
+    let props=unsafe{instance.get_physical_device_properties(physical)};
+    let bs=[Binding{slot:0,stride:12,per_instance:false},Binding{slot:1,stride:8,per_instance:true}];
+    let attrs=[Attribute{location:0,slot:0,offset:0,dxgi:16},Attribute{location:1,slot:0,offset:8,dxgi:28},
+        Attribute{location:2,slot:1,offset:0,dxgi:16}];
+    let support=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER);
+    let input=Layout::new(&bs,&attrs,&props.limits,support)?;
+    crate::stage_interface::link_raster_vertex_attachment(vs,ps,28,Some(&input))?;
+    let wrong_attrs=[Attribute{dxgi:17,..attrs[0]},attrs[1],attrs[2]];
+    let wrong=Layout::new(&bs,&wrong_attrs,&props.limits,|_|true)?;
+    if crate::stage_interface::link_raster_vertex_attachment(vs,ps,28,Some(&wrong)).is_ok()||
+        crate::stage_interface::link_raster_attachment(vs,ps,28).is_ok(){return Err("vertex input linkage negative accepted".into());}
+    let views=[View{slot:0,offset:12,bytes:48,buffer_bytes:60},View{slot:1,offset:8,bytes:16,buffer_bytes:24}];
+    let draw=Draw{first_vertex:0,vertices:4,first_instance:0,instances:2};
+    let ranges=input.ranges(&views,draw)?;
+    if ranges[&0]!=(12,60)||ranges[&1]!=(8,24)||input.ranges(&[View{bytes:47,..views[0]},views[1]],draw).is_ok(){
+        return Err("vertex range contract".into());
+    }
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
+    let mut r=Resources::new(d,memory,HeapLimits::new(caps),PlacementMode::Default);
+    let layout=r.layout(&[],&[])?;
+    let vs=r.shader(vs)?;let ps=r.shader(ps)?;
+    let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
+    let pipeline=RetailRaster::create_variant_with_input(instance,physical,d,r.cache,layout,&stages,
+        RetailRasterKey::legacy(28,0),Some(&input),crate::vertex_input::topology(4)?)?;
+    r.pipelines.push(pipeline);
+    let v=r.staging_usage(60,vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    let i=r.staging_usage(24,vk::BufferUsageFlags::VERTEX_BUFFER)?;
+    let indices=r.staging_usage(16,vk::BufferUsageFlags::INDEX_BUFFER)?;
+    let readback=r.staging(256)?;let (image,view)=r.color_image(8,8)?;
+    let mut vertices=vec![0u8;12];
+    for (x,y) in [(-1f32,-1f32),(0.,-1.),(-1.,1.),(0.,1.)]{
+        vertices.extend(x.to_le_bytes());vertices.extend(y.to_le_bytes());vertices.extend([255,0,0,255]);
+    }
+    let mut offsets=vec![0u8;8];
+    for f in [0f32,0.,1.,0.]{offsets.extend(f.to_le_bytes());}
+    let index_bytes=[99u16,99,0,1,2,2,1,3].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+    for (b,data) in [(v,&vertices),(i,&offsets),(indices,&index_bytes)]{
+        unsafe{let p=d.map_memory(b.memory,0,b.size,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(data.as_ptr(),p.cast::<u8>(),data.len());d.unmap_memory(b.memory);}
+    }
+    let pool=unsafe{d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family),None)?};r.command_pool=pool;
+    let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool)
+        .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+    let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width:8,height:8}};
+    let viewport=[vk::Viewport{x:0.,y:8.,width:8.,height:-8.,min_depth:0.,max_depth:1.}];
+    let color=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
+        .clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:[0.,0.,1.,1.]}})];
+    let to_color=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::NONE)
+        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT).dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+        .old_layout(vk::ImageLayout::UNDEFINED).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(image).subresource_range(color_range())];
+    let to_copy=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY)
+        .dst_access_mask(vk::AccessFlags2::TRANSFER_READ).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+        .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(image).subresource_range(color_range())];
+    let copy=[vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(vk::Extent3D{width:8,height:8,depth:1})];
+    unsafe{
+        d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default())?;
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_color));
+        d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&color));
+        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
+        d.cmd_set_viewport(cb,0,&viewport);d.cmd_set_scissor(cb,0,&[rect]);
+        d.cmd_bind_vertex_buffers(cb,0,&[v.handle,i.handle],&[views[0].offset,views[1].offset]);
+        d.cmd_bind_index_buffer(cb,indices.handle,4,vk::IndexType::UINT16);
+        d.cmd_draw_indexed(cb,6,2,0,0,0);
+        d.cmd_end_rendering(cb);
+        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_copy));
+        d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,readback.handle,&copy);
+    }
+    global_barrier(d,cb);
+    unsafe{
+        d.end_command_buffer(cb)?;
+        let commands=[cb];let submits=[vk::SubmitInfo::default().command_buffers(&commands)];
+        r.submitted=true;d.queue_submit(queue,&submits,vk::Fence::null())?;d.queue_wait_idle(queue)?;r.submitted=false;
+        let p=d.map_memory(readback.memory,0,256,vk::MemoryMapFlags::empty())?;
+        let valid=std::slice::from_raw_parts(p.cast::<u8>(),256).chunks_exact(4).enumerate()
+            .all(|(index,rgba)|rgba==if index%8<4{[255,0,0,255]}else{[0,255,0,255]});
+        d.unmap_memory(readback.memory);
+        if !valid{return Err("vertex/indexed control pixel mismatch".into());}
+    }
+    println!("P1 VERTEX_INPUT_WIRE PASS draws=1 instances=2 pixels=64 negatives=3");
+    Ok(())
+}
+
 #[cfg(test)]
 mod retail_raster_tests{
     use super::*;
