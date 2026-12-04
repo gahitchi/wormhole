@@ -1648,12 +1648,16 @@ impl Store{
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
         let flags=flags.unwrap_or(1|8);
         if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
-        if !line&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
+        let general_plane=if dimension==Plane&&layers==1&&samples==1{
+            crate::retail_format::native_plane_usage(dxgi,flags,width,height)
+        }else{None};
+        if general_plane.is_none()&&!line&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
             ((flags!=0&&!(dxgi==2&&flags==4&&dimension==Plane&&layers==1&&samples==1))||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|if volume{f.single_tile(width,height)}else{f.small_native(width,height)})){return Err(Error::Invalid);}
         if flags&!13!=0||flags==8{return Err(Error::Invalid);}
         if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
         if flags&4!=0{usage|=vk::ImageUsageFlags::STORAGE;features|=vk::FormatFeatureFlags::STORAGE_IMAGE;}
         if flags&8==0{usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+        if let Some((u,f))=general_plane{usage=u;features=f;}
         // Metadata queries create only a temporary unbound VkImage. They
         // must not inherit the deliberately small allocation smoke profile.
         let limit=if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048};
