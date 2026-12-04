@@ -170,3 +170,16 @@ from rejected streams. These are diagnostic changes, not permission to
 execute invalid streams. The actual terminating allocation request has
 format 19, flags 0x80300006 (depth/stencil plus UAV low bits and unverified
 console modifiers); no depth UAV or console metadata semantics are inferred.
+
+## Original corpus result: decoder and metadata separation
+
+The physical capture produced 44 unique stage containers (42 compute, one
+vertex, one pixel). The strict helper rejected all 42 compute containers;
+all 12 graphics architecture/wave decoding attempts failed exact coverage.
+The analyzer now retains bounded helper stderr and counts rejection reasons.
+The optional diagnostic-only helper mode preserves structural checks and
+executable/data separation but reports unresolved compute launch metadata
+rather than suppressing structurally extracted instructions. The ordinary
+helper invocation remains strict. Diagnostic analysis cannot translate or
+admit a package, and never reports runtime success. These are source changes,
+not confirmation that any of the 42 original shaders can now be executed.

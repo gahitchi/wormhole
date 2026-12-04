@@ -169,9 +169,15 @@ def variants(role,blob,temp,args):
         binary_hash=helper_identity(args.xdat_helper,args.xdat_receipt)
         src=temp/"input.dxbc";src.write_bytes(blob)
         target=temp/"decoded"
-        proc=subprocess.run([str(args.xdat_helper),str(src),str(target)],stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,timeout=60)
-        require(proc.returncode==0,"pinned XDAT container decoder rejected input")
+        command=[str(args.xdat_helper),str(src),str(target)]
+        if args.diagnose_metadata:command.append("--diagnose-metadata")
+        proc=subprocess.run(command,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+        if proc.returncode:
+            # Keep the actual helper error rather than collapsing all structural
+            # and metadata failures into one generic container rejection.
+            error=proc.stderr.decode("utf-8",errors="replace").strip().splitlines()
+            detail=error[-1][:512] if error else "no diagnostic emitted"
+            raise RuntimeError(f"XDAT helper exit={proc.returncode}: {detail}")
         manifest=json.loads(bounded(target/"manifest.json",1024*1024))
         require(manifest.get("stage")==ROLE_STAGE[role] and 0<len(manifest.get("variants",[]))<=128,
                 "XDAT stage or variant mismatch")
@@ -182,7 +188,9 @@ def variants(role,blob,temp,args):
             require(len(code)==v["isa_bytes"] and len(code)%4==0,"XDAT exact ISA extent")
             out.append((code,w,dict(container="XDAT",variant=i,layout=v["layout"],slot=v["slot"],
                                     isa_bytes=v["isa_bytes"],data_bytes=v["data_bytes"],
-                                    helper_sha256=binary_hash)))
+                                    helper_sha256=binary_hash,diagnostic_only=manifest.get("diagnostic_only",False),
+                                    metadata_issues=manifest.get("metadata_issues",[]),psv_threads=manifest.get("psv_threads"),
+                                    fssm_threads=v.get("threads"),lds_bytes=v.get("lds_bytes"))))
         return out
     native=[p[tag] for tag in (b"FSPX",b"ACCC") if tag in p and p[tag].startswith(b"FSPX")]
     require(len(native)==1,"no unique supported native code section")
@@ -207,7 +215,10 @@ for a,b in zip(actual,raw):
 n=invalid if isinstance(invalid,int) else len(invalid)
 exact=not invalid and bool(listing.strip()) and actual==raw
 if exact:pathlib.Path(sys.argv[5]).write_text(listing)
-print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,instructions=len(enc))))"""
+# Byte offsets/counts are evidence; no original instruction bytes are printed.
+print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,
+                      first_mismatch_offset=None if actual==raw else prefix,
+                      instructions=len(enc))))"""
 
 def probe(upstream,code,mcpu,wave,work):
     src=work/"code.bin";src.write_bytes(code)
@@ -267,10 +278,12 @@ def main():
     p.add_argument("--scan-pe-dir",type=Path,action="append",default=[],help="scan top-level EXE/DLL files in an explicitly selected local game directory")
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
+    p.add_argument("--diagnose-metadata",action="store_true",help="use diagnostic helper to extract structurally verified code despite unresolved compute launch metadata")
     p.add_argument("--limit",type=int,default=128)
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
     require(1<=a.limit<=4096,"invalid corpus limit")
+    require(not(a.diagnose_metadata and a.translate),"diagnostic metadata extraction is not a translation admission path")
     require(a.capture or a.guest_capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) for h in a.expect_sha),"invalid expected SHA-256")
     a.source=a.source.resolve(strict=True)
@@ -369,6 +382,8 @@ def main():
                             row["attempts"].append(attempt)
             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
                 row["failure"]="container_decode_rejected";row["error"]=str(exc);families[row["failure"]]+=1
+                if row["error"].startswith("XDAT helper exit="):
+                    families["helper: "+row["error"][:512]]+=1
             rows.append(row)
             print(json.dumps(row,separators=(",",":")),flush=True)
             # Do not keep multiple proprietary ISA/listing/module copies.
@@ -378,13 +393,14 @@ def main():
     report=dict(scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
+                diagnostic_only=a.diagnose_metadata,
                 exact_decode_attempts=sum(a.get("exact",False) for a in attempts),
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
                 direct_title_scan=scan_summary,guest_capture_census=dict(guest_census),failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
                 gameplay_verified=False,shaders=rows)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
-    return 0 if all(not r.get("failure") and any(a.get("exact") for a in r["attempts"]) for r in rows) and len(rows)==len(corpus) else 1
+    return 0 if not a.diagnose_metadata and all(not r.get("failure") and any(a.get("exact") for a in r["attempts"]) for r in rows) and len(rows)==len(corpus) else 1
 
 if __name__=="__main__":
     raise SystemExit(main())

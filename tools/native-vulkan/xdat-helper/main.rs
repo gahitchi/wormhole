@@ -38,6 +38,9 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args=std::env::args_os().skip(1);
     let input=PathBuf::from(args.next().ok_or("INPUT.dxbc OUTPUT_DIRECTORY required")?);
     let out=PathBuf::from(args.next().ok_or("OUTPUT_DIRECTORY required")?);
+    // Diagnostic extraction is explicit and never selected by the runtime JIT.
+    // Structural bounds and native code/data separation remain mandatory.
+    let diagnostic=match args.next(){None=>false,Some(v) if v=="--diagnose-metadata"=>true,_=>return Err("unknown option".into())};
     if args.next().is_some()||out.exists(){return Err("unexpected arguments or existing output".into());}
     let mut bytes=Vec::new();File::open(input)?.take(MAX_INPUT+1).read_to_end(&mut bytes)?;
     if bytes.len() as u64>MAX_INPUT||u32_at(&bytes,20)?!=1||u32_at(&bytes,24)? as usize!=bytes.len()||u32_at(&bytes,28)?>4096{return Err("DXBC envelope or budget".into());}
@@ -52,6 +55,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let programs=xdat::programs(&dxil[24..])?;
     if programs.len()>128{return Err("variant count budget".into());}
     let mut results=Vec::with_capacity(programs.len());let mut used=0usize;
+    let mut issues:Vec<&str>=Vec::new();
     for b in &programs{
         let (layout,slot)=inspect_record(b)?;
         let p=fssm::decode(b)?;
@@ -59,8 +63,11 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
         if used>MAX_OUTPUT||p.isa.is_empty()||!p.isa_data.starts_with(&p.isa){return Err("decoded code budget or identity".into());}
         let threads=if stage==5&&layout==6&&slot==11{
             let [_,x,y,z]=p.preamble;
-            if x==0||y==0||z==0||x.checked_mul(y).and_then(|n|n.checked_mul(z)).filter(|&n|n<=1024).is_none(){return Err("invalid compute preamble dimensions".into());}
-            Some([x,y,z])
+            if x==0||y==0||z==0||x.checked_mul(y).and_then(|n|n.checked_mul(z)).filter(|&n|n<=1024).is_none(){
+                if !diagnostic{return Err("invalid compute preamble dimensions".into());}
+                issues.push("invalid_compute_preamble_dimensions");
+                None
+            }else{Some([x,y,z])}
         }else{None};
         let lds=fssm::compute_lds_bytes(b);
         results.push((p,layout,slot,threads,lds));
@@ -68,18 +75,34 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     // Compare explicit PSV0 launch metadata against each decoded compute
     // variant. Do not select one based on shader name or directory order.
     let mut psv=dxbc.chunks.iter().filter(|c|&c.fourcc==b"PSV0");
+    let mut psv_threads=None;
     if let Some(c)=psv.next(){
         if psv.next().is_some(){return Err("duplicate PSV0 part".into());}
         let body=range(&bytes,c.offset as u64,c.size as u64)?;
         if stage==5{
-            let t=tuxbox_dxbc::compute_threads(body).ok_or("invalid compute PSV0")?;
-            if results.iter().any(|r|r.3!=Some(t)){return Err("conflicting PSV0 and FSSM workgroup dimensions".into());}
+            psv_threads=tuxbox_dxbc::compute_threads(body);
+            match psv_threads{
+                None=>{
+                    if !diagnostic{return Err("invalid compute PSV0".into());}
+                    issues.push("invalid_compute_psv0");
+                }
+                Some(t) if results.iter().any(|r|r.3!=Some(t))=>{
+                    if !diagnostic{return Err("conflicting PSV0 and FSSM workgroup dimensions".into());}
+                    issues.push("conflicting_psv0_fssm_dimensions");
+                }
+                Some(_)=>{}
+            }
         }
     }
     // All parsing happens before output publication. CLI wrapper uses a
     // private temporary directory and atomically renames the final package.
     fs::create_dir(&out)?;
-    let mut manifest=format!("{{\"stage\":{stage},\"variants\":[");
+    if diagnostic&&stage==5&&psv_threads.is_none(){issues.push("compute_psv0_threads_unverified");}
+    if diagnostic&&stage==5&&results.iter().any(|r|r.3.is_none()){issues.push("compute_fssm_threads_unverified");}
+    issues.sort_unstable();issues.dedup();
+    let t=psv_threads.map(|t|format!("{t:?}")).unwrap_or_else(||"null".into());
+    let issues_json=issues.iter().map(|s|format!("\"{s}\"")).collect::<Vec<_>>().join(",");
+    let mut manifest=format!("{{\"stage\":{stage},\"diagnostic_only\":{diagnostic},\"psv_threads\":{t},\"metadata_issues\":[{issues_json}],\"variants\":[");
     for (i,(p,layout,slot,threads,lds)) in results.iter().enumerate(){
         fs::write(out.join(format!("{i}.isa.bin")),&p.isa)?;
         fs::write(out.join(format!("{i}.data.bin")),&p.isa_data)?;
