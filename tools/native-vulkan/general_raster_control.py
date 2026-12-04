@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Synthetic shader inputs; no game data required."""
 import argparse
+import json
 import pathlib
 import struct
 import subprocess
@@ -49,6 +50,8 @@ def main():
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     host = str(args.host.resolve())
+    receipts = []
+    negatives = 0
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
         directory.mkdir()
@@ -57,7 +60,35 @@ def main():
         ps = compile_module(directory, "control.frag", PS)
         ps2 = compile_module(directory, "alternate.frag", PS2)
         command = [host, "--general-raster-control", str(root), str(vs), str(ps), str(ps2)]
-        subprocess.run(command, check=True, timeout=120)
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                text=True, timeout=120)
+        print(result.stdout, end="", flush=True)
+        (directory / "render.log").write_text(result.stdout)
+        if result.returncode:
+            raise RuntimeError(f"raster child failed: {result.returncode}")
+        lines = [line.strip() for line in result.stdout.splitlines()]
+        expected = [
+            f"V07 GENERAL_RASTER_BINDINGS set={space} binding={register}",
+            "V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448",
+            "V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0",
+        ]
+        for marker in expected:
+            if lines.count(marker) != 1:
+                raise RuntimeError(f"expected exactly one marker: {marker!r}; got {lines.count(marker)}")
+        cases = [
+            (0, 0, 15, False, False), (1, 0, 0, False, False),
+            (2, 0, 1, False, False), (3, 0, 15, False, True),
+            (4, 0, 15, True, False), (5, 0, 15, False, False),
+            (6, 1, 15, False, False),
+        ]
+        for case, family, mask, clip, blend in cases:
+            marker = (f"V07 GENERAL_RASTER_DRAW PASS case={case} family={family} "
+                      f"mask={mask} clip={str(clip).lower()} blend={str(blend).lower()} pixels=64")
+            if lines.count(marker) != 1:
+                raise RuntimeError(f"missing or repeated draw evidence: {marker}")
+        if sum(line.startswith("V07 GENERAL_RASTER_DRAW PASS ") for line in lines) != 7:
+            raise RuntimeError("unexpected draw marker count")
+        receipts.append(dict(space=space, register=register, draws=7, pixels=448, validation_errors=0))
         if space == 3:
             bad = compile_module(directory, "mismatch.frag",
                 PS.replace("in vec4 value", "in vec3 value").replace("color = value;", "color = vec4(value,1);"))
@@ -71,7 +102,15 @@ def main():
             if mismatch.returncode == 0 or "retail vertex root SRV mismatch" not in mismatch.stdout:
                 raise RuntimeError(f"root mismatch not rejected as expected:\n{mismatch.stdout}")
             root_file(directory, space, register)
+            negatives = 2
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
+    if len(receipts) != 3 or negatives != 2:
+        raise RuntimeError("incomplete matrix")
+    report = dict(scope="synthetic_vulkan_raster_matrix", coordinates=receipts,
+                  families_per_coordinate=2, draws=sum(r["draws"] for r in receipts),
+                  pixels=sum(r["pixels"] for r in receipts), negatives=negatives,
+                  validation_errors=sum(r["validation_errors"] for r in receipts))
+    (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
 
 if __name__ == "__main__":
