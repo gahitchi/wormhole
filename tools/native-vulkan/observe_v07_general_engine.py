@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import runpy
 from types import SimpleNamespace
 
@@ -37,6 +38,17 @@ def verified(p, expected):
 
 def load(p):
     return json.loads(p.read_text())
+
+def write_observer_instance(observer, script):
+    # The observer's sibling modules resolve relative to __file__. Keep
+    # that directory, but never reuse a generated filename across runs.
+    compile(script, str(observer), "exec")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8",
+            prefix="observe_v07_general_engine_", suffix=".py",
+            dir=observer.parent, delete=False) as f:
+        target=Path(f.name)
+        f.write(script)
+    return target
 
 def replace_host(source, replacement):
     # Replace precisely the existing observer's host expression, not a string
@@ -301,9 +313,7 @@ def main():
 '''
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
-    target=observer.with_name("observe_v07_general_engine_"+out.name.replace(".","_")+".py")
-    compile(script,str(target),"exec")
-    with target.open("x") as f: f.write(script)
+    target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]
     subprocess.run(argv+["--check-inputs"],check=True)

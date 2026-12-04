@@ -29,4 +29,29 @@ class ReceiptChecks(unittest.TestCase):
         for bad in (dict(r,jit_translation_verified=True),dict(r,validation_errors=1),dict(r,pixels=0)):
             with self.assertRaises(RuntimeError):receipt.validate_raster(bad)
 
+class ObserverInstanceChecks(unittest.TestCase):
+    def test_repeated_generation_preserves_previous_observers(self):
+        import tempfile
+        from pathlib import Path
+        from observe_v07_general_engine import write_observer_instance
+        with tempfile.TemporaryDirectory() as directory:
+            root=Path(directory)
+            prior=root/"observe_prior.py"
+            prior.write_text("x=0\n")
+            existing=root/"observe_v07_general_engine_integration.py"
+            existing.write_text("x=42\n")
+            a=write_observer_instance(prior,"x=1\n")
+            b=write_observer_instance(prior,"x=2\n")
+            self.assertNotEqual(a,b)
+            self.assertEqual(a.parent,root)
+            self.assertEqual(b.parent,root)
+            self.assertEqual(a.read_text(),"x=1\n")
+            self.assertEqual(b.read_text(),"x=2\n")
+            self.assertEqual(prior.read_text(),"x=0\n")
+            self.assertEqual(existing.read_text(),"x=42\n")
+            before=set(root.iterdir())
+            with self.assertRaises(SyntaxError):
+                write_observer_instance(prior,"if")
+            self.assertEqual(set(root.iterdir()),before)
+
 if __name__=="__main__":unittest.main()
