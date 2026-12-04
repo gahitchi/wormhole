@@ -103,6 +103,87 @@ pub fn topology(value:u32)->Result<vk::PrimitiveTopology>{
         3=>vk::PrimitiveTopology::LINE_STRIP,4=>vk::PrimitiveTopology::TRIANGLE_LIST,
         5=>vk::PrimitiveTopology::TRIANGLE_STRIP,_=>return Err("unsupported primitive topology".into())})
 }
+/// Explicit translated locations, never an inferred semantic ordinal.
+/// Fixed strides form part of the pipeline-family identity.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct Spec{pub topology:u32,pub bindings:Vec<Binding>,pub attributes:Vec<Attribute>}
+impl Spec{
+    pub fn decode(data:&[u8])->Result<Self>{
+        if data.len()<12{return Err("truncated input layout".into());}
+        let at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let topology=at(0);let nb=at(4) as usize;let na=at(8) as usize;
+        if nb==0||na==0||nb>32||na>32||data.len()!=12+12*nb+16*na{return Err("invalid input layout extent".into());}
+        self::topology(topology)?;
+        let mut bindings=Vec::with_capacity(nb);let mut attributes=Vec::with_capacity(na);
+        for i in 0..nb{
+            let p=12+12*i;let rate=at(p+8);
+            if rate>1{return Err("unsupported input divisor".into());}
+            bindings.push(Binding{slot:at(p),stride:at(p+4),per_instance:rate==1});
+        }
+        for i in 0..na{
+            let p=12+12*nb+16*i;
+            attributes.push(Attribute{location:at(p),slot:at(p+4),offset:at(p+8),dxgi:at(p+12)});
+        }
+        bindings.sort_by_key(|b|b.slot);attributes.sort_by_key(|a|a.location);
+        Ok(Self{topology,bindings,attributes})
+    }
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct ResourceView{pub slot:u32,pub resource:u64,pub offset:u64,pub bytes:u64}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub struct IndexView{pub resource:u64,pub offset:u64,pub bytes:u64,pub dxgi:u32}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub struct DrawRequest{
+    pub image:u64,pub pipeline:u64,pub count:u32,pub instances:u32,pub first:u32,pub base_vertex:i32,
+    pub index:Option<IndexView>,pub vertices:Vec<ResourceView>,pub roots:Vec<(usize,u64,u64)>,
+}
+impl DrawRequest{
+    // Header 72 bytes: image/PSO, count/instances/first/baseVertex,
+    // vertex/root counts, index format/reserved, index resource/offset/size.
+    // Vertex rows: slot/reserved/resource/offset/size. Root rows:
+    // parameter/reserved/resource/offset. Exact length is mandatory.
+    pub fn decode(data:&[u8])->Result<Self>{
+        if data.len()<72{return Err("truncated input draw".into());}
+        let u32at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let u64at=|i:usize|u64::from_le_bytes(data[i..i+8].try_into().unwrap());
+        let nv=u32at(32) as usize;let nr=u32at(36) as usize;
+        if nv==0||nv>32||nr>32||data.len()!=72+32*nv+24*nr||u32at(44)!=0{return Err("input draw extent".into());}
+        let count=u32at(16);let instances=u32at(20);let first=u32at(24);let base_vertex=u32at(28) as i32;
+        if count==0||instances==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none(){
+            return Err("input draw workload".into());
+        }
+        let index=match u32at(40){
+            0 if u64at(48)==0&&u64at(56)==0&&u64at(64)==0&&base_vertex==0=>None,
+            dxgi @ (42|57) if u64at(48)!=0=>Some(IndexView{resource:u64at(48),offset:u64at(56),bytes:u64at(64),dxgi}),
+            _=>return Err("invalid index view".into()),
+        };
+        let mut vertices=Vec::with_capacity(nv);let mut roots=Vec::with_capacity(nr);
+        for i in 0..nv{
+            let p=72+32*i;
+            if u32at(p+4)!=0{return Err("vertex row reserved".into());}
+            vertices.push(ResourceView{slot:u32at(p),resource:u64at(p+8),offset:u64at(p+16),bytes:u64at(p+24)});
+        }
+        for i in 0..nr{
+            let p=72+32*nv+24*i;
+            if u32at(p+4)!=0||u32at(p)>=32{return Err("root row reserved or parameter".into());}
+            roots.push((u32at(p) as usize,u64at(p+8),u64at(p+16)));
+        }
+        Ok(Self{image:u64at(0),pipeline:u64at(8),count,instances,first,base_vertex,index,vertices,roots})
+    }
+}
+/// Validate the actual selected indices before recording a synchronous
+/// indexed draw. Primitive restart is disabled for this profile.
+pub fn index_bounds(data:&[u8],dxgi:u32,base:i32)->Result<(u32,u32)>{
+    let width=match dxgi{42=>4,57=>2,_=>return Err("unsupported index format".into())};
+    if data.is_empty()||data.len()%width!=0||data.len()/width>1048576{return Err("index extent".into());}
+    let mut min=u32::MAX;let mut max=0;
+    for bytes in data.chunks_exact(width){
+        let index=if width==2{u32::from(u16::from_le_bytes(bytes.try_into().unwrap()))}else{u32::from_le_bytes(bytes.try_into().unwrap())};
+        let adjusted=u32::try_from(i64::from(index)+i64::from(base)).map_err(|_|"index base overflow")?;
+        min=min.min(adjusted);max=max.max(adjusted);
+    }
+    Ok((min,max))
+}
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -110,6 +191,14 @@ mod tests{
     fn limits()->vk::PhysicalDeviceLimits{
         vk::PhysicalDeviceLimits{max_vertex_input_bindings:32,max_vertex_input_attributes:32,
             max_vertex_input_binding_stride:2048,max_vertex_input_attribute_offset:2047,..Default::default()}
+    }
+    #[test]fn index_bounds_checked(){
+        assert_eq!(index_bounds(&[2,0,9,0,4,0],57,-2).unwrap(),(0,7));
+        assert!(index_bounds(&[1,0],57,-2).is_err());
+        assert!(index_bounds(&[255;4],42,1).is_err());
+        assert!(index_bounds(&[0],57,0).is_err());
+        assert!(index_bounds(&[],42,0).is_err());
+        assert_eq!(index_bounds(&[0,0,0,0,7,0,0,0],42,3).unwrap(),(3,10));
     }
     #[test]fn format_registry(){
         let mut seen=BTreeSet::new();
