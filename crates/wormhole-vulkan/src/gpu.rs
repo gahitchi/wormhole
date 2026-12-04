@@ -2356,7 +2356,7 @@ impl RetailRaster{
         pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],
         buffers:&[(u32,vk::Buffer,u64)],index:Option<(vk::Buffer,u64,vk::IndexType,i32)>,
         count:u32,instances:u32,first:u32,first_instance:u32,initialized:bool,
-        depth:Option<(vk::ImageView,bool,u32)>){
+        depth:Option<(vk::ImageView,bool,Option<u32>)>){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
         let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2371,7 +2371,7 @@ impl RetailRaster{
             }
             d.cmd_begin_rendering(cb,&rendering);
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
-            if let Some((_,true,reference))=depth{d.cmd_set_stencil_reference(cb,vk::StencilFaceFlags::FRONT_AND_BACK,reference);}
+            if let Some((_,_,Some(reference)))=depth{d.cmd_set_stencil_reference(cb,vk::StencilFaceFlags::FRONT_AND_BACK,reference);}
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
             if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,0,sets,&[]);}
             for &(slot,buffer,offset) in buffers{d.cmd_bind_vertex_buffers(cb,slot,&[buffer],&[offset]);}
