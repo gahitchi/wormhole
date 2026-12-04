@@ -4292,7 +4292,8 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     AcquireSRWLockExclusive(&d->addressed_lock);
     if(linear_overlap(d,address,bytes,0)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
-        if(p->attachment_addressed&&address<p->guest_va+p->attachment_bytes&&p->guest_va<address+bytes){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
+        const uint64_t extent=p->attachment_addressed?p->attachment_bytes:(generic&&p->xg_addressed?p->xg_bytes:0);
+        if(extent&&address<p->guest_va+extent&&p->guest_va<address+bytes){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     }
     if(generic)for(Resource *p=d->addressed_buffers;p;p=p->addressed_next){
         if(address<p->guest_va+p->desc.Width&&p->guest_va<address+bytes){
