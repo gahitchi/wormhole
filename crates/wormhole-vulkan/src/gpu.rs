@@ -2251,8 +2251,8 @@ impl RetailRaster{
                             if !features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE){
                                 return Err("physical graphics storage image format unavailable".into());
                             }
-                        }else if shape.format!=0||shape.sampled_type!=1{
-                            return Err("graphics sampled image requires float profile".into());
+                        }else if shape.format!=0||!matches!(shape.sampled_type,1|2|3){
+                            return Err("graphics sampled image scalar or format unsupported".into());
                         }
                         if shapes.insert((b.set,b.binding),shape).is_some_and(|old|old!=shape){return Err("graphics image shape mismatch across stages".into());}
                     }

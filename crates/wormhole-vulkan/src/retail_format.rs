@@ -49,6 +49,14 @@ pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
     Some((usage,features))
 }
+/// Match the sampled scalar of a native typed image independently of
+/// its render-target clear representation. Packed floating point RGB9E5
+/// can be sampled but has no supported clear or storage representation.
+pub(crate) fn graphics_sampled_class(format:vk::Format)->Option<u32>{
+    let f=ALL_FORMATS.iter().find(|f|f.typed.vk==format)?;
+    if let Some((signed,_))=integer_color(f.typed.dxgi){return Some(if signed{2}else{3});}
+    if f.float_clear||f.typed.dxgi==67{Some(1)}else{None}
+}
 /// Match an explicit SPIR-V Image Format and sampled scalar class to
 /// the exact registered Vulkan image format. No typeless aliases, swizzled
 /// packed storage, or formatless access. Enumerants: Khronos SPIR-V registry.
@@ -121,6 +129,13 @@ mod tests {
         assert!(native_plane_usage(42,4,1,0).is_none());
         assert!(native_plane_usage(27,0,1,1).is_none());
         assert!(native_plane_usage(55,0,1,1).is_none());
+    }
+    #[test] fn graphics_sampled_scalar_matches_typed_image(){
+        assert_eq!(graphics_sampled_class(vk::Format::R32G32_UINT),Some(3));
+        assert_eq!(graphics_sampled_class(vk::Format::R32G32_SINT),Some(2));
+        assert_eq!(graphics_sampled_class(vk::Format::R32G32_SFLOAT),Some(1));
+        assert_eq!(graphics_sampled_class(vk::Format::E5B9G9R9_UFLOAT_PACK32),Some(1));
+        assert_eq!(graphics_sampled_class(vk::Format::D32_SFLOAT),None);
     }
     #[test] fn graphics_storage_format_matches_registry_and_scalar(){
         assert_eq!(graphics_storage_format(35,3),Some(vk::Format::R32G32_UINT));

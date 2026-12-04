@@ -127,3 +127,12 @@ simultaneous descriptor/attachment access are rejected. A partial write does
 not falsely initialize a whole image. The original title observer counts
 completed storage-image draws separately. Existing synthetic rendering tests
 remain regression controls, not evidence that the game used this path.
+
+## Typed sampled-image scalar compatibility
+
+The same native image registry now admits signed/unsigned integer sampled
+images when reflection matches the actual Vulkan scalar class. Integer
+sampling is conservative: no linear filtering or static border sampler is
+permitted anywhere in the draw until shader-specific sampler pairing is
+proven. Native format sampling support is queried on the selected device.
+The title observer records completed integer-sampled draws separately.

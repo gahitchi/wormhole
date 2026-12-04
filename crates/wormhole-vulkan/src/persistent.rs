@@ -2976,6 +2976,11 @@ impl Store{
         let mut table_views=BTreeMap::new();
         let mut image_owners=BTreeMap::new();
         let mut storage_images=0usize;
+        let mut integer_samples=0usize;
+        // Static samplers may use float border colors. Dynamic samplers
+        // accept only repeat/mirror/clamp-to-edge. Without proven sampler
+        // pairing, conservatively exclude a static border for integer images.
+        let static_border=signature.static_samplers.iter().any(|s|s[1..4].contains(&4));
         for binding in raster.root_bindings(){
             let BindingLocation::Table{parameter,descriptor,..}=binding.source else{continue;};
             let &(id,offset,bytes)=table_rows.get(&(parameter,descriptor)).ok_or(Error::Invalid)?;
@@ -3015,15 +3020,19 @@ impl Store{
                         }
                         storage_images+=1;
                     }else{
-                    if shape.sampled_type!=1||!t.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
-                    // A float sampled image cannot bind an integer view.
-                    let supported=[28,29,26,10,24,41,61,87,91,16,34,35,54,56,65,67].into_iter()
-                        .any(|dxgi|crate::retail_format::info(dxgi).is_some_and(|f|f.typed.vk==t.format)&&crate::retail_format::float_color(dxgi));
-                    if !supported{return Err(Error::Invalid);}
-                    if linear&&
-                        !unsafe{self.instance.get_physical_device_format_properties(self.physical,t.format)}.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){
-                        return Err(Error::Invalid);
-                    }
+                        if !t.usage.contains(vk::ImageUsageFlags::SAMPLED)||
+                            crate::retail_format::graphics_sampled_class(t.format)!=Some(shape.sampled_type){
+                            return Err(Error::Invalid);
+                        }
+                        if shape.sampled_type!=1{
+                            if linear||static_border{return Err(Error::Invalid);}
+                            integer_samples+=1;
+                        }
+                        let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,t.format)}.optimal_tiling_features;
+                        if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
+                            (linear&&!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)){
+                            return Err(Error::Invalid);
+                        }
                     }
                     GraphicsView::Image{view:t.view,layout:vk::ImageLayout::GENERAL,usage:t.usage}
                 },
@@ -3087,6 +3096,7 @@ impl Store{
             let img=self.images.get_mut(&id).ok_or(Error::Backend)?;img.initialized=true;img.retail_drawn=true;
         }
         if storage_images>0{println!("V07 GRAPHICS_STORAGE_IMAGE_DRAW_COMPLETED descriptors={storage_images}");}
+        if integer_samples>0{println!("V07 GRAPHICS_INTEGER_SAMPLE_DRAW_COMPLETED descriptors={integer_samples}");}
         println!("P1 INPUT_DRAW_COMPLETED indexed={} instances={}",index.is_some(),request.instances);
         Ok(())
     }
