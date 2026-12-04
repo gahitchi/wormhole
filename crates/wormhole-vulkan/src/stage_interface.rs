@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Bounded VS/PS interface reflection for translated SPIR-V. A structural
 //! cross-stage gate, not a replacement for spirv-val or driver validation.
-//! Supports 32-bit scalar/vector location variables and built-in blocks.
-//! Matrices, user interface blocks, arrays and 64-bit locations are rejected
-//! explicitly until their location-consumption rules are implemented.
+//! Supports 32-bit scalar/vector variables, fixed arrays and float matrices
+//! between VS/PS, and built-in blocks. Aggregate locations are conservatively
+//! reserved in full for older Vulkan conformance versions. User interface
+//! blocks, specialization-sized arrays and 64-bit locations remain gated.
 use std::collections::{BTreeMap,BTreeSet};
 
 type Result<T> = std::result::Result<T,String>;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum Scalar { Float, Signed, Unsigned }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct Shape { scalar:Scalar, lanes:u32 }
+struct Shape { scalar:Scalar, lanes:u32, columns:u32, arrays:[u32;8], depth:usize, locations:u32 }
+impl Shape {
+    fn simple(scalar:Scalar,lanes:u32)->Self{Self{scalar,lanes,columns:1,arrays:[0;8],depth:0,locations:1}}
+    fn aggregate(self)->bool{self.columns>1||self.depth>0}
+}
 #[derive(Clone,Debug)]
-enum Type { Scalar(Scalar), Vector(u32,u32), Pointer(u32,u32), Struct(u32) }
+enum Type { Scalar(Scalar), Vector(u32,u32), Matrix(u32,u32), Array(u32,u32), Pointer(u32,u32), Struct(u32) }
 #[derive(Clone,Copy,Debug,Default)]
 struct Decoration { location:Option<u32>,component:Option<u32>,builtin:Option<u32>,index:Option<u32>,flat:bool }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -22,11 +27,45 @@ struct Interface {
     inputs:BTreeMap<(u32,u32),Variable>,
     outputs:BTreeMap<(u32,u32),Variable>,
 }
+// Resolve exact type identity and checked location consumption without
+// materializing array elements. Recursion is bounded even on cyclic input.
+fn interface_shape(types:&BTreeMap<u32,Type>,constants:&BTreeMap<u32,(u32,u32)>,base:u32,depth:usize)->Result<Shape>{
+    if depth>8{return Err("stage array nesting limit".into());}
+    match *types.get(&base).ok_or("unsupported stage interface type")?{
+        Type::Scalar(s)=>Ok(Shape::simple(s,1)),
+        Type::Vector(t,n) if (2..=4).contains(&n)=>{
+            let Some(Type::Scalar(s))=types.get(&t) else{return Err("unsupported vector component".into());};
+            Ok(Shape::simple(*s,n))
+        },
+        Type::Matrix(t,n) if (2..=4).contains(&n)=>{
+            let Some(Type::Vector(component,lanes))=types.get(&t) else{return Err("unsupported matrix column".into());};
+            if !(2..=4).contains(lanes)||!matches!(types.get(component),Some(Type::Scalar(Scalar::Float))){
+                return Err("unsupported matrix component".into());
+            }
+            let mut shape=Shape::simple(Scalar::Float,*lanes);
+            shape.columns=n;shape.locations=n;Ok(shape)
+        },
+        Type::Array(element,length)=>{
+            let &(ty,count)=constants.get(&length).ok_or("stage array length is not a literal 32-bit constant")?;
+            match types.get(&ty){
+                Some(Type::Scalar(Scalar::Unsigned)) if count>0=>{},
+                Some(Type::Scalar(Scalar::Signed)) if count>0&&count<=i32::MAX as u32=>{},
+                _=>return Err("invalid stage array length".into()),
+            }
+            let mut shape=interface_shape(types,constants,element,depth+1)?;
+            if shape.depth>=shape.arrays.len(){return Err("stage array nesting limit".into());}
+            shape.locations=shape.locations.checked_mul(count).filter(|n|*n<=4096).ok_or("stage array location limit")?;
+            shape.arrays[shape.depth]=count;shape.depth+=1;
+            Ok(shape)
+        },
+        _=>Err("unsupported stage interface shape".into()),
+    }
+}
 fn reflect(words:&[u32],model:u32)->Result<Interface>{
     if words.len()<5||words.len()>262144||words[0]!=0x07230203||
         words[3]==0||words[3]>1048576||words[4]!=0{return Err("invalid stage module header".into());}
     let id=|v:u32|v!=0&&v<words[3];
-    let mut types=BTreeMap::new();let mut vars=BTreeMap::new();
+    let mut types=BTreeMap::new();let mut vars=BTreeMap::new();let mut constants=BTreeMap::new();
     let mut decorations=BTreeMap::<u32,Decoration>::new();
     let mut member_builtins=BTreeSet::new();
     let mut entry=None;
@@ -50,8 +89,13 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
             21 if n==4&&a[2]==32&&a[3]<=1=>ty(a[1],Type::Scalar(if a[3]==0{Scalar::Unsigned}else{Scalar::Signed}))?,
             22 if n==3&&a[2]==32=>ty(a[1],Type::Scalar(Scalar::Float))?,
             23 if n==4=>ty(a[1],Type::Vector(a[2],a[3]))?,
+            24 if n==4=>ty(a[1],Type::Matrix(a[2],a[3]))?,
+            28 if n==4=>ty(a[1],Type::Array(a[2],a[3]))?,
             30 if n>=2=>ty(a[1],Type::Struct((n-2) as u32))?,
             32 if n==4=>ty(a[1],Type::Pointer(a[2],a[3]))?,
+            43 if n==4=>{
+                if !id(a[2])||constants.insert(a[2],(a[1],a[3])).is_some(){return Err("duplicate or invalid stage constant".into());}
+            },
             59 if n==4||n==5=>{
                 if !id(a[2])||vars.insert(a[2],(a[1],a[3])).is_some(){return Err("duplicate or invalid stage variable".into());}
             },
@@ -92,22 +136,22 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
             if d.location.is_none()&&*n>0&&(0..*n).all(|m|member_builtins.contains(&(base,m))){continue;}
             return Err("user interface blocks unsupported".into());
         }
-        let shape=match *base_type{
-            Type::Scalar(s)=>Shape{scalar:s,lanes:1},
-            Type::Vector(t,n) if (2..=4).contains(&n)=>{
-                let Some(Type::Scalar(s))=types.get(&t) else{return Err("unsupported vector component".into());};
-                Shape{scalar:*s,lanes:n}
-            },
-            _=>return Err("unsupported stage interface shape".into()),
-        };
+        let shape=interface_shape(&types,&constants,base,0)?;
         let location=d.location.ok_or("stage user variable missing location")?;
         let component=d.component.unwrap_or(0);
-        if location>=4096||component>=4||component+shape.lanes>4||d.index.unwrap_or(0)!=0{
+        let end=location.checked_add(shape.locations).filter(|n|*n<=4096).ok_or("stage location exceeds supported interface")?;
+        if component>=4||component+shape.lanes>4||d.index.unwrap_or(0)!=0||
+            (shape.aggregate()&&d.component.is_some()){
             return Err("stage location exceeds supported interface".into());
         }
         let side=usize::from(storage==3);
-        for lane in component..component+shape.lanes{
-            if !occupied[side].insert((location,lane)){return Err("overlapping stage location".into());}
+        // Older Vulkan versions can consume every component of aggregate
+        // locations; do not admit sharing even when newer drivers allow it.
+        for loc in location..end{
+            let lanes=if shape.aggregate(){0..4}else{component..component+shape.lanes};
+            for lane in lanes{
+                if !occupied[side].insert((loc,lane)){return Err("overlapping stage location".into());}
+            }
         }
         let dst=if storage==1{&mut result.inputs}else{&mut result.outputs};
         dst.insert((location,component),Variable{shape,flat:d.flat});
@@ -126,7 +170,7 @@ fn raster_output_class(vs:&[u32],ps:&[u32])->Result<Option<Scalar>>{
     }
     let mut class=None;
     for (&(location,_),output) in &p.outputs{
-        if location!=0||class.is_some_and(|c|c!=output.shape.scalar){
+        if location!=0||output.shape.aggregate()||class.is_some_and(|c|c!=output.shape.scalar){
             return Err("fragment output outside single color attachment contract".into());
         }
         class=Some(output.shape.scalar);
@@ -169,6 +213,55 @@ mod tests{
         op(&mut w,59,&[4,6,storage]);op(&mut w,71,&[6,30,location]);
         if flat{op(&mut w,71,&[6,14]);}
         w
+    }
+    // Structural fixtures: fixed arrays of vec2 or mat2, with optional
+    // second variable for collision tests. Driver validation is separate.
+    fn aggregate_stage(model:u32,storage:u32,location:u32,columns:u32,counts:&[u32],extra:Option<u32>)->Vec<u32>{
+        let mut w=vec![0x07230203,0x00010300,0,128,0];
+        let mut entry=vec![model,1,u32::from_le_bytes(*b"main"),0,6];
+        if extra.is_some(){entry.push(7);}
+        op(&mut w,15,&entry);
+        op(&mut w,22,&[2,32]);op(&mut w,23,&[3,2,2]);op(&mut w,21,&[8,32,0]);
+        let mut base=3;
+        if columns>1{op(&mut w,24,&[9,base,columns]);base=9;}
+        for (i,&count) in counts.iter().enumerate(){
+            let c=10+2*i as u32;op(&mut w,43,&[8,c,count]);
+            op(&mut w,28,&[c+1,base,c]);base=c+1;
+        }
+        op(&mut w,32,&[4,storage,base]);op(&mut w,59,&[4,6,storage]);
+        op(&mut w,71,&[6,30,location]);
+        if let Some(loc)=extra{
+            op(&mut w,32,&[5,storage,2]);op(&mut w,59,&[5,7,storage]);op(&mut w,71,&[7,30,loc]);
+        }
+        w
+    }
+    #[test]fn aggregate_stage_linkage(){
+        for columns in 1..=4{for counts in [&[][..],&[1][..],&[3][..],&[2,3][..]]{
+            let span=columns*counts.iter().product::<u32>();
+            let vs=aggregate_stage(0,3,7,columns,counts,None);
+            let ps=aggregate_stage(4,1,7,columns,counts,None);
+            assert!(link_raster_program(&vs,&ps).is_ok());
+            assert!(link_raster_program(&vs,&aggregate_stage(4,1,8,columns,counts,None)).is_err());
+            assert!(reflect(&aggregate_stage(0,3,4096-span,columns,counts,None),0).is_ok());
+            assert!(reflect(&aggregate_stage(0,3,4097-span,columns,counts,None),0).is_err());
+            assert!(reflect(&aggregate_stage(0,3,7,columns,counts,Some(7+span)),0).is_ok());
+            assert!(reflect(&aggregate_stage(0,3,7,columns,counts,Some(6+span)),0).is_err());
+        }}
+        let vs=aggregate_stage(0,3,0,2,&[3],None);
+        // Same occupied footprint does not imply matching type.
+        assert!(link_raster_program(&vs,&aggregate_stage(4,1,0,3,&[2],None)).is_err());
+        assert!(link_raster_program(&vs,&aggregate_stage(4,1,0,2,&[1,3],None)).is_err());
+        assert!(link_raster_program(&vs,&aggregate_stage(4,3,0,2,&[3],None)).is_err());
+        for counts in [&[0][..],&[4097][..],&[4096,4096][..],&[1;9][..]]{
+            assert!(reflect(&aggregate_stage(0,3,0,1,counts,None),0).is_err());
+        }
+        let mut bad=vs.clone();op(&mut bad,71,&[6,31,0]);assert!(reflect(&bad,0).is_err());
+        let mut bad=vs.clone();
+        let mut at=5;while at<bad.len(){let n=(bad[at]>>16) as usize;if bad[at]&65535==43{bad[at]=(bad[at]&!65535)|50;}at+=n;}
+        assert!(reflect(&bad,0).is_err());
+        let mut bad=aggregate_stage(0,3,0,1,&[2],None);
+        let mut at=5;while at<bad.len(){let n=(bad[at]>>16) as usize;if bad[at]&65535==28{bad[at+2]=bad[at+1];}at+=n;}
+        assert!(reflect(&bad,0).is_err());
     }
     #[test]fn raster_attachment_numeric_matrix(){
         let vs=stage(0,4,0,false,false);
