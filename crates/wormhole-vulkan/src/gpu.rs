@@ -2046,13 +2046,35 @@ impl Drop for PersistentCompute{fn drop(&mut self){unsafe{
 // constructor has no synthetic push constants. The GPU resources remain
 // isolated until the retail command encoder can supply real draw state.
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
-pub(crate) struct RetailRasterKey{pub color:u32,pub depth_stencil:u32}
+pub(crate) struct RetailRasterKey{
+    pub color:u32,pub depth_stencil:u32,pub depth_clip:bool,pub mask:u32,
+    // src, dst, op, src_alpha, dst_alpha, op_alpha. Disabled is None.
+    pub blend:Option<[u32;6]>,
+}
 impl RetailRasterKey{
+    pub(crate) fn legacy(color:u32,depth_stencil:u32)->Self{
+        Self{color,depth_stencil,depth_clip:false,mask:15,blend:None}
+    }
+    fn target(self)->Result<crate::graphics_state::BlendTarget>{
+        if self.mask&!15!=0{return Err("invalid retail write mask".into());}
+        let [src,dst,op,src_alpha,dst_alpha,op_alpha]=self.blend.unwrap_or([2,1,1,2,1,1]);
+        // The current draw encoder does not set blend constants or supply
+        // a second fragment output; those require a separate binding contract.
+        if self.blend.is_some()&&[src,dst,src_alpha,dst_alpha].iter().any(|n|*n>=14){
+            return Err("unsupported dynamic or dual-source blend factor".into());
+        }
+        let target=crate::graphics_state::BlendTarget{enabled:self.blend.is_some(),src,dst,op,src_alpha,dst_alpha,op_alpha,write_mask:self.mask};
+        target.lower(false)?;
+        Ok(target)
+    }
     pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
+        self.target()?;
         let color=match self.color{
             26=>vk::Format::B10G11R11_UFLOAT_PACK32,
-            28=>vk::Format::R8G8B8A8_UNORM,
-            29=>vk::Format::R8G8B8A8_SRGB,
+            87=>vk::Format::B8G8R8A8_UNORM,
+            91=>vk::Format::B8G8R8A8_SRGB,
+            dxgi if crate::retail_format::float_color(dxgi)=>
+                crate::retail_format::by_dxgi(dxgi).ok_or("typed retail color format")?.vk,
             _=>return Err("unsupported retail color format".into()),
         };
         let depth=match self.depth_stencil{
@@ -2129,6 +2151,10 @@ pub(crate) struct RetailRaster{
 }
 impl RetailRaster{
     pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32])->Result<Self>{
+        let keys:Vec<_>=[28,29,26].into_iter().flat_map(|color|[0,20].into_iter().map(move |dsv|RetailRasterKey::legacy(color,dsv))).collect();
+        Self::new_with_keys(instance,physical,d,cache,root,vs,ps,&keys)
+    }
+    pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
         retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
         if props.limits.max_bound_descriptor_sets<4 || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
@@ -2147,34 +2173,12 @@ impl RetailRaster{
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
-        use crate::graphics_state::{BlendTarget,DepthStencil,StencilFace,Raster,PipelineDesc,PipelineFeatures};
-        // Preserve the qualified profile while routing real pipeline creation
-        // through the general native constructor.
-        let raster=Raster{fill:3,cull:1,counter_clockwise:true,depth_clip:false,depth_bias:0.,bias_clamp:0.,slope_bias:0.};
-        let face=StencilFace{fail:1,depth_fail:1,pass:1,compare:8};
-        let depth=DepthStencil{depth_test:false,depth_write:false,depth_compare:8,stencil_test:false,
-            front:face,back:face,read_mask:255,write_mask:255};
-        let targets=[BlendTarget{enabled:false,src:2,dst:1,op:1,src_alpha:2,dst_alpha:1,op_alpha:1,write_mask:15}];
-        let mask=[u32::MAX];
-        println!("V07 RETAIL_DEPTH_PROFILE depth_clip=0 depth_clamp=1");
         let mut pipelines=BTreeMap::new();
-        for color in [28,29,26]{for depth_stencil in [0,20]{
-            let key=RetailRasterKey{color,depth_stencil};let (color_format,depth_format)=key.formats()?;
-            let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
-            if !features(color_format).contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) ||
-                (depth_stencil!=0 && !features(depth_format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)){
-                return Err(format!("unsupported retail attachment format {key:?}").into());
-            }
-            let formats=[color_format];
-            let request=PipelineDesc{stages:&stages,bindings:&[],attributes:&[],
-                topology:vk::PrimitiveTopology::TRIANGLE_LIST,primitive_restart:false,raster,depth,
-                blend:&targets,independent_blend:false,logic:None,samples:vk::SampleCountFlags::TYPE_1,
-                sample_mask:&mask,alpha_to_coverage:false,color:&formats,depth_format,stencil_format:depth_format,layout};
-            let pipeline=unsafe{request.create(d,r.cache,PipelineFeatures{depth_clamp:true,..Default::default()})}?;
-            r.pipelines.push(pipeline);
-            pipelines.insert(key,pipeline);
-            println!("V07 RETAIL_PIPELINE_CREATED color={color} dsv={depth_stencil}");
-        }}
+        for &key in keys{
+            if pipelines.contains_key(&key){continue;}
+            let pipeline=Self::create_variant(instance,physical,d,r.cache,layout,&stages,key)?;
+            r.pipelines.push(pipeline);pipelines.insert(key,pipeline);
+        }
         let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(256)];
         let draw_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(256).pool_sizes(&sizes),None)?};
         // Transfer the long-lived Vulkan objects out of the temporary scope.
@@ -2182,7 +2186,41 @@ impl RetailRaster{
         Ok(Self{device:d.clone(),layout,empty,srv,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
             max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool})
     }
-    pub(crate) fn contains_key(&self,key:RetailRasterKey)->bool{self.pipelines.contains_key(&key)}
+    fn create_variant(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey)->Result<vk::Pipeline>{
+        use crate::graphics_state::{DepthStencil,StencilFace,Raster,PipelineDesc,PipelineFeatures};
+        let (color_format,depth_format)=key.formats()?;
+        let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
+        let required=vk::FormatFeatureFlags::COLOR_ATTACHMENT|if key.blend.is_some(){vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND}else{vk::FormatFeatureFlags::empty()};
+        if !features(color_format).contains(required)||(key.depth_stencil!=0&&!features(depth_format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)){
+            return Err(format!("unsupported retail attachment capabilities {key:?}"));
+        }
+        let raster=Raster{fill:3,cull:1,counter_clockwise:true,depth_clip:key.depth_clip,depth_bias:0.,bias_clamp:0.,slope_bias:0.};
+        let face=StencilFace{fail:1,depth_fail:1,pass:1,compare:8};
+        let depth=DepthStencil{depth_test:false,depth_write:false,depth_compare:8,stencil_test:false,
+            front:face,back:face,read_mask:255,write_mask:255};
+        let targets=[key.target()?];let mask=[u32::MAX];let formats=[color_format];
+        let request=PipelineDesc{stages,bindings:&[],attributes:&[],
+            topology:vk::PrimitiveTopology::TRIANGLE_LIST,primitive_restart:false,raster,depth,
+            blend:&targets,independent_blend:false,logic:None,samples:vk::SampleCountFlags::TYPE_1,
+            sample_mask:&mask,alpha_to_coverage:false,color:&formats,depth_format,stencil_format:depth_format,layout};
+        let pipeline=unsafe{request.create(d,cache,PipelineFeatures{depth_clamp:true,..Default::default()})}?;
+        println!("V07 RETAIL_DEPTH_PROFILE depth_clip={} depth_clamp={}",u32::from(key.depth_clip),u32::from(!key.depth_clip));
+        println!("V07 RETAIL_PIPELINE_CREATED color={} dsv={} mask={} blend={}",key.color,key.depth_stencil,key.mask,key.blend.is_some());
+        Ok(pipeline)
+    }
+    pub(crate) fn ensure_variant(&mut self,instance:&Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],key:RetailRasterKey)->Result<()>{
+        if self.pipelines.contains_key(&key){return Ok(());}
+        if self.pipelines.len()>=256{return Err("retail state variant limit".into());}
+        let d=&self.device;
+        let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+        let mut r=Resources::new(d,memory,HeapLimits::new(vec![]),PlacementMode::Default);
+        if let Some(cache)=cache{r.cache=cache;}
+        let vs=r.shader(vs)?;let ps=r.shader(ps)?;
+        let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
+        let pipeline=Self::create_variant(instance,physical,d,r.cache,self.layout,&stages,key)?;
+        self.pipelines.insert(key,pipeline);Ok(())
+    }
     // Store drains its timeline before calling this. The descriptor sets
     // remain alive through all submitted draws, including an error/timeout.
     pub(crate) fn reset_draw_pool(&self)->Result<()> {
@@ -2265,10 +2303,20 @@ pub(crate) fn qualify_retail_raster(instance:&Instance,physical:vk::PhysicalDevi
 mod retail_raster_tests{
     use super::*;
     #[test]fn retail_keys_are_distinct_and_exact(){
-        let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey{color,depth_stencil})).collect();
+        let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey::legacy(color,depth_stencil))).collect();
         assert_eq!(keys.len(),6);for key in keys{assert!(key.formats().is_ok());}
-        assert!(RetailRasterKey{color:61,depth_stencil:0}.formats().is_err());
-        assert!(RetailRasterKey{color:28,depth_stencil:40}.formats().is_err());
+        assert!(RetailRasterKey::legacy(61,0).formats().is_ok());
+        assert!(RetailRasterKey::legacy(42,0).formats().is_err());
+        assert!(RetailRasterKey::legacy(28,40).formats().is_err());
+        let base=RetailRasterKey::legacy(28,0);
+        let mut keys=BTreeSet::new();
+        for clip in [false,true]{for mask in 0..16{for blend in [None,Some([5,6,1,2,1,1])]{
+            let key=RetailRasterKey{depth_clip:clip,mask,blend,..base};
+            assert!(key.formats().is_ok());assert!(keys.insert(key));
+        }}}
+        assert_eq!(keys.len(),64);
+        assert!(RetailRasterKey{mask:16,..base}.formats().is_err());
+        assert!(RetailRasterKey{blend:Some([14,1,1,2,1,1]),..base}.formats().is_err());
     }
     #[test]fn retail_root_buffer_ranges(){
         assert!(retail_srv_range(256,64,320,256,1024).is_ok());
