@@ -1,0 +1,32 @@
+{
+  "scope": "user_reported_physical_guest_microtile_and_bounded_title_observation",
+  "date": "2026-12-04",
+  "revision": "49043ca7a55ecdd6d38608aa90397f00a78ac4d2",
+  "observer_revision": "bf07da77ed3091328c7425b4b365521b510601d3",
+  "device": "10de:28e1",
+  "driver": "620.85.02",
+  "integration_receipt_sha256": "00916d20425569dc41e9aba122b4a9fdd61436b8ff9cec7968a80bbe898e4c0e",
+  "guest_microtile": {
+    "passed": true,
+    "pixels": 921681
+  },
+  "title": {
+    "started": true,
+    "guest_exit": 1,
+    "host_exit": -15,
+    "native_rtx_workload_observed": true,
+    "retail_pso_result_markers": 6,
+    "host_raster_family_created_markers": 1,
+    "guest_microtile_placed_markers": 1,
+    "host_microtile_native_create_markers": 1,
+    "guest_breakpoint_markers": 0,
+    "guest_execute_frame_accept_markers": 1,
+    "completed_draw_markers": 0,
+    "successful_presents": 0,
+    "validation_errors_reported": 0,
+    "gameplay_verified": false,
+    "termination_cause": "unknown; full guest and host logs required"
+  },
+  "production_authorized": false,
+  "evidence_note": "Summary of user-provided terminal output; raw receipts not independently inspected. Counts are diagnostic markers, not exhaustive event counts."
+}
