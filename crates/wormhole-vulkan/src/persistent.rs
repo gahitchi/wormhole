@@ -2923,7 +2923,11 @@ impl Store{
         // A writable descriptor may not alias another draw access in this
         // conservative profile, even through different placed resource IDs.
         if let Some(v)=request.index{
-            if !self.physical_accesses(v.resource,v.offset,v.bytes,false,&mut accesses)?{return Err(Error::Limit);}
+            // Preserve sparse input semantics: only selected index bytes
+            // need to be resident, not the unused parts of the view.
+            let width=if v.dxgi==42{4u64}else{2u64};
+            let start=v.offset.checked_add(u64::from(request.first)*width).ok_or(Error::Invalid)?;
+            if !self.physical_accesses(v.resource,start,u64::from(request.count)*width,false,&mut accesses)?{return Err(Error::Limit);}
         }
         let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
         let mut roots=BTreeMap::new();
