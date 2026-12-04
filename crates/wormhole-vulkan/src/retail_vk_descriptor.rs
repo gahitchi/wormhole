@@ -238,6 +238,208 @@ mod graphics_payload_tests{
     }
 }
 
+/// Native materialization for the translated graphics heap ABI. Unlike the
+/// ordinary root-table path, these bindings are compiler ABI coordinates.
+/// The caller must independently establish the original root-data mapping.
+use crate::{descriptor::{GraphicsHeapPlan,Key},shader_reflection::SampledBank};
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum HeapSource{
+    Image{bank:SampledBank,key:Option<Key>},
+    Sampler{key:Option<[u32;4]>},
+    Lookup,
+    UniformTail,
+}
+#[derive(Clone,Copy,Debug)]
+struct HeapSlot{set:usize,binding:u32,index:u32,kind:crate::rootsig::DescriptorKind,source:HeapSource}
+/// Preflight all slots before allocating. Every hole, including index zero,
+/// must be resolved by an explicit, correctly typed caller policy.
+fn heap_slots(plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)->std::result::Result<Vec<HeapSlot>,String>{
+    use crate::rootsig::DescriptorKind::*;
+    let n=plan.image_count.checked_mul(plan.banks.len() as u32).ok_or("graphics heap count overflow")?;
+    let total=n.checked_add(plan.sampler_count).and_then(|v|v.checked_add(2)).ok_or("graphics heap count overflow")?;
+    if plan.banks.is_empty()||plan.banks.len()>6||plan.image_count==0||plan.sampler_count==0||
+        plan.image_count as usize!=plan.images.len()+1||plan.sampler_count as usize!=plan.samplers.len()+1||
+        total>16384||limits.max_bound_descriptor_sets<2||limits.max_push_constants_size<128||
+        n>limits.max_descriptor_set_sampled_images||n>limits.max_per_stage_descriptor_sampled_images||
+        plan.sampler_count>limits.max_descriptor_set_samplers||plan.sampler_count>limits.max_per_stage_descriptor_samplers||
+        limits.max_descriptor_set_storage_buffers<1||limits.max_per_stage_descriptor_storage_buffers<1||
+        limits.max_descriptor_set_uniform_buffers<1||limits.max_per_stage_descriptor_uniform_buffers<1||
+        total>limits.max_per_stage_resources||limits.max_uniform_buffer_range<16||
+        plan.lookup.words().len()*4>limits.max_storage_buffer_range as usize{
+        return Err("graphics heap native limits".into());
+    }
+    let mut slots=Vec::with_capacity(total as usize);
+    let mut seen=std::collections::BTreeSet::new();
+    for &bank in &plan.banks{
+        if !(1..=3).contains(&bank.scalar)||bank.binding!=16+3*u32::from(bank.arrayed)+bank.scalar-1||
+            !seen.insert(bank.binding){return Err("invalid graphics native bank".into());}
+        for index in 0..plan.image_count{
+            let key=if index==0{None}else{
+                let (actual,i,key)=plan.images.get(index as usize-1).ok_or("missing graphics image index")?;
+                if *i!=index||plan.image_index(key,*actual)!=Some(index)||!plan.banks.contains(actual){
+                    return Err("graphics image lookup mismatch".into());
+                }
+                (*actual==bank).then_some(*key)
+            };
+            slots.push(HeapSlot{set:0,binding:bank.binding,index,kind:SampledImage,source:HeapSource::Image{bank,key}});
+        }
+    }
+    for index in 0..plan.sampler_count{
+        let key=if index==0{None}else{
+            let (i,key)=plan.samplers.get(index as usize-1).ok_or("missing graphics sampler index")?;
+            if *i!=index||plan.lookup.lookup(&crate::descriptor::sampler_key(*key))!=index{
+                return Err("graphics sampler lookup mismatch".into());
+            }
+            Some(*key)
+        };
+        slots.push(HeapSlot{set:0,binding:1,index,kind:Sampler,source:HeapSource::Sampler{key}});
+    }
+    slots.push(HeapSlot{set:0,binding:2,index:0,kind:ReadBuffer,source:HeapSource::Lookup});
+    slots.push(HeapSlot{set:1,binding:0,index:0,kind:ConstantBuffer,source:HeapSource::UniformTail});
+    Ok(slots)
+}
+pub(crate) struct GraphicsHeapLayout{
+    device:Device,sets:[vk::DescriptorSetLayout;2],pipeline:vk::PipelineLayout,
+    banks:Vec<SampledBank>,image_count:u32,sampler_count:u32,limits:vk::PhysicalDeviceLimits,
+}
+pub(crate) struct HeapResolved<T:?Sized>{pub view:GraphicsView,pub pin:Arc<T>}
+pub(crate) struct GraphicsHeapBatch<T:?Sized>{
+    layout:Arc<GraphicsHeapLayout>,pool:vk::DescriptorPool,sets:[vk::DescriptorSet;2],
+    push:[u32;32],_pins:Vec<Arc<T>>,
+}
+impl GraphicsHeapLayout{
+    /// Safety: the session owns the logical device and enables the exact
+    /// indexing features used by the independently validated lowered shaders.
+    /// All batches/layouts must retire before device destruction.
+    pub(crate) unsafe fn new(device:&Device,plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)
+        ->std::result::Result<Arc<Self>,Box<dyn std::error::Error>>{
+        let slots=heap_slots(plan,limits)?;
+        let mut declarations=[Vec::new(),Vec::new()];
+        for slot in slots.iter().filter(|s|s.index==0){
+            let (ty,count)=match slot.source{
+                HeapSource::Image{..}=>(vk::DescriptorType::SAMPLED_IMAGE,plan.image_count),
+                HeapSource::Sampler{..}=>(vk::DescriptorType::SAMPLER,plan.sampler_count),
+                HeapSource::Lookup=>(vk::DescriptorType::STORAGE_BUFFER,1),
+                HeapSource::UniformTail=>(vk::DescriptorType::UNIFORM_BUFFER,1),
+            };
+            let stages=if slot.set==1{vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT}
+                else{vk::ShaderStageFlags::FRAGMENT};
+            declarations[slot.set].push(vk::DescriptorSetLayoutBinding::default().binding(slot.binding)
+                .descriptor_type(ty).descriptor_count(count).stage_flags(stages));
+        }
+        let mut sets=[vk::DescriptorSetLayout::null();2];
+        for i in 0..2{
+            match unsafe{device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default()
+                .bindings(&declarations[i]),None)}{
+                Ok(set)=>sets[i]=set,
+                Err(e)=>{for &set in &sets[..i]{unsafe{device.destroy_descriptor_set_layout(set,None);}}return Err(e.into());}
+            }
+        }
+        let ranges=[vk::PushConstantRange::default().offset(0).size(128)
+            .stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT)];
+        let pipeline=match unsafe{device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(&sets).push_constant_ranges(&ranges),None)}{
+            Ok(p)=>p,Err(e)=>{for set in sets{unsafe{device.destroy_descriptor_set_layout(set,None);}}return Err(e.into());}
+        };
+        Ok(Arc::new(Self{device:device.clone(),sets,pipeline,banks:plan.banks.clone(),
+            image_count:plan.image_count,sampler_count:plan.sampler_count,limits:*limits}))
+    }
+    pub(crate) fn pipeline_layout(&self)->vk::PipelineLayout{self.pipeline}
+    /// Safety: the resolver supplies matching, retained native typed views.
+    /// Lookup must contain exactly plan.lookup.bytes(); UniformTail must
+    /// contain the caller's independently established 16-byte ABI tail.
+    /// No implicit fallback, null descriptor or mutable live set is created.
+    pub(crate) unsafe fn allocate<T:?Sized>(self:&Arc<Self>,plan:&GraphicsHeapPlan,push:[u32;32],
+        mut resolve:impl FnMut(HeapSource)->Option<HeapResolved<T>>)
+        ->std::result::Result<GraphicsHeapBatch<T>,Box<dyn std::error::Error>>{
+        if self.banks!=plan.banks||self.image_count!=plan.image_count||self.sampler_count!=plan.sampler_count{
+            return Err("graphics heap layout/snapshot mismatch".into());
+        }
+        let slots=heap_slots(plan,&self.limits)?;
+        let lookup_bytes=plan.lookup.words().len() as u64*4;
+        let mut pins=Vec::with_capacity(slots.len());let mut payloads=Vec::with_capacity(slots.len());
+        let mut counts=std::collections::BTreeMap::<i32,u32>::new();
+        for slot in &slots{
+            let r=resolve(slot.source).ok_or("missing explicit graphics heap resource")?;
+            match slot.source{
+                HeapSource::Lookup if !matches!(r.view,GraphicsView::Buffer{bytes,..} if bytes==lookup_bytes)=>
+                    return Err("graphics lookup range mismatch".into()),
+                HeapSource::UniformTail if !matches!(r.view,GraphicsView::Buffer{bytes:16,..})=>
+                    return Err("graphics uniform tail range mismatch".into()),
+                _=>{}
+            }
+            let (ty,p)=graphics_payload(slot.kind,r.view,&self.limits)?;
+            *counts.entry(ty.as_raw()).or_default()+=1;
+            pins.push(r.pin);payloads.push((ty,p));
+        }
+        let sizes:Vec<_>=counts.into_iter().map(|(ty,n)|vk::DescriptorPoolSize::default()
+            .ty(vk::DescriptorType::from_raw(ty)).descriptor_count(n)).collect();
+        let pool=unsafe{self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default()
+            .max_sets(2).pool_sizes(&sizes),None)}?;
+        let sets=match unsafe{self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool).set_layouts(&self.sets))}{
+            Ok(v) if v.len()==2=>[v[0],v[1]],
+            Ok(_)=>{unsafe{self.device.destroy_descriptor_pool(pool,None);}return Err("graphics heap set count".into());},
+            Err(e)=>{unsafe{self.device.destroy_descriptor_pool(pool,None);}return Err(e.into());}
+        };
+        let writes:Vec<_>=slots.iter().zip(&payloads).map(|(s,(ty,p))|{
+            let w=vk::WriteDescriptorSet::default().dst_set(sets[s.set]).dst_binding(s.binding)
+                .dst_array_element(s.index).descriptor_type(*ty);
+            match p{Payload::Buffer(info)=>w.buffer_info(std::slice::from_ref(info)),
+                Payload::Image(info)=>w.image_info(std::slice::from_ref(info))}
+        }).collect();
+        unsafe{self.device.update_descriptor_sets(&writes,&[]);}
+        Ok(GraphicsHeapBatch{layout:Arc::clone(self),pool,sets,push,_pins:pins})
+    }
+}
+impl Drop for GraphicsHeapLayout{
+    fn drop(&mut self){unsafe{
+        self.device.destroy_pipeline_layout(self.pipeline,None);
+        for set in self.sets{self.device.destroy_descriptor_set_layout(set,None);}
+    }}
+}
+impl<T:?Sized> GraphicsHeapBatch<T>{
+    /// Safety: compatible graphics pipeline and recording command buffer.
+    /// Retain the batch through the final GPU ticket and transition all views.
+    pub(crate) unsafe fn bind(&self,cb:vk::CommandBuffer){
+        let bytes:Vec<_>=self.push.iter().flat_map(|w|w.to_le_bytes()).collect();
+        unsafe{
+            self.layout.device.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,
+                self.layout.pipeline,0,&self.sets,&[]);
+            self.layout.device.cmd_push_constants(cb,self.layout.pipeline,
+                vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,0,&bytes);
+        }
+    }
+}
+impl<T:?Sized> Drop for GraphicsHeapBatch<T>{
+    fn drop(&mut self){unsafe{self.layout.device.destroy_descriptor_pool(self.pool,None);}}
+}
+#[cfg(test)]
+mod graphics_heap_native_tests{
+    use super::*;
+    use crate::descriptor::GraphicsHeapLimits;
+    #[test]fn native_heap_requires_explicit_typed_slots_and_bounds(){
+        let a=SampledBank{binding:16,arrayed:false,scalar:1};
+        let b=SampledBank{binding:18,arrayed:false,scalar:3};
+        let key=[1,2,3,4,0,0,0,0];
+        let plan=GraphicsHeapPlan::new(&[a,b],&[(key,a)],&[[1,2,3,4]],
+            GraphicsHeapLimits{per_bank:2,total_sampled:4,samplers:2}).unwrap();
+        let mut limits=vk::PhysicalDeviceLimits{max_bound_descriptor_sets:2,max_push_constants_size:128,
+            max_descriptor_set_sampled_images:4,max_per_stage_descriptor_sampled_images:4,
+            max_descriptor_set_samplers:2,max_per_stage_descriptor_samplers:2,
+            max_descriptor_set_storage_buffers:1,max_per_stage_descriptor_storage_buffers:1,
+            max_descriptor_set_uniform_buffers:1,max_per_stage_descriptor_uniform_buffers:1,
+            max_per_stage_resources:8,max_uniform_buffer_range:16,max_storage_buffer_range:4096,..Default::default()};
+        let slots=heap_slots(&plan,&limits).unwrap();
+        assert_eq!(slots.len(),8);
+        assert!(slots.iter().any(|s|s.source==HeapSource::Image{bank:a,key:Some(key)}&&s.index==1));
+        assert!(slots.iter().any(|s|s.source==HeapSource::Image{bank:b,key:None}&&s.index==1));
+        assert_eq!(slots.iter().filter(|s|matches!(s.source,HeapSource::Image{key:None,..})).count(),3);
+        limits.max_per_stage_resources=7;assert!(heap_slots(&plan,&limits).is_err());
+        limits.max_per_stage_resources=8;limits.max_push_constants_size=124;assert!(heap_slots(&plan,&limits).is_err());
+    }
+}
+
 /// The native buffer offset is relative to the actual VkBuffer, not its memory
 /// allocation. For a suballocation, base is the offset of the logical resource.
 #[derive(Clone,Copy,Debug)]
