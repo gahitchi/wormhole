@@ -652,7 +652,7 @@ pub(crate) struct Store{
     raytrace:Option<crate::raytrace::NativeBuilder>,
     blas:BTreeMap<u64,crate::raytrace::NativeBlas>,
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
-    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,cpu_device:bool,color_mask:u8,
+    device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,maintenance5:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,cpu_device:bool,color_mask:u8,
     retail_raster:Option<(crate::programs::Package,crate::gpu::RetailRaster)>,
     retail_handles:BTreeMap<u64,crate::gpu::RetailRasterKey>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
@@ -688,7 +688,7 @@ mod timestamp_frequency_tests{
 }
 
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,maintenance5:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let raytrace=if raytrace{Some(crate::raytrace::NativeBuilder::new(instance,physical,device)?)}else{None};
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_props=unsafe{instance.get_physical_device_properties(physical)};
@@ -742,7 +742,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -1586,6 +1586,8 @@ impl Store{
             29=>(vk::Format::R8G8B8A8_SRGB,4),
             // DXGI_FORMAT_R8_UNORM: one byte per texel, not RGBA8.
             61=>(vk::Format::R8_UNORM,1),
+            // Preserve alpha-only semantics: no red-channel substitution.
+            65 if self.maintenance5=>(vk::Format::A8_UNORM_KHR,1),
             87=>(vk::Format::B8G8R8A8_UNORM,4),
             91=>(vk::Format::B8G8R8A8_SRGB,4),
             _=>{let f=crate::retail_format::by_dxgi(dxgi).ok_or(Error::Invalid)?;(f.vk,u64::from(f.bytes))},
@@ -1645,7 +1647,8 @@ impl Store{
         let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
         let flags=flags.unwrap_or(1|8);
-        if !line&&!matches!(dxgi,10|24|26|28|29|61|87|91)&&
+        if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
+        if !line&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
             ((flags!=0&&!(dxgi==2&&flags==4&&dimension==Plane&&layers==1&&samples==1))||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|if volume{f.single_tile(width,height)}else{f.small_native(width,height)})){return Err(Error::Invalid);}
         if flags&!13!=0||flags==8{return Err(Error::Invalid);}
         if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
@@ -1689,7 +1692,8 @@ impl Store{
     }
     pub(crate) fn msaa_image_requirements(&self,width:u32,height:u32,dxgi:u32,flags:u32,samples:u32,alignment:u64)->Result<(u64,u64)>{
         let depth=matches!(flags,2|10)&&Self::depth_format(dxgi).is_some();
-        if samples==1&&(!depth||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
+        let color=flags==1&&matches!(dxgi,10|65);
+        if samples==1&&(!(depth||color)||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
         let (info,texel)=self.image_spec_dim(width,height,1,Plane,dxgi,Some(flags),true,samples)?;
         let logical=u64::from(width)*u64::from(height)*texel*u64::from(samples);
         let handle=unsafe{self.device.create_image(&info,None)?};
@@ -1697,11 +1701,14 @@ impl Store{
         unsafe{self.device.destroy_image(handle,None);}
         let (bytes,align)=if samples==1{Self::image_extent(req)?}else{Self::msaa_extent(req,logical,alignment,dedicated)?};
         if depth{println!("V07 DEPTH_REQUIREMENTS format={dxgi} samples={samples} bytes={bytes} alignment={align}");}
+        if samples==1&&color{println!("V07 NATIVE_COLOR_REQUIREMENTS format={dxgi} bytes={bytes} alignment={align}");}
         println!("V07 MSAA_REQUIREMENTS format={dxgi} samples={samples} requested={alignment} bytes={bytes} alignment={align} native_size={} native_alignment={}",req.size,req.alignment);
         Ok((bytes,align))
     }
     pub(crate) fn msaa_image_create(&mut self,width:u32,height:u32,dxgi:u32,flags:u32,samples:u32,alignment:u64,place:Option<(u64,u64)>)->Result<u64>{
-        if samples==1&&(!matches!(flags,2|10)||Self::depth_format(dxgi).is_none()||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
+        let depth=matches!(flags,2|10)&&Self::depth_format(dxgi).is_some();
+        let color=flags==1&&matches!(dxgi,10|65);
+        if samples==1&&(!(depth||color)||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
         self.image_create_dim(width,height,1,Plane,dxgi,Some(flags),place,false,samples,alignment)
     }
     fn array_profile(width:u32,height:u32,layers:u32,dxgi:u32,flags:u32,alignment:u64)->Result<()> {
@@ -1943,6 +1950,7 @@ impl Store{
         if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
         if dimension==Plane&&depth>1{println!("V07 ARRAY_NATIVE_CREATE format={dxgi} layers={depth} id={id}");}
         if volume{println!("V07 XG_VOLUME_NATIVE_CREATE width={width} height={height} depth={depth} format={dxgi} id={id}");}
+        if samples==1&&flags==Some(1)&&matches!(dxgi,10|65){println!("V07 NATIVE_COLOR_CREATE format={dxgi} width={width} height={height} placed={} id={id}",placement.is_some());}
         if flags.is_some(){println!("V07 IMAGE_USAGE_CREATE id={id} width={width} height={height} usage=0x{:x}",info.usage.as_raw());}
         self.next=next;Ok(id)
     }
