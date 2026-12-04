@@ -141,9 +141,11 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     control=out/"guest-microtile"
     try:
         old.sup.run_peer(host,fixture,bundle,control,env,str(wine),str(server),
-            marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
+            marker="V07 GUEST MICROTILE EXECUTION PASS cases=4 pixels=1843362",
             guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
                 "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600",
+                "V07 GUEST HDR MICROTILE COPY PASS width=9 height=9 bytes=1024 pixels=81",
+                "V07 GUEST HDR MICROTILE COPY PASS width=1280 height=720 bytes=3686400 pixels=921600",
                 "V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one",
                 "V07 GUEST PACKED_HDR_MICROTILE PASS width=1280 height=720 bytes=3686400 alignment=256 swizzle=2"),
             host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
@@ -162,7 +164,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     host_log=(control/"host.log").read_text(errors="replace")
     require("Vulkan validation ERROR" not in host_log,"guest microtile validation failure")
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
-    for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",6),("V07 MICROTILE_UPLOAD",4),("V07 MICROTILE_READBACK",2)):
+    for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",13),("V07 MICROTILE_UPLOAD",8),("V07 MICROTILE_READBACK",4)):
         require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
     for name,sha in report["logs"].items():verified(control/name,sha)
     for p in (fixture,*stage.glob("*.dll"),control/"supervision.json",*(control/name for name in report["logs"])):
@@ -174,7 +176,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         mount=line.split()[4].replace(r"\040"," ").replace(r"\134","\\")
         require(not (mount==str(prefix) or mount.startswith(str(prefix)+"/")),"mounted control prefix")
     shutil.rmtree(prefix)
-    print("V07 GUEST MICROTILE HARDWARE PASS pixels=921681",flush=True)
+    print("V07 GUEST MICROTILE HARDWARE PASS pixels=1843362",flush=True)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)

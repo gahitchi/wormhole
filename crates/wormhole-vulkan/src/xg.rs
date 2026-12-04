@@ -85,9 +85,9 @@ impl TypedLayout {
 /// Reviewed TuxBox 11a278a color_plane rule allows 0x300000 on layout 0x105.
 /// Bounded typed single-tile resources and the previously qualified full R8 plane.
 pub fn retail_requirements(width:u32,height:u32,format:u32,layout:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
-    // The title requests R32_UINT, swizzle 2 (256-byte display microtiles),
-    // with UAV and disabled-metadata flags. This is a guest backing extent
-    // query only. Do not route it through the 4 KiB copy-plan/creation API.
+    // Swizzle 2 uses 256-byte display microtiles. The four-byte typed
+    // profile supports both sampled-only and eligible UAV resources.
+    // Backing geometry is separate from native image allocation.
     if layout==258{return retail_microtile_requirements(width,height,format,flags,alignment);}
     if (layout,flags)!=(261,0x00300000){return Err("unsupported retail XG profile".into());}
     if !matches!(alignment,0|4096){return Err("unsupported XG backing alignment".into());}

@@ -1090,7 +1090,9 @@ static int microtile_query_control(Factory create){
     void *base=VirtualAlloc(NULL,3686400,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
     CHECK(base);
     void *image=NULL;
-    CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,3,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
+    /* A sampled-only microtile must not be admitted as a UAV. */
+    D3D12_RESOURCE_DESC sampled=rd;sampled.Format=DXGI_FORMAT_R9G9B9E5_SHAREDEXP;sampled.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u;
+    CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&sampled,3,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
     CHECK(VirtualFree(base,0,MEM_RELEASE));
@@ -1152,16 +1154,19 @@ static int microtile_execution_control(Factory create){
     void *dev=NULL,*queue=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
     D3D12_COMMAND_QUEUE_DESC qd={.Type=D3D12_COMMAND_LIST_TYPE_DIRECT};
     CHECK(METHOD(dev,8,CreateQueue)(dev,&qd,&IID_ID3D12CommandQueue,&queue)==S_OK&&queue);
-    const UINT widths[]={9,1280},heights[]={9,720};
-    for(unsigned i=0;i<2;i++){
+    const UINT widths[]={9,1280,9,1280},heights[]={9,720,9,720};
+    for(unsigned i=0;i<4;i++){
+        const int hdr=i>=2;
         UINT w=widths[i],h=heights[i],pitch=(w*4+255)&~255u,bytes=pitch*h;
         SIZE_T size=(SIZE_T)((w+7)/8)*((h+7)/8)*256;
         D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=w,.Height=h,
-            .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R32_UINT,.SampleDesc={1,0},
-            .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300004u};
-        unsigned char *src=VirtualAlloc(NULL,size,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-        unsigned char *dst=VirtualAlloc(NULL,size,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
-        CHECK(src&&dst);
+            .DepthOrArraySize=1,.MipLevels=1,.Format=hdr?DXGI_FORMAT_R9G9B9E5_SHAREDEXP:DXGI_FORMAT_R32_UINT,.SampleDesc={1,0},
+            .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)(hdr?0x00300000u:0x00300004u)};
+        unsigned char *src_alloc=VirtualAlloc(NULL,size+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        unsigned char *dst_alloc=VirtualAlloc(NULL,size+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(src_alloc&&dst_alloc);
+        unsigned char *src=src_alloc+(hdr?256:0),*dst=dst_alloc+(hdr?256:0);
+        if(hdr){memset(dst_alloc,0x6d,256);memset(dst+size,0x7e,256);}
         memset(src,0x51,size);memset(dst,0xa7,size);
         for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
             SIZE_T a=((SIZE_T)(y/8)*((w+7)/8)+x/8)*256+((x&3)<<2)+((x&4)<<4)+((y&3)<<4)+((y&4)<<5);
@@ -1173,7 +1178,8 @@ static int microtile_execution_control(Factory create){
         NativeColorPlaceLayout state=METHOD(dev,44,NativeColorPlaceLayout);
         CHECK(FAILED(place(dev,(uintptr_t)src+1,&rd,6,NULL,&IID_ID3D12Resource,&bad))&&!bad);
         CHECK(state(dev,(uintptr_t)src,&rd,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,&IID_ID3D12Resource,&from)==S_OK&&from);
-        CHECK(FAILED(place(dev,(uintptr_t)src,&rd,3,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        CHECK(FAILED(place(dev,(uintptr_t)src,&rd,hdr?6:3,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        if(hdr)CHECK(FAILED(place(dev,(uintptr_t)dst,&rd,3,NULL,&IID_ID3D12Resource,&bad))&&!bad);
         CHECK(state(dev,(uintptr_t)dst,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&to)==S_OK&&to);
         D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_READBACK,.CreationNodeMask=1,.VisibleNodeMask=1};
         D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=bytes,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
@@ -1203,14 +1209,15 @@ static int microtile_execution_control(Factory create){
         METHOD(buf,9,Unmap)(buf,0,&written);
         CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
         CHECK(!METHOD(buf,2,Release)(buf));CHECK(!METHOD(to,2,Release)(to));CHECK(!METHOD(from,2,Release)(from));
-        CHECK(place(dev,(uintptr_t)src,&rd,3,NULL,&IID_ID3D12Resource,&from)==S_OK&&from);
+        CHECK(place(dev,(uintptr_t)src,&rd,hdr?6:3,NULL,&IID_ID3D12Resource,&from)==S_OK&&from);
         CHECK(!METHOD(from,2,Release)(from));
-        CHECK(VirtualFree(src,0,MEM_RELEASE)&&VirtualFree(dst,0,MEM_RELEASE));
-        printf("V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
+        if(hdr)for(unsigned b=0;b<256;b++){CHECK(dst_alloc[b]==0x6d&&dst[size+b]==0x7e);}
+        CHECK(VirtualFree(src_alloc,0,MEM_RELEASE)&&VirtualFree(dst_alloc,0,MEM_RELEASE));
+        printf(hdr?"V07 GUEST HDR MICROTILE COPY PASS width=%u height=%u bytes=%llu pixels=%u\n":"V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
     }
     CHECK(packed_hdr_address_control(dev)==0);
     CHECK(!METHOD(queue,2,Release)(queue));CHECK(!METHOD(dev,2,Release)(dev));FreeLibrary(xm);
-    puts("V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681");
+    puts("V07 GUEST MICROTILE EXECUTION PASS cases=4 pixels=1843362");
     return 0;
 }
 /* General guest backing allocation metadata. All cases contain multiple
