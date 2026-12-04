@@ -703,11 +703,21 @@ pub(crate) struct GraphicsWordMapping{
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub(crate) struct GraphicsAbiPayload{pub push:[u32;32],pub tail:[u32;4]}
 impl GraphicsAbiPayload{
+    pub(crate) fn push_bytes(&self)->[u8;128]{
+        let mut bytes=[0;128];
+        for (i,w) in self.push.iter().enumerate(){bytes[4*i..4*i+4].copy_from_slice(&w.to_le_bytes());}
+        bytes
+    }
     pub(crate) fn tail_bytes(&self)->[u8;16]{
         let mut bytes=[0;16];
         for (i,w) in self.tail.iter().enumerate(){bytes[4*i..4*i+4].copy_from_slice(&w.to_le_bytes());}
         bytes
     }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsStagePayloads{
+    pub vertex:GraphicsAbiPayload,
+    pub fragment:GraphicsAbiPayload,
 }
 /// An immutable draw argument plan. Shared push/UBO words must agree
 /// between both stages; an unsupported stage-dependent value is rejected.
@@ -768,6 +778,26 @@ impl GraphicsArgumentPlan{
         if covered!=[vertex_reads,fragment_reads]{return Err("unmapped graphics argument read".into());}
         Ok(Self{signature:signature.clone(),mappings:mappings.to_vec()})
     }
+    /// Stage-specific snapshots preserve distinct register values even if
+    /// the compiler uses identical destination coordinates in both stages.
+    /// The caller must bind the corresponding distinct shader ABI layouts.
+    pub(crate) fn snapshot_stages(&self,signature:&Signature,
+        mut resolve:impl FnMut(u32,GraphicsWordSource)->Option<u32>)->Result<GraphicsStagePayloads,String>{
+        if self.signature!=*signature{return Err("graphics argument signature mismatch".into());}
+        let mut pack=|stage:u32|->Result<GraphicsAbiPayload,String>{
+            let mut words=[0;36];
+            let mut cached=Vec::<(GraphicsWordSource,u32)>::new();
+            for m in self.mappings.iter().filter(|m|m.stages&(1<<stage)!=0){
+                let value=if let Some((_,v))=cached.iter().find(|(source,_)|*source==m.source){*v}else{
+                    let v=resolve(stage,m.source).ok_or("uninitialized stage graphics argument")?;
+                    cached.push((m.source,v));v
+                };
+                words[m.destination as usize]=value;
+            }
+            Ok(GraphicsAbiPayload{push:words[..32].try_into().unwrap(),tail:words[32..].try_into().unwrap()})
+        };
+        Ok(GraphicsStagePayloads{vertex:pack(1)?,fragment:pack(5)?})
+    }
     pub(crate) fn snapshot(&self,signature:&Signature,
         mut resolve:impl FnMut(GraphicsWordSource)->Option<u32>)->Result<GraphicsAbiPayload,String>{
         if self.signature!=*signature{return Err("graphics argument signature mismatch".into());}
@@ -822,5 +852,14 @@ mod graphics_argument_plan_tests{
         let p=GraphicsArgumentPlan::new(&sig,1<<4,1<<4,&alias).unwrap();
         assert!(p.snapshot(&sig,|source|Some(if source==c{1}else{2})).is_err());
         assert!(p.snapshot(&sig,|_|Some(1)).is_ok());
+        let stages=p.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap();
+        assert_eq!(stages.vertex.push[4],1);
+        assert_eq!(stages.fragment.push[4],5);
+        assert_eq!(stages.vertex.push_bytes()[16..20],1u32.to_le_bytes());
+        assert_eq!(stages.fragment.push_bytes()[16..20],5u32.to_le_bytes());
+        assert!(p.snapshot_stages(&sig,|stage,_|(stage==1).then_some(1)).is_err());
+        let stages=plan.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap();
+        assert_eq!(stages.vertex.tail,[0;4]);
+        assert_eq!(stages.fragment.tail,[0,0,0,5]);
     }
 }
