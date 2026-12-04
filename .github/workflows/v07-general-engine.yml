@@ -5,6 +5,7 @@ on:
       - v07/general-engine
       - v07/general-engine-g07-runtime
       - v07/core-consolidation
+      - v07/general-engine-stage-aggregates
   workflow_dispatch:
 permissions:
   contents: read
