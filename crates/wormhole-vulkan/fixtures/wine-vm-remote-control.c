@@ -15,10 +15,10 @@ typedef LONG (WINAPI *NtAlloc)(HANDLE,void **,ULONG_PTR,SIZE_T *,ULONG,ULONG);
 #define BUSY ((LONG)0x80000011u)
 #define UNKNOWN ((LONG)0xc0000225u)
 #define CHECK(x) do{if(!(x)){fprintf(stderr,"V07 WINE VM REMOTE FAIL line=%d error=%lu\n",__LINE__,(unsigned long)GetLastError());return 1;}}while(0)
-static int send(HANDLE pipe,const void *data,DWORD size){
+static int pipe_send_exact(HANDLE pipe,const void *data,DWORD size){
     DWORD done=0;return WriteFile(pipe,data,size,&done,NULL)&&done==size;
 }
-static int receive(HANDLE pipe,HANDLE child,void *data,DWORD size){
+static int pipe_receive_exact(HANDLE pipe,HANDLE child,void *data,DWORD size){
     ULONGLONG start=GetTickCount64();
     DWORD available=0,done=0;
     while(GetTickCount64()-start<10000){
@@ -32,14 +32,14 @@ static int child_main(Vm vm,HANDLE pipe,HANDLE advance){
     ULONGLONG base=0,cookie=0;
     CHECK(vm(1,0,0,0,&base)==0&&base);
     CHECK(vm(2,base,0,0,&cookie)==0&&cookie);
-    CHECK(send(pipe,&base,sizeof(base)));
+    CHECK(pipe_send_exact(pipe,&base,sizeof(base)));
     CHECK(WaitForSingleObject(advance,10000)==WAIT_OBJECT_0);
     CHECK(vm(4,cookie,4,0x12345678,NULL)==0);
     uint32_t *p=(uint32_t *)(uintptr_t)base;
     CHECK(!p[0]&&p[1]==0x12345678&&!p[2]);
     CHECK(vm(3,cookie,0,0,NULL)==0);
     CHECK(vm(4,cookie,4,0,NULL)==UNKNOWN);
-    uint32_t ack=1;CHECK(send(pipe,&ack,sizeof(ack)));
+    uint32_t ack=1;CHECK(pipe_send_exact(pipe,&ack,sizeof(ack)));
     CHECK(WaitForSingleObject(advance,10000)==WAIT_OBJECT_0);
     MEMORY_BASIC_INFORMATION m={0};
     CHECK(VirtualQuery(p,&m,sizeof(m))==sizeof(m)&&m.State==MEM_FREE);
@@ -47,7 +47,7 @@ static int child_main(Vm vm,HANDLE pipe,HANDLE advance){
 }
 static int parent_control(Vm vm,HANDLE child,HANDLE pipe,HANDLE advance){
     (void)vm;
-    ULONGLONG base=0;CHECK(receive(pipe,child,&base,sizeof(base))&&base&&!(base&65535));
+    ULONGLONG base=0;CHECK(pipe_receive_exact(pipe,child,&base,sizeof(base))&&base&&!(base&65535));
     HMODULE n=GetModuleHandleW(L"ntdll.dll");
     NtFree nf=GET(n,"NtFreeVirtualMemory",NtFree);
     NtProtect np=GET(n,"NtProtectVirtualMemory",NtProtect);
@@ -66,7 +66,7 @@ static int parent_control(Vm vm,HANDLE child,HANDLE pipe,HANDLE advance){
     CHECK(!VirtualFreeEx(child,(void *)(uintptr_t)base,0,MEM_RELEASE)&&GetLastError()==ERROR_BUSY);
     DWORD old=0;CHECK(!VirtualProtectEx(child,(void *)(uintptr_t)base,4096,PAGE_NOACCESS,&old)&&GetLastError()==ERROR_BUSY);
     CHECK(SetEvent(advance));
-    uint32_t ack=0;CHECK(receive(pipe,child,&ack,sizeof(ack))&&ack==1);
+    uint32_t ack=0;CHECK(pipe_receive_exact(pipe,child,&ack,sizeof(ack))&&ack==1);
     p=(void *)(uintptr_t)base;bytes=0;CHECK(nf(child,&p,&bytes,MEM_RELEASE)==0);
     CHECK(SetEvent(advance));
     CHECK(WaitForSingleObject(child,10000)==WAIT_OBJECT_0);
