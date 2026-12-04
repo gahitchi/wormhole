@@ -129,8 +129,23 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
                 wrong=bytearray(named)
                 struct.pack_into("<I",wrong,36,99)
                 call(102,named_create(wrong),expected=-1)
-                pipeline=handle(102,named_create(named))
-                call(24,struct.pack("<Q",explicit))
+                named_pipeline=handle(102,named_create(named))
+                template=bytearray(named)
+                struct.pack_into("<I",template,16,0)
+                struct.pack_into("<I",template,28,0)
+                template=handle(102,named_create(template))
+                def specialize(topology, rows, expected=0):
+                    body=struct.pack("<QII",template,topology,len(rows))
+                    body+=b"".join(struct.pack("<II",slot,stride) for slot,stride in rows)
+                    return call(103,body,expected)
+                for topology, rows in [(2,[(0,12),(1,8)]),(4,[(0,12),(0,8)]),
+                                       (4,[(0,12),(7,8)]),(4,[(0,4),(1,8)]),(4,[(0,12)])]:
+                    specialize(topology,rows,expected=-1)
+                pipeline=struct.unpack("<Q",specialize(4,[(1,8),(0,12)]))[0]
+                strip=struct.unpack("<Q",specialize(5,[(0,12),(1,8)]))[0]
+                # Independent handles must survive release of their template.
+                for ident in (explicit,named_pipeline,template,strip):
+                    call(24,struct.pack("<Q",ident))
                 image=handle(20,struct.pack("<III",8,8,28))
                 vertices=handle(10,struct.pack("<Q",60))
                 instances=handle(10,struct.pack("<Q",24))
@@ -166,6 +181,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
                 child.wait()
     print("P1 INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
     print("P1 NAMED_INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
+    print("P1 INPUT_SPECIALIZATION PASS variants=2 pixels=64 negatives=5 template_released=1",flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -490,6 +506,7 @@ void main() {{ color={ty}({value}); }}
                   input_runtime_draws=2,input_runtime_pixels=64,input_runtime_negatives=5,
                   input_rpc_draws=1,input_rpc_pixels=64,input_rpc_negatives=3,
                   named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
+                  input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
