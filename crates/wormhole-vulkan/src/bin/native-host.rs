@@ -696,6 +696,60 @@ void main(){ivec2 x=ivec2(gl_GlobalInvocationID.xy);imageStore(dst,x,texelFetch(
         trim_scratch(&mut buffer);assert_eq!(buffer.capacity(),0);
     }
 }
+// Opt-in local capture of original pipeline creation requests only.
+// Never capture credentials, asset uploads, GPU memory, or live handles.
+// A capture is not a translation or gameplay receipt.
+struct PipelineCapture {
+    dir:std::path::PathBuf,
+    seen:std::collections::BTreeSet<String>,
+    bytes:usize,
+    disabled:bool,
+}
+impl PipelineCapture{
+    const LIMIT:usize=256*1024*1024;
+    const COUNT:usize=4096;
+    fn from_env()->io::Result<Option<Self>>{
+        use std::os::unix::fs::{DirBuilderExt,PermissionsExt};
+        let Some(root)=std::env::var_os("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR")else{return Ok(None);};
+        let root=std::path::PathBuf::from(root);
+        let meta=std::fs::symlink_metadata(&root)?;
+        if !root.is_absolute()||!meta.file_type().is_dir()||meta.permissions().mode()&0o077!=0{
+            return Err(io::Error::other("pipeline capture needs an existing absolute private directory (0700)"));
+        }
+        let dir=root.join(format!("session-{}",std::process::id()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        Ok(Some(Self{dir,seen:Default::default(),bytes:0,disabled:false}))
+    }
+    fn eligible(op:u32)->bool{matches!(op,23|35|39|67|71|93|100|102|104|107|112)}
+    fn record(&mut self,mask:u32,op:u32,body:&[u8])->io::Result<Option<String>>{
+        use sha2::{Digest,Sha256};
+        if self.disabled||!Self::eligible(op)||body.is_empty()||body.len()>3*1024*1024+4096{return Ok(None);}
+        let mut header=Vec::with_capacity(20);
+        header.extend(b"WHPC1\0\0\0");header.extend(mask.to_le_bytes());header.extend(op.to_le_bytes());header.extend((body.len() as u32).to_le_bytes());
+        let mut digest=Sha256::new();digest.update(&header);digest.update(body);
+        let hash:String=digest.finalize().iter().map(|b|format!("{b:02x}")).collect();
+        if self.seen.contains(&hash){return Ok(Some(hash));}
+        let size=header.len()+body.len();
+        if self.seen.len()>=Self::COUNT||self.bytes.checked_add(size).is_none_or(|n|n>Self::LIMIT){
+            self.disabled=true;
+            eprintln!("TITLE PIPELINE_CAPTURE_LIMIT unique={} bytes={}",self.seen.len(),self.bytes);
+            return Ok(None);
+        }
+        // Persist before executing so even a fatal pipeline error remains
+        // reproducible. A partial write is never published as a .whpc file.
+        let temp=self.dir.join(format!("{hash}.partial"));
+        let target=self.dir.join(format!("{hash}.whpc"));
+        let write=(||->io::Result<()>{
+            let mut file=OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temp)?;
+            file.write_all(&header)?;file.write_all(body)?;file.sync_all()?;
+            std::fs::rename(&temp,&target)?;
+            Ok(())
+        })();
+        if let Err(e)=write{let _=std::fs::remove_file(&temp);return Err(e);}
+        self.seen.insert(hash.clone());self.bytes+=size;
+        Ok(Some(hash))
+    }
+}
 fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<()>{
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -705,6 +759,8 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
     if &hello[..4]!=b"WHR2"||diff!=0{reply(&mut stream,Err(INVALID))?;return Err(io::Error::other("authentication rejected"));}
     reply(&mut stream,Ok(vec![]))?;
     let mut session=Session{id:None};
+    let mut capture=PipelineCapture::from_env()?;
+    let mut session_mask=None;
     let mut requests=0u64;
     let diagnostics=std::env::var("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS").as_deref()==Ok("1");
     let mut first_rejection=false;
@@ -727,7 +783,19 @@ fn serve(mut stream:TcpStream,token:[u8;32],dir:&[u8],arena:&File)->io::Result<(
             return Err(io::Error::other("request allocation failed"));
         }
         stream.read_exact(&mut body)?;
+        let captured=if let (Some(c),Some(mask))=(&mut capture,session_mask){
+            match c.record(mask,op,&body){
+                Ok(hash)=>hash,
+                Err(e)=>{eprintln!("TITLE PIPELINE_CAPTURE_ERROR {e}");c.disabled=true;None}
+            }
+        }else{None};
         let r=dispatch(&mut session,dir,arena,op,&body,&mut scratch);
+        if r.is_ok()&&op==1&&body.len()==4{session_mask=Some(u32_at(&body,0));}
+        if r.is_ok()&&op==2{session_mask=None;}
+        if let Some(hash)=captured{
+            let status=r.as_ref().map_or_else(|e|*e,|_|0);
+            println!("TITLE PIPELINE_CAPTURE sha256={hash} opcode={op} status={status}");
+        }
         trim_scratch(&mut body);trim_scratch(&mut scratch);
         let fatal=matches!(&r,Err(BACKEND|-4));
         // Record only control metadata, not request payloads or credentials.

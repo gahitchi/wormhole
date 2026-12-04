@@ -1,0 +1,51 @@
+# Exact local title pipeline qualification
+
+The public CI fixtures are regression tests, not evidence that a retail shader
+has been translated. This opt-in path preserves the actual root signature,
+shader bytecode, input layout and pipeline state passed to the native host.
+
+## Capture
+
+Use the normal authorized local title launch and existing game files. On the
+machine holding them, create a private directory outside the checkout:
+
+```sh
+install -d -m 700 "$HOME/leonida-lab/private-pipeline-captures"
+export WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR="$HOME/leonida-lab/private-pipeline-captures"
+```
+
+Ensure the variable reaches the **Linux native-host** environment. The capture
+starts only after authenticated session setup and records graphics/compute
+pipeline creation packets, not arbitrary memory or assets. Each host creates
+a private session directory; identical wire records are stored once. The
+SHA-256 covers the capture version, original session mask, opcode and payload.
+The capture limit is 4096 unique records or 256 MiB. A disk-write error disables
+capture without substituting a shader or changing pipeline status. Host logs
+contain the record hash, opcode and observed status, not the original bytes.
+
+**Keep captures, compiled modules, replay logs and local receipts private.**
+Do not commit, upload, or distribute proprietary bytecode. The repository
+contains only source code for the tooling.
+
+## Replay
+
+Build the candidate host normally and supply the same trusted local shader
+library/JIT environment used for the title. Do not configure a fixture compiler.
+Replay uses the original session feature mask and wire opcode; it creates and
+destroys each pipeline through the production RPC in isolation.
+
+```sh
+python3 tools/native-vulkan/replay_title_pipelines.py \
+  --capture "$HOME/leonida-lab/private-pipeline-captures/session-PID" \
+  --out "$HOME/leonida-lab/pipeline-replay-1" \
+  --host crates/wormhole-vulkan/target/release/native-host \
+  --shader-dir /absolute/path/to/local/shader-directory
+```
+
+Use `--inventory-only` instead of host/shader arguments for a hash-verified
+inventory. The receipt deliberately does not claim that a pipeline which
+creates successfully has rendered anything. Original shader provenance is
+established by retaining the authorized title-run logs locally, not merely by
+the presence of a capture file. A successful replay is a pipeline admission
+result, not proof of correct translation or gameplay. Failed requests can be
+replayed without relaunching the title once their exact data has been retained.
