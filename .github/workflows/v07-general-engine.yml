@@ -1,0 +1,37 @@
+name: V07 general engine
+on:
+  push:
+    branches:
+      - v07/general-engine
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: v07-general-engine-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  native-cpu-and-provider:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev
+          rustup toolchain install 1.85.1 --profile minimal
+      - name: Native host
+        working-directory: crates/wormhole-vulkan
+        run: cargo +1.85.1 build --locked --release --bin native-host
+      - name: Rust unit tests
+        working-directory: crates/wormhole-vulkan
+        run: cargo +1.85.1 test --locked --release --lib
+      - name: Guest provider and fixture compilation
+        run: |
+          mkdir -p /tmp/wh-build
+          x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs.dll
+          x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
+      - name: Evidence
+        run: |
+          sha256sum crates/wormhole-vulkan/target/release/native-host /tmp/wh-build/d3d12_xs.dll /tmp/wh-build/control.exe
+          echo "CPU build and test gate only; no physical GPU or title execution."
