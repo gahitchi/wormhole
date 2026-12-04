@@ -158,9 +158,8 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
     }
     Ok(result)
 }
-/// The current draw route has no vertex input bindings and one color
-/// attachment. Reflect its output class independently of the PSO format.
-fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::Layout>,package_only:bool)->Result<Option<Scalar>>{
+/// Reflect numeric output classes independently of attachment formats.
+fn raster_output_classes(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::Layout>,package_only:bool)->Result<BTreeMap<u32,Scalar>>{
     let v=reflect(vs,0)?;let p=reflect(ps,4)?;
     if let Some(layout)=layout{
         use crate::vertex_input::Numeric;
@@ -178,14 +177,14 @@ fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::L
         if output.shape!=input.shape{return Err(format!("stage linkage type mismatch {loc:?}"));}
         if input.shape.scalar!=Scalar::Float&&!input.flat{return Err(format!("integer fragment input needs Flat {loc:?}"));}
     }
-    let mut class=None;
+    let mut classes=BTreeMap::new();
     for (&(location,_),output) in &p.outputs{
-        if location!=0||output.shape.aggregate()||class.is_some_and(|c|c!=output.shape.scalar){
-            return Err("fragment output outside single color attachment contract".into());
+        if location>=8||output.shape.aggregate()||
+            classes.insert(location,output.shape.scalar).is_some_and(|c|c!=output.shape.scalar){
+            return Err("unsupported fragment output location or class".into());
         }
-        class=Some(output.shape.scalar);
     }
-    Ok(class)
+    Ok(classes)
 }
 /// A translator's semantic map must cover exactly the actual non-builtin
 /// vertex inputs. No debug names, aliases or undeclared locations are used.
@@ -205,19 +204,25 @@ pub(crate) fn validate_semantic_locations(vs:&[u32],map:&crate::vertex_input::Se
 pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
     // Package validation establishes inter-stage linkage only. Pipeline
     // admission still requires a matching concrete input layout.
-    raster_output_class(vs,ps,None,true).map(|_|())
+    raster_output_classes(vs,ps,None,true).map(|_|())
 }
 /// Validate the actual numeric class at variant creation and cache reuse.
 pub(crate) fn link_raster_attachment(vs:&[u32],ps:&[u32],format:u32)->Result<()>{
     link_raster_vertex_attachment(vs,ps,format,None)
 }
 pub fn link_raster_vertex_attachment(vs:&[u32],ps:&[u32],format:u32,layout:Option<&crate::vertex_input::Layout>)->Result<()>{
-    let expected=if let Some((signed,_))=crate::retail_format::integer_color(format){
-        if signed{Scalar::Signed}else{Scalar::Unsigned}
-    }else if crate::retail_format::float_color(format){Scalar::Float}
-    else{return Err("unsupported raster attachment class".into());};
-    if raster_output_class(vs,ps,layout,false)?.is_some_and(|c|c!=expected){
-        return Err("fragment output numeric class does not match attachment".into());
+    link_raster_attachments(vs,ps,&[format],layout)
+}
+pub(crate) fn link_raster_attachments(vs:&[u32],ps:&[u32],formats:&[u32],layout:Option<&crate::vertex_input::Layout>)->Result<()>{
+    if formats.is_empty()||formats.len()>8{return Err("invalid attachment count".into());}
+    let expected=formats.iter().map(|&format|{
+        if let Some((signed,_))=crate::retail_format::integer_color(format){
+            Ok(if signed{Scalar::Signed}else{Scalar::Unsigned})
+        }else if crate::retail_format::float_color(format){Ok(Scalar::Float)}
+        else{Err("unsupported raster attachment class")}
+    }).collect::<std::result::Result<Vec<_>,_>>()?;
+    for (location,class) in raster_output_classes(vs,ps,layout,false)?{
+        if expected.get(location as usize)!=Some(&class){return Err("fragment output numeric class or location does not match attachment".into());}
     }
     Ok(())
 }
