@@ -759,7 +759,12 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
-    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)||texture_native_sampled_storage_plane(desc)){
+    if(texture_native_sampled_storage_plane(desc)){
+        const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if((state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
+           (state&&!(state&~shader)))return 1;
+    }
+    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         return (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
                ((state&~shader)==0&&!(desc->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
