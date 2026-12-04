@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -69,6 +69,8 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
     log = directory / "input-rpc-render.log"
     native = pathlib.Path(host).with_name("native-host")
     env=dict(env,WH_SYNTHETIC_INPUT_MAP="1")
+    if sparse_input:
+        env["WORMHOLE_NATIVE_SPARSE_BUFFERS"]="1"
     with log.open("wb") as output:
         child = subprocess.Popen([str(native), str(ready.resolve()), str(directory.resolve())],
                                  stdout=output, stderr=subprocess.STDOUT, env=env)
@@ -199,6 +201,31 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
                 placed_expected=(bytes([0,0,255,255])*4+bytes([0,255,0,255])*4)*8
                 if call(12,struct.pack("<QQI",readback,0,256))!=placed_expected:
                     raise RuntimeError("placed input/base-instance pixel mismatch")
+                if sparse_input:
+                    # Only the second 64 KiB page is resident. Fetches
+                    # from unbound pages must fail without modifying color.
+                    sv=handle(45,struct.pack("<Q",2*65536))
+                    si=handle(45,struct.pack("<Q",2*65536))
+                    for ident in (sv,si):
+                        call(46,struct.pack("<QQI",ident,65536,1))
+                    call(16,struct.pack("<5Q",vertices,0,sv,65536,60)+
+                             struct.pack("<5Q",indices,0,si,65536,16))
+                    def sparse_draw(vertex_offset=65536+12,index_offset=65536):
+                        return (struct.pack("<QQ3Ii4I3Q",image,pipeline,6,1,1,-1,2,0,57,1,si,index_offset,16)+
+                                struct.pack("<II3Q",0,0,sv,vertex_offset,48)+
+                                struct.pack("<II3Q",1,0,po,8,16))
+                    call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                    call(101,sparse_draw(vertex_offset=12),expected=-1)
+                    call(101,sparse_draw(index_offset=0),expected=-1)
+                    call(101,sparse_draw())
+                    call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                    if call(12,struct.pack("<QQI",readback,0,256))!=placed_expected:
+                        raise RuntimeError("sparse input pixel mismatch")
+                    call(46,struct.pack("<QQI",si,65536,0))
+                    call(101,sparse_draw(),expected=-1)
+                    for ident in (sv,si):
+                        call(47,struct.pack("<Q",ident))
+                    print("P1 SPARSE_INPUT PASS draws=1 pixels=64 negatives=3",flush=True)
                 call(28,struct.pack("<Q",pi))
                 call(101,placed_draw(),expected=-1)
                 for ident in (pv,po):
@@ -224,6 +251,7 @@ def main():
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--host", type=pathlib.Path, required=True)
     parser.add_argument("--guest-input-layout", type=pathlib.Path)
+    parser.add_argument("--sparse-input", action="store_true", help="require physical sparse vertex/index residency qualification")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     host = str(args.host.resolve())
@@ -474,7 +502,7 @@ void main(){color=value;}
     (empty/"input-runtime-render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0")!=1:
         raise RuntimeError("persistent input runtime qualification failed")
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout)
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -544,6 +572,7 @@ void main() {{ color={ty}({value}); }}
                   named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
                   input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
                   placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
+                  sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
