@@ -1098,6 +1098,46 @@ static int microtile_query_control(Factory create){
     puts("V07 MICROTILE CONTROL PASS size=3686400 alignment=256 info2=2 invalid=8 creation_rejected=2");
     return 0;
 }
+/* Verify guest address SRV encoding and native view creation independently.
+ * The address descriptor is metadata only; no shader access is claimed. */
+typedef struct {
+    D3D12_SHADER_RESOURCE_VIEW_DESC view;
+    uint64_t address;
+} PackedHdrAddressSrv;
+_Static_assert(offsetof(PackedHdrAddressSrv,address)==0x28,"address SRV ABI");
+typedef void (WINAPI *PackedHdrSrv)(void *,const D3D12_RESOURCE_DESC *,const PackedHdrAddressSrv *,D3D12_CPU_DESCRIPTOR_HANDLE);
+static int packed_hdr_address_control(void *dev){
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=3,.Height=2,
+        .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_R9G9B9E5_SHAREDEXP,.SampleDesc={1,0},
+        .Layout=(D3D12_TEXTURE_LAYOUT)261,.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
+    D3D12_RESOURCE_ALLOCATION_INFO info={0};
+    CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+    CHECK(info.SizeInBytes==4096&&info.Alignment==4096);
+    void *base=VirtualAlloc(NULL,4096,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(base&&((uintptr_t)base%4096)==0&&(uintptr_t)base<(UINT64_C(1)<<48));
+    void *heap=NULL,*image=NULL;
+    D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+    CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+    D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+    CHECK(handle.ptr);
+    PackedHdrAddressSrv sd={.view={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}},.address=(uintptr_t)base};
+    METHOD(dev,70,PackedHdrSrv)(dev,&rd,&sd,handle);
+    uint32_t words[8];memcpy(words,(const void *)handle.ptr,sizeof(words));
+    CHECK(words[0]==(uint32_t)(sd.address>>8)&&((words[1]>>20)&511u)==132u);
+    CHECK((words[3]>>28)==9u&&(words[3]&4095u)==(4u|(5u<<3)|(6u<<6)|(1u<<9)));
+    CHECK(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)base,&rd,D3D12_RESOURCE_STATE_COPY_SOURCE,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+    D3D12_CPU_DESCRIPTOR_HANDLE native={.ptr=handle.ptr+32};
+    METHOD(dev,18,NativeColorSrv)(dev,image,&sd.view,native);
+    memcpy(words,(const void *)native.ptr,sizeof(words));
+    CHECK(words[0]&&((words[1]>>20)&511u)==132u);
+    CHECK((words[3]&4095u)==(4u|(5u<<3)|(6u<<6)|(1u<<9)));
+    CHECK(!METHOD(heap,2,Release)(heap));
+    CHECK(!METHOD(image,2,Release)(image));
+    CHECK(VirtualFree(base,0,MEM_RELEASE));
+    puts("V07 GUEST PACKED_HDR PASS format=67 encoding=132 alpha=one");
+    return 0;
+}
 /* The guest-side test is independent of the host's XG copy planner. */
 static int microtile_execution_control(Factory create){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
@@ -1161,6 +1201,7 @@ static int microtile_execution_control(Factory create){
         CHECK(VirtualFree(src,0,MEM_RELEASE)&&VirtualFree(dst,0,MEM_RELEASE));
         printf("V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
     }
+    CHECK(packed_hdr_address_control(dev)==0);
     CHECK(!METHOD(queue,2,Release)(queue));CHECK(!METHOD(dev,2,Release)(dev));FreeLibrary(xm);
     puts("V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681");
     return 0;
