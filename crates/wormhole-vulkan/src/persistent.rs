@@ -3533,6 +3533,49 @@ mod retail_msaa_tests{
 mod retail_microtile_controls {
     #[test]
     #[ignore="requires Vulkan and validation layer"]
+    fn generic_projected_mip_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let mut cases=0;let mut subresources=0;let mut pixels=0u64;
+            for (format,w,h,layers,mips,flags) in [(42,33u32,19u32,2,6,4),(67,33,19,2,6,0),(26,2560,1440,1,6,4)]{
+                let desc=crate::xg::TypedLayout{width:w,height:h,layers,mips,format,layout:258,flags:0x00300000|flags,alignment:0};
+                let id=s.typed_xg_create(desc,None)?;
+                let (total,_)=desc.requirements().unwrap();
+                let mut spans=Vec::new();
+                for sub in 0..layers*mips{
+                    let m=sub%mips;let mw=(w>>m).max(1);let mh=(h>>m).max(1);
+                    let tiles=w.div_ceil((1<<m)*8);
+                    let padded_rows=h.div_ceil((1<<m)*8);
+                    let (offset,size)=s.typed_xg_span(id,sub)?;
+                    assert_eq!(size,u64::from(tiles)*u64::from(padded_rows)*256);
+                    let mut tiled=vec![0x51;size as usize];let mut expected=vec![0xa7;size as usize];
+                    // Independent swizzle-2 oracle, not the accelerated plan.
+                    for y in 0..mh{for x in 0..mw{
+                        let at=(((y/8)*tiles+x/8)*256+((x&3)<<2)+((x&4)<<4)+((y&3)<<4)+((y&4)<<5)) as usize;
+                        let word=0x9a810000u32^(y*mw+x)^(sub<<16);
+                        tiled[at..at+4].copy_from_slice(&word.to_le_bytes());
+                        expected[at..at+4].copy_from_slice(&word.to_le_bytes());
+                    }}
+                    assert!(s.typed_xg_transfer(id,sub,&tiled,true).is_err());
+                    assert!(s.typed_xg_transfer(id,sub,&tiled[..tiled.len()-1],false).is_err());
+                    s.typed_xg_transfer(id,sub,&tiled,false)?;
+                    assert_eq!(s.typed_xg_transfer(id,sub,&vec![0xa7;size as usize],true)?,expected);
+                    spans.push((offset,offset+size));pixels+=u64::from(mw)*u64::from(mh);subresources+=1;
+                }
+                spans.sort_unstable();assert_eq!(spans.first().unwrap().0,0);
+                assert_eq!(spans.last().unwrap().1,total);
+                assert!(spans.windows(2).all(|p|p[0].1==p[1].0));
+                assert!(s.typed_xg_span(id,layers*mips).is_err());
+                s.image_destroy(id)?;assert!(s.typed_xg_span(id,0).is_err());cases+=1;
+            }
+            assert_eq!(cases,3);assert_eq!(subresources,30);
+            println!("G05 PROJECTED_MIP_CONTROL PASS cases={cases} subresources={subresources} pixels={pixels}");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
     fn generic_mip_plane_vulkan(){
         let mut context=crate::host::Context::session(0).unwrap();
         context.buffer_op(|s|{

@@ -46,6 +46,8 @@ grep -Fx "V07 PACKED_5551_PLACEMENT PASS overlap_rejected=1 reuse=1 stale_view_r
 grep -Fx "V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134" "$out/packed-5551.log"
 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib generic_mip_plane_vulkan -- --ignored --nocapture | tee "$out/mip-plane.log"
 grep -E '^G03 MIP_PLANE_CONTROL PASS cases=19 subresources=228 pixels=[0-9]+$' "$out/mip-plane.log"
+WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib generic_projected_mip_vulkan -- --ignored --nocapture | tee "$out/projected-mip.log"
+grep -E '^G05 PROJECTED_MIP_CONTROL PASS cases=3 subresources=30 pixels=[0-9]+$' "$out/projected-mip.log"
 cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin native-host --bin wormhole-vulkan
 mkdir "$out/guest"
 x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$out/guest/d3d12_xs.dll"

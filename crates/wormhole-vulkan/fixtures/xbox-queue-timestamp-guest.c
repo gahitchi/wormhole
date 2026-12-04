@@ -1192,13 +1192,28 @@ static int general_xg_abi_matrix(void *dev){
     return 0;
 }
 static int generic_mip_guest_control(void *dev,void *queue){
+    for(unsigned addressed=0;addressed<=1;addressed++){
     D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=33,.Height=19,
         .DepthOrArraySize=2,.MipLevels=6,.Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},
         .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     void *src=NULL,*dst=NULL,*upload=NULL,*readback=NULL,*alloc=NULL,*list=NULL,*heap=NULL;
-    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&src)==S_OK&&src);
-    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK&&dst);
+    unsigned char *src_alloc=NULL,*dst_alloc=NULL;
+    D3D12_RESOURCE_ALLOCATION_INFO info={0};
+    CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+    CHECK(info.SizeInBytes<65536&&info.Alignment==256);
+    if(addressed){
+        src_alloc=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        dst_alloc=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(src_alloc&&dst_alloc);memset(src_alloc,0x51,(SIZE_T)info.SizeInBytes+512);memset(dst_alloc,0xa7,(SIZE_T)info.SizeInBytes+512);
+        void *bad=NULL;
+        CHECK(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)src_alloc+256,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&src)==S_OK&&src);
+        CHECK(FAILED(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)src_alloc+256,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&bad))&&!bad);
+        CHECK(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)dst_alloc+256,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK&&dst);
+    }else{
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&src)==S_OK&&src);
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK&&dst);
+    }
     D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=12*8192,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
         .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
     hp.Type=D3D12_HEAP_TYPE_UPLOAD;
@@ -1254,7 +1269,28 @@ static int generic_mip_guest_control(void *dev,void *queue){
     CHECK(memcmp((const void *)handle.ptr,(const void *)second.ptr,32)!=0);
     CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
     CHECK(!METHOD(src,2,Release)(src));CHECK(!METHOD(dst,2,Release)(dst));CHECK(!METHOD(upload,2,Release)(upload));CHECK(!METHOD(readback,2,Release)(readback));
-    puts("G03 GUEST_MIP_PLANE PASS subresources=12 views=2");
+    if(addressed){
+        size_t span[6],offset[6],stride=0;
+        for(int m=5;m>=0;m--){
+            UINT scale=1u<<m,tw=(33+scale*8-1)/(scale*8),th=(19+scale*8-1)/(scale*8);
+            offset[m]=stride;span[m]=(size_t)tw*th*256;stride+=span[m];
+        }
+        CHECK(2*stride==info.SizeInBytes);
+        unsigned char *expected=malloc((size_t)info.SizeInBytes+512);CHECK(expected);
+        memset(expected,0xa7,(size_t)info.SizeInBytes+512);
+        for(UINT sub=0;sub<12;sub++){
+            UINT m=sub%6,w=33>>m,h=19>>m,scale=1u<<m,tw=(33+scale*8-1)/(scale*8);
+            if(!w)w=1;if(!h)h=1;
+            for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
+                size_t at=256+(sub/6)*stride+offset[m]+((y/8)*tw+x/8)*256+((x&3)<<2)+((x&4)<<4)+((y&3)<<4)+((y&4)<<5);
+                memset(expected+at,sub+17,4);
+            }
+        }
+        CHECK(!memcmp(expected,dst_alloc,(size_t)info.SizeInBytes+512));
+        free(expected);CHECK(VirtualFree(src_alloc,0,MEM_RELEASE)&&VirtualFree(dst_alloc,0,MEM_RELEASE));
+        puts("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected");
+    }else puts("G03 GUEST_MIP_PLANE PASS subresources=12 views=2");
+    }
     return 0;
 }
 static int microtile_execution_control(Factory create){
