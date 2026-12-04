@@ -35,8 +35,14 @@ jobs:
         run: |
           cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin wormhole-vulkan
           export WORMHOLE_REQUIRE_CPU=1
-          export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-          test -f "$VK_DRIVER_FILES"
+          export VK_DRIVER_FILES="$(find /usr/share/vulkan/icd.d -maxdepth 1 -type f -name 'lvp_icd*.json' -print -quit)"
+          if [ -z "$VK_DRIVER_FILES" ]; then
+            ls -la /usr/share/vulkan/icd.d
+            echo "Lavapipe ICD manifest not found" >&2
+            exit 1
+          fi
+          echo "Lavapipe ICD: $VK_DRIVER_FILES"
+          set -o pipefail
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
           grep -Fx 'V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448' /tmp/wh-general-raster.log
           grep -Fx 'V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0' /tmp/wh-general-raster.log
