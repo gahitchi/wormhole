@@ -547,9 +547,12 @@ impl Context {
             if std::env::var("WORMHOLE_NATIVE_MVP_XMEM").as_deref()==Ok("1"){println!("MVP XMEM PROFILE accepted staged_copy_only=1");}
         }
         let retail=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO");
+        let library=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY");
+        let enabled=retail.is_some()||library.is_some();
         let requirements=Requirements::from_mask(mask)?;
-        if retail.as_ref().is_some_and(|p|!Path::new(p).is_absolute()) || (retail.is_some() && !requirements.graphics){return Err("invalid retail graphics profile".into());}
-        Self::new_profile_retail(requirements,true,std::env::var("WORMHOLE_NATIVE_RAYTRACE").as_deref()==Ok("1"),retail.is_some())
+        if [retail.as_ref(),library.as_ref()].into_iter().flatten().any(|p|!Path::new(p).is_absolute()) ||
+            (enabled&&!requirements.graphics){return Err("invalid retail graphics profile".into());}
+        Self::new_profile_retail(requirements,true,std::env::var("WORMHOLE_NATIVE_RAYTRACE").as_deref()==Ok("1"),enabled)
     }
     pub(crate) fn supports(&self,plan:&runtime::Plan)->bool{
         Requirements::for_plan(Some(plan),None).mask() & !self.requirements.mask()==0
