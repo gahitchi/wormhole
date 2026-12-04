@@ -2658,7 +2658,10 @@ mod retail_raster_tests{
             assert!(key.formats().is_ok());
             assert!(RetailRasterKey{blend:Some([5,6,1,2,1,1]),..key}.formats().is_err());
         }
-        assert!(RetailRasterKey::legacy(28,40).formats().is_err());
+        assert_eq!(RetailRasterKey::legacy(28,40).formats().unwrap().1,vk::Format::D32_SFLOAT);
+        assert_eq!(RetailRasterKey::legacy(28,45).formats().unwrap().1,vk::Format::D24_UNORM_S8_UINT);
+        assert_eq!(RetailRasterKey::legacy(28,55).formats().unwrap().1,vk::Format::D16_UNORM);
+        assert!(RetailRasterKey::legacy(28,41).formats().is_err());
         let base=RetailRasterKey::legacy(28,0);
         let mut keys=BTreeSet::new();
         for clip in [false,true]{for mask in 0..16{for blend in [None,Some([5,6,1,2,1,1])]{
