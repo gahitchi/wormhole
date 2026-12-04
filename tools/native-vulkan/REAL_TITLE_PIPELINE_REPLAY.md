@@ -195,3 +195,7 @@ agree. It groups omitted-word encoding prefixes and original FSSM/PSV launch
 metadata, deduplicating repeated wave observations. A matching prefix alone
 is not an instruction boundary proof. No instruction substitutions or
 runtime admission are added by this census.
+
+## Captured corpus: instruction boundaries and launch metadata
+
+All 30 incomplete programs have unique gap alignments, with 38 distinct omitted-word prefixes. The corpus now reports adjacent mnemonics and tests literal source selectors against the public RDNA2 encoding model. A separate LLVM disassembly must consume the entire proposed extended instruction, reproduce every byte, and agree on the mnemonic before a literal extension is counted as independently confirmed. Direct branch targets are reported without asserting that skipped bytes are unreachable from every entry point. The diagnostic helper also tests whether a dimension record starting 20 bytes before the executable agrees with PSV0, preserving both values and the original strict admission policy. No runtime code, shader substitution, or title-specific whitelist is added.

@@ -17,7 +17,7 @@ fn range(b:&[u8],start:u64,size:u64)->Result<&[u8],String>{
     let n=usize::try_from(size).map_err(|_|"size overflow")?;
     b.get(s..s.checked_add(n).ok_or("extent overflow")?).ok_or("extent outside image".into())
 }
-fn inspect_record(b:&[u8])->Result<(u64,usize),String>{
+fn inspect_record(b:&[u8])->Result<(u64,usize,Option<[u32;3]>),String>{
     if !b.starts_with(b"FSSM\x01\x01\0\0")||u64_at(b,8)?!=b.len().checked_sub(16).ok_or("short FSSM")? as u64{return Err("invalid FSSM envelope".into());}
     let image=&b[16..];let layout=u64_at(image,0)?;
     let descriptor_len=match layout{5=>104,6=>112,_=>return Err("unknown FSSM layout".into())};
@@ -32,7 +32,15 @@ fn inspect_record(b:&[u8])->Result<(u64,usize),String>{
     let code=u64_at(desc,0)?;let size=u64_at(desc,8)?;
     if code<at.checked_add(descriptor_len).and_then(|n|n.checked_add(16)).ok_or("descriptor overflow")?||size==0||size%4!=0{return Err("invalid FSSM code region".into());}
     range(image,code-16,size.checked_add(16).ok_or("code overflow")?)?;
-    Ok((layout,index))
+    // Independently inspect a possible shifted dimension record. The
+    // first word may lie in the descriptor tail; it is only a hypothesis
+    // until the original PSV0 and native layout semantics corroborate it.
+    let candidate=if layout==6&&index==11&&code>=20{
+        let prefix=range(image,code-20,12)?;
+        let dims=[u32_at(prefix,0)?,u32_at(prefix,4)?,u32_at(prefix,8)?];
+        Some(dims)
+    }else{None};
+    Ok((layout,index,candidate))
 }
 fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut args=std::env::args_os().skip(1);
@@ -57,7 +65,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let mut results=Vec::with_capacity(programs.len());let mut used=0usize;
     let mut issues:Vec<&str>=Vec::new();
     for b in &programs{
-        let (layout,slot)=inspect_record(b)?;
+        let (layout,slot,shifted)=inspect_record(b)?;
         let p=fssm::decode(b)?;
         used=used.checked_add(p.isa.len()).and_then(|n|n.checked_add(p.isa_data.len())).ok_or("decoded size overflow")?;
         if used>MAX_OUTPUT||p.isa.is_empty()||!p.isa_data.starts_with(&p.isa){return Err("decoded code budget or identity".into());}
@@ -70,7 +78,7 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
             }else{Some([x,y,z])}
         }else{None};
         let lds=fssm::compute_lds_bytes(b);
-        results.push((p,layout,slot,threads,lds));
+        results.push((p,layout,slot,threads,lds,shifted));
     }
     // Compare explicit PSV0 launch metadata against each decoded compute
     // variant. Do not select one based on shader name or directory order.
@@ -103,13 +111,16 @@ fn main()->Result<(),Box<dyn std::error::Error>>{
     let t=psv_threads.map(|t|format!("{t:?}")).unwrap_or_else(||"null".into());
     let issues_json=issues.iter().map(|s|format!("\"{s}\"")).collect::<Vec<_>>().join(",");
     let mut manifest=format!("{{\"stage\":{stage},\"diagnostic_only\":{diagnostic},\"psv_threads\":{t},\"metadata_issues\":[{issues_json}],\"variants\":[");
-    for (i,(p,layout,slot,threads,lds)) in results.iter().enumerate(){
+    for (i,(p,layout,slot,threads,lds,shifted)) in results.iter().enumerate(){
         fs::write(out.join(format!("{i}.isa.bin")),&p.isa)?;
         fs::write(out.join(format!("{i}.data.bin")),&p.isa_data)?;
         let t=threads.map(|t|format!("{t:?}")).unwrap_or_else(||"null".into());
         let l=lds.map(|n|n.to_string()).unwrap_or_else(||"null".into());
+        let shifted=if diagnostic{*shifted}else{None};
+        let shifted_json=shifted.map(|d|format!("{d:?}")).unwrap_or_else(||"null".into());
+        let shifted_match=diagnostic&&shifted.is_some()&&shifted==psv_threads;
         if i!=0{manifest.push(',');}
-        manifest.push_str(&format!("{{\"index\":{i},\"layout\":{layout},\"slot\":{slot},\"preamble\":{:?},\"threads\":{t},\"lds_bytes\":{l},\"isa_bytes\":{},\"data_bytes\":{}}}",p.preamble,p.isa.len(),p.isa_data.len()));
+        manifest.push_str(&format!("{{\"index\":{i},\"layout\":{layout},\"slot\":{slot},\"preamble\":{:?},\"threads\":{t},\"lds_bytes\":{l},\"shifted_dimensions\":{shifted_json},\"shifted_matches_psv\":{shifted_match},\"isa_bytes\":{},\"data_bytes\":{}}}",p.preamble,p.isa.len(),p.isa_data.len()));
     }
     manifest.push_str("]}\n");fs::write(out.join("manifest.json"),manifest)?;
     println!("V06 XDAT EXTRACT PASS variants={}",results.len());

@@ -190,7 +190,8 @@ def variants(role,blob,temp,args):
                                     isa_bytes=v["isa_bytes"],data_bytes=v["data_bytes"],
                                     helper_sha256=binary_hash,diagnostic_only=manifest.get("diagnostic_only",False),
                                     metadata_issues=manifest.get("metadata_issues",[]),psv_threads=manifest.get("psv_threads"),
-                                    fssm_threads=v.get("threads"),preamble=v.get("preamble"),lds_bytes=v.get("lds_bytes"))))
+                                    fssm_threads=v.get("threads"),preamble=v.get("preamble"),lds_bytes=v.get("lds_bytes"),
+                                    shifted_dimensions=v.get("shifted_dimensions"),shifted_matches_psv=v.get("shifted_matches_psv",False))))
         return out
     native=[p[tag] for tag in (b"FSPX",b"ACCC") if tag in p and p[tag].startswith(b"FSPX")]
     require(len(native)==1,"no unique supported native code section")
@@ -201,14 +202,54 @@ def variants(role,blob,temp,args):
         w=cw
     return [(code,w,dict(container="FSPX",variant=0))]
 
-PROBE = r"""import json,pathlib,re,sys
+PROBE = r"""import json,pathlib,re,sys,subprocess,shutil
 sys.path.insert(0,sys.argv[1])
 import rdna2_decode
 raw=pathlib.Path(sys.argv[2]).read_bytes()
 listing,invalid=rdna2_decode.disasm_bytes(raw,mcpu=sys.argv[3],wave32=sys.argv[4]=="32")
-enc=re.findall(r"encoding:\s*\[([^]]+)\]",listing)
-segments=[bytes(int(x.strip(),16) for x in item.split(",")) for item in enc]
+matches=list(re.finditer(r"encoding:\s*\[([^]]+)\]",listing))
+segments=[bytes(int(x.strip(),16) for x in m.group(1).split(",")) for m in matches]
+mnemonics=[]
+for m in matches:
+    line=listing[listing.rfind("\n",0,m.start())+1:m.start()]
+    names=re.findall(r"\b(?:s_|v_|buffer_|tbuffer_|flat_|global_|scratch_|image_|ds_|exp\b)[a-z0-9_]*",line)
+    mnemonics.append(names[-1] if names else "unknown")
 actual=b"".join(segments)
+
+def literal_source(word):
+    # RDNA2 scalar and compact vector ALU source encodings.
+    # A source selector of 255 is an appended 32-bit literal, not an opcode.
+    if word&0xff800000==0xbe800000: return "SOP1" if word&255==255 else None
+    if word&0xff800000==0xbf000000: return "SOPC" if 255 in (word&255,(word>>8)&255) else None
+    if word&0xff800000==0xbf800000: return None
+    if word&0xc0000000==0x80000000 and word&0xf0000000!=0xb0000000:
+        return "SOP2" if 255 in (word&255,(word>>8)&255) else None
+    if word&0x80000000==0:
+        return "VOP1" if word&0xfe000000==0x7e000000 and word&511==255 else (
+            "VOPC" if word&0xfe000000==0x7c000000 and word&511==255 else (
+            "VOP2" if word&0xfc000000!=0x7c000000 and word&511==255 else None))
+    return None
+
+def independent_extension(span,mnemonic,wave):
+    # Do not accept a guessed operand or mutate the shader. Require a second
+    # decoder to consume the entire candidate instruction with exact encoding.
+    llvm=shutil.which("llvm-mc")
+    if not llvm:return "unavailable"
+    try:
+        p=subprocess.run([llvm,"--disassemble","--show-encoding","--triple=amdgcn-amd-amdhsa",
+                          "--mcpu=gfx1030","--mattr=+wavefrontsize"+wave],
+                         input=" ".join(f"0x{x:02x}" for x in span)+"\n",text=True,
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=5)
+    except (OSError,subprocess.TimeoutExpired):return "tool_error"
+    if p.returncode or p.stderr.strip():return "rejected"
+    enc=re.findall(r"encoding:\s*\[([^]]+)\]",p.stdout)
+    if len(enc)!=1:return "not_single_instruction"
+    try: recovered=bytes(int(x.strip(),16) for x in enc[0].split(","))
+    except ValueError:return "encoding_unavailable"
+    if recovered!=span:return "byte_mismatch"
+    pattern=r"\b"+re.escape(mnemonic)+r"\b"
+    if mnemonic=="unknown" or not re.search(pattern,p.stdout):return "mnemonic_mismatch"
+    return "exact_single_instruction"
 
 def gap_inventory(raw,segments):
     # Find unique instruction-aligned placements. Earliest and latest
@@ -232,11 +273,29 @@ def gap_inventory(raw,segments):
         last.append(pos);end=pos
     if first!=last[::-1]:return dict(status="ambiguous_alignment",gaps=[])
     gaps=[];at=0
-    for pos,s in zip(first+[len(raw)],segments+[b""]):
+    for i,(pos,s) in enumerate(zip(first+[len(raw)],segments+[b""])):
         if pos>at:
             words=[int.from_bytes(raw[i:i+4],"little") for i in range(at,pos,4)]
             # Report only encoding class prefixes, not full shader bytes.
-            gaps.append(dict(offset=at,bytes=pos-at,header_classes=[f"{w>>20:03x}" for w in words]))
+            entry=dict(offset=at,bytes=pos-at,header_classes=[f"{w>>20:03x}" for w in words],
+                       previous=mnemonics[i-1] if i else "entry",
+                       following=mnemonics[i] if i<len(mnemonics) else "end",
+                       classification="unresolved")
+            if i and len(segments[i-1])==4:
+                prior=int.from_bytes(segments[i-1],"little")
+                if pos-at==4:
+                    family=literal_source(prior)
+                    if family:
+                        entry["classification"]="literal_selector_"+family
+                        entry["independent_extension"]=independent_extension(raw[first[i-1]:pos],mnemonics[i-1],sys.argv[4])
+                if prior>>16==0xbf82 and mnemonics[i-1]=="s_branch":
+                    delta=prior&65535
+                    if delta>=32768:delta-=65536
+                    target=first[i-1]+4+4*delta
+                    entry["branch_target"]=target
+                    if pos<=target<len(raw) and target in first:
+                        entry["classification"]="direct_branch_skips_gap"
+            gaps.append(entry)
         at=pos+len(s)
     return dict(status="unique_alignment",gaps=gaps)
 
@@ -426,7 +485,7 @@ def main():
     attempts=[a for row in rows for a in row["attempts"]]
     # Do not count the same original program twice merely because both
     # speculative wave sizes produced identical observations.
-    gaps=Counter();alignments=Counter();metadata=Counter();dimensions=Counter()
+    gaps=Counter();alignments=Counter();metadata=Counter();dimensions=Counter();contexts=Counter();classes=Counter();independent=Counter();shifted_matches=Counter()
     for row in rows:
         observed=set();profiles=set()
         for attempt in row["attempts"]:
@@ -437,17 +496,24 @@ def main():
                 alignments[inv.get("status","unavailable")]+=1
                 for gap in inv.get("gaps",[]):
                     for header in gap["header_classes"]:gaps[header]+=1
+                    contexts[gap.get("previous","unknown")+" -> "+gap.get("following","unknown")]+=1
+                    classes[gap.get("classification","unresolved")]+=1
+                    if "independent_extension" in gap:independent[gap["independent_extension"]]+=1
             if row["role"]=="cs":
                 profile=json.dumps(dict(preamble=attempt.get("preamble"),psv_threads=attempt.get("psv_threads"),
-                    fssm_threads=attempt.get("fssm_threads"),lds_bytes=attempt.get("lds_bytes")),sort_keys=True)
+                    fssm_threads=attempt.get("fssm_threads"),lds_bytes=attempt.get("lds_bytes"),
+                    shifted_dimensions=attempt.get("shifted_dimensions"),shifted_matches_psv=attempt.get("shifted_matches_psv",False)),sort_keys=True)
                 if profile not in profiles:
                     profiles.add(profile);metadata[profile]+=1
                     dimensions[str(attempt.get("psv_threads"))]+=1
+                    shifted_matches[str(attempt.get("shifted_matches_psv",False))]+=1
     census=dict(unique_exact_shaders=sum(any(a.get("exact") for a in r["attempts"]) for r in rows),
                 role_exact_counts=dict(Counter(r["role"] for r in rows if any(a.get("exact") for a in r["attempts"]))),
                 instruction_gap_alignment=dict(alignments),missing_word_header_classes=dict(gaps),
                 compute_metadata_profiles=[dict(**json.loads(k),programs=v) for k,v in sorted(metadata.items())],
-                compute_psv_dimensions=dict(dimensions))
+                compute_psv_dimensions=dict(dimensions),gap_neighbor_mnemonics=dict(contexts),
+                gap_classifications=dict(classes),independent_literal_checks=dict(independent),
+                shifted_dimension_matches=dict(shifted_matches))
     report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
