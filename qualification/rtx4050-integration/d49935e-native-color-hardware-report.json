@@ -1,0 +1,44 @@
+{
+  "scope": "user_reported_local_hardware_control_not_independently_reproduced",
+  "date": "2026-12-04",
+  "revision": "d49935ef7b94e404a3445744afc4bd9d801d91e5",
+  "device": "10de:28e1",
+  "native_host_build_passed": true,
+  "provider_build_passed": true,
+  "control_build_passed": true,
+  "maintenance5_enabled": true,
+  "profiles": [
+    {
+      "dxgi": 65,
+      "width": 3840,
+      "height": 2160,
+      "flags": "00300001",
+      "allocation_bytes": 8388608,
+      "alignment": 65536,
+      "creation_passed": true,
+      "readback_pixels": 16
+    },
+    {
+      "dxgi": 10,
+      "width": 1280,
+      "height": 720,
+      "flags": "00c00001",
+      "allocation_bytes": 7864320,
+      "alignment": 65536,
+      "creation_passed": true,
+      "readback_pixels": 16
+    }
+  ],
+  "invalid_profiles": 2,
+  "automatic_xmem_passed": true,
+  "wait64_regression_passed": true,
+  "barrier146_regression_passed": true,
+  "host_requests": 159,
+  "local_receipts": "slot25-native-color.Q9PayrQg",
+  "local_artifact_hash_manifest": "qualification-hashes.txt",
+  "artifact_hashes_published": false,
+  "retail_regression_reverified": false,
+  "title_execution_with_candidate_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
