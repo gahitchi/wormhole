@@ -698,6 +698,7 @@ static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t
     return S_OK;
 }
 static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
+    if(typed_mip_plane(desc))return typed_xg_query(d,desc,size,alignment);
     if(retail_microtile_execution_desc(desc))return retail_microtile_query(d,desc,size,alignment);
     if(!retail_xg_desc(desc))return E_NOTIMPL;
     if(retail_linear_desc(desc)){
@@ -717,6 +718,7 @@ static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,
     if(*size!=retail_xg_bytes(desc)||*alignment!=4096)return E_FAIL;return S_OK;
 }
 static HRESULT retail_xg_create_native(Device *d,const D3D12_RESOURCE_DESC *desc,uint8_t result[8]){
+    if(typed_mip_plane(desc)){uint8_t b[36];typed_xg_wire(b,desc);return status(wh_rpc_call(&d->rpc,94,b,sizeof(b),result,8));}
     if(retail_microtile_execution_desc(desc)){
         uint8_t b[16];wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
         wh_put32(b+8,(UINT)desc->Format);wh_put32(b+12,(UINT)desc->Flags);
@@ -3272,7 +3274,7 @@ static void copy_line(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,cons
     image_record(l,im,buf,words,state,state);
 }
 static int plane_sub_extent(const Resource *r,UINT index,UINT *w,UINT *h){
-    if(!typed_mip_plane(&r->desc)||r->xg_addressed||index>=(UINT)r->desc.MipLevels*r->desc.DepthOrArraySize)return 0;
+    if(!typed_mip_plane(&r->desc)||index>=(UINT)r->desc.MipLevels*r->desc.DepthOrArraySize)return 0;
     UINT m=index%r->desc.MipLevels;
     *w=(UINT)(r->desc.Width>>m);if(!*w)*w=1;
     *h=r->desc.Height>>m;if(!*h)*h=1;
@@ -3419,7 +3421,56 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
     return used;
 }
 static size_t record_size(unsigned kind){return kind==38?24:kind==21?48:40;}
+/* Dense, subresource-scoped lease. No native image is treated as a direct
+ * CPU alias. Keep the same backing projection pinned for original bytes,
+ * readback and publication, preserving all unmapped padding. */
+static HRESULT sync_xg_mip(Resource *r,UINT sub,int download){
+    if(!r||!r->xg_addressed||!typed_mip_plane(&r->desc)||sub>=(UINT)r->desc.MipLevels*r->desc.DepthOrArraySize)return E_INVALIDARG;
+    uint8_t input[12],span[16];wh_put64(input,r->id);wh_put32(input+8,sub);
+    HRESULT hr=status(wh_rpc_call(&r->obj.parent->rpc,95,input,sizeof(input),span,sizeof(span)));
+    if(FAILED(hr))return hr;
+    uint64_t offset=wh_get64(span),bytes=wh_get64(span+8);
+    if(!bytes||bytes>16u*1024*1024-WH_PAGE||offset>r->xg_bytes||bytes>r->xg_bytes-offset)return E_INVALIDARG;
+    uint8_t *packet=malloc((size_t)bytes+12);if(!packet)return E_OUTOFMEMORY;
+    memcpy(packet,input,12);
+    WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
+    hr=project_retail(r,offset,bytes,&lease,runs,&count);
+    if(FAILED(hr)){free(packet);return hr;}
+    NoteWrite note=lease.module?(NoteWrite)(Slot)GetProcAddress(lease.module,"TuxBoxNotePhysicalWrite"):NULL;
+    if(download&&lease.module&&!note)hr=E_NOTIMPL;
+    uint64_t pos=0;
+    for(uint32_t i=0;SUCCEEDED(hr)&&i<count;i++){
+        SIZE_T actual=0;
+        if(!runs[i].bytes||runs[i].bytes>bytes-pos||!writable_run(runs[i].address,runs[i].bytes)||
+           !ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,packet+12+pos,(SIZE_T)runs[i].bytes,&actual)||actual!=runs[i].bytes){hr=E_ACCESSDENIED;break;}
+        pos+=actual;
+    }
+    if(SUCCEEDED(hr)&&pos!=bytes)hr=E_FAIL;
+    if(SUCCEEDED(hr))hr=status(wh_rpc_call(&r->obj.parent->rpc,download?97:96,packet,(SIZE_T)bytes+12,download?packet+12:NULL,download?(SIZE_T)bytes:0));
+    if(download){
+        pos=0;
+        for(uint32_t i=0;SUCCEEDED(hr)&&i<count;i++){
+            SIZE_T actual=0;
+            if(!writable_run(runs[i].address,runs[i].bytes)){hr=E_ACCESSDENIED;break;}
+            BOOL ok=WriteProcessMemory(GetCurrentProcess(),(void *)(uintptr_t)runs[i].address,packet+12+pos,(SIZE_T)runs[i].bytes,&actual);
+            if(actual>runs[i].bytes){hr=E_FAIL;break;}
+            if(note&&actual)note(r->guest_va+offset+pos,actual);
+            if(!ok||actual!=runs[i].bytes){hr=E_FAIL;break;}
+            pos+=actual;
+        }
+        if(SUCCEEDED(hr)&&pos!=bytes)hr=E_FAIL;
+    }
+    wh_backing_release(&lease);free(packet);
+    if(SUCCEEDED(hr))fprintf(stderr,"G05 GUEST_MIP_PROJECTION subresource=%u bytes=%llu download=%d\n",sub,(unsigned long long)bytes,download);
+    return hr;
+}
 static HRESULT sync_xg_texture(Resource *r,int download){
+    if(r&&r->xg_addressed&&typed_mip_plane(&r->desc)){
+        for(UINT sub=0;sub<(UINT)r->desc.MipLevels*r->desc.DepthOrArraySize;sub++){
+            HRESULT hr=sync_xg_mip(r,sub,download);if(FAILED(hr))return hr;
+        }
+        return S_OK;
+    }
     if(!r||!r->xg_addressed||(!retail_xg_desc(&r->desc)&&!retail_microtile_execution_desc(&r->desc)))return E_INVALIDARG;
     const int microtile=retail_microtile_execution_desc(&r->desc);
     const size_t bytes=(size_t)r->xg_bytes;uint8_t *packet=malloc(bytes+8);if(!packet)return E_OUTOFMEMORY;
@@ -3730,14 +3781,16 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             if(index<128||index>=192)fatal("external image operation order");
             ImageOp *op=&lists[i]->images[index-128];unsigned kind=(unsigned)op->words[0];if(!kind)continue;
             if(retail_microtile_execution_desc(&op->image->desc)&&kind!=2&&kind!=4&&kind!=5)fatal("unsupported microtile operation");
-            if(op->image->xg_addressed&&kind!=2&&kind!=4&&kind!=5&&kind!=8&&kind!=9&&kind!=10)fatal("unsupported XG image use");
-            if(op->buffer&&op->buffer->xg_addressed&&kind!=5&&kind!=10)fatal("unsupported XG source use");
-            if((kind==5||kind==10)&&op->image->xg_addressed&&op->buffer->xg_addressed&&
+            if(op->image->xg_addressed&&kind!=2&&kind!=4&&kind!=5&&kind!=8&&kind!=9&&kind!=10&&kind!=13&&kind!=14&&kind!=15)fatal("unsupported XG image use");
+            if(op->buffer&&op->buffer->xg_addressed&&kind!=5&&kind!=10&&kind!=15)fatal("unsupported XG source use");
+            if((kind==5||kind==10||kind==15)&&op->image->xg_addressed&&op->buffer->xg_addressed&&
                 op->image->guest_va<op->buffer->guest_va+op->buffer->xg_bytes&&op->buffer->guest_va<op->image->guest_va+op->image->xg_bytes)fatal("overlapping XG texture copy");
             if(op->buffer&&op->buffer->retail_addressed){
                 if(kind!=6)fatal("unsupported addressed image transfer buffer");
                 uint64_t offset=op->words[4];if(FAILED(upload_virtual(op->buffer,offset,op->buffer->desc.Width-offset)))fatal("retail root SRV upload failed");
             }
+            if(kind==13&&op->image->xg_addressed&&FAILED(sync_xg_mip(op->image,(UINT)op->words[5],0)))fatal("XG mip source upload failed");
+            if(kind==15&&op->buffer->xg_addressed&&FAILED(sync_xg_mip(op->buffer,(UINT)op->words[4],0)))fatal("XG mip copy source upload failed");
             if((kind==2||kind==8||kind==9||kind==10)&&op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,0)))fatal("XG source upload failed");
             if((kind==5||kind==10)&&op->buffer->xg_addressed&&FAILED(sync_xg_texture(op->buffer,0)))fatal("XG copy source upload failed");
             if(kind==12){
@@ -3759,6 +3812,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 uint8_t wire[48];for(unsigned k=0;k<6;k++)wh_put64(wire+8*k,op->words[k]);
                 if(wh_rpc_call(&d->rpc,21,wire,sizeof(wire),NULL,0))fatal("native external image batch failed");
             }
+            if((kind==14||kind==15)&&op->image->xg_addressed&&FAILED(sync_xg_mip(op->image,(UINT)op->words[kind==14?5:3],1)))fatal("XG mip destination writeback failed");
             if((kind==4||kind==5||kind==9||kind==10)&&op->image->xg_addressed&&FAILED(sync_xg_texture(op->image,1)))fatal("XG destination writeback failed");
         }
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];queue->ticket=0;return;
@@ -4483,7 +4537,7 @@ static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t
 static int linear_overlap(Device *d,uint64_t address,uint64_t bytes,int linear){
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
         uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
-        if((linear||retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
+        if((linear||retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc)||typed_mip_plane(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
     }
     if(linear)for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
         if(address<r->guest_va+r->desc.Width&&r->guest_va<address+bytes)return 1;
@@ -4541,7 +4595,7 @@ static HRESULT retail_address_texture(Device *d,uint64_t address,const D3D12_RES
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     uint8_t result[8];
     AcquireSRWLockExclusive(&d->addressed_lock);
-    if(linear_overlap(d,address,bytes,retail_linear_desc(desc)||retail_microtile_execution_desc(desc))){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
+    if(linear_overlap(d,address,bytes,retail_linear_desc(desc)||retail_microtile_execution_desc(desc)||typed_mip_plane(desc))){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     hr=retail_xg_create_native(d,desc,result);
     if(FAILED(hr)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->guest_va=address;r->xg_addressed=1;r->xg_bytes=bytes;
@@ -4617,7 +4671,7 @@ static HRESULT retail_address_resource(Device *d,uint64_t address,const D3D12_RE
         return E_NOTIMPL;
     }
     if(retail_attachment_desc(desc)||retail_addressed_color_desc(desc))return retail_address_attachment(d,address,desc,state,clear,iid,out);
-    if(retail_xg_desc(desc)||retail_microtile_execution_desc(desc))return retail_address_texture(d,address,desc,state,clear,iid,out);
+    if(retail_xg_desc(desc)||retail_microtile_execution_desc(desc)||typed_mip_plane(desc))return retail_address_texture(d,address,desc,state,clear,iid,out);
     return retail_address_buffer(d,address,desc,state,clear,iid,out);
 }
 static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
@@ -4626,7 +4680,7 @@ static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12
     if(SUCCEEDED(hr)){
         if(initial==WH_BARRIER_LAYOUT_UNDEFINED||initial==WH_BARRIER_LAYOUT_COMMON)
             hr=retail_address_resource(d,address,desc,D3D12_RESOURCE_STATE_COMMON,clear,iid,out);
-        else if(retail_microtile_execution_desc(desc)){
+        else if(retail_microtile_execution_desc(desc)||typed_mip_plane(desc)){
             D3D12_RESOURCE_STATES state;
             switch(initial){
             case 3:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;

@@ -138,7 +138,7 @@ impl ImageDimension {
 // A batch holds the registered view until its submission retires. The store
 // retains its image, bound memory and placement while any such pin exists.
 struct RegisteredView { handle:vk::ImageView, descriptor:Option<crate::retail_descriptor::View> }
-struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,packed_storage:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,typed_backing:Option<crate::xg::TypedLayout>,packed_storage:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
 struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
 impl Image {
@@ -1928,6 +1928,7 @@ impl Store{
     pub(crate) fn typed_xg_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
         desc.requirements().map_err(|_|Error::Invalid)?;
         let id=self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},desc.format,Some(desc.flags&4),place,false,1,0)?;
+        self.images.get_mut(&id).ok_or(Error::Backend)?.typed_backing=Some(desc);
         println!("G03 MIP_PLANE_CREATE id={id} format={} width={} height={} layers={} mips={} placed={}",desc.format,desc.width,desc.height,desc.layers,desc.mips,place.is_some());
         Ok(id)
     }
@@ -1996,7 +1997,7 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,packed_storage,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
+        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,typed_backing:None,packed_storage,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
         if matches!(flags,Some(2)|Some(10)){println!("V07 DEPTH_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         else if samples!=1{println!("V07 MSAA_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
@@ -2717,6 +2718,41 @@ impl Store{
         let format=crate::retail_format::by_vk(img.format).ok_or(Error::Invalid)?.dxgi;
         let flags=0x00300000|if img.usage.contains(vk::ImageUsageFlags::STORAGE){4}else{0};
         crate::xg::CopyPlan::typed_microtile(img.width,img.height,format,flags).map_err(|_|Error::Invalid)
+    }
+    pub(crate) fn typed_xg_span(&self,id:u64,sub:u32)->Result<(u64,u64)>{
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        img.plane_slice(u64::from(sub))?;
+        let d=img.typed_backing.ok_or(Error::Invalid)?;
+        let r=d.projected_span(sub%d.mips,sub/d.mips).map_err(|_|Error::Invalid)?;
+        Ok((r.start,r.end-r.start))
+    }
+    pub(crate) fn typed_xg_transfer(&mut self,id:u64,sub:u32,tiled:&[u8],download:bool)->Result<Vec<u8>>{
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        let (_,slice,_)=img.plane_slice(u64::from(sub))?;
+        let d=img.typed_backing.ok_or(Error::Invalid)?;
+        let (_,plan)=d.projected_plan(sub%d.mips,sub/d.mips).map_err(|why|{
+            eprintln!("G05 PROJECTED_PLAN_REJECT id={id} subresource={sub} reason={why}");Error::Invalid
+        })?;
+        if tiled.len()!=plan.source_bytes as usize{return Err(Error::Invalid);}
+        let pitch=u64::from(slice.width)*img.texel;
+        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
+        let result=(||->Result<Vec<u8>>{
+            if download{
+                self.image_batch(&[[13,id,staging,0,pitch,u64::from(sub)]])?;
+                let data=self.read(staging,0,plan.linear_bytes as usize)?;
+                let mut out=tiled.to_vec();
+                plan.retile(&data,&mut out).map_err(|_|Error::Invalid)?;Ok(out)
+            }else{
+                let mut data=vec![0;plan.linear_bytes as usize];
+                plan.copy(tiled,&mut data).map_err(|_|Error::Invalid)?;
+                self.write(staging,0,&data)?;
+                self.image_batch(&[[14,id,staging,0,pitch,u64::from(sub)]])?;Ok(vec![])
+            }
+        })();
+        if self.has_pending_submission(){self.drain()?;}
+        let cleanup=self.destroy(staging);let result=result?;cleanup?;
+        println!("G05 PROJECTED_MIP_TRANSFER id={id} subresource={sub} bytes={} download={download}",tiled.len());
+        Ok(result)
     }
     pub(crate) fn retail_microtile_upload(&mut self,id:u64,tiled:&[u8])->Result<()>{
         let plan=self.microtile_plan(id)?;

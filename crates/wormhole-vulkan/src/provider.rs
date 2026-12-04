@@ -327,6 +327,18 @@ pub unsafe extern "C" fn wh_native_graphics_create_format_v2(id:u64,input:*const
 // New opcode is opt-in and does not change the existing graphics ABI.
 /// General guest backing requirements, deliberately independent of native
 /// image creation and backing-coherence admission.
+pub fn typed_xg_span(id:u64,image:u64,sub:u32,out:&mut [u64;2])->i32{
+    status(||{let (offset,bytes)=metadata_call(id,|s|s.typed_xg_span(image,sub))?;*out=[offset,bytes];Ok(())})
+}
+pub fn typed_xg_upload(id:u64,image:u64,sub:u32,data:&[u8])->i32{
+    status(||{buffer_call(id,|s|s.typed_xg_transfer(image,sub,data,false))?;Ok(())})
+}
+pub fn typed_xg_read(id:u64,image:u64,sub:u32,data:&[u8],out:&mut [u8])->i32{
+    status(||{if data.len()!=out.len(){return Err(crate::persistent::Error::Invalid);}
+        let bytes=buffer_call(id,|s|s.typed_xg_transfer(image,sub,data,true))?;
+        if bytes.len()!=out.len(){return Err(crate::persistent::Error::Backend);}
+        out.copy_from_slice(&bytes);Ok(())})
+}
 pub fn typed_xg_create(id:u64,desc:crate::xg::TypedLayout,out:&mut u64)->i32{
     status(||{*out=buffer_call(id,|s|s.typed_xg_create(desc,None))?;Ok(())})
 }

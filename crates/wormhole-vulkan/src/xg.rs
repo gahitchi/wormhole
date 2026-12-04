@@ -69,6 +69,28 @@ impl TypedLayout {
     /// Build a checked transfer plan for one subresource. A full allocation
     /// can exceed a transfer budget; do not allocate temporary buffers
     /// merely to answer a metadata query.
+    // One dense projection must fit both the 16 MiB RPC payload and the
+    // 256-page XMem lease, including an unaligned first page.
+    pub(crate) fn projected_span(self,mip:u32,layer:u32)->Result<std::ops::Range<u64>>{
+        let p=self.plane()?;
+        let span=p.mip_range_in_slice(layer,mip).ok_or("invalid projected subresource")?;
+        if span.end>p.size||span.end<=span.start||span.end-span.start>16*1024*1024-65536{
+            return Err("projected subresource exceeds transfer budget".into());
+        }
+        Ok(span)
+    }
+    pub(crate) fn projected_plan(self,mip:u32,layer:u32)->Result<(u64,CopyPlan)>{
+        let span=self.projected_span(mip,layer)?;
+        let p=self.plane()?;
+        if p.size>u64::from(u32::MAX){return Err("projected allocation address space".into());}
+        let f=crate::retail_format::xg_format(self.format).ok_or("typed format")?;
+        let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
+        let linear=w.checked_mul(h).and_then(|n|n.checked_mul(f.bytes)).ok_or("projected transfer size")?;
+        let mut plan=CopyPlan::from_plane_limit(p,self.layout,mip,layer,w,h,f.bytes,linear,1048576)?;
+        for run in &mut plan.runs{run.source=run.source.checked_sub(span.start).ok_or("invalid projected offset")?;}
+        plan.source_bytes=u32::try_from(span.end-span.start).map_err(|_|"projected span size")?;
+        Ok((span.start,plan))
+    }
     pub fn subresource_plan(self,mip:u32,layer:u32)->Result<CopyPlan>{
         let p=self.plane()?;
         if mip>=self.mips||layer>=self.layers||p.size>u64::from(u32::MAX){
