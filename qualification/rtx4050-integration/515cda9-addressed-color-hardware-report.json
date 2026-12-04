@@ -1,0 +1,52 @@
+{
+  "scope": "user_reported_local_hardware_control_not_independently_reproduced",
+  "date": "2026-12-04",
+  "revision": "515cda94a62e6dcdb645532375f46d0f7623a379",
+  "device": "10de:28e1",
+  "native_host_sha256": "d853589a3682fc51ff92d31bb6a7462a056f56b9b379f99323d85bed94cf8e25",
+  "native_host_reused": true,
+  "provider_build_passed": true,
+  "control_build_passed": true,
+  "profiles": [
+    {
+      "dxgi": 87,
+      "width": 2048,
+      "height": 2048,
+      "flags": "00300001",
+      "allocation_bytes": 16777216,
+      "alignment": 65536,
+      "initial_layout": 6,
+      "srv": true,
+      "uav": false,
+      "reuse": true
+    },
+    {
+      "dxgi": 10,
+      "width": 2560,
+      "height": 1440,
+      "flags": "00300005",
+      "allocation_bytes": 31457280,
+      "alignment": 65536,
+      "initial_layout": 3,
+      "srv": true,
+      "uav": true,
+      "reuse": true
+    }
+  ],
+  "invalid_requests": 7,
+  "previous_native_color_regression_passed": true,
+  "previous_srv_regression_passed": true,
+  "wait64_regression_passed": true,
+  "barrier146_regression_passed": true,
+  "automatic_virtual_control_passed": true,
+  "host_requests": 24,
+  "local_receipts": "slot133-addressed-color.m1zc7rY8",
+  "local_artifact_hash_manifest": "qualification-hashes.txt",
+  "artifact_hashes_published": false,
+  "reported_disk_free": "11 GiB",
+  "retail_regression_reverified": false,
+  "title_execution_with_candidate_verified": false,
+  "shader_execution_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
