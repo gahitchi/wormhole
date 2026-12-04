@@ -470,7 +470,7 @@ mod compute_record_state_tests{
 type RootData=(u64,[u8;128]);
 struct ImageBatch {
     batch:crate::retail_vk_descriptor::Batch<dyn Send+Sync>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
-    logical_addressing:bool,
+    logical_addressing:bool,last_use:std::sync::atomic::AtomicU64,
 }
 // Ordered query records operate on native clock ticks. Query availability
 // is published only after the synchronous batch has retired successfully.
@@ -659,6 +659,12 @@ mod color_capability_tests{
         assert_eq!(calls,8);
     }
 }
+#[derive(Default)]
+struct CoreStats{
+    submissions:u64,async_submissions:u64,dependency_edges:u64,opaque_submissions:u64,
+    counter_queries:u64,blocking_waits:u64,wait_ns:u64,host_conflicts:u64,host_independent:u64,
+    retire_requests:u64,retired_freed:u64,pressure_reclaims:u64,pressure_rejections:u64,
+}
 pub(crate) struct Store{
     query_pools:BTreeMap<u64,QueryPool>,
     query_count:u32,
@@ -678,6 +684,8 @@ pub(crate) struct Store{
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
     pending_access:crate::hazards::PendingAccesses,
     retired_buffers:VecDeque<(u64,Buffer)>,
+    retired_images:VecDeque<(u64,Image)>,
+    core_stats:CoreStats,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -761,10 +769,10 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.retired_buffers.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -797,7 +805,7 @@ impl Store{
         }
         for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
         for p in self.image_heaps.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
-        for img in self.images.values(){
+        for img in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){
             if img.placement.is_none(){
                 add_logical(img.logical)?;
                 charge(img.heap,img.allocated)?;
@@ -844,10 +852,27 @@ impl Store{
         println!("V02L ARENA_TRIM bytes={} heap={}",a.backing.allocated,a.backing.heap);
         Ok(true)
     }
+    fn next_retirement(&self)->Option<u64>{
+        self.retired_buffers.front().map(|(n,_)|*n).into_iter()
+            .chain(self.retired_images.front().map(|(n,_)|*n)).min()
+    }
+    fn reclaim_one(&mut self)->Result<bool>{
+        let Some(ticket)=self.next_retirement()else{return Ok(false);};
+        self.core_stats.pressure_reclaims=self.core_stats.pressure_reclaims.saturating_add(1);
+        self.wait_through(ticket)?;
+        Ok(true)
+    }
     fn admit_allocation(&mut self,size:u64,ty:u32)->Result<usize>{
-        match self.check_allocation(size,ty){
-            Err(Error::Limit)=>{if self.trim_idle_arena()?{self.check_allocation(size,ty)}else{Err(Error::Limit)}},
-            result=>result,
+        loop{
+            match self.check_allocation(size,ty){
+                Err(Error::Limit)=>{
+                    if self.reclaim_one()?{continue;}
+                    if self.trim_idle_arena()?{continue;}
+                    self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
+                    return Err(Error::Limit);
+                },
+                result=>return result,
+            }
         }
     }
     // Limited to direct host-coherent transfer buffers with no exposed
@@ -938,6 +963,12 @@ impl Store{
         Ok(())
     }
     pub(crate) fn create(&mut self,size:u64)->Result<u64>{self.allocate(size,false)}
+    pub(crate) fn create_coherent(&mut self,size:u64)->Result<u64>{
+        // Allocating a new independent backing does not mutate live
+        // resources. Keep opaque address sessions on the prior drain path.
+        if self.bda{self.drain()?;}
+        self.create(size)
+    }
     fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
         let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
@@ -1001,10 +1032,16 @@ impl Store{
     }
     fn allocate(&mut self,size:u64,local:bool)->Result<u64>{
         if size==0||size%4!=0{return Err(Error::Invalid);}
-        let first_arena=local&&self.arena_capacity.is_some()&&self.arena.is_none();
-        let slots=1+usize::from(first_arena);
-        if size>self.resource_limit||self.logical.checked_add(size).ok_or(Error::Limit)?>self.logical_limit||
-            !slots_fit(self.allocation_slots(),slots,self.max_count){return Err(Error::Limit);}
+        if size>self.resource_limit{return Err(Error::Limit);}
+        loop{
+            let first_arena=local&&self.arena_capacity.is_some()&&self.arena.is_none();
+            let slots=1+usize::from(first_arena);
+            if self.logical.checked_add(size).ok_or(Error::Limit)?<=self.logical_limit&&slots_fit(self.allocation_slots(),slots,self.max_count){break;}
+            if !self.reclaim_one()?{
+                self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
+                return Err(Error::Limit);
+            }
+        }
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let buffer=if local&&self.arena_capacity.is_some(){
             // Reject a request that cannot fit before reserving the arena.
@@ -1455,7 +1492,10 @@ impl Store{
         if !self.direct_host_buffer(id){return self.drain();}
         let access=crate::hazards::Access::new(b.memory.as_raw(),offset,bytes,write).ok_or(Error::Invalid)?;
         if let Some(ticket)=self.pending_access.conflict(access){
+            self.core_stats.host_conflicts=self.core_stats.host_conflicts.saturating_add(1);
             self.wait_through(ticket)?;
+        }else if self.progress.pending.is_some(){
+            self.core_stats.host_independent=self.core_stats.host_independent.saturating_add(1);
         }
         Ok(())
     }
@@ -1496,6 +1536,21 @@ impl Store{
         }
         Ok(data)
     }
+    fn record_async_access(&mut self,ticket:u64,mut access:Option<Vec<crate::hazards::Access>>){
+        if let Some(spans)=&mut access{spans.sort_unstable_by_key(|a|(a.backing,a.start,a.end));}
+        let (edges,unknown)=self.pending_access.dependency_count(access.as_deref());
+        self.core_stats.async_submissions=self.core_stats.async_submissions.saturating_add(1);
+        self.core_stats.dependency_edges=self.core_stats.dependency_edges.saturating_add(edges as u64);
+        self.core_stats.opaque_submissions=self.core_stats.opaque_submissions.saturating_add(u64::from(unknown));
+        self.pending_access.issued(ticket,access);
+    }
+    pub(crate) fn core_stats(&self)->[u64;24]{
+        let t=&self.core_stats;
+        [1,self.logical,self.allocated,self.logical_limit,self.allocation_limit,self.allocation_slots() as u64,self.max_count as u64,
+         self.progress.completed.unwrap_or(0),self.progress.pending.unwrap_or(0),self.retired_buffers.len() as u64,self.retired_images.len() as u64,
+         t.submissions,t.async_submissions,t.dependency_edges,t.opaque_submissions,t.counter_queries,t.blocking_waits,t.wait_ns,
+         t.host_conflicts,t.host_independent,t.retire_requests,t.retired_freed,t.pressure_reclaims,t.pressure_rejections]
+    }
     fn completed_timeline(&mut self)->Result<u64>{
         if self.progress.completed.is_none(){
             let observed=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
@@ -1505,16 +1560,22 @@ impl Store{
     }
     pub(crate) fn has_pending_submission(&self)->bool{self.progress.pending.is_some()}
     fn wait_through(&mut self,ticket:u64)->Result<()>{
+        if self.progress.completed.is_some_and(|done|done>=ticket){return self.collect_retired_buffers();}
         // A nonblocking counter query can retire already completed work
         // without entering a blocking driver wait. It is not a prediction.
         if let Some(last)=self.progress.pending{
+            self.core_stats.counter_queries=self.core_stats.counter_queries.saturating_add(1);
             let actual=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
             if actual>last{return Err(Error::Backend);}
             self.progress.retire_through(actual)?;
             self.collect_retired_buffers()?;
             if self.progress.completed.is_some_and(|done|done>=ticket){return Ok(());}
         }
-        unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
+        self.core_stats.blocking_waits=self.core_stats.blocking_waits.saturating_add(1);
+        let start=std::time::Instant::now();
+        let waited=unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)};
+        self.core_stats.wait_ns=self.core_stats.wait_ns.saturating_add(start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64);
+        waited?;
         self.progress.retire_through(ticket)?;
         self.collect_retired_buffers()
     }
@@ -1525,6 +1586,12 @@ impl Store{
             let (_,b)=self.retired_buffers.pop_front().ok_or(Error::Backend)?;
             self.logical=self.logical.checked_sub(b.size).ok_or(Error::Backend)?;
             self.release_physical_buffer(b);
+            self.core_stats.retired_freed=self.core_stats.retired_freed.saturating_add(1);
+        }
+        while self.retired_images.front().is_some_and(|(ticket,_)|*ticket<=done){
+            let (_,image)=self.retired_images.pop_front().ok_or(Error::Backend)?;
+            self.free_image(image)?;
+            self.core_stats.retired_freed=self.core_stats.retired_freed.saturating_add(1);
         }
         Ok(())
     }
@@ -1609,6 +1676,7 @@ impl Store{
                 d.queue_submit2(self.queue,&[vk::SubmitInfo2::default().command_buffer_infos(&commands).wait_semaphore_infos(&waits).signal_semaphore_infos(&signals)],vk::Fence::null())?;
             }
             self.progress.issued(next);
+            self.core_stats.submissions=self.core_stats.submissions.saturating_add(1);
             Ok(next)
         }
     }
@@ -1686,7 +1754,7 @@ impl Store{
             self.enqueue(|d,cb|Self::record_copies(d,cb,&native,policy))?
         };
         if asynchronous{
-            self.pending_access.issued(ticket,access);
+            self.record_async_access(ticket,access);
             let unretired=ticket-self.progress.completed.ok_or(Error::Backend)?;
             println!("V06R COPY_ASYNC ticket={ticket} count={}",items.len());
             println!("V07 SUBMISSION_RING issued={ticket} unretired={unretired} slots={SUBMISSION_SLOTS}");
@@ -2240,10 +2308,12 @@ impl Store{
             }
             Some(vd::Resolved{view:view.view,native:view.native,pin:view.pin})
         })}.map_err(error)?;
-        self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count,logical_addressing:lib.logical_addressing(index)}));
+        self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count,logical_addressing:lib.logical_addressing(index),last_use:std::sync::atomic::AtomicU64::new(0)}));
         self.next=next;Ok(id)
     }
     pub(crate) fn release_image_table(&mut self,id:u64)->Result<()>{
+        let last=self.image_batches.get(&id).ok_or(Error::Invalid)?.last_use.load(std::sync::atomic::Ordering::Relaxed);
+        if last>self.progress.completed.unwrap_or(0){self.wait_ticket(last)?;}
         self.image_batches.remove(&id).map(|_|()).ok_or(Error::Invalid)
     }
     pub(crate) fn compute_destroy(&mut self,id:u64)->Result<()>{
@@ -3149,7 +3219,10 @@ impl Store{
         self.pending_access.reserve().map_err(|_|Error::Limit)?;
         let accesses=self.ordered_accesses(items)?;
         let ticket=self.ordered_batch_inner(items,true)?;
-        self.pending_access.issued(ticket,accesses);
+        self.record_async_access(ticket,accesses);
+        for row in items.iter().filter(|r|r[0]==79){
+            self.image_batches.get(&row[1]).ok_or(Error::Backend)?.last_use.store(ticket,std::sync::atomic::Ordering::Relaxed);
+        }
         Ok(ticket)
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
@@ -3517,7 +3590,26 @@ impl Store{
             let h=self.image_heaps.get(&pool).ok_or(Error::Backend)?;
             if h.ranges.get(&offset).copied()!=Some((offset+size,id)){return Err(Error::Backend);}
         }
+        let (offset,bytes)=img.placement.map_or((0,img.allocated),|(_,offset,bytes)|(offset,bytes));
+        let access=crate::hazards::Access::new(img.memory.as_raw(),offset,bytes,true).ok_or(Error::Backend)?;
+        let last=self.pending_access.conflict(access);
+        if let Some(ticket)=last{
+            if img.placement.is_none(){
+                self.retired_images.try_reserve(1).map_err(|_|Error::Limit)?;
+                let img=self.images.remove(&id).ok_or(Error::Backend)?;
+                let at=self.retired_images.partition_point(|(n,_)|*n<=ticket);
+                self.retired_images.insert(at,(ticket,img));
+                self.core_stats.retire_requests=self.core_stats.retire_requests.saturating_add(1);
+                println!("CORE IMAGE_DEFERRED_RETIRE id={id} ticket={ticket}");
+                return Ok(());
+            }
+            // Placed resources keep their backing/range index until completion.
+            self.wait_through(ticket)?;
+        }
         let img=self.images.remove(&id).ok_or(Error::Backend)?;
+        self.free_image(img)
+    }
+    fn free_image(&mut self,img:Image)->Result<()>{
         unsafe{for view in img.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(img.view,None);self.device.destroy_image(img.handle,None);}
         if let Some((pool,offset,_))=img.placement{
             let h=self.image_heaps.get_mut(&pool).ok_or(Error::Backend)?;
@@ -3640,6 +3732,7 @@ impl Store{
                 // Resource-specific last-use tickets need not follow destroy order.
                 let at=self.retired_buffers.partition_point(|(n,_)|*n<=ticket);
                 self.retired_buffers.insert(at,(ticket,b));
+                self.core_stats.retire_requests=self.core_stats.retire_requests.saturating_add(1);
                 println!("CORE BUFFER_DEFERRED_RETIRE id={id} ticket={ticket}");
                 return Ok(());
             }
@@ -3678,7 +3771,7 @@ impl Drop for Store{
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
             self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
-            for i in self.images.values(){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
+            for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
             for (_,b) in &self.retired_buffers{b.free_owned(&self.device);}
@@ -4181,7 +4274,10 @@ void main(){
             let resolve=|slot|if slot==source(0){s.resolve_descriptor_view(&read,1)}else if slot==source(32){s.resolve_descriptor_view(&write,2)}else{None};
             assert!(unsafe{make_layout(rd::Dimension::D2).allocate(1,resolve)}.is_err());
             let layout=make_layout(rd::Dimension::D1);
-            let batch=unsafe{layout.allocate(1,resolve)}.unwrap();
+            let batch=unsafe{layout.allocate::<dyn Send+Sync>(1,|slot|{
+                let r=resolve(slot)?;
+                Some(vd::Resolved{view:r.view,native:r.native,pin:r.pin})
+            })}.unwrap();
             assert!(s.image_destroy(dst).is_err());
             let module=unsafe{s.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words),None)?};
             let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
@@ -4190,7 +4286,7 @@ void main(){
             unsafe{s.device.destroy_shader_module(module,None);}
             let id=s.next;s.next=id.checked_add(1).ok_or(Error::Limit)?;
             s.image_batches.insert(id,std::sync::Arc::new(ImageBatch{
-                batch,native:pipeline,pipeline:0,group_limit:limits.max_compute_work_group_count,logical_addressing:true,
+                batch,native:pipeline,pipeline:0,group_limit:limits.max_compute_work_group_count,logical_addressing:true,last_use:std::sync::atomic::AtomicU64::new(0),
             }));
             let ticket=s.ordered_compute_async(&[[79,id,32,1,1,0,0],[21,8,dst,staging,256,32,0]])?;
             s.write_coherent(staging,128,&[0x4c;128])?;
@@ -4423,5 +4519,52 @@ mod core_image_transfer_tests{
         context.buffer_op(|s|{s.image_destroy(a)?;s.image_destroy(b)?;s.destroy(staging)}).unwrap();
         context.close().unwrap();
         println!("CORE ASYNC_IMAGES PASS submissions=2 copies=3 bytes=256 independent=256 invalid=1");
+    }
+}
+
+#[cfg(test)]
+mod core_reclamation_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_async_reclamation_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (image,src,dst)=context.buffer_op(|s|{
+            let image=s.image_create(8,8,28)?;
+            let src=s.create(512)?;let dst=s.create(512)?;
+            s.write(src,0,&[0x5a;512])?;
+            Ok((image,src,dst))
+        }).unwrap();
+        let first=context.compute_async_op(&[[21,4,image,src,0,32,0],[21,2,image,dst,0,32,0]]).unwrap();
+        let second=context.copy_async_op(&[[src,256,dst,256,256]]).unwrap();
+        context.coherent_buffer_op(|s|{
+            let prior=s.logical;
+            s.image_destroy(image)?;
+            assert!(!s.images.contains_key(&image));
+            assert_eq!(s.retired_images.front().map(|(n,_)|*n),Some(first));
+            assert_eq!(s.logical,prior);
+            assert!(s.image_destroy(image).is_err());
+            // Nonblocking creation must not retire an unrelated submission.
+            let extra=s.create_coherent(64)?;
+            assert_eq!(s.progress.pending,Some(second));
+            s.retire_buffer(extra)?;
+            assert_eq!(s.progress.pending,Some(second));
+            let old_limit=s.logical_limit;
+            s.logical_limit=s.logical;
+            let replacement=s.create_coherent(64)?;
+            assert!(s.retired_images.is_empty());
+            assert!(s.progress.completed.unwrap()>=first);
+            let stats=s.core_stats();
+            assert_eq!(stats[0],1);assert_eq!(stats[10],0);
+            assert_eq!(stats[12],2);assert_eq!(stats[20],1);assert_eq!(stats[21],1);assert_eq!(stats[22],1);
+            s.logical_limit=old_limit;
+            s.retire_buffer(replacement)?;
+            assert_eq!(s.read_coherent(dst,0,512)?,vec![0x5a;512]);
+            Ok(())
+        }).unwrap();
+        context.wait_ticket(second).unwrap();
+        context.buffer_op(|s|{s.destroy(src)?;s.destroy(dst)?;assert_eq!(s.logical,0);s.audit_memory_accounting()}).unwrap();
+        context.close().unwrap();
+        println!("CORE ASYNC_RECLAIM PASS image_retirement=1 pressure_reclaim=1 independent_allocation=1 bytes=512");
     }
 }

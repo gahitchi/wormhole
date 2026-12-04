@@ -91,3 +91,25 @@ This is an implementation checkpoint, not a declaration of full core closure.
   readback, invalid whole-batch rejection, and native descriptor-backed
   compute plus readback with unrelated CPU access. No change to guest async
   routing, graphics draw-pool lifetimes or independent queue scheduling.
+
+## Seventh increment
+- Corrected the synthetic descriptor test's erased lifetime pin type.
+- Descriptor snapshot release waits only through that snapshot's actual
+  last-use ticket. Dedicated images invalidate their public handle
+  immediately and retain Vulkan backing/accounting until completion.
+  Placed images retain their range and wait through their actual last use.
+- Independent coherent buffer creation no longer drains the queue in
+  non-BDA sessions. Allocation pressure reclaims retired objects in ticket
+  order, never evicting live/opaque resources.
+- Sorted physical interval sweeps report actual inter-submission hazard
+  edges. GPU submissions still run on one strictly ordered queue.
+- `wh_native_core_stats_v2(id,out,24)` exposes 24 u64 fields:
+  version, logical bytes, allocated bytes, logical limit, allocation limit,
+  allocation slots, slot limit, observed completed ticket, pending ticket,
+  deferred buffers, deferred images, submissions, async submissions,
+  dependency edges, opaque submissions, completion counter queries,
+  blocking waits, wait nanoseconds, host conflicts, independent host accesses,
+  retire requests, retired objects freed, pressure reclaims, pressure rejects.
+  Zero cached completed/pending ticket means unknown/none, respectively.
+  This is a local native ABI, not a new guest RPC. Counters saturate.
+- Added CPU graph differential and Vulkan asynchronous reclamation controls.

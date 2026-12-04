@@ -214,7 +214,7 @@ fn coherent_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::re
 #[no_mangle]
 pub unsafe extern "C" fn wh_native_buffer_create_v2(id:u64,size:u64,out:*mut u64)->i32{
     if out.is_null(){return INVALID;}
-    status(||{let buffer=buffer_call(id,|s|s.create(size))?;unsafe{out.write_unaligned(buffer)};Ok(())})
+    status(||{let buffer=coherent_call(id,|s|s.create_coherent(size))?;unsafe{out.write_unaligned(buffer)};Ok(())})
 }
 /// # Safety
 /// data points to n initialized readable bytes that remain immutable for this call.
@@ -340,7 +340,7 @@ pub fn resolve_retail_image(
 
 #[no_mangle]
 pub extern "C" fn wh_native_image_destroy_v2(id:u64,image:u64)->i32{
-    status(||buffer_call(id,|s|s.image_destroy(image)))
+    status(||coherent_call(id,|s|s.image_destroy(image)))
 }
 /// # Safety
 /// input is a valid readable byte region containing 48-byte little-endian records.
@@ -473,7 +473,7 @@ pub fn retail_capture_images(id:u64,pipeline:u64,table:&[crate::descriptor::Key]
     status(||{*out=buffer_call(id,|s|s.capture_image_table(pipeline,table))?;Ok(())})
 }
 pub fn retail_release_images(id:u64,snapshot:u64)->i32{
-    status(||buffer_call(id,|s|s.release_image_table(snapshot)))
+    status(||coherent_call(id,|s|s.release_image_table(snapshot)))
 }
 pub fn retail_compute_create(id:u64,data:&[u8],out:&mut u64)->i32{
     if !(10..=2*1024*1024+8).contains(&data.len()){return INVALID;}
@@ -859,4 +859,18 @@ mod core_session_tests{
         assert_eq!(wh_native_close_v2(b),0);
         println!("CORE INDEPENDENT_SESSIONS PASS sessions=2 stale_rejected=1");
     }
+}
+
+/// Snapshot version 1: 24 native-endian u64 words. This reports cached
+/// completion evidence, not an implicit wait or fresh GPU counter query.
+/// # Safety
+/// out points to a writable array of 24 u64 values, exclusive for the call.
+#[no_mangle]
+pub unsafe extern "C" fn wh_native_core_stats_v2(id:u64,out:*mut u64,words:usize)->i32{
+    if out.is_null()||words!=24{return INVALID;}
+    status(||{
+        let stats=metadata_call(id,|s|Ok(s.core_stats()))?;
+        for (i,value) in stats.into_iter().enumerate(){unsafe{out.add(i).write_unaligned(value)};}
+        Ok(())
+    })
 }

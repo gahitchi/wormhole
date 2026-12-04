@@ -14,6 +14,20 @@ impl Access{
         self.backing==other.backing&&self.start<other.end&&other.start<self.end&&(self.write||other.write)
     }
 }
+// Each access list is sorted on publication. Sweep independently over
+// writes of A vs all of B and writes of B vs all of A.
+fn overlap(a:&[Access],b:&[Access])->bool{
+    fn sweep(a:&[Access],b:&[Access])->bool{
+        let mut j=0;
+        for x in a.iter().filter(|x|x.write){
+            while j<b.len()&&(b[j].backing<x.backing||
+                (b[j].backing==x.backing&&b[j].end<=x.start)){j+=1;}
+            if j<b.len()&&x.conflicts(b[j]){return true;}
+        }
+        false
+    }
+    sweep(a,b)||sweep(b,a)
+}
 #[derive(Default)]
 pub(crate) struct PendingAccesses{
     entries:VecDeque<(u64,Option<Vec<Access>>)>,
@@ -26,6 +40,16 @@ impl PendingAccesses{
     }
     pub(crate) fn retire(&mut self,completed:u64){
         while self.entries.front().is_some_and(|(n,_)|*n<=completed){self.entries.pop_front();}
+    }
+    // A bounded submission-ring graph: one edge per earlier conflicting
+    // ticket, including unknown/global accesses. The current backend
+    // still enforces a total GPU order; these edges describe actual hazards.
+    pub(crate) fn dependency_count(&self,next:Option<&[Access]>)->(usize,bool){
+        let count=self.entries.iter().filter(|(_,previous)|match (previous.as_deref(),next){
+            (Some(a),Some(b))=>overlap(a,b),
+            _=>true,
+        }).count();
+        (count,next.is_none())
     }
     pub(crate) fn conflict(&self,access:Access)->Option<u64>{
         self.entries.iter().rev().find_map(|(n,items)|
@@ -63,5 +87,30 @@ mod tests{
                 assert_eq!(h.conflict(a(1,x,y-x,w)),(overlap&&(w||write)).then_some(1));
             }}}
         }}}
+    }
+}
+
+#[cfg(test)]
+mod graph_tests{
+    use super::*;
+    #[test]fn indexed_edges_match_pairwise_oracle(){
+        let mut seed=31u64;
+        for _ in 0..2048{
+            let mut make=||{
+                let mut out=Vec::new();
+                for _ in 0..16{
+                    seed=seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    out.push(Access::new(1+(seed>>32)%3,(seed>>40)%64,1+(seed>>48)%24,seed>>63!=0).unwrap());
+                }
+                out.sort_unstable_by_key(|a|(a.backing,a.start,a.end));out
+            };
+            let a=make();let b=make();
+            assert_eq!(overlap(&a,&b),a.iter().any(|x|b.iter().any(|y|x.conflicts(*y))));
+            let mut h=PendingAccesses::default();
+            let expected=usize::from(overlap(&a,&b));
+            h.issued(1,Some(a));h.issued(2,None);
+            assert_eq!(h.dependency_count(Some(&b)),(expected+1,false));
+            assert_eq!(h.dependency_count(None),(2,true));
+        }
     }
 }
