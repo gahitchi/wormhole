@@ -128,6 +128,30 @@ impl Spec{
         Ok(Self{topology,bindings,attributes})
     }
 }
+/// Draw-time binding strides and primitive topology are independent of
+/// D3D PSO creation. Specialization preserves every resolved attribute and
+/// binding rate while validating an exact set of supplied slots.
+impl Spec{
+    pub(crate) fn specialize(&self,data:&[u8])->Result<Self>{
+        if data.len()<8{return Err("truncated input specialization".into());}
+        let at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let topology=at(0);let count=at(4) as usize;
+        self::topology(topology)?;
+        // A D3D PSO fixes the topology class, not list vs strip.
+        let class=|t:u32|match t{1=>1,2|3=>2,4|5=>3,_=>0};
+        if class(topology)!=class(self.topology)||count!=self.bindings.len()||count>32||data.len()!=8+8*count{
+            return Err("input specialization topology class or extent".into());
+        }
+        let mut strides=BTreeMap::new();
+        for i in 0..count{
+            if strides.insert(at(8+8*i),at(12+8*i)).is_some(){return Err("duplicate input specialization slot".into());}
+        }
+        let mut result=self.clone();result.topology=topology;
+        for b in &mut result.bindings{b.stride=strides.remove(&b.slot).ok_or("missing input specialization slot")?;}
+        if !strides.is_empty(){return Err("unexpected input specialization slot".into());}
+        Ok(result)
+    }
+}
 /// Semantic keys are case-insensitive in the D3D input layout. Keep the
 /// index separate from the name: TEXCOORD with index 12 is not guessed from
 /// a SPIR-V debug name or inferred from the guest element's array ordinal.
@@ -286,6 +310,19 @@ mod tests{
     fn limits()->vk::PhysicalDeviceLimits{
         vk::PhysicalDeviceLimits{max_vertex_input_bindings:32,max_vertex_input_attributes:32,
             max_vertex_input_binding_stride:2048,max_vertex_input_attribute_offset:2047,..Default::default()}
+    }
+    #[test]fn draw_time_stride_specialization(){
+        let template=Spec{topology:4,bindings:vec![Binding{slot:0,stride:0,per_instance:false},Binding{slot:7,stride:0,per_instance:true}],
+            attributes:vec![Attribute{location:0,slot:0,offset:8,dxgi:16},Attribute{location:1,slot:7,offset:0,dxgi:42}]};
+        let encode=|words:&[u32]|words.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let spec=template.specialize(&encode(&[5,2,7,4,0,24])).unwrap();
+        assert_eq!(spec.topology,5);assert_eq!(spec.bindings[0].stride,24);assert_eq!(spec.bindings[1].stride,4);
+        assert_eq!(spec.attributes,template.attributes);assert_eq!(template.bindings[0].stride,0);
+        for words in [&[2,2,7,4,0,24][..],&[4,2,7,4,7,24],&[4,2,7,4,8,24],&[4,1,7,4],&[4,2,7,4,0]]{
+            assert!(template.specialize(&encode(words)).is_err());
+        }
+        let too_small=template.specialize(&encode(&[4,2,7,4,0,12])).unwrap();
+        assert!(Layout::new(&too_small.bindings,&too_small.attributes,&limits(),|_|true).is_err());
     }
     #[test]fn named_layout_resolves_identity_not_order(){
         let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),7),(("TEXCOORD".to_string(),12),2)]));
