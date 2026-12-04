@@ -13,3 +13,5 @@ EXPORTS
     WhNativeInputVertices @4097
     WhNativeInputIndex @4098
     WhNativeInputDrawIndexed @4099
+    WhNativeStencilRef @4100
+    WhNativeClearDepth @4101
