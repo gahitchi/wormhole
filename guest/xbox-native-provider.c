@@ -71,12 +71,13 @@ struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t bas
 #define WH_DESCRIPTOR_TOTAL 262144u
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
 typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint32_t layout[32]; uint8_t bytes[]; } Root;
-typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute; WhInputLayout *input; } Pipeline;
+typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; WhInputLayout *input; } Pipeline;
 typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
-typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; } InputSnapshot;
+typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref; } InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
+#define WH_DEPTH_CLEAR_OP UINT64_C(4097)
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; GraphicsArgs graphics; InputSnapshot *input; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
@@ -93,7 +94,7 @@ typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target; GraphicsArgs graphics; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next;
     /* One ordered, leased CPU counter wait per list in the initial transfer profile. */
     Resource *wait64_resource; uint64_t wait64_offset,wait64_reference; unsigned wait64_position;
-    InputState input;
+    InputState input; Resource *depth_target; UINT stencil_ref;
 } List;
 _Static_assert(offsetof(List,write_cursor)==0x18 && offsetof(List,packet_end)==0x30 &&
                offsetof(List,pipeline_packets)==0x540,"retail command list packet layout");
@@ -347,10 +348,12 @@ static void input_snapshot_release(InputSnapshot *s){
     if(!s)return;
     LONG refs=InterlockedDecrement(&s->refs);if(refs<0)fatal("input snapshot reference underflow");if(refs)return;
     if(s->variant){uint8_t b[8];wh_put64(b,s->variant);if(wh_rpc_call(&s->device->rpc,24,b,8,NULL,0))fatal("input variant destruction failed");}
+    if(s->depth)release(&s->depth->obj);
     input_state_clear(&s->bindings);free(s);
 }
 static void clear_list(List *l){
     input_state_clear(&l->input);
+    if(l->depth_target)release(&l->depth_target->obj);l->depth_target=NULL;l->stencil_ref=0;
     if(l->wait64_resource)release(&l->wait64_resource->obj);
     l->wait64_resource=NULL;l->wait64_offset=0;l->wait64_reference=0;l->wait64_position=0;
     for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
@@ -1974,17 +1977,20 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     const D3D12_RENDER_TARGET_BLEND_DESC *blend=&p->BlendState.RenderTarget[0];
+    const D3D12_DEPTH_STENCIL_DESC *ds=&p->DepthStencilState;
+    int active_depth=ds->DepthEnable||ds->StencilEnable;
+    if(active_depth&&(!retail_raster||!input_enabled(d)||p->DSVFormat==DXGI_FORMAT_UNKNOWN||retail_depth_format(p->DSVFormat)!=p->DSVFormat))return E_NOTIMPL;
     if(p->DS.BytecodeLength||p->HS.BytecodeLength||p->GS.BytecodeLength||p->StreamOutput.NumEntries||
-       p->StreamOutput.NumStrides||(p->InputLayout.NumElements&&(!retail_raster||!input_enabled(d)||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||p->IBStripCutValue||p->Flags||p->CachedPSO.CachedBlobSizeInBytes||
+       p->StreamOutput.NumStrides||(p->InputLayout.NumElements&&(!retail_raster||!input_enabled(d)||(!active_depth&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN)))||p->IBStripCutValue||p->Flags||p->CachedPSO.CachedBlobSizeInBytes||
        p->NodeMask>1||p->NumRenderTargets!=1||
-       (retail_raster?(!wh_raster_color_format(p->RTVFormats[0])||(p->DSVFormat!=0&&p->DSVFormat!=20)):
+       (retail_raster?(!wh_raster_color_format(p->RTVFormats[0])||(p->DSVFormat!=0&&p->DSVFormat!=20&&!active_depth)):
           (!retail_legacy_color(p->RTVFormats[0])||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||
        p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Count!=1||p->SampleDesc.Quality||p->SampleMask!=UINT32_MAX||
        p->BlendState.AlphaToCoverageEnable||p->BlendState.IndependentBlendEnable||
        blend->LogicOpEnable||(blend->RenderTargetWriteMask&~15u)||
        (blend->BlendEnable&&wh_integer_class((unsigned)p->RTVFormats[0])!=WH_CLEAR_NONE)||
        (!retail_raster&&(blend->BlendEnable||blend->RenderTargetWriteMask!=15))||
-       p->DepthStencilState.DepthEnable||p->DepthStencilState.StencilEnable||p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
+       p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
        p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||(!retail_raster&&!p->RasterizerState.DepthClipEnable)||
        p->RasterizerState.DepthBias||p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||
        p->RasterizerState.MultisampleEnable||p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
@@ -2001,12 +2007,13 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
            !(spec_bytes=wh_ia_spec(&layout,4,strides,UINT32_MAX,spec,sizeof(spec))))
             return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     }
-    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=spec_bytes?60+spec_bytes:retail_raster?56:16,n=header+r->len+v+f;
+    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=active_depth?116+spec_bytes:spec_bytes?60+spec_bytes:retail_raster?56:16,n=header+r->len+v+f;
     uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
     if(spec_bytes){
         o->input=malloc(sizeof(layout));
         if(!o->input){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
-        *o->input=layout;wh_put32(b+44,(UINT)spec_bytes);memcpy(b+48,spec,spec_bytes);
+        *o->input=layout;
+        if(!active_depth){wh_put32(b+44,(UINT)spec_bytes);memcpy(b+48,spec,spec_bytes);}
     }
     wh_put32(b,(uint32_t)p->RTVFormats[0]);
     if(retail_raster){
@@ -2017,12 +2024,21 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             blend->BlendEnable?(UINT)blend->DestBlendAlpha:0,blend->BlendEnable?(UINT)blend->BlendOpAlpha:0};
         for(unsigned i=0;i<10;i++)wh_put32(b+4+4*i,state[i]);
     }
+    if(active_depth){
+        const UINT words[14]={!!ds->DepthEnable,ds->DepthEnable&&ds->DepthWriteMask==D3D12_DEPTH_WRITE_MASK_ALL,
+            ds->DepthFunc,!!ds->StencilEnable,ds->StencilReadMask,ds->StencilWriteMask,
+            ds->FrontFace.StencilFailOp,ds->FrontFace.StencilDepthFailOp,ds->FrontFace.StencilPassOp,ds->FrontFace.StencilFunc,
+            ds->BackFace.StencilFailOp,ds->BackFace.StencilDepthFailOp,ds->BackFace.StencilPassOp,ds->BackFace.StencilFunc};
+        if(ds->DepthEnable&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ALL&&ds->DepthWriteMask!=D3D12_DEPTH_WRITE_MASK_ZERO){free(o->input);free(o);free(b);return E_INVALIDARG;}
+        for(unsigned i=0;i<14;i++)wh_put32(b+44+4*i,words[i]);
+        wh_put32(b+100,(UINT)spec_bytes);if(spec_bytes)memcpy(b+104,spec,spec_bytes);
+    }
     wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
-    hr=status(wh_rpc_call(&d->rpc,spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,b,n,result,8));free(b);
+    hr=status(wh_rpc_call(&d->rpc,active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,b,n,result,8));free(b);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
     if(FAILED(hr)){free(o->input);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
-    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->retail_raster=retail_raster;addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
+    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->depth_active=active_depth;o->retail_raster=retail_raster;addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
 }
 /* Trace direct slot 60 separately from slot 86 stream admission. */
 /* Shared completion order across entry points. RVAs and sizes suffice to
@@ -2664,7 +2680,7 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         l->phase=OPEN;l->allocator->recording=1;
     }
     int direct=l->allocator->type==D3D12_COMMAND_LIST_TYPE_DIRECT;
-    int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7&&words[0]!=12&&words[0]!=WH_INPUT_IMAGE_OP;
+    int copy=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COPY&&words[0]!=1&&words[0]!=3&&words[0]!=6&&words[0]!=7&&words[0]!=12&&words[0]!=WH_INPUT_IMAGE_OP&&words[0]!=WH_DEPTH_CLEAR_OP;
     /* Compute lists can transfer and transition the same qualified native
      * float planes. No render, depth, graphics resolve or external backing. */
     const UINT compute_states=D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
@@ -3204,11 +3220,39 @@ static void WINAPI scissors(List *l,UINT n,const RECT *r){
     if(!graphics_recording(l))return;
     if(n!=1||!r){l->error=E_NOTIMPL;return;}l->scissor=*r;l->has_scissor=1;
 }
+static int native_depth_owned(const Resource *r){
+    return r&&r->id&&retail_depth_desc(&r->desc)&&r->desc.SampleDesc.Count==1&&!r->reserved&&!r->mapped&&
+        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&resource_resident(r);
+}
+static Resource *input_dsv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle){
+    Descriptor *s=descriptor_span(l->obj.parent,D3D12_DESCRIPTOR_HEAP_TYPE_DSV,handle.ptr,1);
+    if(!s||s->kind!=VIEW_DSV||!native_depth_owned(s->resource)||s->data.dsv.Flags)return NULL;
+    return s->resource;
+}
 static void WINAPI targets(List *l,UINT n,const D3D12_CPU_DESCRIPTOR_HANDLE *handles,BOOL contiguous,const D3D12_CPU_DESCRIPTOR_HANDLE *depth){
     (void)contiguous;if(!graphics_recording(l))return;
-    if(n!=1||!handles||depth){l->error=E_NOTIMPL;return;}
+    if(n!=1||!handles||(depth&&!input_enabled(l->obj.parent))){l->error=E_NOTIMPL;return;}
+    Resource *z=depth?input_dsv(l,*depth):NULL;
+    if(depth&&!z){l->error=E_INVALIDARG;return;}
     Resource **r=rtv_slot(l->obj.parent,handles[0].ptr);if(!r||!*r){l->error=E_INVALIDARG;return;}
+    if(z&&(z->desc.Width!=(*r)->desc.Width||z->desc.Height!=(*r)->desc.Height||z->desc.SampleDesc.Count!=(*r)->desc.SampleDesc.Count)){l->error=E_INVALIDARG;return;}
+    if(z)addref(&z->obj);if(l->depth_target)release(&l->depth_target->obj);l->depth_target=z;
     addref(&(*r)->obj);if(l->target)release(&l->target->obj);l->target=*r;
+}
+void WINAPI WhNativeStencilRef(List *l,UINT ref){
+    if(!graphics_recording(l))return;
+    if(!input_enabled(l->obj.parent)||ref>255){l->error=E_INVALIDARG;return;}l->stencil_ref=ref;
+}
+void WINAPI WhNativeClearDepth(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,D3D12_CLEAR_FLAGS flags,FLOAT depth,UINT8 stencil,UINT rect_count,const RECT *rects){
+    if(!graphics_recording(l))return;
+    Resource *z=input_dsv(l,handle);
+    if(!input_enabled(l->obj.parent)||!z||rect_count||rects||!isfinite(depth)||depth<0||depth>1){l->error=E_INVALIDARG;return;}
+    DXGI_FORMAT fmt=retail_depth_format(z->desc.Format);
+    UINT mask=(fmt==20||fmt==45)?3:1;
+    if((UINT)flags!=mask||(mask==1&&stencil)){l->error=E_NOTIMPL;return;}
+    uint32_t bits;memcpy(&bits,&depth,4);
+    uint64_t words[6]={WH_DEPTH_CLEAR_OP,z->id,bits,stencil,0,0};
+    image_record(l,z,NULL,words,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_DEPTH_WRITE);
 }
 /* Explicit normalized control entry points, not assignments to unverified
  * Xbox vtable slots. All view ownership is captured atomically. */
@@ -3253,20 +3297,22 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
 static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance,int indexed){
     Pipeline *p=l->pipeline;Resource *target=l->target;
     D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
-    if(!input_enabled(l->obj.parent)||!p||!p->input||!target||!root_equal(p->root,l->root)||
+    if(!input_enabled(l->obj.parent)||!p||(!p->input&&!p->depth_active)||!target||!root_equal(p->root,l->root)||
        !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=1||p->format!=target->desc.Format||
-       p->depth_format!=DXGI_FORMAT_UNKNOWN||(l->topology!=4&&l->topology!=5)||
+       (p->depth_active?!native_depth_owned(l->depth_target)||retail_depth_format(l->depth_target->desc.Format)!=p->depth_format:l->depth_target!=NULL)||
+       (l->topology!=4&&(l->topology!=5||!p->input))||(!p->input&&indexed)||
        !l->has_viewport||!l->has_scissor||(!indexed&&base)||
        v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)target->desc.Width||v.Height!=(float)target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
        r.left!=0||r.top!=0||r.right!=(LONG)target->desc.Width||r.bottom!=(LONG)target->desc.Height||
        l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return;}
     InputSnapshot *s=calloc(1,sizeof(*s));if(!s){l->error=E_OUTOFMEMORY;return;}
     s->refs=1;s->device=l->obj.parent;
+    s->depth=l->depth_target;s->stencil_ref=l->stencil_ref;if(s->depth)addref(&s->depth->obj);
     WhInputDraw *d=&s->draw;d->image=target->id;d->pipeline=p->id;d->count=count;d->instances=instances;d->first=first;d->base_vertex=base;d->first_instance=start_instance;
     uint32_t used=0;uint8_t specialization[272]={0},reply[8];
     wh_put64(specialization,p->id);wh_put32(specialization+8,l->topology);
-    for(UINT i=0;i<p->input->count;i++)used|=UINT32_C(1)<<p->input->elements[i].slot;
+    for(UINT i=0;p->input&&i<p->input->count;i++)used|=UINT32_C(1)<<p->input->elements[i].slot;
     for(UINT slot=0;slot<32;slot++)if(used&(UINT32_C(1)<<slot)){
         InputBinding b=l->input.vertices[slot];
         if(!input_buffer(b.resource)||!range(b.resource,b.offset,b.bytes))goto invalid;
@@ -3287,12 +3333,14 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
         if(!input_buffer(b)||offset>=b->desc.Width)goto invalid;
         d->roots[d->root_count++]=(WhInputRoot){i,b->id,offset};
     }
-    uint8_t wire[WH_INPUT_DRAW_MAX];if(!wh_ia_draw(d,wire,sizeof(wire)))goto invalid;
-    wh_put32(specialization+12,d->view_count);
-    l->error=status(wh_rpc_call(&s->device->rpc,103,specialization,16+8*d->view_count,reply,8));
-    if(FAILED(l->error)){input_snapshot_release(s);return;}
-    s->variant=wh_get64(reply);d->pipeline=s->variant;
-    if(!s->variant)goto invalid;
+    uint8_t wire[WH_INPUT_DRAW_MAX];if(!wh_ia_draw_profile(d,wire,sizeof(wire),p->depth_active))goto invalid;
+    if(p->input){
+        wh_put32(specialization+12,d->view_count);
+        l->error=status(wh_rpc_call(&s->device->rpc,103,specialization,16+8*d->view_count,reply,8));
+        if(FAILED(l->error)){input_snapshot_release(s);return;}
+        s->variant=wh_get64(reply);d->pipeline=s->variant;
+        if(!s->variant)goto invalid;
+    }
     uint64_t words[6]={WH_INPUT_IMAGE_OP,target->id,0,0,0,0};
     if(!image_record(l,target,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
         input_snapshot_release(s);return;
@@ -3311,7 +3359,7 @@ void WINAPI WhNativeInputDrawIndexed(List *l,UINT count,UINT instances,UINT firs
 static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT instance){
     if(!graphics_recording(l))return;
     if(l->target&&l->target->desc.SampleDesc.Count!=1){l->error=E_NOTIMPL;return;}
-    if(l->pipeline&&l->pipeline->input){record_input_draw(l,vertices,instances,first,0,instance,0);return;}
+    if(l->pipeline&&(l->pipeline->input||l->pipeline->depth_active)){record_input_draw(l,vertices,instances,first,0,instance,0);return;}
     if(l->pipeline&&l->pipeline->retail_raster){
         D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
         // Narrow first draw profile: one full-target viewport/scissor, no
@@ -3319,7 +3367,7 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
         unsigned kinds[32];unsigned root_count=wh_retail_raster_roots(l->root,kinds,NULL),bound=0;
         for(unsigned i=0;i<root_count;i++)if(l->graphics.views[i])bound++;
         if(!root_equal(l->pipeline->root,l->root)||!wh_retail_raster_candidate(l->root)||!l->target||
-           (root_count&&!bound)||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
+           (root_count&&!bound)||l->depth_target||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
            l->pipeline->format!=l->target->desc.Format||l->topology!=4||!l->has_viewport||!l->has_scissor||
            !vertices||!instances||(uint64_t)vertices*instances>1048576||first>UINT32_MAX-vertices||instance||
            v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)l->target->desc.Width||v.Height!=(float)l->target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
@@ -3460,6 +3508,11 @@ static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *b
         if(b->Type!=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION||b->Flags!=D3D12_RESOURCE_BARRIER_FLAG_NONE){l->error=E_NOTIMPL;return;}
         Resource *r=(Resource *)b->Transition.pResource;
         D3D12_RESOURCE_STATES before=b->Transition.StateBefore,after=b->Transition.StateAfter;
+        if(input_enabled(l->obj.parent)&&child(r?&r->obj:NULL,l->obj.parent,RES)&&native_depth_owned(r)){
+            if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES||
+               before==after||!retail_attachment_state(&r->desc,before)||!retail_attachment_state(&r->desc,after)){l->error=E_NOTIMPL;return;}
+            uint64_t words[6]={0};if(!image_record(l,r,NULL,words,before,after))return;continue;
+        }
         if(!child(r?&r->obj:NULL,l->obj.parent,RES)||!image_dimension(r->desc.Dimension)||
            (b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES&&(b->Transition.Subresource!=0||(r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE3D&&(r->desc.DepthOrArraySize>1||r->desc.MipLevels>1))))||
            before==after||
@@ -3647,13 +3700,17 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         }
         if(op->words[0]==WH_INPUT_IMAGE_OP){
             InputSnapshot *s=op->input;
-            if(!s||!op->pipeline||!op->pipeline->input||s->draw.pipeline!=s->variant||
+            if(!s||!op->pipeline||(!op->pipeline->input&&!op->pipeline->depth_active)||
+               s->draw.pipeline!=(s->variant?s->variant:op->pipeline->id)||
                s->draw.image!=op->image->id||!barrier_image_owned(op->image))fatal("invalid input draw snapshot");
+            if(s->depth&&(!native_depth_owned(s->depth)||recorded_state(s->depth,resources,states,&used)!=D3D12_RESOURCE_STATE_DEPTH_WRITE))
+                fatal("depth attachment state or ownership mismatch");
             for(unsigned slot=0;slot<32;slot++)if(s->bindings.vertices[slot].resource)
                 validate_input_binding(&s->bindings.vertices[slot],D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER,resources,states,&used);
             if(s->bindings.index.resource)
                 validate_input_binding(&s->bindings.index,D3D12_RESOURCE_STATE_INDEX_BUFFER,resources,states,&used);
         }
+        if(op->words[0]==WH_DEPTH_CLEAR_OP&&!native_depth_owned(op->image))fatal("depth clear ownership changed");
         if(op->words[0]==12||op->words[0]==WH_INPUT_IMAGE_OP){
             unsigned kinds[32],visibility[32];
             unsigned count=op->pipeline?wh_retail_raster_roots(op->pipeline->root,kinds,visibility):0,bound=0;
@@ -3951,7 +4008,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         segment_image_unsupported|=!segment_metadata_only(l);
         for(unsigned j=0;j<l->image_count;j++){
             if(enhanced_metadata(&l->images[j]))enhanced_count++;
-            if(l->images[j].input)input_count++;
+            if(l->images[j].input||l->images[j].words[0]==WH_DEPTH_CLEAR_OP)input_count++;
         }
         if(l->wait64_resource){if(!wait64_live(l))fatal("invalid slot 74 lease");wait_count++;}
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
@@ -4120,15 +4177,22 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         size_t n=0;unsigned previous=0,groups=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];
-            if(op>=128&&op<192&&l->images[op-128].input){
+            if(op>=128&&op<192&&(l->images[op-128].input||l->images[op-128].words[0]==WH_DEPTH_CLEAR_OP)){
                 /* The normalized input RPC checks the actual index bytes
                  * after preceding GPU operations have completed. Flush at
                  * this boundary; do not reorder or fabricate completion. */
                 if(n&&wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0))fatal("pre-input ordered segment failed");
                 n=0;memset(packet,0,bytes);previous=0;groups++;
-                InputSnapshot *input=l->images[op-128].input;
-                uint8_t draw_wire[WH_INPUT_DRAW_MAX];size_t draw_bytes=wh_ia_draw(&input->draw,draw_wire,sizeof(draw_wire));
-                if(!draw_bytes||wh_rpc_call(&d->rpc,WH_INPUT_DRAW_RPC,draw_wire,draw_bytes,NULL,0))fatal("native input draw failed");
+                ImageOp *image_op=&l->images[op-128];InputSnapshot *input=image_op->input;
+                if(image_op->words[0]==WH_DEPTH_CLEAR_OP){
+                    uint8_t clear_wire[16];wh_put64(clear_wire,image_op->image->id);wh_put32(clear_wire+8,(UINT)image_op->words[2]);wh_put32(clear_wire+12,(UINT)image_op->words[3]);
+                    if(wh_rpc_call(&d->rpc,105,clear_wire,16,NULL,0))fatal("native depth clear failed");
+                }else{
+                    uint8_t draw_wire[16+WH_INPUT_DRAW_MAX]={0};size_t prefix=input->depth?16:0;
+                    if(input->depth){wh_put64(draw_wire,input->depth->id);wh_put32(draw_wire+8,input->stencil_ref);}
+                    size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,input->depth!=NULL);
+                    if(!draw_bytes||wh_rpc_call(&d->rpc,input->depth?106:WH_INPUT_DRAW_RPC,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
+                }
                 continue;
             }
             unsigned kind;
@@ -4500,6 +4564,7 @@ static List *snapshot_list(List *l){
     if(s->compute_root)addref(&s->compute_root->obj);
     if(s->pipeline)addref(&s->pipeline->obj);
     if(s->target)addref(&s->target->obj);
+    if(s->depth_target)addref(&s->depth_target->obj);
     retain_graphics_args(&s->graphics);input_state_retain(&s->input);
     if(s->uav)addref(&s->uav->obj);
     retain_args(&s->args);
