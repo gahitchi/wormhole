@@ -114,10 +114,9 @@ fn reflect(words:&[u32],model:u32)->Result<Interface>{
     }
     Ok(result)
 }
-/// The current root-SRV draw route has no vertex input bindings and one
-/// float-compatible color attachment. Check that executable contract and
-/// producer/consumer types before creating any Vulkan shader modules.
-pub fn link_root_srv_raster(vs:&[u32],ps:&[u32])->Result<()>{
+/// The current draw route has no vertex input bindings and one color
+/// attachment. Reflect its output class independently of the PSO format.
+fn raster_output_class(vs:&[u32],ps:&[u32])->Result<Option<Scalar>>{
     let v=reflect(vs,0)?;let p=reflect(ps,4)?;
     if !v.inputs.is_empty(){return Err("vertex input binding not implemented".into());}
     for (loc,input) in &p.inputs{
@@ -125,10 +124,32 @@ pub fn link_root_srv_raster(vs:&[u32],ps:&[u32])->Result<()>{
         if output.shape!=input.shape{return Err(format!("stage linkage type mismatch {loc:?}"));}
         if input.shape.scalar!=Scalar::Float&&!input.flat{return Err(format!("integer fragment input needs Flat {loc:?}"));}
     }
+    let mut class=None;
     for (&(location,_),output) in &p.outputs{
-        if location!=0||output.shape.scalar!=Scalar::Float{return Err("fragment output outside float color attachment contract".into());}
+        if location!=0||class.is_some_and(|c|c!=output.shape.scalar){
+            return Err("fragment output outside single color attachment contract".into());
+        }
+        class=Some(output.shape.scalar);
+    }
+    Ok(class)
+}
+/// Structural validation independent of a particular attachment variant.
+pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
+    raster_output_class(vs,ps).map(|_|())
+}
+/// Validate the actual numeric class at variant creation and cache reuse.
+pub(crate) fn link_raster_attachment(vs:&[u32],ps:&[u32],format:u32)->Result<()>{
+    let expected=if let Some((signed,_))=crate::retail_format::integer_color(format){
+        if signed{Scalar::Signed}else{Scalar::Unsigned}
+    }else if crate::retail_format::float_color(format){Scalar::Float}
+    else{return Err("unsupported raster attachment class".into());};
+    if raster_output_class(vs,ps)?.is_some_and(|c|c!=expected){
+        return Err("fragment output numeric class does not match attachment".into());
     }
     Ok(())
+}
+pub fn link_root_srv_raster(vs:&[u32],ps:&[u32])->Result<()>{
+    link_raster_attachment(vs,ps,28)
 }
 
 #[cfg(test)]
@@ -148,6 +169,29 @@ mod tests{
         op(&mut w,59,&[4,6,storage]);op(&mut w,71,&[6,30,location]);
         if flat{op(&mut w,71,&[6,14]);}
         w
+    }
+    #[test]fn raster_attachment_numeric_matrix(){
+        let vs=stage(0,4,0,false,false);
+        for (integer,signed) in [(false,false),(true,false),(true,true)]{
+            let mut ps=stage(4,4,0,integer,true);
+            // Change the only interface variable and pointer to Output.
+            let mut at=5;
+            while at<ps.len(){
+                let n=(ps[at]>>16) as usize;
+                match ps[at]&65535{
+                    21=>ps[at+3]=u32::from(signed),
+                    32=>ps[at+2]=3,
+                    59=>ps[at+3]=3,
+                    _=>{}
+                }
+                at+=n;
+            }
+            assert!(link_raster_program(&vs,&ps).is_ok());
+            for format in [28,41,17,42,18,43]{
+                let expected=match format{28|41=>!integer,17|42=>integer&&!signed,_=>integer&&signed};
+                assert_eq!(link_raster_attachment(&vs,&ps,format).is_ok(),expected);
+            }
+        }
     }
     #[test]fn stage_linkage_matrix(){
         for n in 2..=4{for location in [0,1,7,31]{for integer in [false,true]{

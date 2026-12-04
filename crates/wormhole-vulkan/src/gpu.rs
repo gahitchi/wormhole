@@ -2069,7 +2069,9 @@ impl RetailRasterKey{
     }
     pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
         self.target()?;
-        let color=crate::retail_format::info(self.color).filter(|f|f.float_clear)
+        let integer=crate::retail_format::integer_color(self.color).is_some();
+        if integer&&self.blend.is_some(){return Err("integer render target cannot enable blending".into());}
+        let color=crate::retail_format::info(self.color).filter(|f|f.float_clear||integer)
             .ok_or("unsupported retail color format")?.typed.vk;
         let depth=match self.depth_stencil{
             0=>vk::Format::UNDEFINED,
@@ -2206,7 +2208,7 @@ impl RetailRaster{
     }
     fn new_with_plan(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,
         vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32)->Result<Self>{
-        crate::stage_interface::link_root_srv_raster(vs,ps)?;
+        for key in keys{crate::stage_interface::link_raster_attachment(vs,ps,key.color)?;}
         let props=unsafe{instance.get_physical_device_properties(physical)};
         let layout_bindings=crate::retail_vk_descriptor::graphics_layout_bindings(&plan,&props.limits)?;
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
@@ -2269,6 +2271,7 @@ impl RetailRaster{
         Ok(pipeline)
     }
     pub(crate) fn ensure_variant(&mut self,instance:&Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,vs:&[u32],ps:&[u32],key:RetailRasterKey)->Result<()>{
+        crate::stage_interface::link_raster_attachment(vs,ps,key.color)?;
         if self.pipelines.contains_key(&key){return Ok(());}
         if self.pipelines.len()>=256{return Err("retail state variant limit".into());}
         let d=&self.device;

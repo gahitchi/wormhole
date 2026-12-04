@@ -243,6 +243,20 @@ void main() { color=vec4(1,0,0,1); }
     (empty/"render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
         raise RuntimeError("descriptor-free runtime graphics control failed")
+    # Native integer fragment outputs through the exact same program/PSO
+    # and command wire path, with numeric-class and blend negatives.
+    for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
+        module=compile_module(empty,kind+".frag",f"""#version 450
+layout(location=0) out {ty} color;
+void main() {{ color={ty}({value}); }}
+""")
+        result=subprocess.run([host,"--integer-wire-control",str(root),str(vs),str(module),kind],
+                              stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+        print(result.stdout,end="",flush=True)
+        (empty/(kind+"-integer-render.log")).write_text(result.stdout)
+        marker=f"P1 INTEGER_RASTER_WIRE PASS signed={signed} draws=2 pixels=128 negatives=6 validation_errors=0"
+        if result.returncode or result.stdout.splitlines().count(marker)!=1:
+            raise RuntimeError("integer raster control failed: "+kind)
     # Cold/warm driver cache in independent processes. Real Vulkan cache
     # bytes, not a mock; each run must independently reproduce the image.
     disk = empty / "driver-cache"

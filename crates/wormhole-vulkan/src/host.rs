@@ -971,12 +971,63 @@ fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0");
     Ok(())
 }
+// Synthetic, exact JIT request; not a console shader translator test.
+fn qualify_integer_wire(root:&Path,vs:&Path,ps:&Path,signed:bool)->Result<()>{
+    use std::io::Read;
+    let read=|path:&Path|->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("integer control input size".into());}
+        Ok(bytes)
+    };
+    let parts=[read(root)?,read(vs)?,read(ps)?];
+    let mut request=Vec::new();
+    for p in &parts{request.extend_from_slice(&(p.len() as u32).to_le_bytes());}
+    for p in &parts{request.extend_from_slice(p);}
+    let mut context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},true,false,true)?;
+    let store=context.buffers.as_mut().ok_or("missing persistent store")?;
+    let result=(||->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
+        let mut draws=0;
+        for (format,channels) in if signed{[(43,1u64),(18,2)]}else{[(42,1),(17,2)]}{
+            let key=gpu::RetailRasterKey::legacy(format,0);
+            let pipeline=store.retail_graphics_create(&request,key)?;
+            let image=store.image_create_with_usage(8,8,format,5,None)?;
+            let n=64*channels*4;
+            let buf=store.create(n)?;
+            store.image_batch(&[[12,image,pipeline,3,0,0],[2,image,buf,0,8*channels*4,0]])?;
+            let value=if signed{-7i32}else{7};
+            if store.read(buf,0,n as usize)?.chunks_exact(4).any(|p|p!=value.to_le_bytes()){
+                return Err(Error::Backend);
+            }
+            let mut blend=key;blend.blend=Some([2,1,1,2,1,1]);
+            if store.retail_graphics_create(&request,blend).is_ok()||
+               store.retail_graphics_create(&request,gpu::RetailRasterKey::legacy(28,0)).is_ok()||
+               store.retail_graphics_create(&request,gpu::RetailRasterKey::legacy(if signed{42}else{43},0)).is_ok(){
+                return Err(Error::Backend);
+            }
+            store.graphics_destroy(pipeline)?;store.image_destroy(image)?;store.destroy(buf)?;
+            draws+=1;
+        }
+        if draws!=2{return Err(Error::Backend);}
+        Ok(())
+    })();
+    result.map_err(|e|format!("integer raster wire control: {e:?}"))?;
+    drop(context.buffers.take());
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("integer raster wire validation errors".into());}
+    println!("P1 INTEGER_RASTER_WIRE PASS signed={} draws=2 pixels=128 negatives=6 validation_errors=0",u32::from(signed));
+    Ok(())
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps] if flag=="--descriptor-free-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps)),
+        [flag,root,vs,ps,kind] if flag=="--integer-wire-control"=>{
+            let signed=match kind.to_str(){Some("signed")=>true,Some("unsigned")=>false,_=>return Err("invalid integer class".into())};
+            qualify_integer_wire(Path::new(root),Path::new(vs),Path::new(ps),signed)
+        },
         [flag,root,vs,ps] if flag=="--retail-raster-pipelines"=>qualify_retail_raster(Path::new(root),Path::new(vs),Path::new(ps)),
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),

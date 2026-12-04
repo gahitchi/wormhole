@@ -141,5 +141,6 @@ jobs:
             /tmp/wh-core-copy-join.log
             /tmp/wh-core-managed.log
             /tmp/wh-general-raster/descriptor-free/*cache-render.log
+            /tmp/wh-general-raster/descriptor-free/*integer-render.log
           if-no-files-found: warn
           retention-days: 7

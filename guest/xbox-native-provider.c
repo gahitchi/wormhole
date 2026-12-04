@@ -1912,7 +1912,7 @@ static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned
 }
 static int wh_retail_raster_candidate(const Root *r){return wh_retail_raster_root_profile(r,NULL,NULL)>=0;}
 static int wh_raster_color_format(DXGI_FORMAT format){
-    unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,4)!=0;
+    unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,4)!=0||wh_integer_class((unsigned)format)!=WH_CLEAR_NONE;
 }
 static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
@@ -1931,6 +1931,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
        p->PrimitiveTopologyType!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE||p->SampleDesc.Count!=1||p->SampleDesc.Quality||p->SampleMask!=UINT32_MAX||
        p->BlendState.AlphaToCoverageEnable||p->BlendState.IndependentBlendEnable||
        blend->LogicOpEnable||(blend->RenderTargetWriteMask&~15u)||
+       (blend->BlendEnable&&wh_integer_class((unsigned)p->RTVFormats[0])!=WH_CLEAR_NONE)||
        (!retail_raster&&(blend->BlendEnable||blend->RenderTargetWriteMask!=15))||
        p->DepthStencilState.DepthEnable||p->DepthStencilState.StencilEnable||p->RasterizerState.FillMode!=D3D12_FILL_MODE_SOLID||
        p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||(!retail_raster&&!p->RasterizerState.DepthClipEnable)||

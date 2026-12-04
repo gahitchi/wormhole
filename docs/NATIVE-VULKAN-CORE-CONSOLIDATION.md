@@ -303,3 +303,14 @@ alignment cannot mutate the accumulator; final sentinel-sized results are
 rejected. Existing committed resource creation still validates actual Vulkan
 requirements in the host, without a redundant query. Native mip fixture is
 candidate-only to preserve use of earlier pinned hosts. No new laptop run.
+
+## P1 numeric graphics attachment linkage
+Separate shader structural validation from target numeric class validation.
+Cached and newly compiled variants now validate float/normalized, UINT or
+SINT outputs against their actual attachment before creating driver objects.
+Integer blend is rejected, not silently disabled. Added synthetic wire
+controls for signed and unsigned 32-bit one/two-component render targets,
+4 real draws, 256 pixels and 12 invalid variant attempts. This is native
+pipeline/recording support for the existing descriptor-free triangle draw
+contract, not proof of retail shader translation, arbitrary PSO state,
+vertex input, MRT, depth or general descriptor-table execution.

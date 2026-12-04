@@ -61,7 +61,7 @@ pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,Strin
     let _permit=crate::compiler_scheduler::acquire()?;
     let output=invoke_graphics_compiler(&script,data)?;
     let package=runtime_graphics_response(&output,parts)?;
-    crate::stage_interface::link_root_srv_raster(&package.vs,&package.ps)?;
+    crate::stage_interface::link_raster_program(&package.vs,&package.ps)?;
     validate_runtime_graphics_spirv(&package.vs)?;
     validate_runtime_graphics_spirv(&package.ps)?;
     Ok(Some(package))
