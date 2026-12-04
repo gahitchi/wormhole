@@ -146,6 +146,133 @@ pub(crate) fn xdat_compute_profile(data:&[u8])->Result<(),String>{
         word(runtime,16)?!=64||word(runtime,20)?!=64{return Err("XDAT runtime ABI requires explicit wave64 and 64x1x1".into());}
     Ok(())
 }
+// Compact console compute descriptor tables are independently described
+// by FSSM user-data/used-resource rows and by the PSV0 resource list.
+// The logical RTS0 range registers are not the physical slot identities.
+// Only bounded, single-program layout-6 compute image/CBV tables at s4
+// are implemented here. No register or byte offset is inferred from a hash.
+#[derive(Debug)]
+pub(crate) struct PhysicalComputeBindings {
+    users:Vec<[u32;5]>,used:Vec<[u32;5]>,psv:Vec<[u32;4]>,
+}
+fn quad(data:&[u8],at:usize)->Result<usize,String>{
+    let bytes=data.get(at..at.checked_add(8).ok_or("offset overflow")?).ok_or("truncated qword")?;
+    usize::try_from(u64::from_le_bytes(bytes.try_into().unwrap())).map_err(|_|"qword overflow".into())
+}
+fn physical_rows(data:&[u8],off:usize,count:usize)->Result<(usize,Vec<[u32;5]>),String>{
+    let n=word(data,count)?;
+    if n>128{return Err("FSSM binding record budget".into());}
+    if n==0{return Ok((0,vec![]));}
+    let start=quad(data,off)?;
+    if start<0xf0||start%4!=0{return Err("invalid FSSM binding region".into());}
+    let start=start.checked_add(16).ok_or("FSSM binding offset overflow")?;
+    let limit=end(start,n*20,data.len())?;
+    let mut rows=Vec::with_capacity(n);
+    for row in data[start..limit].chunks_exact(20){
+        let mut v=[0;5];for (i,d) in v.iter_mut().enumerate(){*d=word(row,i*4)? as u32;}
+        rows.push(v);
+    }
+    Ok((start,rows))
+}
+fn compute_program(dxil:&[u8])->Result<Vec<u8>,String>{
+    use miniz_oxide::inflate::{core::{decompress,DecompressorOxide,inflate_flags::*},TINFLStatus};
+    if word(dxil,0)?>>16!=5||word(dxil,4)?.checked_mul(4)!=Some(dxil.len())||
+        dxil.get(8..12)!=Some(b"DXIL")||dxil.get(24..28)!=Some(b"XDAT"){
+        return Err("not an XDAT compute program".into());
+    }
+    let count=word(dxil,28)?;
+    if !(1..=128).contains(&count){return Err("XDAT directory budget".into());}
+    let floor=end(36,count*12,dxil.len())?;
+    let mut spans=Vec::with_capacity(count);let mut payload=None;
+    for i in 0..count{
+        let at=36+12*i;let tag=word(dxil,at)?;
+        let start=word(dxil,at+4)?;let size=word(dxil,at+8)?;
+        let limit=end(start,size,dxil.len())?;
+        if start<floor||size==0{return Err("invalid XDAT section".into());}
+        spans.push((start,limit));
+        if tag==13{
+            if payload.replace(&dxil[start..limit]).is_some(){return Err("ambiguous XDAT compute variants".into());}
+        }
+    }
+    disjoint(&mut spans)?;
+    let payload=payload.ok_or("missing XDAT executable section")?;
+    if payload.get(..4)!=Some(b"XBCH")||word(payload,4)?!=3{return Err("unsupported XBCH encoding".into());}
+    let compressed=quad(payload,8)?;let expected=quad(payload,16)?;
+    if !(256..=4*1024*1024).contains(&expected)||compressed==0||
+        end(24,compressed,payload.len())?!=payload.len(){return Err("XBCH extent or budget".into());}
+    let mut output=vec![0u8;expected+1];
+    let (status,read,written)=decompress(&mut DecompressorOxide::new(),&payload[24..],&mut output,0,
+        TINFL_FLAG_PARSE_ZLIB_HEADER|TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF);
+    if status!=TINFLStatus::Done||read!=compressed||written!=expected{return Err("XBCH exact decompression failed".into());}
+    output.truncate(expected);Ok(output)
+}
+impl PhysicalComputeBindings{
+    pub(crate) fn parse(shader:&[u8])->Result<Self,String>{
+        let p=parts(shader)?;
+        if p.iter().any(|v|matches!(&v.tag,b"RTS0"|b"ACCC"|b"FSPX")){
+            return Err("ambiguous compute metadata container".into());
+        }
+        let psv=single(&p,*b"PSV0")?;
+        let runtime=word(psv,0)?;
+        let at=end(4,runtime,psv.len())?;
+        if runtime<48||psv.get(28)!=Some(&5){return Err("invalid compute PSV runtime".into());}
+        let n=word(psv,at)?;
+        if !(1..=128).contains(&n){return Err("PSV resource budget".into());}
+        let stride=word(psv,at+4)?;
+        if !(16..=64).contains(&stride)||stride%4!=0{return Err("PSV resource stride".into());}
+        let start=end(at,8,psv.len())?;
+        let rows=&psv[start..end(start,n*stride,psv.len())?];
+        let mut resources=Vec::with_capacity(n);
+        for row in rows.chunks_exact(stride){
+            let mut v=[0;4];for (i,d) in v.iter_mut().enumerate(){*d=word(row,i*4)? as u32;}
+            if v[2]>v[3]{return Err("invalid PSV register span".into());}
+            resources.push(v);
+        }
+        let program=compute_program(single(&p,*b"DXIL")?)?;
+        if program.get(..8)!=Some(b"FSSM\x01\x01\0\0")||quad(&program,8)?!=program.len()-16||
+            quad(&program,16)?!=6{return Err("unsupported FSSM binding envelope".into());}
+        // Compute slot 11 must be the sole executable descriptor.
+        for i in 0..12{
+            let v=program.get(24+8*i..32+8*i).ok_or("truncated FSSM stage directory")?;
+            let value=u64::from_le_bytes(v.try_into().unwrap());
+            if (i==11&&value==0xdead_beef_dead_beef)||(i!=11&&value!=0xdead_beef_dead_beef){
+                return Err("ambiguous FSSM compute stage".into());
+            }
+        }
+        let desc=quad(&program,24+8*11)?.checked_add(16).ok_or("FSSM stage offset")?;
+        if desc<120||end(desc,112,program.len()).is_err(){return Err("invalid FSSM stage descriptor".into());}
+        let code=quad(&program,desc)?.checked_add(16).ok_or("FSSM code offset")?;
+        let code_size=quad(&program,desc+8)?;
+        let code_end=end(code,code_size,program.len())?;
+        if code<desc+112+16||code_size==0||code_size%4!=0{return Err("invalid FSSM executable region".into());}
+        let (ua,users)=physical_rows(&program,0xe8,0xf8)?;
+        let (ra,used)=physical_rows(&program,0xf0,0xfc)?;
+        if users.is_empty()||used.is_empty(){return Err("missing FSSM resource evidence".into());}
+        let mut occupied=[(desc,desc+112),(code-16,code_end),(ua,ua+users.len()*20),(ra,ra+used.len()*20)];
+        disjoint(&mut occupied)?;
+        Ok(Self{users,used,psv:resources})
+    }
+    /// Require agreement of the original user-data table, used-resource table
+    /// and PSV0. Only typed images and constant buffers in table zero (s4).
+    pub(crate) fn corroborates(&self,kind:u32,space:u32,register:u32,byte_offset:u32)->bool{
+        if byte_offset%32!=0||byte_offset/32>=32{return false;}
+        let dword=byte_offset/4;
+        let users:Vec<_>=self.users.iter().filter(|v|v[0]==3&&v[1]==dword&&v[4]&255==4).collect();
+        if users.len()!=1||*users[0]!=[3,dword,1,register,4]{return false;}
+        let used:Vec<_>=self.used.iter().filter(|v|v[1]==dword&&(v[4]>>8)&255==4).collect();
+        if used.len()!=1||used[0][2]!=register{return false;}
+        let (class,location,psv_type)=match kind{
+            0=>(0x300,0x408,3),1=>(0x303,0x408,6),2=>(0x302,0x404,2),_=>return false,
+        };
+        if (used[0][0],used[0][4])!=(class,location){return false;}
+        let psv:Vec<_>=self.psv.iter().filter(|r|r[0]==psv_type&&r[2]<=register&&register<=r[3]).collect();
+        if psv.len()!=1||*psv[0]!=[psv_type,space,register,register]{return false;}
+        // An identical register/class at another slot is ambiguous, including
+        // a different physical table. The translated descriptor has one value.
+        if self.used.iter().filter(|v|v[0]==class&&v[2]==register).count()!=1{return false;}
+        true
+    }
+}
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
     if data.starts_with(b"DXBC"){validate_dxbc(data)}else{Ok(())}
 }
@@ -153,6 +280,19 @@ pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
 mod tests{
     use super::*;
     fn bytes(words:&[u32])->Vec<u8>{words.iter().flat_map(|x|x.to_le_bytes()).collect()}
+    #[test]fn physical_compute_three_way_contract(){
+        let mut m=PhysicalComputeBindings{
+            users:vec![[3,0,1,10,4],[3,8,1,11,4],[3,16,1,7,4]],
+            used:vec![[0x300,0,10,0,0x408],[0x303,8,11,0,0x408],[0x302,16,7,0,0x404]],
+            psv:vec![[3,1,10,10],[6,1,11,11],[2,1,7,7]],
+        };
+        assert!(m.corroborates(0,1,10,0));assert!(m.corroborates(1,1,11,32));assert!(m.corroborates(2,1,7,64));
+        assert!(!m.corroborates(0,1,10,32));assert!(!m.corroborates(0,0,10,0));
+        m.psv.push([3,0,10,10]);assert!(!m.corroborates(0,1,10,0));m.psv.pop();
+        m.users.push([3,0,1,10,4]);assert!(!m.corroborates(0,1,10,0));m.users.pop();
+        m.used.push([0x300,24,10,0,0x408]);assert!(!m.corroborates(0,1,10,0));m.used.pop();
+        m.used[0][4]=0x10408;assert!(!m.corroborates(0,1,10,0));
+    }
     #[test]fn checked_dxbc(){
         let d=bytes(&[0x43425844,0,0,0,0,1,52,2,40,44,0x41414141,4,0]);
         assert!(validate_dxbc(&d).is_err()); // second part overlaps first

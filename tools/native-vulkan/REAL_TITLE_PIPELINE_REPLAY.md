@@ -305,3 +305,21 @@ can additionally compare the manifest-free baseline, report creation status
 codes and host package failures, and census mismatched logical coordinates.
 This does not authorize mappings absent from the actual original root or
 prove original shader semantics.
+
+## Compact compute physical table verification
+
+The isolated native host restored 42/42 pipeline creations both with and
+without the binding manifest, with zero Vulkan validation errors. The 32
+recorded maps are rejected because a single compact root is shared by shaders
+with different physical resource registers. Earlier translation evidence
+corroborated FSSM user-data records, used-resource records and PSV0. The native
+host now independently parses bounded XDAT/XBCH/FSSM and PSV0 metadata from
+the exact original shader for any mapping outside logical RTS0 ranges. Every
+resource must have unique agreement in all three metadata tables, including
+physical byte offset, class, register, space and compute table-zero SGPR.
+Only typed image and uniform-buffer descriptors are supported. The existing
+single-table topology, static sampler, reflected shape, ownership and live
+resource constraints remain in place. The independent Python audit implements
+the same contract without using the host result. No mapping is inferred from
+logical descriptor ranges, no root signature is rewritten, and no fabricated
+resources are created. Revalidate actual plans before any dispatch claim.

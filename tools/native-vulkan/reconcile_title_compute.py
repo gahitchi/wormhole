@@ -19,6 +19,7 @@ import time
 import re
 import sys
 import tempfile
+import zlib
 
 from replay_title_pipelines import load, shader_parts, root_inventory, require, call, reply
 from qualify_title_shader_corpus import module_execution_inventory, translator_error_signature
@@ -92,8 +93,87 @@ def check_manifest_identity(index,entry,row):
             "binding manifest namespace mismatch")
     require("physical_resources" in row,"missing physical resources field")
 
+def original_physical_evidence(shader):
+    # Independent Python metadata parser. The native host independently
+    # verifies original bytes; neither parser trusts the historical offsets.
+    from replay_title_pipelines import shader_parts as _unused
+    def u32(b,p):return struct.unpack_from("<I",b,p)[0]
+    def u64(b,p):return struct.unpack_from("<Q",b,p)[0]
+    def region(b,p,n):
+        require(0<=p<=len(b) and 0<=n<=len(b)-p,"metadata extent")
+        return b[p:p+n]
+    require(len(shader)>=32 and shader[:4]==b"DXBC" and u32(shader,20)==1 and
+            u32(shader,24)==len(shader),"original DXBC envelope")
+    n=u32(shader,28);require(1<=n<=4096,"DXBC part budget")
+    chunks={};spans=[]
+    for i in range(n):
+        pos=u32(shader,32+4*i);require(pos>=32+4*n,"DXBC directory overlap")
+        tag=region(shader,pos,4);size=u32(shader,pos+4);body=region(shader,pos+8,size)
+        spans.append((pos,pos+8+size))
+        if tag in (b"PSV0",b"DXIL"):
+            require(tag not in chunks,"duplicate shader metadata part");chunks[tag]=body
+        require(tag not in (b"RTS0",b"ACCC",b"FSPX"),"ambiguous compute container")
+    def disjoint(spans):
+        ordered=sorted(spans)
+        require(all(a[1]<=b[0] for a,b in zip(ordered,ordered[1:])),"metadata regions overlap")
+    disjoint(spans)
+    psv=chunks[b"PSV0"];dxil=chunks[b"DXIL"]
+    rt=u32(psv,0);at=4+rt
+    require(rt>=48 and region(psv,28,1)==b"\x05","compute PSV runtime")
+    n,stride=struct.unpack_from("<2I",psv,at)
+    require(1<=n<=128 and 16<=stride<=64 and stride%4==0,"PSV resource table")
+    table=region(psv,at+8,n*stride)
+    resources=[struct.unpack_from("<4I",table,i*stride) for i in range(n)]
+    require(all(x[2]<=x[3] for x in resources),"invalid PSV register span")
+    require(u32(dxil,0)>>16==5 and u32(dxil,4)*4==len(dxil) and
+            dxil[8:12]==b"DXIL" and dxil[24:28]==b"XDAT","XDAT compute envelope")
+    n=u32(dxil,28);require(1<=n<=128,"XDAT part budget")
+    spans=[];programs=[]
+    for i in range(n):
+        tag,pos,size=struct.unpack_from("<3I",dxil,36+i*12)
+        require(pos>=36+n*12 and size>0,"XDAT section extent")
+        body=region(dxil,pos,size);spans.append((pos,pos+size))
+        if tag==13:programs.append(body)
+    disjoint(spans);require(len(programs)==1,"ambiguous XDAT variants")
+    b=programs[0]
+    require(b[:4]==b"XBCH" and u32(b,4)==3,"unsupported XBCH encoding")
+    compressed,expected=struct.unpack_from("<2Q",b,8)
+    require(256<=expected<=4*MAX_BLOB and compressed==len(b)-24,"XBCH budget")
+    dec=zlib.decompressobj();program=dec.decompress(b[24:],expected+1)
+    require(dec.eof and not dec.unused_data and not dec.unconsumed_tail and len(program)==expected,"XBCH exact decompression")
+    require(program[:8]==b"FSSM\x01\x01\0\0" and u64(program,8)==len(program)-16 and
+            u64(program,16)==6,"FSSM binding envelope")
+    stages=[u64(program,24+8*i) for i in range(12)]
+    require(all((value!=0xdeadbeefdeadbeef)==(i==11) for i,value in enumerate(stages)),"FSSM stage directory")
+    desc=16+stages[11];require(desc>=120,"FSSM stage descriptor")
+    region(program,desc,112);code=16+u64(program,desc);size=u64(program,desc+8)
+    require(code>=desc+128 and size>0 and size%4==0,"FSSM executable region")
+    region(program,code,size)
+    spans=[(desc,desc+112),(code-16,code+size)]
+    def fssm_rows(off,count):
+        n=u32(program,count);pos=u64(program,off)
+        require(1<=n<=128 and pos>=0xf0 and pos%4==0,"FSSM physical table extent")
+        pos+=16;body=region(program,pos,n*20);spans.append((pos,pos+n*20))
+        return list(struct.iter_unpack("<5I",body))
+    users=fssm_rows(0xe8,0xf8);used=fssm_rows(0xf0,0xfc)
+    disjoint(spans)
+    return users,used,resources
+
+def evidence_matches(evidence,kind,space,register,offset):
+    users,used,psv=evidence
+    if offset%32 or not 0<=offset<1024 or kind not in (0,1,2):return False
+    dword=offset//4
+    u=[v for v in users if v[0]==3 and v[1]==dword and v[4]&255==4]
+    r=[v for v in used if v[1]==dword and (v[4]>>8)&255==4]
+    cls,loc,ty=((0x300,0x408,3),(0x303,0x408,6),(0x302,0x404,2))[kind]
+    p=[v for v in psv if v[0]==ty and v[2]<=register<=v[3]]
+    return (u==[(3,dword,1,register,4)] and len(r)==1 and
+            (r[0][0],r[0][2],r[0][4])==(cls,register,loc) and
+            p==[(ty,space,register,register)] and
+            sum(v[0]==cls and v[2]==register for v in used)==1)
+
 def check_physical_map(entry,row):
-    _,root,_,_,bindings=entry
+    _,root,shader,_,bindings=entry
     physical=row["physical_resources"]
     if physical is None:return "absent"
     require(isinstance(physical,list) and len(physical)<=32,"physical resource count")
@@ -101,7 +181,7 @@ def check_physical_map(entry,row):
     if root_info["flags"]!=0 or len(root_info["parameters"])!=1 or root_info["parameters"][0]["kind"]!=0 or root_info["parameters"][0]["visibility"]!=0:
         return "runtime_root_profile_unresolved"
     expected={(s,b%1024,k) for s,b,k in bindings if k!=3}
-    actual=set();offsets=set()
+    actual=set();offsets=set();compact=False
     for p in physical:
         require(isinstance(p,dict),"physical binding record")
         s,b,k,offset=(p[x] for x in ("set","register","kind","byte_offset"))
@@ -112,11 +192,17 @@ def check_physical_map(entry,row):
         matches=[v for v in root_info["ranges"] if v["parameter"]==0 and v["space"]==s and
                  v["kind"]==k and v["register"]<=b and
                  (v["unbounded"] or b-v["register"]<v["count"])]
-        require(len(matches)==1,"physical binding not uniquely declared in root")
+        require(len(matches)<=1,"ambiguous physical binding root declaration")
+        if not matches:compact=True
         actual.add(key);offsets.add(offset)
     require(actual==expected,"incomplete physical binding manifest")
     # Identity and consistency, not independent evidence that the historical
     # compiler's physical offsets are semantically correct.
+    if compact:
+        evidence=original_physical_evidence(shader)
+        require(all(evidence_matches(evidence,p["kind"],p["set"],p["register"],p["byte_offset"])
+                    for p in physical),"physical shader evidence mismatch")
+        return "compact_table_corroborated"
     return "recorded_map_consistent"
 
 def expected_masks(physical):
@@ -203,6 +289,7 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,
             session["library_load_errors"]=dict(Counter(translator_error_signature(x) for x in
                 re.findall(r"(?m)^V07 RETAIL_COMPUTE_PACKAGE_ERROR (.*)$",log_text)))
             session["native_plan_status"]=dict(Counter(re.findall(r"(?m)^V07 RETAIL_COMPUTE_PLAN_(READY|ABSENT|REJECT) index=",log_text)))
+            session["native_compact_table_corroborated"]=len(re.findall(r"(?m)^V07 RETAIL_COMPUTE_COMPACT_TABLE_CORROBORATED resources=",log_text))
     verified_masks={s["mask"] for s in sessions if s["adapter_verified"] and s["host_exit"]==0 and not s["validation_error"] and "error" not in s}
     confirmed=[r for r in results if r["mask"] in verified_masks]
     return dict(host_sha256=host_sha,device=device,eligible_requests=sum(map(len,by_mask.values())),
@@ -302,9 +389,9 @@ def main():
                         root_coordinate_mismatches[(key[0],kind,space,register,len(matching))]+=1
             try:
                 row["physical_map"]=check_physical_map(entry,manifest[i])
-                if row["physical_map"]=="recorded_map_consistent":
+                if row["physical_map"] in ("recorded_map_consistent","compact_table_corroborated"):
                     row["expected_masks"]=expected_masks(manifest[i]["physical_resources"])
-            except (RuntimeError,ValueError,TypeError,KeyError,struct.error) as e:
+            except (RuntimeError,ValueError,TypeError,KeyError,struct.error,zlib.error) as e:
                 row["physical_map"]="rejected"
                 row["physical_reason"]=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
                 reasons["physical: "+row["physical_reason"]]+=1
@@ -371,6 +458,12 @@ def self_test():
         raise RuntimeError("invalid physical mask admitted")
     print("V07 COMPUTE_LIBRARY_RECONCILIATION_PARSER PASS")
     print("V07 COMPUTE_PLAN_MASK_CONTRACT PASS")
+    evidence=([(3,0,1,10,4)],[(0x300,0,10,0,0x408)],[(3,1,10,10)])
+    require(evidence_matches(evidence,0,1,10,0),"three-way physical descriptor")
+    require(not evidence_matches(evidence,0,1,10,32),"wrong physical slot")
+    require(not evidence_matches(evidence,0,0,10,0),"wrong register space")
+    require(not evidence_matches((evidence[0]*2,evidence[1],evidence[2]),0,1,10,0),"ambiguous user-data record")
+    print("V07 PHYSICAL_COMPUTE_EVIDENCE_CONTRACT PASS")
 
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:self_test()

@@ -143,7 +143,8 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
         // root range offsets. Independently require the register/class/space
         // to be declared in exactly one root range.
         crate::rootsig::retained_root_cost(&sig)?;
-        let mut offsets=BTreeMap::new();let mut physical_slots=BTreeSet::new();
+        if sig.flags!=0{return Err("unsupported compute root flags".into());}
+        let mut offsets=BTreeMap::new();let mut physical_slots=BTreeSet::new();let mut compact=false;
         for p in physical{
             let set=number(p,"set")?;let register=number(p,"register")?;let kind=number(p,"kind")?;
             let offset=number(p,"byte_offset")?;
@@ -161,7 +162,19 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
             // descriptor byte offset with a logical register number.
             match sig.resolve_register(class,set,register,0)?{
                 Some(crate::rootsig::BindingLocation::Table{parameter:0,..})=>{},
-                _=>return Err(format!("physical binding not declared: class={kind} space={set} register={register}")),
+                None=>compact=true,
+                _=>return Err("physical descriptor resolves to non-table source".into()),
+            }
+        }
+        if compact{
+            // The compact RTS0 table is only a topology contract. Require
+            // independently decoded original shader metadata for *every*
+            // resource, including those also present in the logical root.
+            let evidence=crate::containers::PhysicalComputeBindings::parse(&entry.shader)?;
+            for (&(space,register,kind),&offset) in &offsets{
+                if !evidence.corroborates(kind,space,register,offset){
+                    return Err(format!("physical shader evidence mismatch: class={kind} space={space} register={register} offset={offset}"));
+                }
             }
         }
         let inventory=crate::shader_reflection::reflect(&entry.words,5)?;
@@ -207,6 +220,7 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
         }
         if !offsets.is_empty(){return Err("unmatched physical binding".into());}
         let plan=rd::Plan::new(reqs).map_err(|_|"invalid descriptor plan")?;
+        if compact{println!("V07 RETAIL_COMPUTE_COMPACT_TABLE_CORROBORATED resources={}",physical.len());}
         Ok(Some((plan,samplers)))
 }
 fn request(mut input:&[u8])->Result<(&[u8],&[u8]),String>{
