@@ -580,3 +580,77 @@ mod tests{
         w.pop();assert!(parse(&bytes(&w)).is_err());
     }
 }
+
+/// CPU-side command-list root constant state. Root constants are values,
+/// never descriptor addresses. Snapshots own their words and can outlive
+/// subsequent writes. GPU upload/retirement is a separate responsibility.
+#[derive(Clone,Debug,Default)]
+pub struct RootConstantState {
+    signature:Option<Signature>,
+    words:std::collections::BTreeMap<usize,Vec<Option<u32>>>,
+}
+impl RootConstantState {
+    pub fn reset(&mut self){*self=Self::default();}
+    /// A compatible (identical decoded) root signature retains values.
+    /// A different signature invalidates every previous root argument.
+    pub fn bind(&mut self,signature:&Signature)->Result<(),String>{
+        retained_root_cost(signature)?;
+        if signature.parameters.iter().any(|p|p.visibility!=0){
+            return Err("unsupported compute root visibility".into());
+        }
+        if self.signature.as_ref()==Some(signature){return Ok(());}
+        let mut words=std::collections::BTreeMap::new();
+        for (index,p) in signature.parameters.iter().enumerate(){
+            if let Binding::Constants{words:n,..}=&p.binding{
+                if !(1..=64).contains(n){return Err("invalid root constant extent".into());}
+                words.insert(index,vec![None;*n as usize]);
+            }
+        }
+        self.signature=Some(signature.clone());self.words=words;Ok(())
+    }
+    /// Validate the complete update before modifying any word.
+    pub fn write(&mut self,parameter:usize,offset:u32,values:&[u32])->Result<(),String>{
+        let target=self.words.get_mut(&parameter).ok_or("not a bound root constant parameter")?;
+        if values.is_empty(){return Err("empty root constant write".into());}
+        let start=offset as usize;
+        let end=start.checked_add(values.len()).filter(|&end|end<=target.len()).ok_or("root constant write extent")?;
+        for (slot,value) in target[start..end].iter_mut().zip(values){*slot=Some(*value);}
+        Ok(())
+    }
+    /// Missing words are not silently zero-filled. Caller selects only
+    /// the root parameters actually consumed by the shader.
+    pub fn snapshot(&self,parameter:usize)->Result<Vec<u32>,String>{
+        self.words.get(&parameter).ok_or("not a bound root constant parameter")?
+            .iter().copied().collect::<Option<Vec<_>>>().ok_or_else(||"uninitialized root constants".into())
+    }
+    pub fn compatible(&self,signature:&Signature)->bool{self.signature.as_ref()==Some(signature)}
+}
+#[cfg(test)]
+mod root_constant_state_tests{
+    use super::*;
+    fn signature(words:u32)->Signature{
+        Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:1,count:1,register:5,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:7,space:0,words}},
+        ]}
+    }
+    #[test]fn root_constant_partial_write_and_snapshot(){
+        let sig=signature(3);let mut s=RootConstantState::default();
+        assert!(s.write(1,0,&[1]).is_err());s.bind(&sig).unwrap();
+        assert!(s.write(0,0,&[1]).is_err());s.write(1,1,&[22,33]).unwrap();
+        assert!(s.snapshot(1).is_err());s.write(1,0,&[11]).unwrap();
+        let old=s.snapshot(1).unwrap();assert_eq!(old,[11,22,33]);
+        assert!(s.write(1,2,&[44,55]).is_err());assert!(s.write(1,u32::MAX,&[1]).is_err());
+        assert!(s.write(1,0,&[]).is_err());assert_eq!(s.snapshot(1).unwrap(),old);
+        s.bind(&sig).unwrap();s.write(1,1,&[99]).unwrap();
+        assert_eq!(s.snapshot(1).unwrap(),[11,99,33]);assert_eq!(old,[11,22,33]);
+        s.bind(&signature(2)).unwrap();assert!(!s.compatible(&sig));assert!(s.snapshot(1).is_err());
+        s.reset();assert!(s.write(1,0,&[1]).is_err());
+    }
+    #[test]fn root_constant_failed_bind_is_transactional(){
+        let sig=signature(1);let mut s=RootConstantState::default();s.bind(&sig).unwrap();
+        s.write(1,0,&[42]).unwrap();
+        assert!(s.bind(&signature(65)).is_err());assert!(s.compatible(&sig));
+        assert_eq!(s.snapshot(1).unwrap(),[42]);
+    }
+}
