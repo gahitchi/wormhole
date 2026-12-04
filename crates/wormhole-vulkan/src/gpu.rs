@@ -2185,9 +2185,19 @@ impl RetailRaster{
         let vertex=retail_module(vs,0,if visibility==0||visibility==1{coordinate}else{None})?;
         let fragment=retail_module(ps,4,if visibility==0||visibility==5{coordinate}else{None})?;
         if !vertex&&!fragment{return Err("retail root SRV not used by either stage".into());}
+        use crate::rootsig::{DescriptorKind,DescriptorUse,BindingLocation};
+        let signature=crate::containers::root_signature(root)?;
+        let uses:Vec<_>=[(1,vertex),(5,fragment)].into_iter().filter(|(_,used)|*used)
+            .map(|(stage,_)|DescriptorUse{stage,kind:DescriptorKind::ReadBuffer,
+                space:set_index,register,set:set_index,binding:register}).collect();
+        let plan=crate::rootsig::descriptor_plan(&signature,&uses)?;
+        let [binding]=plan.as_slice() else{return Err("retail draw requires exactly one resolved descriptor".into());};
+        if binding.source!=(BindingLocation::Address{parameter:0,flags:0}){
+            return Err("retail draw requires root SRV address".into());
+        }
         let mut stage_flags=vk::ShaderStageFlags::empty();
-        if vertex{stage_flags|=vk::ShaderStageFlags::VERTEX;}
-        if fragment{stage_flags|=vk::ShaderStageFlags::FRAGMENT;}
+        if binding.stages&(1<<1)!=0{stage_flags|=vk::ShaderStageFlags::VERTEX;}
+        if binding.stages&(1<<5)!=0{stage_flags|=vk::ShaderStageFlags::FRAGMENT;}
         crate::stage_interface::link_root_srv_raster(vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
         if props.limits.max_bound_descriptor_sets<=set_index || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
