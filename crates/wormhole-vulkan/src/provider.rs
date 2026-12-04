@@ -398,7 +398,15 @@ pub fn retail_compute_create(id:u64,data:&[u8],out:&mut u64)->i32{
 }
 pub fn retail_graphics_create(id:u64,data:&[u8],color:u32,dsv:u32,out:&mut u64)->i32{
     if !(15..=3*1024*1024+12).contains(&data.len()){return INVALID;}
-    status(||{*out=buffer_call(id,|s|s.retail_graphics_create(data,color,dsv))?;Ok(())})
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create(data,crate::gpu::RetailRasterKey::legacy(color,dsv)))?;Ok(())})
+}
+/// Versioned semantic raster request; legacy RPC 67 remains unchanged.
+pub fn retail_graphics_state_create(id:u64,data:&[u8],state:[u32;11],out:&mut u64)->i32{
+    let [color,depth_stencil,clip,mask,blend,src,dst,op,sa,da,oa]=state;
+    if clip>1||blend>1||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6]){return INVALID;}
+    let key=crate::gpu::RetailRasterKey{color,depth_stencil,depth_clip:clip!=0,mask,
+        blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create(data,key))?;Ok(())})
 }
 #[no_mangle]
 pub extern "C" fn wh_native_graphics_destroy_v2(id:u64,pipeline:u64)->i32{
