@@ -242,3 +242,19 @@ coincidentally decode as an instruction. No runtime gate is relaxed. The
 receipt distinguishes pinned byte coverage, independent decoder agreement,
 and recovered literal prefixes; semantic equivalence requires additional
 qualification. No proprietary instruction bytes are published.
+
+## Physical recovery milestone and original compute compilation
+
+The literal-NOP prefix candidate recovered complete byte coverage for all
+44 captured shader containers (42 CS, 1 VS, 1 PS), and both graphics stages
+validated as SPIR-V under each of two diagnostic wave choices. The raw
+pinned-decoder failure count is retained as a baseline, not a count of
+corrected-stream failures. The corpus compiler now also accepts corrected
+original compute listings and corroborated PSV0/FSSM workgroup dimensions,
+passes the actual DXBC to the translator, and independently checks the
+emitted entry model and literal LocalSize. It does not fabricate a user
+SGPR count or claim that the original LDS mapping is implemented. An
+optional private bounded module inventory retains only validated candidate
+modules for later ABI review, not WHPSO runtime packages. Explicit wave
+selection, user-data mapping, LDS semantics, stage linkage and actual GPU
+execution remain separate gates. The runtime backend is unchanged.

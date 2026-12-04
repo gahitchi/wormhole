@@ -477,35 +477,116 @@ def probe(upstream,code,mcpu,wave,work,*,independent=False,nop_prefix=False):
         return report,recovered
     return report,None
 
-def translate(upstream,role,blob,listing,wave,work):
-    # This is the actual pinned translator on the exact decoded listing. Its
-    # resulting ABI is reported, not silently mapped to a different root ABI.
+def module_execution_inventory(module,role,expected_threads=None):
+    """Independently check the emitted entry point and compute dispatch size.
+    spirv-val remains mandatory; this is not a GPU execution certificate."""
+    require(20<=len(module)<=MAX_BLOB and len(module)%4==0,"SPIR-V extent")
+    words=struct.unpack("<"+"I"*(len(module)//4),module)
+    require(words[0]==0x07230203 and 0<words[3]<=1048576 and words[4]==0,"SPIR-V header")
+    entries=[];sizes=[];size_id=False;capabilities=set();workgroup=set();builtins=set()
+    bindings={};sets={}
+    at=5
+    while at<len(words):
+        n,op=words[at]>>16,words[at]&65535
+        require(0<n<=len(words)-at,"SPIR-V instruction extent")
+        w=words[at:at+n]
+        if op==15:
+            require(n>=5 and w[3]==0x6e69616d and w[4]==0,"unsupported SPIR-V entry name")
+            entries.append((w[1],w[2]))
+        elif op==16 and n>=3 and w[2]==17:
+            require(n==6,"invalid LocalSize")
+            sizes.append((w[1],list(w[3:])))
+        elif op==331 and n>=3 and w[2]==38:
+            size_id=True
+        elif op==17 and n==2:capabilities.add(w[1])
+        elif op==59 and n>=4 and w[3]==4:workgroup.add(w[2])
+        elif op==71 and n==4:
+            if w[2]==11:builtins.add(w[3])
+            if w[2]==33:
+                require(w[1] not in bindings,"duplicate binding decoration");bindings[w[1]]=w[3]
+            if w[2]==34:
+                require(w[1] not in sets,"duplicate set decoration");sets[w[1]]=w[3]
+        elif op in (73,74,75):
+            raise RuntimeError("unresolved grouped decorations")
+        at+=n
+    model={"vs":0,"ps":4,"cs":5}[role]
+    require(len(entries)==1 and entries[0][0]==model,"SPIR-V stage entry mismatch")
+    local=None
+    if role=="cs":
+        require(not size_id and len(sizes)==1 and sizes[0][0]==entries[0][1],"unresolved compute LocalSize")
+        local=sizes[0][1]
+        require(all(0<x<=1024 for x in local) and local[0]*local[1]*local[2]<=1024,"invalid compute LocalSize")
+    return dict(local_size=local,local_size_matches_original=(local==expected_threads if role=="cs" else None),
+                workgroup_variables=len(workgroup),builtin_ids=sorted(builtins),capabilities=sorted(capabilities),
+                decorated_bindings=sorted([sets[k],v] for k,v in bindings.items() if k in sets),
+                incomplete_binding_decorations=len(set(sets)^set(bindings)))
+
+def translate(upstream,role,blob,code,listing,wave,work,source_meta):
+    # The actual original DXBC and full byte-exact listing are used for every
+    # stage. Do not construct a dummy compute DXBC or assume user-SGPR count.
+    raw_listing=bounded(listing,8*MAX_BLOB)
+    enc=re.findall(rb"encoding:\s*\[([^]]+)\]",raw_listing)
+    require(bytes(int(x.strip(),16) for item in enc for x in item.split(b","))==code,
+            "translation listing does not cover original ISA")
+    config={"wave32":wave==32}
+    expected_threads=None
+    if role=="cs":
+        expected_threads=source_meta.get("fssm_threads")
+        if (source_meta.get("container")!="XDAT" or not isinstance(expected_threads,list) or
+            len(expected_threads)!=3 or expected_threads!=source_meta.get("psv_threads") or
+            any(type(x) is not int or not 0<x<=1024 for x in expected_threads) or
+            expected_threads[0]*expected_threads[1]*expected_threads[2]>1024):
+            return dict(translated=False,failure="compute_original_dispatch_metadata_unresolved")
+        config["threads"]=expected_threads
+        # The FSSM user-data register count and wave selection have not yet
+        # been corroborated. Do not supply fabricated rsrc2 or LDS metadata.
     src=work/"inputs";src.mkdir();dis=src/"disasm";dis.mkdir();meta=src/"fspx";meta.mkdir()
     name=role+"_actual"
-    (dis/(name+".s")).write_bytes(bounded(listing,8*MAX_BLOB))
+    (dis/(name+".s")).write_bytes(raw_listing)
     (src/(name+".dxbc")).write_bytes(blob)
-    (meta/(name+".json")).write_text(json.dumps({"wave32":wave==32}))
+    (meta/(name+".json")).write_text(json.dumps(config))
     out=work/"modules"
     proc=subprocess.run([sys.executable,"-I",str(upstream/"tools/rdna2spirv.py"),str(dis),
                          "--out",str(out),"--wave64-emulate","--wave64-graphics","error",
                          "--assembler","python","--pc-tail-ubo"],
                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=180)
     if proc.returncode or not (out/"index.json").is_file():
-        return dict(translated=False,failure="translator_process_rejected")
+        return dict(translated=False,failure="translator_process_rejected",translator_exit=proc.returncode)
     index=json.loads(bounded(out/"index.json",4*MAX_BLOB))
     m=index.get(name,{})
     mod=out/(name+".spv")
     if m.get("error") or not mod.is_file():
         return dict(translated=False,failure="translator_instruction_or_abi_rejected")
     module=bounded(mod,MAX_BLOB)
-    if m.get("src_sha256")!=digest(bounded(listing,8*MAX_BLOB)) or m.get("stage")!=role or m.get("wave64")!=(wave==64):
+    if m.get("src_sha256")!=digest(raw_listing) or m.get("stage")!=role or m.get("wave64")!=(wave==64):
         return dict(translated=False,failure="translator_identity_or_stage_mismatch")
     val=subprocess.run(["spirv-val","--target-env","vulkan1.3",str(mod)],stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE,timeout=30)
-    return dict(translated=True,spirv_valid=val.returncode==0,module_sha256=digest(module),
+    report=dict(translated=True,spirv_valid=val.returncode==0,module_sha256=digest(module),
+                module_bytes=len(module),listing_sha256=digest(raw_listing),
                 push_constant_bytes=m.get("push_constant_bytes"),pc_tail=m.get("pc_tail"),
                 bindings=m.get("bindings"),features=m.get("features"),
+                compiler_local_size=m.get("local_size"),compiler_user_sgprs=m.get("user_sgprs"),
+                compiler_user_sgpr_reads=m.get("user_sgpr_reads"),compiler_uses_code_base=m.get("uses_code_base"),
+                wave_explicit=source_meta.get("wave_explicit",False),
+                user_sgpr_metadata_verified=False,lds_metadata_verified=False,
+                original_lds_bytes=source_meta.get("lds_bytes"),
                 runtime_admitted=False,semantic_equivalence_verified=False)
+    if val.returncode:
+        report["failure"]="spirv_validation_rejected"
+        return report
+    try:
+        inventory=module_execution_inventory(module,role,expected_threads)
+    except (ValueError,RuntimeError,struct.error):
+        report["failure"]="module_execution_inventory_rejected"
+        return report
+    report["execution_inventory"]=inventory
+    if role=="cs" and (inventory["local_size_matches_original"] is not True or m.get("local_size")!=expected_threads):
+        report["failure"]="compute_local_size_mismatch"
+        return report
+    report["candidate_validated"]=True
+    return report
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -521,6 +602,8 @@ def main():
     p.add_argument("--scan-pe-dir",type=Path,action="append",default=[],help="scan top-level EXE/DLL files in an explicitly selected local game directory")
     p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
     p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
+    p.add_argument("--translate-compute",action="store_true",help="compile original compute stages using corroborated workgroup dimensions; no runtime admission")
+    p.add_argument("--retain-candidates",action="store_true",help="retain validated SPIR-V candidates only in the private output directory; no runtime packages")
     p.add_argument("--independent-llvm",action="store_true",help="attempt strict independent decoding of incomplete streams and adjacent spans; never replace source bytes")
     p.add_argument("--nop-literal-prefix",action="store_true",help="recover exact 96-bit literal-bearing VOP3 NOP entry prefixes for offline qualification")
     p.add_argument("--diagnose-metadata",action="store_true",help="use diagnostic helper to extract structurally verified code despite unresolved compute launch metadata")
@@ -529,7 +612,8 @@ def main():
     p.add_argument("--out",type=Path,required=True)
     a=p.parse_args()
     require(1<=a.limit<=4096,"invalid corpus limit")
-    require(not(a.diagnose_metadata and a.translate),"diagnostic metadata extraction is not a translation admission path")
+    require(not(a.diagnose_metadata and (a.translate or a.translate_compute)),"diagnostic metadata extraction is not a translation admission path")
+    require(not a.retain_candidates or a.translate or a.translate_compute,"candidate retention requires translation")
     require(a.capture or a.guest_capture or a.package or a.shader or a.scan_file or a.scan_pe_dir,"no original local shader inputs")
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) for h in a.expect_sha),"invalid expected SHA-256")
     a.source=a.source.resolve(strict=True)
@@ -599,7 +683,8 @@ def main():
     require(all(re.fullmatch(r"[a-f0-9]{64}",h) and h in {k[1] for k in corpus} for h in a.expect_sha),
             "expected original shader identity absent")
     out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
-    rows=[];families=Counter()
+    rows=[];families=Counter();retained=0;candidate_files=[]
+    if a.retain_candidates:(out/"candidates").mkdir(mode=0o700)
     with tempfile.TemporaryDirectory(prefix="wh-title-corpus-",dir=out) as name:
         work=Path(name);upstream=work/"upstream"
         export(a.source,upstream)
@@ -616,10 +701,24 @@ def main():
                             try:
                                 result,listing=probe(upstream,code,mcpu,wave,d,independent=a.independent_llvm,nop_prefix=a.nop_literal_prefix)
                                 attempt.update(result)
-                                if listing and a.translate and role in ("vs","ps"):
+                                if listing and ((a.translate and role in ("vs","ps")) or (a.translate_compute and role=="cs")):
                                     try:
-                                        attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
-                                        attempt["translation"]["decoder_path"]=result.get("listing_path_kind","unknown")
+                                        translation=translate(upstream,role,blob,code,listing,wave,d,attempt)
+                                        attempt["translation"]=translation
+                                        translation["decoder_path"]=result.get("listing_path_kind","unknown")
+                                        if a.retain_candidates and translation.get("candidate_validated"):
+                                            data=bounded(d/"modules"/(role+"_actual.spv"),MAX_BLOB)
+                                            require(digest(data)==translation["module_sha256"],"candidate module identity changed")
+                                            require(retained+len(data)<=64*MAX_BLOB,"private candidate budget")
+                                            name=f"{role}-{sha}-{meta['variant']}-{mcpu}-w{wave}.candidate.spv"
+                                            path=out/"candidates"/name
+                                            with path.open("xb") as f:f.write(data)
+                                            retained+=len(data)
+                                            translation["private_candidate"]="candidates/"+name
+                                            candidate_files.append(dict(path=translation["private_candidate"],role=role,
+                                                container_sha256=sha,isa_sha256=digest(code),wave=wave,
+                                                module_sha256=digest(data),local_size=translation["execution_inventory"]["local_size"],
+                                                runtime_admitted=False))
                                     except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
                                         attempt["translation"]=dict(translated=False,failure="translator_error",error_type=type(exc).__name__)
                             except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
@@ -683,7 +782,11 @@ def main():
                 independent_gap_spans=dict(gap_spans),nop_literal_selectors=dict(nop_selectors),gap_offsets=dict(gap_offsets),
                 literal_prefix_status=dict(prefix_status),
                 literal_prefix_exact_shaders=sum(any(a.get("nop_prefix_recovery",{}).get("status")=="exact_prefix_recovery" for a in r["attempts"]) for r in rows),
-                original_byte_coverage_shaders=sum(any(a.get("listing_path_kind") in ("pinned","independent_exact","literal_nop_prefix") for a in r["attempts"]) for r in rows))
+                original_byte_coverage_shaders=sum(any(a.get("listing_path_kind") in ("pinned","independent_exact","literal_nop_prefix") for a in r["attempts"]) for r in rows),
+                validated_stage_counts=dict(Counter(r["role"] for r in rows if any(a.get("translation",{}).get("candidate_validated") for a in r["attempts"]))),
+                validated_original_stage_shaders=sum(any(a.get("translation",{}).get("candidate_validated") for a in r["attempts"]) for r in rows),
+                compute_exact_local_size_attempts=sum(a.get("translation",{}).get("execution_inventory",{}).get("local_size_matches_original") is True for a in attempts),
+                private_candidate_modules=len(candidate_files),private_candidate_bytes=retained)
     report=dict(corpus_census=census,scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
                 translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
                 unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
@@ -692,9 +795,13 @@ def main():
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
                 direct_title_scan=scan_summary,guest_capture_census=dict(guest_census),failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
                 gameplay_verified=False,shaders=rows)
+    if a.retain_candidates:(out/"candidates"/"manifest.json").write_text(json.dumps(dict(scope="unadmitted_original_shader_candidates",runtime_admitted=False,modules=candidate_files),indent=2)+"\n")
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
-    return 0 if not a.diagnose_metadata and all(not r.get("failure") and any(a.get("exact") for a in r["attempts"]) for r in rows) and len(rows)==len(corpus) else 1
+    def qualified(row):
+        selected=(a.translate and row["role"] in ("vs","ps")) or (a.translate_compute and row["role"]=="cs")
+        return not row.get("failure") and any(at.get("listing_path_kind") in ("pinned","independent_exact","literal_nop_prefix") and (not selected or at.get("translation",{}).get("candidate_validated")) for at in row["attempts"])
+    return 0 if not a.diagnose_metadata and len(rows)==len(corpus) and all(qualified(r) for r in rows) else 1
 
 def self_test_probe():
     # Process/receipt plumbing only, not a shader decoder or rendering test.
