@@ -867,11 +867,52 @@ fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("V07 MULTI_ROOT_WIRE PASS draws=1 pixels=64 negatives=6 validation_errors=0");
     Ok(())
 }
+fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
+    use std::io::Read;
+    let read=|path:&Path|->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("descriptor-free control input size".into());}
+        Ok(bytes)
+    };
+    let parts=[read(root)?,read(vs)?,read(ps)?];
+    let mut request=Vec::new();
+    for p in &parts{request.extend_from_slice(&(p.len() as u32).to_le_bytes());}
+    for p in &parts{request.extend_from_slice(p);}
+    let mut context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},true,false,true)?;
+    let store=context.buffers.as_mut().ok_or("missing persistent store")?;
+    let result=(||->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
+        let pipeline=store.retail_graphics_create(&request,gpu::RetailRasterKey::legacy(28,0))?;
+        let image=store.image_create(8,8,28)?;let buf=store.create(256)?;
+        let draw=[12,image,pipeline,3,0,0];
+        let read=[2,image,buf,0,32,0];
+        let one=u64::from(1f32.to_bits());
+        let clear=[1,image,0,0,one,one];
+        store.image_batch(&[clear])?;
+        let mut wrong=draw;wrong[5]=1;
+        if store.image_batch(&[wrong]).is_ok()||store.image_batch(&[[11,image,pipeline,0,buf,0],draw]).is_ok(){
+            return Err(Error::Backend);
+        }
+        store.image_batch(&[draw,read])?;
+        if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[255,0,0,255]){
+            return Err(Error::Backend);
+        }
+        store.graphics_destroy(pipeline)?;store.image_destroy(image)?;store.destroy(buf)?;
+        Ok(())
+    })();
+    result.map_err(|e|format!("descriptor-free wire control: {e:?}"))?;
+    drop(context.buffers.take());
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("descriptor-free wire validation errors".into());}
+    println!("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0");
+    Ok(())
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
+        [flag,root,vs,ps] if flag=="--descriptor-free-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps] if flag=="--retail-raster-pipelines"=>qualify_retail_raster(Path::new(root),Path::new(vs),Path::new(ps)),
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),

@@ -1791,49 +1791,53 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
 /* Select by the implemented binding ABI, not a title hash. The Rust host
  * independently validates the complete root and exact translated program.
  * This classifier authorizes routing only, never shader execution. */
-static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
-    if((!getenv("WORMHOLE_NATIVE_RETAIL_PSO")&&!getenv("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"))||
-        !r||r->len<36||r->len>1048576||memcmp(r->bytes,"DXBC",4))return 0;
+static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
+    if((!getenv("WORMHOLE_NATIVE_RETAIL_PSO")&&!getenv("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY")&&!getenv("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT"))||
+        !r||r->len<36||r->len>1048576||memcmp(r->bytes,"DXBC",4))return -1;
     const uint8_t *b=r->bytes,*root=NULL;size_t n=r->len,bytes=0;
-    if(wh_get32(b+20)!=1||wh_get32(b+24)!=n)return 0;
+    if(wh_get32(b+20)!=1||wh_get32(b+24)!=n)return -1;
     UINT count=wh_get32(b+28);
-    if(!count||count>4096||count>(n-32)/4)return 0;
+    if(!count||count>4096||count>(n-32)/4)return -1;
     for(UINT i=0;i<count;i++){
         size_t off=wh_get32(b+32+4*i);
-        if(off<32+4*count||off>n-8)return 0;
+        if(off<32+4*count||off>n-8)return -1;
         size_t size=wh_get32(b+off+4);
-        if(size>n-off-8)return 0;
+        if(size>n-off-8)return -1;
         if(!memcmp(b+off,"RTS0",4)){
-            if(root)return 0;
+            if(root)return -1;
             root=b+off+8;bytes=size;
         }
     }
-    if(!root||bytes<24)return 0;
+    if(!root||bytes<24)return -1;
     UINT version=wh_get32(root),p=wh_get32(root+8),params=wh_get32(root+4);
     const UINT root_flags=wh_get32(root+20);
     /* IA permission and per-stage deny flags have explicit semantics.
        Stream output, local roots and directly indexed heaps remain gated. */
-    if((version!=1&&version!=2)||!params||params>32||wh_get32(root+12)||(root_flags&~0x33fu)||
-        p<24||p%4||p>bytes||params>(bytes-p)/12)return 0;
+    if((version!=1&&version!=2)||params>32||wh_get32(root+12)||(root_flags&~0x33fu)||
+        p<24||p%4||p>bytes||params>(bytes-p)/12)return -1;
     UINT stride=version==2?12:8;
     for(UINT i=0;i<params;i++){
         const uint8_t *header=root+p+12*i;
         UINT kind=wh_get32(header),visibility=wh_get32(header+4),at=wh_get32(header+8);
         if((kind!=2&&kind!=3)||(visibility!=0&&visibility!=1&&visibility!=5)||
             at<24||at%4||at>bytes-stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
-            (version==2&&wh_get32(root+at+8)))return 0;
+            (version==2&&wh_get32(root+at+8)))return -1;
         UINT effective=visibility;
         if(!visibility){
-            if((root_flags&0x22u)==0x22u)return 0;
+            if((root_flags&0x22u)==0x22u)return -1;
             if(root_flags&2u)effective=5;
             if(root_flags&0x20u)effective=1;
-        }else if((visibility==1&&(root_flags&2u))||(visibility==5&&(root_flags&0x20u)))return 0;
+        }else if((visibility==1&&(root_flags&2u))||(visibility==5&&(root_flags&0x20u)))return -1;
         if(kinds)kinds[i]=kind;
         if(visibility_out)visibility_out[i]=effective;
     }
-    return params;
+    return (int)params;
 }
-static int wh_retail_raster_candidate(const Root *r){return wh_retail_raster_roots(r,NULL,NULL)!=0;}
+static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
+    int count=wh_retail_raster_root_profile(r,kinds,visibility_out);
+    return count<0?0u:(unsigned)count;
+}
+static int wh_retail_raster_candidate(const Root *r){return wh_retail_raster_root_profile(r,NULL,NULL)>=0;}
 static int wh_raster_color_format(DXGI_FORMAT format){
     unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,4)!=0;
 }
@@ -3078,7 +3082,8 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
         // DSV, non-indexed triangles, one instance. Reject rather than substitute.
         unsigned kinds[32];unsigned root_count=wh_retail_raster_roots(l->root,kinds,NULL),bound=0;
         for(unsigned i=0;i<root_count;i++)if(l->graphics.views[i])bound++;
-        if(!root_equal(l->pipeline->root,l->root)||!l->target||!bound||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
+        if(!root_equal(l->pipeline->root,l->root)||!wh_retail_raster_candidate(l->root)||!l->target||
+           (root_count&&!bound)||l->pipeline->depth_format!=DXGI_FORMAT_UNKNOWN||
            l->pipeline->format!=l->target->desc.Format||l->topology!=4||!l->has_viewport||!l->has_scissor||
            !vertices||vertices>1048576||first>UINT32_MAX-vertices||instances!=1||instance||
            v.TopLeftX!=0||v.TopLeftY!=0||v.Width!=(float)l->target->desc.Width||v.Height!=(float)l->target->desc.Height||v.MinDepth!=0||v.MaxDepth!=1||
@@ -3098,7 +3103,7 @@ static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT ins
             if(image_record(l,l->target,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET)){
                 ImageOp *op=&l->images[l->image_count-1];
                 addref(&l->pipeline->obj);op->pipeline=l->pipeline;
-                op->graphics=l->graphics;retain_graphics_args(&op->graphics);
+                if(root_count){op->graphics=l->graphics;retain_graphics_args(&op->graphics);}
                 fprintf(stderr,"V07 MULTI_ROOT_DRAW_RECORDED vertices=%u first=%u bindings=%u\n",vertices,first,bound);
             }
         }return;
@@ -3396,7 +3401,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         if(op->words[0]==12){
             unsigned kinds[32],visibility[32];
             unsigned count=op->pipeline?wh_retail_raster_roots(op->pipeline->root,kinds,visibility):0,bound=0;
-            if(!count)fatal("invalid multi-root draw signature");
+            if(!op->pipeline||!wh_retail_raster_candidate(op->pipeline->root))fatal("invalid multi-root draw signature");
             for(unsigned slot=0;slot<count;slot++){
                 Resource *r=op->graphics.views[slot];if(!r)continue;bound++;
                 size_t sr=0;while(sr<used&&resources[sr]!=r)sr++;

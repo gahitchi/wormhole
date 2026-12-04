@@ -1280,7 +1280,8 @@ static int generic_mip_guest_control(void *dev,void *queue){
         memset(expected,0xa7,(size_t)info.SizeInBytes+512);
         for(UINT sub=0;sub<12;sub++){
             UINT m=sub%6,w=33>>m,h=19>>m,scale=1u<<m,tw=(33+scale*8-1)/(scale*8);
-            if(!w)w=1;if(!h)h=1;
+            if(!w)w=1;
+            if(!h)h=1;
             for(UINT y=0;y<h;y++)for(UINT x=0;x<w;x++){
                 size_t at=256+(sub/6)*stride+offset[m]+((y/8)*tw+x/8)*256+((x&3)<<2)+((x&4)<<4)+((y&3)<<4)+((y&4)<<5);
                 memset(expected+at,sub+17,4);

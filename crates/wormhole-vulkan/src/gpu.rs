@@ -2169,6 +2169,13 @@ impl RetailRaster{
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
         let signature=crate::containers::root_signature(root)?;
+        if signature.parameters.is_empty(){
+            if !signature.explicit_graphics_flags()||!signature.static_samplers.is_empty()||
+                !raster_inventory(vs,0)?.bindings.is_empty()||!raster_inventory(ps,4)?.bindings.is_empty(){
+                return Err("descriptor-free raster root mismatch".into());
+            }
+            return Self::new_with_plan(instance,physical,d,cache,vs,ps,keys,vec![],0,0);
+        }
         if signature.parameters.len()>1||signature.parameters.first().is_some_and(|p|matches!(p.binding,crate::rootsig::Binding::Address{kind:2,..})){
             use crate::rootsig::Binding;
             if !signature.explicit_graphics_flags()||!signature.static_samplers.is_empty()||signature.parameters.len()>32||
@@ -2230,8 +2237,10 @@ impl RetailRaster{
         }}
         let sizes:Vec<_>=counts.into_iter().map(|(ty,count)|vk::DescriptorPoolSize::default()
             .ty(vk::DescriptorType::from_raw(ty)).descriptor_count(count)).collect();
-        let draw_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default()
-            .max_sets(256*layouts.len() as u32).pool_sizes(&sizes),None)?};
+        let draw_pool=if layouts.is_empty(){vk::DescriptorPool::null()}else{
+            unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default()
+                .max_sets(256*layouts.len() as u32).pool_sizes(&sizes),None)?}
+        };
         // Transfer the long-lived Vulkan objects out of the temporary scope.
         r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
         Ok(Self{device:d.clone(),layout,layouts,plan,limits:props.limits,set_index,register,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
@@ -2276,7 +2285,10 @@ impl RetailRaster{
     // remain alive through all submitted draws, including an error/timeout.
     pub(crate) fn root_bindings(&self)->&[crate::rootsig::DescriptorBinding]{&self.plan}
     pub(crate) fn reset_draw_pool(&self)->Result<()> {
-        unsafe{self.device.reset_descriptor_pool(self.draw_pool,vk::DescriptorPoolResetFlags::empty())?;}Ok(())
+        if self.draw_pool!=vk::DescriptorPool::null(){
+            unsafe{self.device.reset_descriptor_pool(self.draw_pool,vk::DescriptorPoolResetFlags::empty())?;}
+        }
+        Ok(())
     }
     pub(crate) fn draw_snapshot(&self,key:RetailRasterKey,buffer:vk::Buffer,offset:u64,range:u64,size:u64)->Result<(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32)> {
         if self.plan.len()!=1||self.plan[0].kind!=crate::rootsig::DescriptorKind::ReadBuffer{
@@ -2290,7 +2302,9 @@ impl RetailRaster{
     pub(crate) fn draw_snapshot_views(&self,key:RetailRasterKey,resolve:impl FnMut(&crate::rootsig::DescriptorBinding)
         ->Option<crate::retail_vk_descriptor::GraphicsView>)->Result<(vk::Pipeline,vk::PipelineLayout,Vec<vk::DescriptorSet>)>{
         let pipeline=*self.pipelines.get(&key).ok_or("unknown retail raster key")?;
-        let sets=unsafe{crate::retail_vk_descriptor::graphics_snapshot(&self.device,self.draw_pool,&self.layouts,&self.plan,&self.limits,resolve)?};
+        let sets=if self.plan.is_empty(){vec![]}else{
+            unsafe{crate::retail_vk_descriptor::graphics_snapshot(&self.device,self.draw_pool,&self.layouts,&self.plan,&self.limits,resolve)?}
+        };
         Ok((pipeline,self.layout,sets))
     }
     pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,set_index:u32,count:u32,first:u32,initialized:bool){
@@ -2307,7 +2321,7 @@ impl RetailRaster{
             d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments));
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
-            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,set_index,sets,&[]);
+            if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,set_index,sets,&[]);}
             d.cmd_draw(cb,count,1,first,0);d.cmd_end_rendering(cb);
         }
     }
@@ -2329,7 +2343,7 @@ impl RetailRaster{
 }
 impl Drop for RetailRaster{
     fn drop(&mut self){unsafe{
-        self.device.destroy_descriptor_pool(self.draw_pool,None);
+        if self.draw_pool!=vk::DescriptorPool::null(){self.device.destroy_descriptor_pool(self.draw_pool,None);}
         for p in self.pipelines.values(){self.device.destroy_pipeline(*p,None);}
         self.device.destroy_pipeline_layout(self.layout,None);
         for &set in &self.layouts{self.device.destroy_descriptor_set_layout(set,None);}

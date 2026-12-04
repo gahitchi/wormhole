@@ -2516,7 +2516,7 @@ impl Store{
                 },
                 12=>{
                     // [12, target, PSO, vertex count, first vertex, binding rows]
-                    if pending_draw!=Some((id,a))||e!=pending.len() as u64||!self.bda||
+                    if pending_draw.is_some_and(|p|p!=(id,a))||e!=pending.len() as u64||!self.bda||
                         !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
                     let (family,key)=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
                     if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
@@ -2524,6 +2524,7 @@ impl Store{
                     let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
                     if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
                     let (package,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
+                    if pending.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
                     let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
                     use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
                     use crate::retail_vk_descriptor::GraphicsView;

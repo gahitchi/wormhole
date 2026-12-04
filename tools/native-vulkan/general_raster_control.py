@@ -222,6 +222,27 @@ sys.stdout.buffer.write(b'WHPSO1\\0\\0'+struct.pack('<5I', *(len(b) for b in blo
             access_negatives = 2
             print("V07 GENERAL_RASTER ACCESS NEGATIVE PASS visibility=1 writable=1", flush=True)
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
+    empty = args.out / "descriptor-free"
+    empty.mkdir()
+    root = empty / "root.dxbc"
+    root.write_bytes(struct.pack("<17I", 0x43425844,0,0,0,0,1,68,1,36,0x30535452,24,2,0,24,0,24,0))
+    vs = compile_module(empty, "free.vert", """#version 450
+void main() { const vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3)); gl_Position=vec4(p[gl_VertexIndex],0,1); }
+""")
+    ps = compile_module(empty, "free.frag", """#version 450
+layout(location=0) out vec4 color;
+void main() { color=vec4(1,0,0,1); }
+""")
+    env = os.environ.copy()
+    for name in ("WORMHOLE_NATIVE_RETAIL_PSO","WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY","WH_SYNTHETIC_JIT_WRONG_ID"):
+        env.pop(name,None)
+    env["WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT"]=str(compiler.resolve())
+    result = subprocess.run([host,"--descriptor-free-wire-control",str(root),str(vs),str(ps)],
+                            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+    print(result.stdout,end="",flush=True)
+    (empty/"render.log").write_text(result.stdout)
+    if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
+        raise RuntimeError("descriptor-free runtime graphics control failed")
     if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3 or wire_draws != 3:
         raise RuntimeError("incomplete matrix")
     if (jit_draws, jit_negatives) != (6, 1):
@@ -235,7 +256,7 @@ sys.stdout.buffer.write(b'WHPSO1\\0\\0'+struct.pack('<5I', *(len(b) for b in blo
                   wire_draws=wire_draws, wire_pixels=64*wire_draws, wire_negatives=6*wire_draws,
                   ordered_draws=wire_draws, ordered_pixels=64*wire_draws, ordered_split_rejections=wire_draws,
                   jit_draws=jit_draws, jit_pixels=64*jit_draws, jit_negatives=jit_negatives,
-                  jit_translation_verified=False,
+                  jit_translation_verified=False, descriptor_free_draws=1,descriptor_free_pixels=64,descriptor_free_negatives=2,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
