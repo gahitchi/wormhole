@@ -252,6 +252,27 @@ impl PhysicalComputeBindings{
         disjoint(&mut occupied)?;
         Ok(Self{users,used,psv:resources})
     }
+    /// Corroborate the observed singleton inline root constant encoding.
+    /// The zero in these records is an inline ordinal, not table byte zero.
+    /// Other inline encodings/word counts remain unsupported; this does not
+    /// establish a Vulkan UBO layout or authorize a dispatch.
+    pub(crate) fn inline_constant_parameter(&self,sig:&crate::rootsig::Signature,
+        space:u32,register:u32)->Option<usize>{
+        use crate::rootsig::{BindingLocation,RegisterClass};
+        if sig.flags!=0||crate::rootsig::retained_root_cost(sig).is_err(){return None;}
+        let Some(BindingLocation::Constants{parameter,words:1})=
+            sig.resolve_register(RegisterClass::Cbv,space,register,0).ok()? else{return None;};
+        if sig.parameters.get(parameter)?.visibility!=0{return None;}
+        // No claim about the ordinal mapping of multiple inline parameters.
+        if sig.parameters.iter().filter(|p|matches!(&p.binding,crate::rootsig::Binding::Constants{..})).count()!=1{return None;}
+        let users:Vec<_>=self.users.iter().filter(|v|v[0]==0&&v[3]==register).collect();
+        let used:Vec<_>=self.used.iter().filter(|v|v[0]==2&&v[2]==register).collect();
+        let psv:Vec<_>=self.psv.iter().filter(|v|v[0]==2&&v[2]<=register&&register<=v[3]).collect();
+        if users.len()!=1||*users[0]!=[0,0,1,register,0x105]||
+           used.len()!=1||*used[0]!=[2,0,register,0,0x10504]||
+           psv.len()!=1||*psv[0]!=[2,space,register,register]{return None;}
+        Some(parameter)
+    }
     /// Require agreement of the original user-data table, used-resource table
     /// and PSV0. Only typed images and constant buffers in table zero (s4).
     pub(crate) fn corroborates(&self,kind:u32,space:u32,register:u32,byte_offset:u32)->bool{
@@ -280,6 +301,27 @@ pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
 mod tests{
     use super::*;
     fn bytes(words:&[u32])->Vec<u8>{words.iter().flat_map(|x|x.to_le_bytes()).collect()}
+    #[test]fn inline_constant_is_not_table_slot_zero(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature};
+        let register=37;let space=0;
+        let mut sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:1,count:1,register:5,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register,space,words:1}},
+        ]};
+        let mut m=PhysicalComputeBindings{
+            users:vec![[3,0,1,5,4],[0,0,1,register,0x105]],
+            used:vec![[0x303,0,5,4,0x408],[2,0,register,0,0x10504]],
+            psv:vec![[6,1,5,5],[2,space,register,register]],
+        };
+        assert_eq!(m.inline_constant_parameter(&sig,space,register),Some(1));
+        assert!(m.corroborates(1,1,5,0));
+        assert!(!m.corroborates(2,space,register,0));
+        assert_eq!(m.inline_constant_parameter(&sig,1,register),None);
+        m.used.push(m.used[1]);assert_eq!(m.inline_constant_parameter(&sig,space,register),None);m.used.pop();
+        m.users[1][4]=5;assert_eq!(m.inline_constant_parameter(&sig,space,register),None);m.users[1][4]=0x105;
+        sig.parameters[1].binding=Binding::Constants{register,space,words:2};
+        assert_eq!(m.inline_constant_parameter(&sig,space,register),None);
+    }
     #[test]fn physical_compute_three_way_contract(){
         let mut m=PhysicalComputeBindings{
             users:vec![[3,0,1,10,4],[3,8,1,11,4],[3,16,1,7,4]],

@@ -131,7 +131,19 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
 }
 type PlanWithSamplers=(rd::Plan,BTreeMap<(u32,u32),[u32;13]>);
 fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
-        if row.get("physical_resources")==Some(&Value::Null){return Ok(None);}
+        if row.get("physical_resources")==Some(&Value::Null){
+            if let (Ok(sig),Ok(evidence))=(crate::containers::root_signature(&entry.root),
+                crate::containers::PhysicalComputeBindings::parse(&entry.shader)){
+                for b in &entry.bindings{
+                    if b.kind==2{
+                        if let Some(parameter)=evidence.inline_constant_parameter(&sig,b.set,b.binding%1024){
+                            println!("V07 RETAIL_COMPUTE_INLINE_CONSTANT_EVIDENCE parameter={parameter} words=1");
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
         let physical=row["physical_resources"].as_array().ok_or("missing physical bindings")?;
         let reflected=row["bindings"].as_array().ok_or("missing reflected bindings")?;
         if reflected.len()!=entry.bindings.len()||physical.len()>32{return Err("binding count mismatch".into());}

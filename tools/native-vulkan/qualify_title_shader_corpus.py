@@ -521,6 +521,33 @@ def module_execution_inventory(module,role,expected_threads=None):
                 decorated_bindings=sorted([sets[k],v] for k,v in bindings.items() if k in sets),
                 incomplete_binding_decorations=len(set(sets)^set(bindings)))
 
+def scalar_psv_coordinates(psv):
+    """Known scalar PSV image/CBV/sampler profile; no array or buffer guesses."""
+    require(isinstance(psv,bytes) and len(psv)>=52,"compute PSV extent")
+    runtime=word(psv,0);at=4+runtime
+    require(runtime>=48 and at+4<=len(psv) and psv[28]==5,"compute PSV runtime")
+    count=word(psv,at)
+    if count==0:return None
+    require(1<=count<=128 and at+8<=len(psv),"compute PSV resource count")
+    stride=word(psv,at+4)
+    require(16<=stride<=64 and stride%4==0 and at+8+count*stride<=len(psv),
+            "compute PSV resource extent")
+    kinds={1:3,2:2,3:0,6:1};coords=[]
+    for i in range(count):
+        typ,space,lo,hi=struct.unpack_from("<4I",psv,at+8+i*stride)
+        require(lo<=hi,"compute PSV resource range")
+        if typ not in kinds or lo!=hi or space>1 or hi>=1024:return None
+        coords.append([space,kinds[typ]*1024+lo])
+    require(len({tuple(v) for v in coords})==len(coords),"duplicate PSV coordinate")
+    return sorted(coords)
+
+def scalar_coordinate_status(psv,inventory):
+    expected=scalar_psv_coordinates(psv)
+    if expected is None:return "outside_scalar_profile"
+    if inventory["incomplete_binding_decorations"] or inventory["decorated_bindings"]!=expected:
+        return "mismatch"
+    return "exact"
+
 def original_root_profile(root):
     # Mirror the already implemented Rust root layout contract, not a new
     # claim about the console's native register assignment. Only offline
@@ -659,6 +686,16 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta,root_profile
     if role=="cs" and (inventory["local_size_matches_original"] is not True or m.get("local_size")!=expected_threads):
         report["failure"]="compute_local_size_mismatch"
         return report
+    if role=="cs" and source_meta.get("container")=="XDAT":
+        try:
+            status=scalar_coordinate_status(chunks(blob)[b"PSV0"],inventory)
+        except (RuntimeError,ValueError,TypeError,KeyError,struct.error):
+            report["failure"]="compute_original_resource_metadata_invalid"
+            return report
+        report["scalar_resource_coordinates"]=status
+        if status=="mismatch":
+            report["failure"]="compute_original_resource_coordinate_mismatch"
+            return report
     if root_profile is not None:
         if m.get("user_sgprs")!=root_profile["user_sgprs"]:
             report["failure"]="compute_root_user_sgpr_mismatch"
@@ -975,6 +1012,15 @@ def self_test_probe():
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:
         self_test_probe()
+        psv=bytearray(52);struct.pack_into("<I",psv,0,48);psv[28]=5
+        psv.extend(struct.pack("<10I",2,16,3,1,17,17,6,1,9,9))
+        expected={"incomplete_binding_decorations":0,"decorated_bindings":[[1,17],[1,1033]]}
+        require(scalar_coordinate_status(bytes(psv),expected)=="exact","PSV coordinate regression")
+        require(scalar_coordinate_status(bytes(psv),dict(expected,decorated_bindings=[[1,18],[1,1033]]))=="mismatch","wrong register admitted")
+        require(scalar_coordinate_status(bytes(psv),dict(expected,incomplete_binding_decorations=1))=="mismatch","incomplete coordinate admitted")
+        struct.pack_into("<I",psv,60,4)
+        require(scalar_coordinate_status(bytes(psv),expected)=="outside_scalar_profile","unknown resource inferred")
+        print("V07 SCALAR_PSV_COORDINATE_GATE PASS")
         require(translator_error_signature("RuntimeError: missing rsrc2 at /tmp/x")=="RuntimeError: missing rsrc2 at <path>",
                 "compiler reason normalization")
         require(original_root_profile(dict(flags=1,static_samplers=0))["status"]=="flags_or_static_samplers_unsupported",
