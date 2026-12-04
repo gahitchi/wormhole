@@ -201,6 +201,63 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 placed_expected=(bytes([0,0,255,255])*4+bytes([0,255,0,255])*4)*8
                 if call(12,struct.pack("<QQI",readback,0,256))!=placed_expected:
                     raise RuntimeError("placed input/base-instance pixel mismatch")
+                # Depth/stencil state is independent of the vertex layout.
+                # Exercise actual persistent depth writes, stencil update,
+                # read-only testing, reference changes and invalid attachments.
+                z=handle(20,struct.pack("<4I",8,8,20,10))
+                wrong_z=handle(20,struct.pack("<4I",4,4,20,10))
+                depth_only=handle(20,struct.pack("<4I",8,8,40,10))
+                state_z=struct.pack("<11I",28,20,0,15,0,0,0,0,0,0,0)
+                def depth_create(words,state_bytes=state_z):
+                    return state_bytes+struct.pack("<14I",*words)+struct.pack("<I",len(named))+named+shaders
+                # LESS, write depth, stencil EQUAL, increment saturate on
+                # pass (front/back). The stencil reference is dynamic.
+                write_words=[1,1,2,1,255,255,1,1,4,3,1,1,4,3]
+                test_words=[0,0,8,1,255,0,1,1,1,3,1,1,1,3]
+                invalid_words=write_words.copy();invalid_words[2]=9
+                call(104,depth_create(invalid_words),expected=-1)
+                call(104,depth_create(write_words,struct.pack("<11I",28,40,0,15,0,0,0,0,0,0,0)),expected=-1)
+                zp=handle(104,depth_create(write_words))
+                sp=handle(104,depth_create(test_words))
+                def zdraw(p,ref=3,attachment=z,expected=0):
+                    # Nonindexed two triangles use the first three vertices
+                    # only if count=3; the index view supplies the full quad.
+                    body=struct.pack("<QQ3Ii4I3Q",image,p,6,1,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                    call(106,struct.pack("<QII",attachment,ref,0)+body,expected)
+                def zclear(attachment=z,depth=1.0,stencil=3,expected=0):
+                    call(105,struct.pack("<QfI",attachment,depth,stencil),expected)
+                def colors(left,right):
+                    call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                    expected=(bytes(left)*4+bytes(right)*4)*8
+                    if call(12,struct.pack("<QQI",readback,0,256))!=expected:
+                        raise RuntimeError("depth/stencil pixel mismatch")
+                blue=[0,0,255,255];red=[255,0,0,255];green=[0,255,0,255]
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                zdraw(zp,expected=-1)
+                zclear(depth=float("nan"),expected=-1)
+                zclear(depth_only,stencil=1,expected=-1)
+                zclear();zclear(wrong_z)
+                zclear(depth_only,stencil=0)
+                zdraw(zp,attachment=wrong_z,expected=-1)
+                zdraw(zp,attachment=depth_only,expected=-1)
+                zdraw(zp,ref=256,expected=-1)
+                colors(blue,blue)
+                zdraw(zp);colors(red,blue)
+                # Change the existing geometry's color but not its position.
+                green_vb=bytes(12)+b"".join(struct.pack("<ff4B",x,y,0,255,0,255)
+                        for x,y in [(-1,-1),(0,-1),(-1,1),(0,1)])
+                call(11,struct.pack("<QQ",vertices,0)+green_vb)
+                call(16,struct.pack("<5Q",vertices,0,pv,0,60))
+                zdraw(zp,ref=4);colors(red,blue)  # equal depth, rejects
+                zdraw(sp,ref=3);colors(red,blue)  # old stencil, rejects
+                zdraw(sp,ref=4);colors(green,blue) # incremented stencil
+                for ident in (zp,sp):
+                    call(24,struct.pack("<Q",ident))
+                for ident in (z,wrong_z,depth_only):
+                    call(22,struct.pack("<Q",ident))
+                call(11,struct.pack("<QQ",vertices,0)+vb)
+                call(16,struct.pack("<5Q",vertices,0,pv,0,60))
+                print("P1 DEPTH_STENCIL_RPC PASS draws=4 pixel_checks=5 negatives=8",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -572,6 +629,7 @@ void main() {{ color={ty}({value}); }}
                   named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
                   input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
                   placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
+                  depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
