@@ -137,7 +137,7 @@ impl ImageDimension {
 // A batch holds the registered view until its submission retires. The store
 // retains its image, bound memory and placement while any such pin exists.
 struct RegisteredView { handle:vk::ImageView, descriptor:Option<crate::retail_descriptor::View> }
-struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
 struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
 impl Image {
@@ -1648,7 +1648,9 @@ impl Store{
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
         let flags=flags.unwrap_or(1|8);
         if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
-        if !line&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
+        let microtile_profile=dxgi==42&&flags==4&&dimension==Plane&&layers==1&&samples==1&&
+            width>0&&height>0&&u64::from(width.div_ceil(8))*u64::from(height.div_ceil(8))<=16384;
+        if !line&&!microtile_profile&&!matches!(dxgi,10|24|26|28|29|61|65|87|91)&&
             ((flags!=0&&!(dxgi==2&&flags==4&&dimension==Plane&&layers==1&&samples==1))||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|if volume{f.single_tile(width,height)}else{f.small_native(width,height)})){return Err(Error::Invalid);}
         if flags&!13!=0||flags==8{return Err(Error::Invalid);}
         if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
@@ -1890,6 +1892,13 @@ impl Store{
         Self::small_image_profile(width,height,dxgi,flags,alignment)?;
         self.image_create_internal(width,height,dxgi,Some(flags),place,true)
     }
+    pub(crate) fn retail_microtile_create(&mut self,width:u32,height:u32)->Result<u64>{
+        let plan=crate::xg::CopyPlan::microtile(width,height).map_err(|_|Error::Invalid)?;
+        let id=self.image_create_internal(width,height,42,Some(4),None,false)?;
+        self.images.get_mut(&id).ok_or(Error::Backend)?.microtile=true;
+        println!("V07 MICROTILE_NATIVE_CREATE width={width} height={height} bytes={} id={id}",plan.source_bytes);
+        Ok(id)
+    }
     pub(crate) fn retail_volume_create(&mut self,width:u32,height:u32,depth:u32,dxgi:u32)->Result<u64>{
         crate::xg::retail_volume_requirements(width,height,depth,dxgi,261,0x00300000,4096).map_err(|_|Error::Invalid)?;
         self.image_create_dim(width,height,depth,Volume,dxgi,Some(0),None,false,1,0)
@@ -1944,7 +1953,7 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
+        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
         if matches!(flags,Some(2)|Some(10)){println!("V07 DEPTH_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         else if samples!=1{println!("V07 MSAA_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
@@ -2515,13 +2524,26 @@ impl Store{
     /// must serialize CPU access and remapping across this operation.
     fn retail_xg_plan(&self,id:u64)->Result<crate::xg::CopyPlan>{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
-        if img.dimension.is_line()||img.samples!=1{return Err(Error::Invalid);}
+        if img.dimension.is_line()||img.samples!=1||img.microtile{return Err(Error::Invalid);}
         let format=crate::retail_format::by_vk(img.format).ok_or(Error::Invalid)?;
         if img.texel!=u64::from(format.bytes){return Err(Error::Backend);}
         if img.dimension==Volume{crate::xg::CopyPlan::retail_volume(img.width,img.height,img.depth,format.dxgi)}else if img.depth>1{crate::xg::CopyPlan::retail_array(img.width,img.height,img.depth,format.dxgi)}else{crate::xg::CopyPlan::retail(img.width,img.height,format.dxgi)}.map_err(|_|Error::Invalid)
     }
+    fn microtile_plan(&self,id:u64)->Result<crate::xg::CopyPlan>{
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if !img.microtile||img.format!=vk::Format::R32_UINT||img.dimension!=Plane||img.depth!=1||img.samples!=1{return Err(Error::Invalid);}
+        crate::xg::CopyPlan::microtile(img.width,img.height).map_err(|_|Error::Invalid)
+    }
+    pub(crate) fn retail_microtile_upload(&mut self,id:u64,tiled:&[u8])->Result<()>{
+        let plan=self.microtile_plan(id)?;
+        self.tiled_upload(id,tiled,plan)
+    }
     pub(crate) fn retail_xg_upload(&mut self,id:u64,tiled:&[u8])->Result<()> {
-        let plan=self.retail_xg_plan(id)?;let mut linear=vec![0;plan.linear_bytes as usize];
+        let plan=self.retail_xg_plan(id)?;
+        self.tiled_upload(id,tiled,plan)
+    }
+    fn tiled_upload(&mut self,id:u64,tiled:&[u8],plan:crate::xg::CopyPlan)->Result<()> {
+        let mut linear=vec![0;plan.linear_bytes as usize];
         plan.copy(tiled,&mut linear).map_err(|_|Error::Invalid)?;
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         let pitch=u64::from(img.width)*img.texel;let volume=img.dimension==Volume;
@@ -2529,11 +2551,21 @@ impl Store{
         let result=(||{self.write(staging,0,&linear)?;self.image_batch(&[[4,id,staging,0,pitch,0]])})();
         if self.has_pending_submission(){self.drain()?;}
         let cleanup=self.destroy(staging);result?;cleanup?;
+        if plan.layout==258{println!("V07 MICROTILE_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);return Ok(());}
         println!("V07 RETAIL_XG_UPLOAD bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(())
+    }
+    pub(crate) fn retail_microtile_read(&mut self,id:u64,original:&[u8])->Result<Vec<u8>>{
+        let plan=self.microtile_plan(id)?;
+        if original.len()!=plan.source_bytes as usize{return Err(Error::Invalid);}
+        self.tiled_read(id,original,plan)
     }
     pub(crate) fn retail_xg_read(&mut self,id:u64,original:&[u8])->Result<Vec<u8>> {
         let plan=self.retail_xg_plan(id)?;
+        self.tiled_read(id,original,plan)
+    }
+    fn tiled_read(&mut self,id:u64,original:&[u8],plan:crate::xg::CopyPlan)->Result<Vec<u8>>{
         let mut tiled=match (plan.source_bytes,plan.linear_bytes,original.len()){
+            (bytes,_,n) if plan.layout==258&&n==bytes as usize=>original.to_vec(),
             (32768,32768,0)=>vec![0;32768],
             (bytes,linear,n) if bytes>=4096&&bytes<=64*32768&&linear<=bytes&&n==bytes as usize=>original.to_vec(),
             _=>return Err(Error::Invalid),
@@ -2545,6 +2577,7 @@ impl Store{
         if self.has_pending_submission(){self.drain()?;}
         let cleanup=self.destroy(staging);let linear=result?;cleanup?;
         plan.retile(&linear,&mut tiled).map_err(|_|Error::Invalid)?;
+        if plan.layout==258{println!("V07 MICROTILE_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);return Ok(tiled);}
         println!("V07 RETAIL_XG_READBACK bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(tiled)
     }
     /// One native command buffer for the complete ordered guest submission.
@@ -3009,6 +3042,9 @@ impl Store{
 
     fn resolve_descriptor_view(&self,key:&crate::descriptor::Key,access:u32)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>> {
         let image=self.images.get(&u64::from(key[0]))?;
+        // Addressed tiled images are not coherent with guest CPU memory
+        // during shader execution. Descriptor registration is not admission.
+        if image.microtile{return None;}
         let pin=image.retail_views.get(&(*key,access))?;
         Some(crate::retail_vk_descriptor::Resolved{view:pin.descriptor?,native:crate::retail_vk_descriptor::NativeView::Image(pin.handle),pin:pin.clone()})
     }
@@ -3016,7 +3052,7 @@ impl Store{
         &self,key:&crate::descriptor::Key,access:u32
     )->Result<u64>{
         let id=u64::from(key[0]);
-
+        if self.images.get(&id).is_some_and(|img|img.microtile){return Err(Error::Invalid);}
         if let Some(view)=self.resolve_descriptor_view(key,access){return Ok(view.view.resource().id);}
         if self.images.get(&id).is_some_and(|img|img.retail_views.contains_key(&(*key,access))){return Ok(id);}
         if self.retail_image_key(id,access)?!=*key{
