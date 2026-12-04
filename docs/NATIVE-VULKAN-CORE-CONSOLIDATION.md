@@ -182,3 +182,14 @@ or performance acceptance. Subsequent code revisions need their own gates.
   and serialized image-readback fallback with actual computed bytes.
 - Default behavior unchanged except ticket preservation. Guest execution
   and physical mixed-queue execution require separate acceptance.
+
+## Launch-critical integration
+The core runner's exact b3223a0 receipts can now be admitted through
+observe_v07_general_engine.py --core-hardware. The input gate validates all
+18 local case logs, exact tested source and host binary hashes, GPU identity,
+raster/JIT/cache receipts and successful exit. The matching guest DLL is
+built in a new private directory, not substituted from another revision.
+The original prior-runtime identity checks, guest control, qualified-provider
+receipt, and bounded initialization observer remain in effect. The newer
+mixed-lane code is not substituted into the already hardware-qualified core.
+No title result is inferred from this bridge.

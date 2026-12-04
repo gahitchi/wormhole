@@ -200,6 +200,7 @@ def main():
     for key in ("hardware","checkout","prior","prior-observer","out"):
         parser.add_argument("--"+key,type=Path,required=True)
     parser.add_argument("--revision",required=True)
+    parser.add_argument("--core-hardware",action="store_true",help="reuse exact b3223a0 core runner receipts; compile its guest provider and qualify it before title")
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--authorize-initialization",action="store_true")
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
@@ -222,13 +223,33 @@ def main():
     require(str(previous) in source and PRIOR_RECEIPT in source,"wrong preceding title observer")
     for k in KEYS: require(Path(cfg0[k]).is_absolute() and Path(cfg0[k]).exists(),"missing prior input: "+k)
     revision=a.revision
-    host,provider,evidence=hardware_inputs(hw,checkout,revision)
+    if a.core_hardware:
+        from core_hardware_receipt import hardware_inputs as qualified_core_inputs
+        host,evidence=qualified_core_inputs(hw,checkout,revision)
+        require(os.access(host,os.X_OK),"native host is not executable")
+        provider=None
+    else:
+        host,provider,evidence=hardware_inputs(hw,checkout,revision)
     # This first invocation validates all previous runtime, package and
     # provider controls before the new observer is generated.
     argv=[sys.executable,"-E","-B",str(observer)]
     for key in KEYS: argv+=["--"+key,cfg0[key]]
     subprocess.run(argv+["--check-inputs"],check=True)
     out.mkdir(mode=0o700)
+    if a.core_hardware:
+        # Original core runner built only host binaries. Build the matching
+        # guest source in fresh private storage and qualify the exact DLL.
+        build=out/"core-provider"
+        build.mkdir(mode=0o700)
+        provider=build/"d3d12_xs.dll"
+        subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp",
+            "-std=c11","-O2","-Wall","-Wextra","-Werror","-Wno-misleading-indentation",
+            "-shared","-static-libgcc","guest/xbox-native-provider.c","guest/rpc-client.c",
+            "guest/xmem-backing.c","crates/wormhole-vulkan/fixtures/xbox-native-provider.def",
+            "-lws2_32","-luuid","-o",str(provider)],cwd=checkout,check=True)
+        evidence[str(provider)]=digest(provider)
+        for name,sha in evidence.items():verified(Path(name),sha)
+        print("CORE CANDIDATE_PROVIDER sha256="+evidence[str(provider)],flush=True)
     guest_microtile_control(checkout,out,cfg0,observer,host,provider,evidence)
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
