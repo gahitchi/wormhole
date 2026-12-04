@@ -204,6 +204,17 @@ fn sampler_info(s:[u32;13],limits:&vk::PhysicalDeviceLimits)->Option<vk::Sampler
 }
 pub(crate) struct NativeSampler{device:Device,pub(crate) handle:vk::Sampler,pub(crate) linear:bool}
 impl NativeSampler{
+    /// Compact ordinary D3D sampler snapshot: filter/address bytes, bias,
+    /// min/max LOD, and reserved zero. No guest handle or pointer is used.
+    pub(crate) fn from_graphics_wire(device:&Device,packed:u64,lods:u64,reserved:u64,limits:&vk::PhysicalDeviceLimits)->Result<Self,Box<dyn std::error::Error>>{
+        let mode=packed as u32;
+        if reserved!=0||(1..=3).contains(&((mode>>8)&255))==false||
+            !(1..=3).contains(&((mode>>16)&255))||!(1..=3).contains(&(mode>>24)){
+            return Err("unsupported dynamic sampler address or reserved bits".into());
+        }
+        let words=[mode&255,(mode>>8)&255,(mode>>16)&255,mode>>24,(packed>>32) as u32,1,8,0,lods as u32,(lods>>32) as u32,0,0,0];
+        Self::graphics(device,words,limits)
+    }
     /// Shared sampler materialization, after stage visibility was validated
     /// by the graphics root-signature resolver. The same supported filter,
     /// border, address and LOD semantics apply at either bind point.
