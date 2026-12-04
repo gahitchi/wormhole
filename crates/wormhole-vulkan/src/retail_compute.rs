@@ -51,6 +51,16 @@ fn validate_compute_spirv(words:&[u32])->Result<(),String>{
     if models!=1||mains!=1{return Err("compute main or memory model absent/ambiguous".into());}
     Ok(())
 }
+fn logical_addressing(words:&[u32])->bool{
+    if validate_compute_spirv(words).is_err(){return false;}
+    let mut body=&words[5..];
+    while let Some(&head)=body.first(){
+        let n=(head>>16) as usize;
+        if head&65535==14{return body[1]==0;}
+        body=&body[n..];
+    }
+    false
+}
 fn read_entries(mut input:&[u8])->Result<Vec<Entry>,String>{
     if take(&mut input,8)?!=b"WHCSO1\0\0"{return Err("compute package magic".into());}
     let count=word(&mut input)? as usize;if !(1..=MAX_ENTRIES).contains(&count){return Err("compute package count".into());}
@@ -261,6 +271,11 @@ impl Library{
         Ok(Self{entries,pipelines:BTreeMap::new()})
     }
     pub(crate) fn plan(&self,index:usize)->Option<&rd::Plan>{self.entries.get(index)?.plan.as_ref()}
+    // Only the logical addressing model proves that the descriptor
+    // inventory bounds shader-visible memory. Physical pointers are opaque.
+    pub(crate) fn logical_addressing(&self,index:usize)->bool{
+        self.entries.get(index).is_some_and(|entry|logical_addressing(&entry.words))
+    }
     pub(crate) fn pipeline(&self,index:usize)->Option<vk::Pipeline>{Some(self.pipelines.get(&index)?.pipeline)}
     pub(crate) fn layout(&self,index:usize)->Option<Arc<vd::Layout>>{self.pipelines.get(&index)?.shared_layout.clone()}
 
@@ -383,5 +398,16 @@ mod tests{
         assert_eq!(request(&b).unwrap(),(&[1][..],&[2,3][..]));
         b.push(4);assert!(request(&b).is_err());assert!(request(&b[..7]).is_err());
         assert!(read_entries(b"WHCSO1\0\0\0\0\0\0").is_err());
+    }
+}
+
+#[cfg(test)]
+mod core_address_model_tests{
+    use super::*;
+    #[test]fn logical_model_is_required_for_precise_dependencies(){
+        let mut words=vec![0x07230203,0x00010300,0,2,0,(3<<16)|14,0,1,(5<<16)|15,5,1,u32::from_le_bytes(*b"main"),0];
+        assert!(logical_addressing(&words));
+        words[6]=5348;assert!(!logical_addressing(&words));
+        words[6]=0;words.pop();assert!(!logical_addressing(&words));
     }
 }

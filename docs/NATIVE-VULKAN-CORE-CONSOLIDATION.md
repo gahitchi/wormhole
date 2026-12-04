@@ -73,3 +73,21 @@ This is an implementation checkpoint, not a declaration of full core closure.
   release immediately. Deferred frees are ordered by ticket, not request.
 - New software Vulkan tests cover shared physical backing coordinates,
   addressable-session transfer readback and out-of-order resource retirement.
+
+## Sixth increment
+- The existing ordered asynchronous provider accepts validated native
+  image transfers and immutable image-table dispatches, including mixed
+  transfer/dispatch batches. Image allocations are tracked conservatively
+  as whole physical extents (not guessed optimal-tiling byte coordinates).
+- Logical-addressing descriptor snapshots contribute their exact uniform
+  buffer ranges and whole sampled/storage image allocation spans.
+  Physical-addressing compute and over-budget span sets retain global
+  dependencies. Existing queue order and barriers are unchanged.
+- Images and descriptor objects remain live through the synchronous
+  mutation/destruction gates. Submitted initialization metadata describes
+  queue-ordered state, not CPU-visible completion. Explicit ticket waits
+  or resource-conflict waits establish actual completion.
+- New synthetic software controls cover cross-submission image upload/copy/
+  readback, invalid whole-batch rejection, and native descriptor-backed
+  compute plus readback with unrelated CPU access. No change to guest async
+  routing, graphics draw-pool lifetimes or independent queue scheduling.

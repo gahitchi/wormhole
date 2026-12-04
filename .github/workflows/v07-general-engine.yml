@@ -20,7 +20,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
+          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools glslc
           rustup toolchain install 1.85.1 --profile minimal
       - name: Hardware runner syntax
         run: |
@@ -72,6 +72,10 @@ jobs:
           grep -Fx "CORE PHYSICAL_ACCESS PASS placed=2 addressable=1 independent=1 bytes=128" /tmp/wh-core-physical.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_resource_retirement_order_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement-order.log
           grep -Fx "CORE RESOURCE_RETIRE_ORDER PASS tickets=2 immediate=1 bytes=128" /tmp/wh-core-retirement-order.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_image_transfers_vulkan -- --ignored --nocapture | tee /tmp/wh-core-async-images.log
+          grep -Fx "CORE ASYNC_IMAGES PASS submissions=2 copies=3 bytes=256 independent=256 invalid=1" /tmp/wh-core-async-images.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-descriptor-async.log
+          grep -Fx "CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128" /tmp/wh-core-descriptor-async.log
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
           python3 -c 'import json; r=json.load(open("/tmp/wh-general-raster/receipt.json")); assert r["scope"]=="synthetic_vulkan_raster_matrix"; assert [(c["space"],c["register"]) for c in r["coordinates"]]==[(3,0),(1,7),(0,19)]; assert all(c["draws"]==7 and c["pixels"]==448 and c["validation_errors"]==0 for c in r["coordinates"]); assert (r["draws"],r["pixels"],r["negatives"],r["validation_errors"])==(21,1344,2,0); assert (r["shared_srv_draws"],r["access_negatives"])==(3,2); assert (r["mixed_draws"],r["mixed_pixels"],r["mixed_missing_rejections"],r["additional_control_draws"],r["additional_control_pixels"])==(3,192,3,21,1344); assert (r["wire_draws"],r["wire_pixels"],r["wire_negatives"])==(3,192,18); assert (r["ordered_draws"],r["ordered_pixels"],r["ordered_split_rejections"])==(3,192,3); assert (r["jit_draws"],r["jit_pixels"],r["jit_negatives"],r["jit_translation_verified"])==(6,384,1,False); assert (r["descriptor_free_draws"],r["descriptor_free_pixels"],r["descriptor_free_negatives"])==(1,64,2); print("RASTER_RECEIPT_VERIFIED")'
       - name: Evidence
@@ -98,5 +102,7 @@ jobs:
             /tmp/wh-core-hazards.log
             /tmp/wh-core-physical.log
             /tmp/wh-core-retirement-order.log
+            /tmp/wh-core-async-images.log
+            /tmp/wh-core-descriptor-async.log
           if-no-files-found: warn
           retention-days: 7

@@ -470,6 +470,7 @@ mod compute_record_state_tests{
 type RootData=(u64,[u8;128]);
 struct ImageBatch {
     batch:crate::retail_vk_descriptor::Batch<dyn Send+Sync>,native:vk::Pipeline,pipeline:u64,group_limit:[u32;3],
+    logical_addressing:bool,
 }
 // Ordered query records operate on native clock ticks. Query availability
 // is published only after the synchronous batch has retired successfully.
@@ -2239,7 +2240,7 @@ impl Store{
             }
             Some(vd::Resolved{view:view.view,native:view.native,pin:view.pin})
         })}.map_err(error)?;
-        self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count}));
+        self.image_batches.insert(id,std::sync::Arc::new(ImageBatch{batch,native,pipeline,group_limit:limits.max_compute_work_group_count,logical_addressing:lib.logical_addressing(index)}));
         self.next=next;Ok(id)
     }
     pub(crate) fn release_image_table(&mut self,id:u64)->Result<()>{
@@ -3076,15 +3077,79 @@ impl Store{
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
         self.ordered_batch_inner(items,false).map(|_|())
     }
+    fn image_physical_access(&self,id:u64,write:bool,out:&mut Vec<crate::hazards::Access>)->Result<bool>{
+        // Optimal tiling does not expose a portable byte offset for each
+        // mip/plane. Use the complete bound allocation/placed extent.
+        if out.len()>=8192{return Ok(false);}
+        let image=self.images.get(&id).ok_or(Error::Invalid)?;
+        let (offset,bytes)=image.placement.map_or((0,image.allocated),|(_,offset,bytes)|(offset,bytes));
+        out.try_reserve(1).map_err(|_|Error::Limit)?;
+        out.push(crate::hazards::Access::new(image.memory.as_raw(),offset,bytes,write).ok_or(Error::Backend)?);
+        Ok(true)
+    }
+    fn image_transfer_accesses(&self,row:[u64;6],out:&mut Vec<crate::hazards::Access>)->Result<bool>{
+        let [op,id,a,b,c,e]=row;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        match op{
+            1=>self.image_physical_access(id,true,out),
+            5|7|10|15=>{
+                Ok(self.image_physical_access(a,false,out)?&&self.image_physical_access(id,true,out)?)
+            },
+            2|4|8|9|13|14=>{
+                let upload=matches!(op,4|9|14);
+                let bytes=match op{
+                    8|9=>c.checked_mul(img.texel).ok_or(Error::Invalid)?,
+                    13|14=>{
+                        let (_,slice,height)=img.plane_slice(e)?;
+                        c.checked_mul(u64::from(height-1)).and_then(|v|v.checked_add(u64::from(slice.width)*img.texel)).ok_or(Error::Invalid)?
+                    },
+                    _=>c.checked_mul(u64::from(img.height)*u64::from(img.depth)-1).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?,
+                };
+                Ok(self.image_physical_access(id,upload,out)?&&self.physical_accesses(a,b,bytes,!upload,out)?)
+            },
+            _=>Err(Error::Invalid),
+        }
+    }
+    fn ordered_accesses(&self,items:&[[u64;7]])->Result<Option<Vec<crate::hazards::Access>>>{
+        use crate::retail_descriptor::View;
+        if items.iter().any(|r|r[0]==38){return Ok(None);}
+        let mut out=Vec::new();
+        for row in items{
+            let complete=match row[0]{
+                16=>self.physical_accesses(row[1],row[2],row[5],false,&mut out)?&&self.physical_accesses(row[3],row[4],row[5],true,&mut out)?,
+                21=>self.image_transfer_accesses(row[1..].try_into().unwrap(),&mut out)?,
+                79=>{
+                    let batch=self.image_batches.get(&row[1]).ok_or(Error::Invalid)?;
+                    if !batch.logical_addressing{return Ok(None);}
+                    for w in batch.batch.snapshot().writes(){
+                        let ok=match w.view{
+                            View::Sampler{..}=>true,
+                            View::Uniform{resource,offset,bytes,..}=>self.physical_accesses(resource.id,offset,bytes,false,&mut out)?,
+                            View::Image{resource,writable,..}=>self.image_physical_access(resource.id,writable,&mut out)?,
+                        };
+                        if !ok{return Ok(None);}
+                    }
+                    true
+                },
+                _=>return Err(Error::Invalid),
+            };
+            if !complete{return Ok(None);}
+        }
+        Ok(Some(out))
+    }
     pub(crate) fn ordered_compute_async(&mut self,items:&[[u64;7]])->Result<u64>{
-        // Admit only non-inline compute/copy packets in this gate. Images
-        // and inline table updates keep their synchronous path.
-        if !items.iter().any(|r|r[0]==38)||items.iter().any(|r|r[0]!=16&&r[0]!=38){return Err(Error::Invalid);}
-        // Device-addressed compute has unknown access until full resource
-        // reflection is connected to its actual bound addresses.
+        // Same ABI and ordered queue, now with immutable descriptor dispatch
+        // and image transfers. Draw pools, inline table mutation, query
+        // publication and presentation are intentionally not admitted.
+        if items.is_empty()||items.len()>6464||!items.iter().all(|r|match r[0]{
+            16|38|79=>true,
+            21=>matches!(r[1],1|2|4|5|7|8|9|10|13|14|15),
+            _=>false,
+        }){return Err(Error::Invalid);}
         self.pending_access.reserve().map_err(|_|Error::Limit)?;
+        let accesses=self.ordered_accesses(items)?;
         let ticket=self.ordered_batch_inner(items,true)?;
-        self.pending_access.issued(ticket,None);
+        self.pending_access.issued(ticket,accesses);
         Ok(ticket)
     }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
@@ -3120,7 +3185,7 @@ impl Store{
             let group=&items[start..end];
             match kind{
                 79=>{
-                    if asynchronous||computes+group.len()>64{return Err(Error::Invalid);}
+                    if computes+group.len()>64{return Err(Error::Invalid);}
                     for row in group{
                         let batch=self.image_batches.get(&row[1]).ok_or(Error::Invalid)?;
                         if row[5..]!=[0;2]{return Err(Error::Invalid);}
@@ -3268,12 +3333,19 @@ impl Store{
                 _=>{}
             }
         }
-        if typed_dispatches!=0{println!("V07 IMAGE_TABLE_DISPATCH_COMPLETED count={typed_dispatches}");}
+        if typed_dispatches!=0{
+            if asynchronous{println!("CORE IMAGE_TABLE_DISPATCH_ISSUED count={typed_dispatches} ticket={ticket}");}
+            else{println!("V07 IMAGE_TABLE_DISPATCH_COMPLETED count={typed_dispatches}");}
+        }
         initialized.commit(&mut self.images)?;
         if !table_uploads.is_empty(){
             println!("V06 TABLE_BATCH_UPLOAD snapshots={} bytes={} extra_submissions=0",table_uploads.len(),table_uploads.len()*32);
         }
-        let resolves=items.iter().filter(|r|r[0]==21&&r[1]==7).count();if resolves!=0{println!("V07 MSAA_RESOLVE_COMPLETED count={resolves}");}
+        let resolves=items.iter().filter(|r|r[0]==21&&r[1]==7).count();
+        if resolves!=0{
+            if asynchronous{println!("CORE MSAA_RESOLVE_ISSUED count={resolves} ticket={ticket}");}
+            else{println!("V07 MSAA_RESOLVE_COMPLETED count={resolves}");}
+        }
         if draws!=0{println!("V07 RETAIL_DRAW_COMPLETED count={draws}");}
         println!("V06 MIXED_NATIVE groups={} dispatches={computes} copies={copies} image_ops={images} submissions=1",native.len());
         Ok(ticket)
@@ -4116,16 +4188,20 @@ void main(){
             let info=[vk::ComputePipelineCreateInfo::default().layout(layout.pipeline_layout()).stage(stage)];
             let pipeline=unsafe{s.device.create_compute_pipelines(vk::PipelineCache::null(),&info,None)}.unwrap()[0];
             unsafe{s.device.destroy_shader_module(module,None);}
-            s.submit(|device,cb|unsafe{
-                let barrier=[vk::MemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_READ|vk::AccessFlags2::SHADER_WRITE)];
-                device.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barrier));
-                batch.dispatch(cb,pipeline,[32,1,1]).unwrap();
-            })?;
+            let id=s.next;s.next=id.checked_add(1).ok_or(Error::Limit)?;
+            s.image_batches.insert(id,std::sync::Arc::new(ImageBatch{
+                batch,native:pipeline,pipeline:0,group_limit:limits.max_compute_work_group_count,logical_addressing:true,
+            }));
+            let ticket=s.ordered_compute_async(&[[79,id,32,1,1,0,0],[21,8,dst,staging,256,32,0]])?;
+            s.write_coherent(staging,128,&[0x4c;128])?;
+            assert_eq!(s.progress.pending,Some(ticket));
+            assert_eq!(s.read_coherent(staging,128,128)?,vec![0x4c;128]);
+            let expected=input.iter().flat_map(|i|(3*i+7).to_le_bytes()).collect::<Vec<_>>();
+            assert_eq!(s.read_coherent(staging,256,128)?,expected);
+            assert_eq!(s.progress.completed,Some(ticket));
+            s.release_image_table(id)?;
             unsafe{s.device.destroy_pipeline(pipeline,None);}
-            drop(batch);
-            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            println!("CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128");
             let expected=input.into_iter().flat_map(|i|(3*i+7).to_le_bytes()).collect::<Vec<_>>();
             assert_eq!(s.read(staging,256,128)?,expected);
             s.image_destroy(src)?;s.image_destroy(dst)?;s.destroy(staging)
@@ -4310,5 +4386,42 @@ mod core_physical_access_tests{
         }).unwrap();
         context.close().unwrap();
         println!("CORE RESOURCE_RETIRE_ORDER PASS tickets=2 immediate=1 bytes=128");
+    }
+}
+
+#[cfg(test)]
+mod core_image_transfer_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_async_image_transfers_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (a,b,staging)=context.buffer_op(|s|{
+            let a=s.image_create(8,8,28)?;let b=s.image_create(8,8,28)?;
+            let staging=s.create(1024)?;
+            let pixels=(0..256).map(|i|(i%251) as u8).collect::<Vec<_>>();
+            s.write(staging,0,&pixels)?;
+            Ok((a,b,staging))
+        }).unwrap();
+        // Full validation before submission, including image state changes.
+        assert!(context.compute_async_op(&[[21,4,a,staging,0,32,0],[21,5,b,a,0,0,0],[21,2,b,staging,1000,32,0]]).is_err());
+        context.metadata_op(|s|{
+            assert!(!s.images[&a].initialized&&!s.images[&b].initialized);
+            assert!(!s.has_pending_submission());Ok(())
+        }).unwrap();
+        let first=context.compute_async_op(&[[21,4,a,staging,0,32,0]]).unwrap();
+        let second=context.compute_async_op(&[[21,5,b,a,0,0,0],[21,2,b,staging,512,32,0]]).unwrap();
+        assert_eq!(second,first+1);
+        context.coherent_buffer_op(|s|{
+            s.write_coherent(staging,256,&[0x55;256])?;
+            assert_eq!(s.progress.pending,Some(second));
+            let expected=(0..256).map(|i|(i%251) as u8).collect::<Vec<_>>();
+            assert_eq!(s.read_coherent(staging,512,256)?,expected);
+            assert_eq!(s.read_coherent(staging,256,256)?,vec![0x55;256]);
+            assert_eq!(s.progress.completed,Some(second));Ok(())
+        }).unwrap();
+        context.buffer_op(|s|{s.image_destroy(a)?;s.image_destroy(b)?;s.destroy(staging)}).unwrap();
+        context.close().unwrap();
+        println!("CORE ASYNC_IMAGES PASS submissions=2 copies=3 bytes=256 independent=256 invalid=1");
     }
 }
