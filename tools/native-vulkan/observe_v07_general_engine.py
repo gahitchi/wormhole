@@ -134,16 +134,29 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         WORMHOLE_TEST_MICROTILE_EXECUTION="1",WORMHOLE_NATIVE_XG_CONTROL="1",
         XDG_CACHE_HOME=str(out/"control-cache"),XDG_CONFIG_HOME=str(out/"control-config"))
     control=out/"guest-microtile"
-    old.sup.run_peer(host,fixture,bundle,control,env,str(wine),str(server),
-        marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
-        guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
-            "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600"),
-        host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
-        guard=old.sample,timeout=180)
+    try:
+        old.sup.run_peer(host,fixture,bundle,control,env,str(wine),str(server),
+            marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
+            guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
+                "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600"),
+            host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
+            guard=old.sample,timeout=180)
+    except Exception:
+        print("GUEST_MICROTILE_CONTROL_FAILED="+str(control),flush=True)
+        for name in ("supervision.json","guest.log","host.log","wineboot.log"):
+            p=control/name
+            if p.is_file():
+                print("=== "+name+" ===",flush=True)
+                print("\n".join(p.read_text(errors="replace").splitlines()[-60:]),flush=True)
+        raise
     report=load(control/"supervision.json")
     require(report["passed"] is True and report["phase"]=="complete" and report["guest_exit"]==0 and report["host_exit"]==0,
             "guest microtile control did not retire")
-    require("Vulkan validation ERROR" not in (control/"host.log").read_text(errors="replace"),"guest microtile validation failure")
+    host_log=(control/"host.log").read_text(errors="replace")
+    require("Vulkan validation ERROR" not in host_log,"guest microtile validation failure")
+    require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
+    for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",6),("V07 MICROTILE_UPLOAD",4),("V07 MICROTILE_READBACK",2)):
+        require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
     for name,sha in report["logs"].items():verified(control/name,sha)
     for p in (fixture,*stage.glob("*.dll"),control/"supervision.json",*(control/name for name in report["logs"])):
         evidence[str(p)]=digest(p)

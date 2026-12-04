@@ -21,7 +21,9 @@ jobs:
           sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools
           rustup toolchain install 1.85.1 --profile minimal
       - name: Hardware runner syntax
-        run: bash -n tools/native-vulkan/general-engine-hardware.sh
+        run: |
+          bash -n tools/native-vulkan/general-engine-hardware.sh
+          python3 -m py_compile tools/native-vulkan/observe_v07_general_engine.py
       - name: Native host
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 build --locked --release --bin native-host
