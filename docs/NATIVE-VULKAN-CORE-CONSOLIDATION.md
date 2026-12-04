@@ -156,3 +156,11 @@ This is an implementation checkpoint, not a declaration of full core closure.
   It is diagnostic state, not hardware device-loss detection/recovery.
 - Vulkan pressure test checks eviction, CPU access while evicted, automatic
   restore, in-flight protection and content/accounting preservation.
+
+## Physical qualification — 2026-12-04
+The operator reported 18/18 passing controls, no failures or skips, for
+revision `b3223a03dbbe57da17342a3ff08c61e86aca9720` on 10de:28e1.
+Two distinct physical Vulkan queues were enabled and both split batches
+and dependent fallback passed. See [operator-supplied receipts](../qualification/rtx4050-integration/CORE-HARDWARE-20261204.md).
+This is the hardware-qualified synthetic core baseline, not a title-launch
+or performance acceptance. Subsequent code revisions need their own gates.
