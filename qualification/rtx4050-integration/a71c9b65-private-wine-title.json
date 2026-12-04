@@ -62,8 +62,24 @@
       "execution/host.log": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "execution/wineboot.log": "3af836eb62a41db3dda3db14f512f4925e287c35cfdaa916f88aee0de416fdfe",
       "execution/winepath-stderr.log": "e45dfbb1cff85eaaf4bb0b06eeaeedf0fc66ff91c1bd63ba54766c1650106343",
-      "execution/winepath.log": "5e7272d35a59e43a797feb5d677555565603d0aff304690c24111b396ff80f5a"
+      "execution/winepath.log": "5e7272d35a59e43a797feb5d677555565603d0aff304690c24111b396ff80f5a",
+      "diagnostics/crash.log": "74400c80209a601fb8d2088f35c12ec7571aa36c43ef467f032c033afc5af54f",
+      "diagnostics/minidump.dmp": "4fff0ba7354e360e773d03bed8813ba8e99ca1d7962bee51c9985d3629f4aedc"
     },
-    "root_cause_confirmed": false
+    "root_cause_confirmed": false,
+    "initialization_check": {
+      "callee_rva": "0x02478440",
+      "return_low_byte": 0,
+      "conditional_branch_rva": "0x019f4f56",
+      "breakpoint_rva": "0x019f4f58",
+      "game_state": "System Init",
+      "frame": 0,
+      "previous_system_wine_x11_driver_observed": true,
+      "private_wine_x11_driver_observed": false,
+      "previous_native_device_session_observed": true,
+      "private_native_device_session_observed": false,
+      "private_graphics_provider_loaded": true,
+      "root_cause_confirmed": false
+    }
   }
 }
