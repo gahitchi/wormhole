@@ -49,6 +49,7 @@ jobs:
           python3 -m py_compile tools/native-vulkan/observe_v07_general_engine.py tools/native-vulkan/core_hardware_receipt.py
           python3 tools/native-vulkan/core_hardware_receipt_test.py
           python3 tools/native-vulkan/qualify_title_shader_corpus.py --self-test
+          python3 tools/native-vulkan/reconcile_title_compute.py --self-test
       - name: Native host
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 build --locked --release --bin native-host

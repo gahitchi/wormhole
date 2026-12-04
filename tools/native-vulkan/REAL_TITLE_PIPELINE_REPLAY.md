@@ -273,3 +273,19 @@ associated roots admit the same layout. It validates reflected root reads
 against that modeled layout. This is an offline candidate, not an assertion
 that the root count has been corroborated with FSSM hardware state. Unknown
 root forms receive no invented count. Runtime admission remains unchanged.
+
+## Reconcile retained original compute library before recompiling
+
+The December 3 private compute admission receipt records 42 independently
+validated normalized modules, 42 observed driver creations and 32 physical
+binding maps (package SHA-256 2cfb6bbb1c67edc4bad1b34ba388db5e550f28c8f29d26b8fc3af057f7930701).
+Dispatch was not verified. The new captured corpus also contains 42 compute
+programs, but counts alone cannot establish identity. The reconciliation tool
+requires the previous package hash, exact original root and shader bytes,
+manifest identity, independently checked SPIR-V entry/dispatch dimensions and
+binding coordinates, and a fresh spirv-val pass. It checks recorded physical
+map consistency without inferring physical offsets from logical root ranges.
+It also extracts normalized reasons from the already retained compiler logs.
+No runtime admission, generated shader, proprietary data publication, or
+replacement instruction is authorized. Reuse of prior modules is preferable
+to recompilation when exact identity and qualification agree.
