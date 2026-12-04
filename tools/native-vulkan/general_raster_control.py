@@ -300,6 +300,14 @@ void main(){color=value;}
     lines=result.stdout.splitlines()
     if result.returncode or lines.count("P1 VERTEX_INPUT_WIRE PASS draws=1 instances=2 pixels=64 negatives=3")!=1 or lines.count("P1 VERTEX_INPUT_QUALIFICATION=PASS validation_errors=0")!=1:
         raise RuntimeError("native vertex input qualification failed")
+    input_root=empty/"vertex-input-root.dxbc"
+    input_root.write_bytes(struct.pack("<17I",0x43425844,0,0,0,0,1,68,1,36,0x30535452,24,2,0,24,0,24,1))
+    result=subprocess.run([host,"--input-runtime-control",str(input_root),str(vertex_vs),str(vertex_ps)],
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+    print(result.stdout,end="",flush=True)
+    (empty/"input-runtime-render.log").write_text(result.stdout)
+    if result.returncode or result.stdout.splitlines().count("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0")!=1:
+        raise RuntimeError("persistent input runtime qualification failed")
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
@@ -344,6 +352,7 @@ void main() {{ color={ty}({value}); }}
                   jit_translation_verified=False, descriptor_free_draws=1,descriptor_free_pixels=64,descriptor_free_negatives=2,
                   aggregate_stage_draws=1,aggregate_stage_pixels=64,aggregate_stage_negatives=2,
                   vertex_input_draws=1,vertex_input_instances=2,vertex_input_pixels=64,vertex_input_negatives=3,
+                  input_runtime_draws=2,input_runtime_pixels=64,input_runtime_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
