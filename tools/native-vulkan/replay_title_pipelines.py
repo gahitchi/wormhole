@@ -6,6 +6,7 @@ No fixture generation, shader substitution, title asset upload, or draw claims.
 The same native-host provider/JIT/library path processes the original wire.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -103,6 +104,63 @@ def describe_container(blob):
     require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),"overlapping DXBC parts")
     return dict(container="DXBC",parts=tags,native_programs=native)
 
+def root_inventory(blob):
+    # Decode original RTS0 records using the same numeric fields as rootsig.rs.
+    # This is metadata inspection, not proof of executable descriptor semantics.
+    describe_container(blob)
+    require(blob.startswith(b"DXBC"),"root container is not DXBC")
+    roots=[]
+    for i in range(word(blob,28)):
+        at=word(blob,32+4*i)
+        if blob[at:at+4]==b"RTS0":
+            roots.append(blob[at+8:at+8+word(blob,at+4)])
+    require(len(roots)==1 and len(roots[0])>=24,"missing unique root signature")
+    raw=roots[0]
+    version,np,po,ns,so,flags=struct.unpack_from("<6I",raw)
+    require(version in (1,2) and np<=4096 and ns<=4096,"root version or count")
+    def section(start,count,stride):
+        if not count:return b""
+        require(start>=24 and start%4==0 and start+count*stride<=len(raw),"root section bounds")
+        return raw[start:start+count*stride]
+    records=section(po,np,12)
+    section(so,ns,52)
+    ranges=[];parameters=[];remaining=16384
+    for i in range(np):
+        kind,visibility,at=struct.unpack_from("<3I",records,i*12)
+        require(visibility<=7 and kind<=4,"root parameter kind or visibility")
+        item=dict(parameter=i,kind=kind,visibility=visibility)
+        if kind==0:
+            count,start=struct.unpack("<2I",section(at,1,8))
+            remaining-=count
+            require(count>0 and remaining>=0,"root range budget")
+            stride=24 if version==2 else 20
+            records_range=section(start,count,stride)
+            cursor=0
+            for j in range(count):
+                fields=struct.unpack_from("<"+"I"*(stride//4),records_range,j*stride)
+                typ,n,register,space=fields[:4]
+                modifier=fields[4] if version==2 else 0
+                offset=fields[-1]
+                require(typ<=3 and n>0,"root range kind or count")
+                resolved=cursor if offset==0xffffffff else offset
+                require(resolved is not None,"APPEND after unbounded root range")
+                unbounded=n==0xffffffff
+                if not unbounded:
+                    require(resolved+n<=0xffffffff and register+n-1<=0xffffffff,"root range overflow")
+                ranges.append(dict(parameter=i,range=j,kind=typ,register=register,space=space,
+                                   flags=modifier,offset=offset,resolved_offset=resolved,
+                                   count=None if unbounded else n,unbounded=unbounded))
+                cursor=None if unbounded else resolved+n
+        elif kind==1:
+            register,space,words=struct.unpack("<3I",section(at,1,12))
+            item.update(register=register,space=space,words=words)
+        else:
+            body=section(at,1,12 if version==2 else 8)
+            register,space=struct.unpack_from("<2I",body)
+            item.update(register=register,space=space,flags=word(body,8) if version==2 else 0)
+        parameters.append(item)
+    return dict(version=version,flags=flags,static_samplers=ns,parameters=parameters,ranges=ranges)
+
 def describe_record(record):
     _,_,op,body=record
     shaders=[]
@@ -110,6 +168,7 @@ def describe_record(record):
         row=dict(role=role,bytes=len(blob),sha256=hashlib.sha256(blob).hexdigest())
         try:
             row.update(describe_container(blob))
+            if role=="root":row["root_signature"]=root_inventory(blob)
         except RuntimeError as exc:
             row["container_error"]=str(exc)
         shaders.append(row)
@@ -228,7 +287,14 @@ def main():
     for row in results:
         for shader in row.get("shaders",[]):
             unique_shaders[(shader["role"],shader["sha256"])]=shader
-    report=dict(unique_shader_blobs=len(unique_shaders),shader_inventory=list(unique_shaders.values()),scope="local_exact_pipeline_wire_replay" if not a.inventory_only else "local_exact_pipeline_inventory",
+    roots=[v for v in unique_shaders.values() if v["role"]=="root" and "root_signature" in v]
+    ranges=[r for v in roots for r in v["root_signature"]["ranges"]]
+    finite=[r["count"] for r in ranges if not r["unbounded"]]
+    census=dict(unique_decoded_roots=len(roots),root_flags=dict(Counter(hex(v["root_signature"]["flags"]) for v in roots)),
+                range_flags=dict(Counter(hex(r["flags"]) for r in ranges)),unbounded_ranges=sum(r["unbounded"] for r in ranges),
+                largest_finite_range=max(finite,default=0),finite_ranges_over_snapshot_budget=sum(n>128 for n in finite),
+                range_kinds=dict(Counter(str(r["kind"]) for r in ranges)))
+    report=dict(root_census=census,unique_shader_blobs=len(unique_shaders),shader_inventory=list(unique_shaders.values()),scope="local_exact_pipeline_wire_replay" if not a.inventory_only else "local_exact_pipeline_inventory",
                 source_provenance="local_capture_not_independently_authenticated_as_retail",
                 captured=len(paths),processed=len(results),inventory_only=a.inventory_only,
                 accepted=sum(r.get("status")==0 and r.get("host_exit")==0 and "error" not in r for r in results),

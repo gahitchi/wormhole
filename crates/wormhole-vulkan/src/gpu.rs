@@ -2126,14 +2126,16 @@ fn raster_inventory(words:&[u32],model:u32)->Result<crate::shader_reflection::In
     // Admit known indexing capabilities structurally; check exact device
     // feature support before creating a native pipeline. Unsized arrays
     // require a finite root table extent or a separate heap-capacity ABI.
-    let mut i=5;
+    let mut i=5;let mut runtime_capability=false;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
         if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|49|5301|5302|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
             return Err("unsupported raster capability".into());
         }
+        if op==17&&words[i+1]==5302{runtime_capability=true;}
         i+=n;
     }
+    if inventory.bindings.iter().any(|b|b.count==0)&&!runtime_capability{return Err("runtime descriptor array missing SPIR-V capability".into());}
     Ok(inventory)
 }
 // Capability numbers are SPIR-V core/descriptor-indexing enumerants.

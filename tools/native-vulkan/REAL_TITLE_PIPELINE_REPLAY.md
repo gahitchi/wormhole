@@ -148,3 +148,10 @@ unbounded root ranges, and snapshots beyond the existing 128-element wire
 budget are rejected. This is a bounded runtime-array path, not complete
 unbounded bindless heap or direct-indexed heap support. No shader replacement
 or invented descriptor count is used.
+
+The capture replay inventory also decodes the original RTS0 parameter and
+range records, including unbounded ranges, APPEND offsets, range flags and
+root flags. Its deduplicated root census reports the largest actual finite
+range and how many ranges exceed the current snapshot budget. This is the
+basis for selecting the next heap-capacity ABI changes without assuming a
+descriptor count or using invented title layouts.

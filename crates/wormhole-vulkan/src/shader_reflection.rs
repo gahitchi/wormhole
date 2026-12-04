@@ -159,6 +159,20 @@ mod tests{
         }
         op(&mut w,71,&[21,24]);w
     }
+    #[test]fn runtime_array_reflection_preserves_element_type(){
+        let w=module();let mut runtime=Vec::from(&w[..5]);let mut i=5;
+        while i<w.len(){
+            let n=(w[i]>>16) as usize;
+            if w[i]&65535==28&&w[i+1]==10{op(&mut runtime,29,&[10,7]);}
+            else{runtime.extend_from_slice(&w[i..i+n]);}
+            i+=n;
+        }
+        assert!(reflect(&runtime,5).is_err());
+        let got=reflect_graphics(&runtime,5).unwrap();
+        assert_eq!(got.bindings[3].count,0);
+        assert_eq!(got.bindings[3].kind,DescriptorKind::SampledImage);
+        assert_eq!(got.bindings[3].image,reflect(&w,5).unwrap().bindings[3].image);
+    }
     #[test]fn reflects_all_six_classes_and_fixed_arrays(){
         let w=module();let got=reflect(&w,5).unwrap();
         use DescriptorKind::*;
