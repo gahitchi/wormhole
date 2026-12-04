@@ -40,6 +40,81 @@ def load(path):
     require(path.name==digest+".whpc", "capture identity mismatch")
     return digest,mask,op,raw[20:]
 
+def word(raw,offset):
+    require(0<=offset<=len(raw)-4,"truncated pipeline state")
+    return struct.unpack_from("<I",raw,offset)[0]
+
+def shader_parts(op,body):
+    # These are the same fixed protocol offsets as native-host dispatch.
+    if op in (35,71):
+        start,roles=0,("root","cs")
+    elif op in (23,39,67,93,100,102,104,107,112):
+        roles=("root","vs","ps")
+        if op==23: start=0
+        elif op==39: start=4
+        elif op==67: start=8
+        elif op==93: start=44
+        elif op in (100,102): start=48+word(body,44)
+        elif op==104: start=104+word(body,100)
+        else:
+            offset=36 if op==112 else 0
+            count=word(body,offset)
+            require((1 if op==112 else 2)<=count<=8,"invalid attachment count")
+            start=offset+108+36*(count-1)+word(body,offset+104)
+    else:
+        raise RuntimeError("unsupported pipeline opcode")
+    request=body[start:]
+    n=len(roles)
+    require(len(request)>=4*n,"truncated shader lengths")
+    lengths=struct.unpack_from("<"+"I"*n,request)
+    require(all(0<size<=1024*1024 for size in lengths) and 4*n+sum(lengths)==len(request),
+            "invalid exact shader extents")
+    at=4*n
+    parts=[]
+    for role,size in zip(roles,lengths):
+        blob=request[at:at+size]
+        parts.append((role,blob))
+        at+=size
+    return parts
+
+def describe_container(blob):
+    # Structural inventory only. Unknown chunks are retained in the original
+    # bytes and are not interpreted as instructions or a valid translation.
+    if not blob.startswith(b"DXBC"):
+        return dict(container="FSPX" if blob.startswith(b"FSPX") else "opaque")
+    require(len(blob)>=32 and word(blob,20)==1 and word(blob,24)==len(blob),"DXBC envelope")
+    count=word(blob,28)
+    require(0<count<=4096 and 32+4*count<=len(blob),"DXBC part directory")
+    spans=[];tags=[];native=[]
+    for i in range(count):
+        at=word(blob,32+4*i)
+        require(32+4*count<=at<=len(blob)-8,"DXBC part offset")
+        size=word(blob,at+4)
+        end=at+8+size
+        require(end<=len(blob),"DXBC part extent")
+        spans.append((at,end))
+        tag=blob[at:at+4]
+        tags.append(tag.decode("ascii",errors="replace"))
+        if tag in (b"FSPX",b"ACCC") and blob[at+8:at+12]==b"FSPX":
+            native.append("FSPX")
+        if tag==b"DXIL" and size>=28 and blob[at+16:at+20]==b"DXIL" and blob[at+32:at+36]==b"XDAT":
+            native.append("XDAT")
+    spans.sort()
+    require(all(a[1]<=b[0] for a,b in zip(spans,spans[1:])),"overlapping DXBC parts")
+    return dict(container="DXBC",parts=tags,native_programs=native)
+
+def describe_record(record):
+    _,_,op,body=record
+    shaders=[]
+    for role,blob in shader_parts(op,body):
+        row=dict(role=role,bytes=len(blob),sha256=hashlib.sha256(blob).hexdigest())
+        try:
+            row.update(describe_container(blob))
+        except RuntimeError as exc:
+            row["container_error"]=str(exc)
+        shaders.append(row)
+    return shaders
+
 def exact(sock, n):
     out=bytearray()
     while len(out)<n:
@@ -143,9 +218,17 @@ def main():
             row=dict(sha256=digest,opcode=op,session_mask=mask,payload_bytes=len(body))
         else:
             row=replay(host,shader_dir,out,rec,a.timeout)
+        try:
+            row["shaders"]=describe_record(rec)
+        except RuntimeError as exc:
+            row["inventory_error"]=str(exc)
         results.append(row)
         print(json.dumps(row,separators=(",",":")),flush=True)
-    report=dict(scope="local_exact_pipeline_wire_replay" if not a.inventory_only else "local_exact_pipeline_inventory",
+    unique_shaders={}
+    for row in results:
+        for shader in row.get("shaders",[]):
+            unique_shaders[(shader["role"],shader["sha256"])]=shader
+    report=dict(unique_shader_blobs=len(unique_shaders),shader_inventory=list(unique_shaders.values()),scope="local_exact_pipeline_wire_replay" if not a.inventory_only else "local_exact_pipeline_inventory",
                 source_provenance="local_capture_not_independently_authenticated_as_retail",
                 captured=len(paths),processed=len(results),inventory_only=a.inventory_only,
                 accepted=sum(r.get("status")==0 and r.get("host_exit")==0 and "error" not in r for r in results),
@@ -153,7 +236,7 @@ def main():
                 errors=sum("error" in r for r in results),draws_verified=0,gameplay_verified=False,
                 results=results)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
-    print(json.dumps({k:v for k,v in report.items() if k!="results"},indent=2))
+    print(json.dumps({k:v for k,v in report.items() if k not in ("results","shader_inventory")},indent=2))
     return 0 if a.inventory_only or report["accepted"]==report["processed"] else 1
 
 if __name__=="__main__":

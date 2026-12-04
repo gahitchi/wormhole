@@ -14,6 +14,12 @@ install -d -m 700 "$HOME/leonida-lab/private-pipeline-captures"
 export WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR="$HOME/leonida-lab/private-pipeline-captures"
 ```
 
+For the general-engine title observer, use its explicit `--capture-pipelines`
+flag with `--authorize-initialization`; it creates the capture directory in the
+writable private title output. For the direct `observe_v07.py` launcher, set
+`WH_CAPTURE_TITLE_PIPELINES=1` instead. Neither observer requires an external
+writable mount. The environment example above is for direct native-host use.
+
 Ensure the variable reaches the **Linux native-host** environment. The capture
 starts only after authenticated session setup and records graphics/compute
 pipeline creation packets, not arbitrary memory or assets. Each host creates

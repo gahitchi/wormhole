@@ -118,6 +118,10 @@ def worker(config):
     mvp.compiler_identity(source)
     execution=out/"execution"
     env=mvp.environment(os.environ,execution,bundle,source,False,v07.DEVICE)
+    if os.environ.get("WH_CAPTURE_TITLE_PIPELINES")=="1":
+        capture=out/"private-pipeline-captures"
+        capture.mkdir(mode=0o700,exist_ok=False)
+        env["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]=str(capture)
     env.update(cfg["capacity_profile"],WORMHOLE_NATIVE_DYNAMIC_PRESENT="1",
                WORMHOLE_NATIVE_MVP_XMEM="1",WORMHOLE_NATIVE_XMEM_ACCESS="1",
                WORMHOLE_NATIVE_XMEM_WRITEBACK="1",WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS="1",

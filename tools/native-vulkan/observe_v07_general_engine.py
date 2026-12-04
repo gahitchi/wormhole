@@ -237,8 +237,10 @@ def main():
     mode.add_argument("--authorize-initialization",action="store_true")
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
     parser.add_argument("--timeout",type=int,default=120)
+    parser.add_argument("--capture-pipelines",action="store_true",help="retain exact title PSO requests privately for local replay")
     a=parser.parse_args()
     require(a.qualify_only or a.authorize_initialization,"explicit qualification mode required")
+    require(not a.capture_pipelines or a.authorize_initialization,"pipeline capture requires an authorized title observation")
     require(10<=a.timeout<=300,"invalid timeout")
     hw,checkout,prior,observer=(p.resolve(strict=True) for p in (a.hardware,a.checkout,a.prior,a.prior_observer))
     out=a.out.resolve()
@@ -355,6 +357,13 @@ def main():
 '''
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
+    if a.capture_pipelines:
+        # The prior observer builds a clean environment and binds only the
+        # private output writable. Insert the exact capture directory there,
+        # not in the read-only checkout or installed game.
+        anchor='    env=mvp.environment(os.environ,execution,bundle,source,False,v07.DEVICE)'
+        require(script.count(anchor)==1,"pipeline capture observer anchor not unique")
+        script=script.replace(anchor,anchor+'\n    capture=out/"private-pipeline-captures"\n    capture.mkdir(mode=0o700,exist_ok=False)\n    env["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]=str(capture)',1)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]
@@ -367,6 +376,8 @@ def main():
         proc=subprocess.run(argv+["--out",str(title),"--authorize-initialization"],stdout=log,stderr=subprocess.STDOUT)
     print("TITLE_OBSERVATION_EXIT="+str(proc.returncode),flush=True)
     print("TITLE_RECEIPTS="+str(title),flush=True)
+    if a.capture_pipelines:
+        print("PRIVATE_PIPELINE_CAPTURES="+str(title/"private-pipeline-captures"),flush=True)
     if (title/"initialization.json").is_file():print((title/"initialization.json").read_text())
     else:print("\n".join((out/"launch.log").read_text(errors="replace").splitlines()[-25:]))
     # Keep counters separate from the initialization observer's verdict.
