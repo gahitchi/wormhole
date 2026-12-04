@@ -2299,6 +2299,101 @@ pub(crate) fn qualify_retail_raster(instance:&Instance,physical:vk::PhysicalDevi
     println!("V07 RETAIL_DESCRIPTOR_RECORD_PASS set=3 binding=0 variants={} draw=0",raster.pipelines.len());
     Ok(())
 }
+/// Synthetic, byte-exact rendering control. Never run this oracle against
+/// retail title shaders: the provided modules must implement its documented
+/// position/color contract. Uses the same pipeline and draw methods as Store.
+pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,family:u32,queue:vk::Queue,
+    root:&[u8],vs:&[u32],ps:&[u32],ps2:&[u32])->Result<()> {
+    let base=RetailRasterKey::legacy(28,0);
+    let mut families=[
+        RetailRaster::new_with_keys(instance,physical,d,None,root,vs,ps,&[base])?,
+        RetailRaster::new_with_keys(instance,physical,d,None,root,vs,ps2,&[base])?,
+    ];
+    let clear=[0,0,255,255];let red=[255,0,0,255];let magenta=[255,0,255,255];let green=[0,255,0,255];
+    let cases=[
+        (0,base,0f32,red),
+        (0,RetailRasterKey{mask:0,..base},0.,clear),
+        (0,RetailRasterKey{mask:1,..base},0.,magenta),
+        (0,RetailRasterKey{blend:Some([2,2,1,2,1,1]),..base},0.,magenta),
+        (0,RetailRasterKey{depth_clip:true,..base},2.,clear),
+        (0,base,2.,red),
+        (1,base,0.,green),
+    ];
+    let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+    let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(1024*1024)).collect();
+    let mut r=Resources::new(d,memory,HeapLimits::new(caps),PlacementMode::Default);
+    let command_pool=unsafe{d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family)
+        .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),None)?};r.command_pool=command_pool;
+    let cb=unsafe{d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(command_pool)
+        .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?}[0];
+    let width=8;let height=8;let readback=r.staging(u64::from(width*height*4))?;
+    let root_buffer=r.staging_usage(64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
+    let (image,view)=r.color_image(width,height)?;
+    let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+    let mut previous_layout=vk::ImageLayout::UNDEFINED;
+    for (index,(family_index,key,z,expected)) in cases.into_iter().enumerate(){
+        let raster=&mut families[family_index];
+        let fragment=if family_index==0{ps}else{ps2};
+        raster.ensure_variant(instance,physical,None,vs,fragment,key)?;
+        raster.reset_draw_pool()?;
+        let (pipeline,layout,set)=raster.draw_snapshot(key,root_buffer.handle,0,64,64)?;
+        let words:[f32;16]=[-1.,-1.,z,1.,3.,-1.,z,1.,-1.,3.,z,1.,1.,0.,0.,1.];
+        unsafe{
+            let ptr=d.map_memory(root_buffer.memory,0,64,vk::MemoryMapFlags::empty())?;
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(),ptr.cast::<u8>(),64);
+            d.unmap_memory(root_buffer.memory);
+            d.reset_command_buffer(cb,vk::CommandBufferResetFlags::empty())?;
+            d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+        }
+        let to_color=[vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(if previous_layout==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::COPY})
+            .src_access_mask(if previous_layout==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::TRANSFER_READ})
+            .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT).dst_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+            .old_layout(previous_layout).new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(image).subresource_range(color_range())];
+        let attachment=[vk::RenderingAttachmentInfo::default().image_view(view)
+            .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL).load_op(vk::AttachmentLoadOp::CLEAR)
+            .store_op(vk::AttachmentStoreOp::STORE).clear_value(vk::ClearValue{color:vk::ClearColorValue{float32:[0.,0.,1.,1.]}})];
+        unsafe{
+            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_color));
+            d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachment));
+            d.cmd_end_rendering(cb);
+        }
+        global_barrier(d,cb);
+        RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,3,0,true);
+        let to_copy=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+            .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED).image(image).subresource_range(color_range())];
+        let copy=[vk::BufferImageCopy::default().image_subresource(vk::ImageSubresourceLayers::default()
+            .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1)).image_extent(vk::Extent3D{width,height,depth:1})];
+        unsafe{
+            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&to_copy));
+            d.cmd_copy_image_to_buffer(cb,image,vk::ImageLayout::TRANSFER_SRC_OPTIMAL,readback.handle,&copy);
+        }
+        global_barrier(d,cb);
+        unsafe{
+            d.end_command_buffer(cb)?;
+            let commands=[cb];let submits=[vk::SubmitInfo::default().command_buffers(&commands)];
+            r.submitted=true;d.queue_submit(queue,&submits,vk::Fence::null())?;d.queue_wait_idle(queue)?;r.submitted=false;
+        }
+        previous_layout=vk::ImageLayout::TRANSFER_SRC_OPTIMAL;
+        let actual=unsafe{
+            let p=d.map_memory(readback.memory,0,readback.size,vk::MemoryMapFlags::empty())?;
+            let result=std::slice::from_raw_parts(p.cast::<u8>(),readback.size as usize).to_vec();
+            d.unmap_memory(readback.memory);result
+        };
+        if let Some((pixel,got))=actual.chunks_exact(4).enumerate().find(|(_,p)|*p!=expected){
+            return Err(format!("general raster readback mismatch case={index} pixel={pixel} got={got:?} expected={expected:?}"));
+        }
+        println!("V07 GENERAL_RASTER_DRAW PASS case={index} family={family_index} mask={} clip={} blend={} pixels=64",key.mask,key.depth_clip,key.blend.is_some());
+    }
+    println!("V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448");
+    Ok(())
+}
+
 #[cfg(test)]
 mod retail_raster_tests{
     use super::*;
