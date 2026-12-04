@@ -543,6 +543,103 @@ static int wait64_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
     printf("V07 WAIT64 ORDERED CONTROL PASS type=%u prefix=1 suffix=1 unsigned=1 invalid=5 deferred=1 release=1\n",(unsigned)type);
     return 0;
 }
+/* Independently declared measured texture barrier ABI. A real clear and
+ * readback check both the guest state update and the native image path. */
+typedef struct { uint32_t type,count; const void *records; } BarrierGroup146;
+typedef struct {
+    uint32_t sync_before,sync_after,access_before,access_after,layout_before,layout_after;
+    void *resource; uint32_t subresources[6],flags;
+} TextureBarrier146;
+_Static_assert(sizeof(TextureBarrier146)==64&&sizeof(BarrierGroup146)==16,"barrier ABI");
+typedef void (WINAPI *Barrier146)(void *,UINT,const BarrierGroup146 *);
+typedef HRESULT (WINAPI *BarrierCreateDescriptors)(void *,const D3D12_DESCRIPTOR_HEAP_DESC *,const GUID *,void **);
+typedef SIZE_T (WINAPI *BarrierCpuHandle)(void *);
+typedef void (WINAPI *BarrierCreateRtv)(void *,void *,const D3D12_RENDER_TARGET_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+typedef void (WINAPI *BarrierClearRtv)(void *,D3D12_CPU_DESCRIPTOR_HANDLE,const FLOAT *,UINT,const RECT *);
+typedef void (WINAPI *BarrierLegacy)(void *,UINT,const D3D12_RESOURCE_BARRIER *);
+typedef void (WINAPI *BarrierCopyTexture)(void *,const D3D12_TEXTURE_COPY_LOCATION *,UINT,UINT,UINT,const D3D12_TEXTURE_COPY_LOCATION *,const D3D12_BOX *);
+static int barrier146_control(void *dev,void *queue){
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    FullVirtualAllocate allocate=(FullVirtualAllocate)(Slot)GetProcAddress(xm,"XMemVirtualAlloc");
+    FullVirtualFree free_owned=(FullVirtualFree)(Slot)GetProcAddress(xm,"WormholeVirtualFreeV1");
+    CHECK(allocate&&free_owned);
+    uint64_t base=0;CHECK(control_virtual_allocate(NULL,allocate,&base)==S_OK&&base);
+    uint64_t *counter=(uint64_t *)(uintptr_t)base;
+    uint32_t *payload=(uint32_t *)(uintptr_t)(base+8);
+    *counter=0;*payload=0;
+    void *alloc=NULL,*list=NULL,*image=NULL,*dst=NULL,*heap=NULL;
+    UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=4,.Height=4,.DepthOrArraySize=1,.MipLevels=1,
+        .Format=DXGI_FORMAT_R8G8B8A8_UNORM,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        .Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,NULL,&IID_ID3D12Resource,&image)==S_OK);
+    hp.Type=D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=1024,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
+        .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+    D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+    CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+    D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+    CHECK(handle.ptr);
+    METHOD(dev,20,BarrierCreateRtv)(dev,image,NULL,handle);
+    TextureBarrier146 b={0x1000,0x40,0x10,8,3,2,image,{UINT32_MAX,0,0,0,0,0},0};
+    BarrierGroup146 g={1,1,&b};
+    Barrier146 barrier=METHOD(list,146,Barrier146);
+    for(unsigned i=0;i<5;i++){
+        TextureBarrier146 invalid=b;BarrierGroup146 bad=g;bad.records=&invalid;
+        switch(i){case 0:invalid.flags=1;break;case 1:invalid.subresources[0]=0;break;
+            case 2:invalid.resource=NULL;break;case 3:bad.type=2;break;default:invalid.access_after=0;break;}
+        barrier(list,1,&bad);
+        CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+        CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    }
+    DwordAt dw=METHOD(list,71,DwordAt);
+    Wait64At wait=METHOD(list,74,Wait64At);
+    dw(list,base,1,0,0);
+    barrier(list,1,&g);
+    wait(list,base,7,1,1);
+    dw(list,base+8,0x11223344,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(*counter==0&&*payload==0);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(*counter==1&&*payload==0x11223344);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    CHECK(control_virtual_free(NULL,free_owned,base)==S_OK);
+    const FLOAT red[4]={1,0,0,1};
+    METHOD(list,52,BarrierClearRtv)(list,handle,red,0,NULL);
+    D3D12_RESOURCE_BARRIER legacy={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    legacy.Transition.pResource=image;
+    legacy.Transition.Subresource=UINT32_MAX;
+    legacy.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;
+    legacy.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+    METHOD(list,26,BarrierLegacy)(list,1,&legacy);
+    D3D12_TEXTURE_COPY_LOCATION from={.pResource=image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=0};
+    D3D12_TEXTURE_COPY_LOCATION to={.pResource=dst,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        .PlacedFootprint={.Offset=0,.Footprint={.Format=DXGI_FORMAT_R8G8B8A8_UNORM,.Width=4,.Height=4,.Depth=1,.RowPitch=256}}};
+    METHOD(list,16,BarrierCopyTexture)(list,&to,0,0,0,&from,NULL);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    void *mapped=NULL;D3D12_RANGE read={0,1024},written={0,0};
+    CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+    for(unsigned y=0;y<4;y++)for(unsigned x=0;x<4;x++){
+        const unsigned char *p=(const unsigned char *)mapped+y*256+x*4;
+        CHECK(p[0]==255&&p[1]==0&&p[2]==0&&p[3]==255);
+    }
+    METHOD(dst,9,Unmap)(dst,0,&written);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(!METHOD(heap,2,Release)(heap));
+    CHECK(!METHOD(image,2,Release)(image));
+    CHECK(!METHOD(dst,2,Release)(dst));
+    CHECK(!METHOD(list,2,Release)(list));
+    CHECK(!METHOD(alloc,2,Release)(alloc));
+    FreeLibrary(xm);
+    puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=16");
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -569,6 +666,7 @@ static int base_control(Factory create){
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
         if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL")||getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
         if(getenv("WORMHOLE_TEST_TIMESTAMP_WAIT64"))CHECK(!wait64_control(dev,q,type));
+        if(!i&&getenv("WORMHOLE_TEST_BARRIER146"))CHECK(!barrier146_control(dev,q));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
