@@ -49,6 +49,26 @@ pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     if flags&1!=0{usage|=vk::ImageUsageFlags::COLOR_ATTACHMENT;features|=vk::FormatFeatureFlags::COLOR_ATTACHMENT;}
     Some((usage,features))
 }
+/// Match an explicit SPIR-V Image Format and sampled scalar class to
+/// the exact registered Vulkan image format. No typeless aliases, swizzled
+/// packed storage, or formatless access. Enumerants: Khronos SPIR-V registry.
+pub(crate) fn graphics_storage_format(format:u32,scalar:u32)->Option<vk::Format>{
+    let (dxgi,class)=match format{
+        1=>(2,1),2=>(10,1),3=>(41,1),4=>(28,1),5=>(31,1),
+        6=>(16,1),7=>(34,1),9=>(54,1),10=>(11,1),12=>(35,1),
+        13=>(49,1),14=>(56,1),15=>(61,1),16=>(13,1),17=>(37,1),
+        18=>(51,1),19=>(58,1),20=>(63,1),
+        21=>(4,2),22=>(14,2),23=>(32,2),24=>(43,2),25=>(18,2),
+        26=>(38,2),27=>(52,2),28=>(59,2),29=>(64,2),
+        30=>(3,3),31=>(12,3),32=>(30,3),33=>(42,3),35=>(17,3),
+        36=>(36,3),37=>(50,3),38=>(57,3),39=>(62,3),
+        _=>return None,
+    };
+    if scalar!=class{return None;}
+    let f=info(dxgi)?.typed;
+    native_plane_usage(dxgi,4,1,1)?;
+    Some(f.vk)
+}
 impl Typed {
     pub(crate) fn small_native(self,width:u32,height:u32)->bool {
         width>0&&height>0&&width<=16384&&height<=16384&&
@@ -101,6 +121,18 @@ mod tests {
         assert!(native_plane_usage(42,4,1,0).is_none());
         assert!(native_plane_usage(27,0,1,1).is_none());
         assert!(native_plane_usage(55,0,1,1).is_none());
+    }
+    #[test] fn graphics_storage_format_matches_registry_and_scalar(){
+        assert_eq!(graphics_storage_format(35,3),Some(vk::Format::R32G32_UINT));
+        assert_eq!(graphics_storage_format(6,1),Some(vk::Format::R32G32_SFLOAT));
+        assert_eq!(graphics_storage_format(25,2),Some(vk::Format::R32G32_SINT));
+        for format in 1..=39{
+            let classes=(1..=3).filter(|&class|graphics_storage_format(format,class).is_some()).count();
+            assert_eq!(classes,usize::from(!matches!(format,8|11|34)));
+        }
+        for scalar in 0..=4{assert!(graphics_storage_format(0,scalar).is_none());}
+        assert!(graphics_storage_format(35,1).is_none());
+        assert!(graphics_storage_format(4,3).is_none());
     }
     #[test] fn integer_clear_exact_union_and_bounds(){
         for f in ALL_FORMATS{

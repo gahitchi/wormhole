@@ -2769,7 +2769,7 @@ impl Store{
         let mut rows=BTreeMap::<(usize,u32),(u32,u32)>::new();
         for b in raster.root_bindings(){
             if let BindingLocation::Table{parameter,descriptor,flags:0}=b.source{
-                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,DescriptorKind::WriteBuffer=>4,_=>return Err(Error::Invalid)};
+                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,DescriptorKind::WriteBuffer=>4,DescriptorKind::StorageImage=>5,_=>return Err(Error::Invalid)};
                 let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
                 if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
             }
@@ -2974,6 +2974,8 @@ impl Store{
         let linear=raster.static_samplers.values().any(|s|s.linear)||dynamic_samplers.values().any(|s|s.linear);
         let mut used_rows=std::collections::BTreeSet::new();
         let mut table_views=BTreeMap::new();
+        let mut image_owners=BTreeMap::new();
+        let mut storage_images=0usize;
         for binding in raster.root_bindings(){
             let BindingLocation::Table{parameter,descriptor,..}=binding.source else{continue;};
             let &(id,offset,bytes)=table_rows.get(&(parameter,descriptor)).ok_or(Error::Invalid)?;
@@ -2995,14 +2997,25 @@ impl Store{
                     let usage=if binding.kind==DescriptorKind::ConstantBuffer{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
                     GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical,usage}
                 },
-                DescriptorKind::SampledImage=>{
+                DescriptorKind::SampledImage|DescriptorKind::StorageImage=>{
                     if offset!=0||bytes!=0||color_ids.contains(&id)||depth.is_some_and(|(z,_)|z==id){return Err(Error::Invalid);}
                     let t=self.images.get(&id).ok_or(Error::Invalid)?;
+                    let write=binding.kind==DescriptorKind::StorageImage;
+                    // Image heaps enforce disjoint physical placements. Also
+                    // reject repeated writable native handles within a draw.
+                    if image_owners.insert(t.handle,write).is_some_and(|prior|prior||write){return Err(Error::Invalid);}
                     let shape=raster.sampled_shapes.get(&(binding.set,binding.binding)).ok_or(Error::Invalid)?;
-                    if shape.sampled_type!=1||t.dimension!=Plane||t.depth!=1||t.samples!=1||!t.initialized||
+                    if t.dimension!=Plane||t.depth!=1||t.samples!=1||!t.initialized||
                         t.microtile||t.packed_storage||t.typed_backing.is_some()||t.linear_backing.is_some()||
-                        Self::depth_aspects(t.format)!=vk::ImageAspectFlags::COLOR||
-                        !t.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
+                        Self::depth_aspects(t.format)!=vk::ImageAspectFlags::COLOR{return Err(Error::Invalid);}
+                    if write{
+                        if !t.usage.contains(vk::ImageUsageFlags::STORAGE)||
+                            crate::retail_format::graphics_storage_format(shape.format,shape.sampled_type)!=Some(t.format){
+                            return Err(Error::Invalid);
+                        }
+                        storage_images+=1;
+                    }else{
+                    if shape.sampled_type!=1||!t.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
                     // A float sampled image cannot bind an integer view.
                     let supported=[28,29,26,10,24,41,61,87,91,16,34,35,54,56,65,67].into_iter()
                         .any(|dxgi|crate::retail_format::info(dxgi).is_some_and(|f|f.typed.vk==t.format)&&crate::retail_format::float_color(dxgi));
@@ -3010,6 +3023,7 @@ impl Store{
                     if linear&&
                         !unsafe{self.instance.get_physical_device_format_properties(self.physical,t.format)}.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){
                         return Err(Error::Invalid);
+                    }
                     }
                     GraphicsView::Image{view:t.view,layout:vk::ImageLayout::GENERAL,usage:t.usage}
                 },
@@ -3072,6 +3086,7 @@ impl Store{
         for id in color_ids{
             let img=self.images.get_mut(&id).ok_or(Error::Backend)?;img.initialized=true;img.retail_drawn=true;
         }
+        if storage_images>0{println!("V07 GRAPHICS_STORAGE_IMAGE_DRAW_COMPLETED descriptors={storage_images}");}
         println!("P1 INPUT_DRAW_COMPLETED indexed={} instances={}",index.is_some(),request.instances);
         Ok(())
     }

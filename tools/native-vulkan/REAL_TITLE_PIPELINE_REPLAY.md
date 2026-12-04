@@ -114,3 +114,16 @@ The title observation summary now counts addressed ownership admissions,
 rejections and completed input draws separately. The exclusive claim is
 cached for the resource lifetime; subsequent use still checks the mapped
 interval but avoids scanning all other resource intervals on each draw.
+
+## Typed graphics storage images
+
+Original translated graphics shaders declaring explicit typed storage images
+now have a route through the guest UAV table and native Vulkan descriptor
+snapshot. The SPIR-V image-format and scalar class must match the actual image
+format, storage usage and device capabilities. The existing compute UAV path
+is unchanged. Only initialized, native-owned, single-layer/mip/sample 2D
+images are admitted; formatless access, projected backing and conflicting
+simultaneous descriptor/attachment access are rejected. A partial write does
+not falsely initialize a whole image. The original title observer counts
+completed storage-image draws separately. Existing synthetic rendering tests
+remain regression controls, not evidence that the game used this path.

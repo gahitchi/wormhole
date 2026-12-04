@@ -2129,7 +2129,7 @@ fn raster_inventory(words:&[u32],model:u32)->Result<crate::shader_reflection::In
     let mut i=5;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
-        if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|5301|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
+        if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|49|5301|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
             return Err("unsupported raster capability".into());
         }
         i+=n;
@@ -2144,6 +2144,7 @@ fn indexing_capability_supported(cap:u32,core:&vk::PhysicalDeviceFeatures,f12:&v
         29=>core.shader_sampled_image_array_dynamic_indexing,
         30=>core.shader_storage_buffer_array_dynamic_indexing,
         31=>core.shader_storage_image_array_dynamic_indexing,
+        49=>core.shader_storage_image_extended_formats,
         5301=>f12.shader_uniform_buffer_array_non_uniform_indexing|
             f12.shader_sampled_image_array_non_uniform_indexing|
             f12.shader_storage_buffer_array_non_uniform_indexing|
@@ -2236,12 +2237,22 @@ impl RetailRaster{
             let mut uses=Vec::new();let mut shapes=BTreeMap::new();
             for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
                 for b in raster_inventory(words,model)?.bindings{
-                    if !matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::WriteBuffer|DescriptorKind::SampledImage|DescriptorKind::Sampler){
+                    if !matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer|DescriptorKind::WriteBuffer|DescriptorKind::SampledImage|DescriptorKind::StorageImage|DescriptorKind::Sampler){
                         return Err("unsupported graphics table descriptor class or array".into());
                     }
                     if let Some(shape)=b.image{
-                        if shape.dim!=1||shape.depth!=0||shape.arrayed||shape.multisampled||shape.format!=0||shape.sampled_type!=1{
-                            return Err("graphics sampled image requires float 2D single-sample profile".into());
+                        if shape.dim!=1||shape.depth!=0||shape.arrayed||shape.multisampled{
+                            return Err("graphics image requires non-depth 2D single-sample profile".into());
+                        }
+                        if b.kind==DescriptorKind::StorageImage{
+                            let format=crate::retail_format::graphics_storage_format(shape.format,shape.sampled_type)
+                                .ok_or("unsupported explicit graphics storage image format")?;
+                            let features=unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
+                            if !features.contains(vk::FormatFeatureFlags::STORAGE_IMAGE){
+                                return Err("physical graphics storage image format unavailable".into());
+                            }
+                        }else if shape.format!=0||shape.sampled_type!=1{
+                            return Err("graphics sampled image requires float profile".into());
                         }
                         if shapes.insert((b.set,b.binding),shape).is_some_and(|old|old!=shape){return Err("graphics image shape mismatch across stages".into());}
                     }
@@ -2252,8 +2263,8 @@ impl RetailRaster{
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
-                if binding.kind==DescriptorKind::WriteBuffer&&!matches!(binding.source,BindingLocation::Table{flags:0,..}){
-                    return Err("graphics writable buffer requires explicit UAV table".into());
+                if matches!(binding.kind,DescriptorKind::WriteBuffer|DescriptorKind::StorageImage)&&!matches!(binding.source,BindingLocation::Table{flags:0,..}){
+                    return Err("graphics writable resource requires explicit UAV table".into());
                 }
                 match binding.source{
                     BindingLocation::StaticSampler{index}=>{
@@ -2323,10 +2334,10 @@ impl RetailRaster{
         validate_raster_indexing(vs,0,&core,&f12)?;
         validate_raster_indexing(ps,4,&core,&f12)?;
         for binding in &plan{
-            if binding.kind==crate::rootsig::DescriptorKind::WriteBuffer&&
+            if matches!(binding.kind,crate::rootsig::DescriptorKind::WriteBuffer|crate::rootsig::DescriptorKind::StorageImage)&&
                 ((binding.stages&2!=0&&core.vertex_pipeline_stores_and_atomics!=vk::TRUE)||
                  (binding.stages&32!=0&&core.fragment_stores_and_atomics!=vk::TRUE)){
-                return Err("graphics writable storage buffer feature unavailable".into());
+                return Err("graphics writable storage resource feature unavailable".into());
             }
         }
         if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}

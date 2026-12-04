@@ -2713,6 +2713,14 @@ static void WINAPI create_uav(Device *d,Resource *r,Resource *counter,const D3D1
         if(FAILED(retail_native_image_record(d,r,2,desc->Format,D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,9,0,1,0,1,v.data.native_key)))fatal("native typed UAV creation failed");
         store_descriptor(slot,v);return;
     }
+    /* Graphics uses the exact native whole-image view for typed 2D UAVs.
+     * Retain the registered compute descriptor path above unchanged. */
+    if(input_enabled(d)&&slot&&child(r?&r->obj:NULL,d,RES)&&texture_native_plane(&r->desc)&&
+       (r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&
+       !counter&&desc&&desc->ViewDimension==D3D12_UAV_DIMENSION_TEXTURE2D&&
+       desc->Format==r->desc.Format&&!desc->Texture2D.MipSlice&&!desc->Texture2D.PlaneSlice){
+        Descriptor v={.resource=r,.kind=VIEW_UAV};v.data.uav=*desc;store_descriptor(slot,v);return;
+    }
     if(!slot||!child(r?&r->obj:NULL,d,RES)||counter||!desc||desc->ViewDimension!=D3D12_UAV_DIMENSION_BUFFER||
        r->desc.Flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS||desc->Buffer.CounterOffsetInBytes||
        (desc->Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_NONE&&desc->Buffer.Flags!=D3D12_BUFFER_UAV_FLAG_RAW)||
@@ -3435,7 +3443,7 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
     s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
     for(UINT i=0;i<p->table_count;i++){
         const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2],stages=plan[3];
-        if(param>=32||!stages||(stages&~34u)||kind>4)return E_INVALIDARG;
+        if(param>=32||!stages||(stages&~34u)||kind>5)return E_INVALIDARG;
         Heap *h=l->bound_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
         if(!base||h->free_arena)return E_NOTIMPL;
         uint64_t handle=l->graphics_tables[param];
@@ -3467,6 +3475,13 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
             if(b->CounterOffsetInBytes||!buffer_view_range(r,b->FirstElement,b->NumElements,b->StructureByteStride,b->Flags==D3D12_BUFFER_UAV_FLAG_RAW,v->data.uav.Format))return E_INVALIDARG;
             UINT stride=b->Flags==D3D12_BUFFER_UAV_FLAG_RAW?4:b->StructureByteStride;
             offset=b->FirstElement*stride;bytes=(uint64_t)b->NumElements*stride;
+        }else if(kind==5){
+            if(!barrier_image_owned(r)||r->desc.SampleDesc.Count!=1||
+                !(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)||r->desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN)return E_INVALIDARG;
+            if(v->kind==VIEW_NATIVE_UAV){
+                if(!texture_float_plane(&r->desc))return E_INVALIDARG;
+            }else if(v->kind!=VIEW_UAV||v->data.uav.ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2D||
+                v->data.uav.Format!=r->desc.Format||v->data.uav.Texture2D.MipSlice||v->data.uav.Texture2D.PlaneSlice)return E_INVALIDARG;
         }else{
             if(!barrier_image_owned(r)||r->desc.SampleDesc.Count!=1||(r->desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)||
                 r->desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN)return E_INVALIDARG;
@@ -3909,12 +3924,12 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             for(UINT slot=0;slot<s->table_count;slot++){
                 GraphicsTableRow *t=&s->table[slot];Resource *r=t->resource;
                 if(t->kind==3){if(r)fatal("invalid sampler snapshot");continue;}
-                UINT required=t->kind==4?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
+                UINT required=(t->kind==4||t->kind==5)?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     ((t->stages&2?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:0)|(t->stages&32?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:0));
-                if(t->kind==2){if(!barrier_image_owned(r))fatal("table image ownership changed");}
+                if(t->kind==2||t->kind==5){if(!barrier_image_owned(r))fatal("table image ownership changed");}
                 else if(!input_buffer(r)||r->mapped||!resource_resident(r)||!range(r,t->offset,t->bytes))fatal("table buffer ownership changed");
                 UINT state=recorded_state(r,resources,states,&used);
-                if(t->kind==4?state!=required:(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("graphics table resource state mismatch");
+                if((t->kind==4||t->kind==5)?state!=required:(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("graphics table resource state mismatch");
             }
         }
         if(op->words[0]==WH_DEPTH_CLEAR_OP&&!native_depth_owned(op->image))fatal("depth clear ownership changed");
