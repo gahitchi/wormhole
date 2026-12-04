@@ -65,10 +65,10 @@ pub unsafe extern "C" fn wh_native_execute_v1(
 use std::{collections::BTreeMap,sync::{Arc,Mutex,OnceLock}};
 struct Session{context:host::Context,shader_dir:std::path::PathBuf,failed:bool}
 type SessionSlot=Arc<Mutex<Option<Session>>>;
-struct Sessions{next:u64,live:BTreeMap<u64,SessionSlot>}
+struct Sessions{next:u64,opening:usize,live:BTreeMap<u64,SessionSlot>}
 fn sessions()->&'static Mutex<Sessions>{
     static LIVE:OnceLock<Mutex<Sessions>>=OnceLock::new();
-    LIVE.get_or_init(||Mutex::new(Sessions{next:1,live:BTreeMap::new()}))
+    LIVE.get_or_init(||Mutex::new(Sessions{next:1,opening:0,live:BTreeMap::new()}))
 }
 fn session_slot(id:u64)->std::result::Result<SessionSlot,i32>{
     sessions().lock().map_err(|_|PANIC)?.live.get(&id).cloned().ok_or(INVALID)
@@ -85,11 +85,24 @@ pub unsafe extern "C" fn wh_native_open_v2(dir:*const u8,len:usize,features:u32,
     status(||{
         let path=std::str::from_utf8(unsafe{slice::from_raw_parts(dir,len)}).map_err(|_|INVALID)?;
         if path.as_bytes().contains(&0)||!Path::new(path).is_absolute(){return Err(INVALID);}
+        let id={
+            let mut registry=sessions().lock().map_err(|_|PANIC)?;
+            if registry.live.len()+registry.opening>=8{return Err(SIZE);}
+            let id=registry.next;
+            registry.next=id.checked_add(1).ok_or(SIZE)?;
+            registry.opening+=1;
+            id
+        };
+        // Initialization can block in the driver. Reserve capacity first,
+        // construct off-lock, then publish only a completely live session.
+        let result=catch_unwind(AssertUnwindSafe(||{
+            let context=host::Context::session(features).map_err(|e|{eprintln!("V06B open: {e}");BACKEND})?;
+            Ok::<_,i32>(Arc::new(Mutex::new(Some(Session{context,shader_dir:path.into(),failed:false}))))
+        }));
         let mut registry=sessions().lock().map_err(|_|PANIC)?;
-        if registry.live.len()>=8{return Err(SIZE);}
-        let id=registry.next;let next=id.checked_add(1).ok_or(SIZE)?;
-        let context=host::Context::session(features).map_err(|e|{eprintln!("V06B open: {e}");BACKEND})?;
-        registry.live.insert(id,Arc::new(Mutex::new(Some(Session{context,shader_dir:path.into(),failed:false}))));registry.next=next;
+        registry.opening-=1;
+        let slot=match result{Ok(r)=>r?,Err(_)=>return Err(PANIC)};
+        registry.live.insert(id,slot);
         unsafe{out.write_unaligned(id)};Ok(())
     })
 }
@@ -137,7 +150,9 @@ pub extern "C" fn wh_native_close_v2(id:u64)->i32{
         // Keep the membership charged until the device actually closes.
         // Lock order: membership lookup, release, then slot; never wait for
         // a slot while holding the global registry.
-        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        // A panic may poison this session only. Close is the one operation
+        // permitted to recover its lock, solely to tear down the device.
+        let mut guard=slot.lock().unwrap_or_else(|e|e.into_inner());
         let session=guard.take().ok_or(INVALID)?;
         let result=catch_unwind(AssertUnwindSafe(||session.context.close().map_err(|_|BACKEND)));
         sessions().lock().map_err(|_|PANIC)?.live.remove(&id);

@@ -52,14 +52,25 @@ struct DeviceGuard {
     device: Device,
     semaphore: Option<vk::Semaphore>,
     cache: Option<vk::PipelineCache>,
+    disk_cache:Option<crate::pipeline_cache::DiskCache>,
 }
 
 impl Drop for DeviceGuard {
     fn drop(&mut self) {
         unsafe {
             // Complete any submitted work before destroying its synchronization objects.
-            let _ = self.device.device_wait_idle();
-            if let Some(cache)=self.cache {self.device.destroy_pipeline_cache(cache,None);}
+            let idle=self.device.device_wait_idle().is_ok();
+            if let Some(cache)=self.cache {
+                if idle{
+                    if let Some(disk)=&self.disk_cache{
+                        match self.device.get_pipeline_cache_data(cache){
+                            Ok(bytes)=>disk.save(&bytes),
+                            Err(e)=>eprintln!("CORE PIPELINE_CACHE_READBACK {e:?}"),
+                        }
+                    }
+                }
+                self.device.destroy_pipeline_cache(cache,None);
+            }
             if let Some(semaphore) = self.semaphore {
                 self.device.destroy_semaphore(semaphore, None);
             }
@@ -503,7 +514,7 @@ impl Context {
     if needs_mesh{create=create.push_next(&mut mesh);}
     if raytrace{create=create.push_next(&mut accel);}
     let device = unsafe { instance.create_device(physical, &create, None)? };
-    let mut device_guard = DeviceGuard { device, semaphore: None, cache: None };
+    let mut device_guard = DeviceGuard { device, semaphore: None, cache: None, disk_cache:None };
     let device = &device_guard.device;
     let queue = unsafe { device.get_device_queue(family, 0) };
     let mut timeline = vk::SemaphoreTypeCreateInfo::default()
@@ -530,7 +541,18 @@ impl Context {
     }
 
         if persistent_cache {
-            device_guard.cache=Some(unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?});
+            let props=unsafe{guard.instance.get_physical_device_properties(physical)};
+            device_guard.disk_cache=crate::pipeline_cache::DiskCache::configured(&props);
+            let initial=device_guard.disk_cache.as_ref().map_or_else(Vec::new,|disk|disk.load());
+            let create=vk::PipelineCacheCreateInfo::default().initial_data(&initial);
+            device_guard.cache=Some(match unsafe{device_guard.device.create_pipeline_cache(&create,None)}{
+                Ok(cache)=>cache,
+                Err(e) if !initial.is_empty()=>{
+                    eprintln!("CORE PIPELINE_CACHE_DRIVER_REJECT {e:?}");
+                    unsafe{device_guard.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(),None)?}
+                },
+                Err(e)=>return Err(e.into()),
+            });
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
         let buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
@@ -548,9 +570,10 @@ impl Context {
         }
         let retail=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO");
         let library=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY");
-        let enabled=retail.is_some()||library.is_some();
+        let jit=std::env::var_os("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT");
+        let enabled=retail.is_some()||library.is_some()||jit.is_some();
         let requirements=Requirements::from_mask(mask)?;
-        if [retail.as_ref(),library.as_ref()].into_iter().flatten().any(|p|!Path::new(p).is_absolute()) ||
+        if [retail.as_ref(),library.as_ref(),jit.as_ref()].into_iter().flatten().any(|p|!Path::new(p).is_absolute()) ||
             (enabled&&!requirements.graphics){return Err("invalid retail graphics profile".into());}
         Self::new_profile_retail(requirements,true,std::env::var("WORMHOLE_NATIVE_RAYTRACE").as_deref()==Ok("1"),enabled)
     }

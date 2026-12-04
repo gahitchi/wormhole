@@ -8,6 +8,7 @@ pub mod provider;
 mod persistent;
 mod raytrace;
 mod programs;
+mod pipeline_cache;
 mod retail_compute;
 pub mod containers;
 pub mod rootsig;

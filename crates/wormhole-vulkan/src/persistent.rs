@@ -2267,6 +2267,7 @@ impl Store{
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
+        let id=self.next;let next_id=id.checked_add(1).ok_or(Error::Limit)?;
         let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,_))|matches(p).then_some(i)){
             index
         }else{
@@ -2314,7 +2315,7 @@ impl Store{
         let (package,raster)=self.retail_rasters.get_mut(&family).ok_or(Error::Backend)?;
         raster.ensure_variant(&self.instance,self.physical,self.cache,&package.vs,&package.ps,key)
             .map_err(|why|{eprintln!("V07 RETAIL_VARIANT_ERROR {why}");Error::Invalid})?;
-        let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
+        self.next=next_id;
         self.retail_handles.insert(id,(family,key));
         self.retail_idle.retain(|&i|i!=family);
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
