@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -319,6 +319,41 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 if call(12,struct.pack("<QQI",readback,0,256))!=expect:
                     raise RuntimeError("empty scissor modified image")
                 print("P1 DYNAMIC_DRAW PASS draws=2 pixels=128 negatives=4",flush=True)
+                if table_ps is None or table_root is None:
+                    raise RuntimeError("missing table fixture")
+                table_blobs=[table_root.read_bytes(),vs.read_bytes(),table_ps.read_bytes()]
+                table_shaders=struct.pack("<3I",*(len(b) for b in table_blobs))+b"".join(table_blobs)
+                tp=handle(102,state+struct.pack("<I",len(named))+named+table_shaders)
+                # Two RGBA8 images, one initialized sampled source and
+                # another uninitialized candidate. Source is distinct from RT.
+                tex=handle(20,struct.pack("<4I",8,8,28,1))
+                uninit=handle(20,struct.pack("<4I",8,8,28,1))
+                call(21,struct.pack("<6Q",1,tex,one,0,one,one))
+                uniform=handle(10,struct.pack("<Q",256))
+                call(11,struct.pack("<QQ",uniform,0)+struct.pack("<4f",0.0,1.0,1.0,1.0))
+                table_body=struct.pack("<QQ3Ii4I3Q",image,tp,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                def table_draw(rows,expected=0):
+                    prefix=bytes(16)+struct.pack("<6f4iI",0.,0.,8.,8.,0.,1.,0,0,8,8,len(rows))
+                    call(110,prefix+b"".join(struct.pack("<5Q",*row) for row in rows)+table_body,expected)
+                rows=[(0,7,tex,0,0),(0,9,uniform,0,16)]
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                for bad in [rows[:1],rows+[rows[0]],[(0,8,tex,0,0),rows[1]],[(0,7,image,0,0),rows[1]],
+                            [(0,7,uninit,0,0),rows[1]],[rows[0],(0,9,uniform,248,16)]]:
+                    table_draw(bad,expected=-1)
+                colors(blue,blue)
+                table_draw(rows)
+                colors([0,0,255,255],[0,0,255,255])
+                # Change source texel and test actual descriptor data rather
+                # than merely checking the same color as the previous clear.
+                call(21,struct.pack("<6Q",1,tex,one,one,0,one))
+                table_draw(rows)
+                colors(green,green)
+                call(22,struct.pack("<Q",tex))
+                table_draw(rows,expected=-1)
+                call(24,struct.pack("<Q",tp))
+                call(22,struct.pack("<Q",uninit))
+                call(13,struct.pack("<Q",uniform))
+                print("P1 GRAPHICS_TABLE PASS draws=2 pixels=128 negatives=7",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -626,7 +661,23 @@ layout(location=0) out vec4 color;
 layout(location=1) out uint objectId;
 void main(){color=value;objectId=37u;}
 """)
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps)
+    table_ps=compile_module(empty,"graphics-table.frag","""#version 450
+layout(set=0,binding=1) uniform texture2D sourceTexture;
+layout(set=0,binding=2) uniform sampler sourceSampler;
+layout(set=0,binding=3) uniform Tint { vec4 value; } tint;
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){color=texture(sampler2D(sourceTexture,sourceSampler),vec2(0.5))*tint.value;}
+""")
+    # RTS0 v1.1: one table with an SRV at explicit offset 7 and CBV
+    # at offset 9, one static point sampler. Register != table index.
+    table_words=[2,1,24,1,92,1, 0,5,36, 2,44,
+                 0,1,1,0,0,7, 2,1,3,0,0,9,
+                 0,3,3,3,0,1,8,0,0,0,2,0,5]
+    table_payload=struct.pack("<"+"I"*len(table_words),*table_words)
+    table_root=empty/"graphics-table-root.dxbc"
+    table_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(table_payload),1,36,0x30535452,len(table_payload))+table_payload)
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -699,6 +750,7 @@ void main() {{ color={ty}({value}); }}
                   depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
                   mrt_draws=1,mrt_targets=2,mrt_pixels=128,mrt_negatives=5,
                   dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
+                  graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
