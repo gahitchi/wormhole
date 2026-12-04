@@ -68,6 +68,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env):
     ready = directory / "input-rpc.ready"
     log = directory / "input-rpc-render.log"
     native = pathlib.Path(host).with_name("native-host")
+    env=dict(env,WH_SYNTHETIC_INPUT_MAP="1")
     with log.open("wb") as output:
         child = subprocess.Popen([str(native), str(ready.resolve()), str(directory.resolve())],
                                  stdout=output, stderr=subprocess.STDOUT, env=env)
@@ -106,7 +107,25 @@ def qualify_input_rpc(directory, host, root, vs, ps, env):
                 state=struct.pack("<11I",28,0,0,15,0,0,0,0,0,0,0)
                 create=state+struct.pack("<I",len(spec))+spec+shaders
                 call(100,state+struct.pack("<I",len(spec)+1)+spec+shaders,expected=-1)
-                pipeline=handle(100,create)
+                explicit=handle(100,create)
+                # Declaration order intentionally differs from translated locations.
+                # Case is insensitive; semantic indices and append offsets are exact.
+                named=struct.pack("<9I",4,2,3,0,12,0,1,8,1)
+                def element(name,index,slot,offset,fmt):
+                    raw=name.encode("ascii")
+                    return struct.pack("<5I64s",index,slot,offset,fmt,len(raw),raw)
+                named+=element("instanceOffset",3,1,0,16)
+                named+=element("position",0,0,0,16)
+                named+=element("color",7,0,0xffffffff,28)
+                def named_create(spec):
+                    return state+struct.pack("<I",len(spec))+spec+shaders
+                call(102,named_create(named.replace(b"position",b"unknown_")),expected=-1)
+                call(102,named_create(named[:-1]),expected=-1)
+                wrong=bytearray(named)
+                struct.pack_into("<I",wrong,36,99)
+                call(102,named_create(wrong),expected=-1)
+                pipeline=handle(102,named_create(named))
+                call(24,struct.pack("<Q",explicit))
                 image=handle(20,struct.pack("<III",8,8,28))
                 vertices=handle(10,struct.pack("<Q",60))
                 instances=handle(10,struct.pack("<Q",24))
@@ -141,6 +160,7 @@ def qualify_input_rpc(directory, host, root, vs, ps, env):
                 child.kill()
                 child.wait()
     print("P1 INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
+    print("P1 NAMED_INPUT_RPC PASS draws=1 pixels=64 negatives=3",flush=True)
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -171,7 +191,14 @@ root, vs, ps = data[12:12+r], data[12+r:12+r+v], data[12+r+v:]
 if os.environ.get('WH_SYNTHETIC_JIT_WRONG_ID') == '1':
     root = b'wrong-root'
 blobs = [root, vs, ps, vs, ps]
-sys.stdout.buffer.write(b'WHPSO1\\0\\0'+struct.pack('<5I', *(len(b) for b in blobs))+b''.join(blobs))
+if os.environ.get('WH_SYNTHETIC_INPUT_MAP') == '1':
+    # Exact synthetic fixture only: deliberately nonsequential semantic indices.
+    entries=[(0,0,b'POSITION'),(1,7,b'COLOR'),(2,3,b'INSTANCEOFFSET')]
+    metadata=struct.pack('<I',len(entries))+b''.join(struct.pack('<III64s',loc,index,len(name),name) for loc,index,name in entries)
+    blobs.append(metadata)
+    sys.stdout.buffer.write(b'WHPSO2\\0\\0'+struct.pack('<6I', *(len(b) for b in blobs))+b''.join(blobs))
+else:
+    sys.stdout.buffer.write(b'WHPSO1\\0\\0'+struct.pack('<5I', *(len(b) for b in blobs))+b''.join(blobs))
 """)
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
@@ -436,6 +463,7 @@ void main() {{ color={ty}({value}); }}
                   vertex_input_draws=1,vertex_input_instances=2,vertex_input_pixels=64,vertex_input_negatives=3,
                   input_runtime_draws=2,input_runtime_pixels=64,input_runtime_negatives=5,
                   input_rpc_draws=1,input_rpc_pixels=64,input_rpc_negatives=3,
+                  named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
