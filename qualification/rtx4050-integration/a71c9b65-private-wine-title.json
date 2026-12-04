@@ -1,0 +1,44 @@
+{
+  "scope": "bounded_private_wine_initialization_observation",
+  "observer_revision": "a71c9b65d08007ae5fdb4d678198c9690a46a729",
+  "native_host_revision": "f899979bf8ca3be47387e8a993126b3fcf73c25e",
+  "graphics_provider_revision": "2b3c4bc04cfb97472f0705bb87989a9ff2293576",
+  "automatic_bridge_revision": "782cc9ae649af005b6910d8aa28c0e053a3c684c",
+  "runtime_build_revision": "80568518cf10bbff4139e7a8d9f3db548288084d",
+  "observer_tests": {
+    "passed": 5,
+    "failed": 0
+  },
+  "input_verification": true,
+  "retail_control": {
+    "passed": true,
+    "phase": "complete",
+    "guest_exit": 0,
+    "host_exit": 0,
+    "host_requests": 4287
+  },
+  "title_started": true,
+  "namespace_exit": 1,
+  "execution": {
+    "phase": "guest_execution",
+    "guest_exit": 3,
+    "host_exit": -15,
+    "failure": "guest returned nonzero status"
+  },
+  "guest_markers": {
+    "virtual_dword_recorded": 0,
+    "unknown_dword_rejected": 0,
+    "retail_execute_frame_accept": 0,
+    "retail_execute_frame_reject": 0,
+    "unsupported": 0
+  },
+  "callers": [],
+  "native_rtx_workload_observed": false,
+  "successful_presents": 0,
+  "reported_vulkan_validation_errors": 0,
+  "production_authorized": false,
+  "gameplay_verified": false,
+  "elapsed_seconds": 24,
+  "root_cause": null,
+  "evidence": "User-reported local terminal output. Retail regression fully passed. The title log excerpt contains crash reporting, including local dump/log references and offline HTTP error 12007; original exception not captured in supplied tail. Host log excerpt empty. No raw diagnostics, private paths, URLs or proprietary inputs published."
+}
