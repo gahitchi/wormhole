@@ -56,7 +56,38 @@ Scope is single-mip, single-layer, single-sample, UNKNOWN-layout native-owned
 sampled and storage resources using ordinary flag values. A8, depth, MSAA,
 render targets and explicit Xbox layouts retain existing paths. Shader
 execution is not established by image allocation or byte roundtrip.
-No new physical or CI results yet.
+The first increment is included in the later successful CPU qualification runs below. No new physical GPU result yet.
+
+## Consolidated implementation checkpoint — 4a02ee3
+
+| Package | Implemented | Remaining |
+| --- | --- | --- |
+| G1 | Shared typed native 2D format/usage derivation, sampled/storage/float-compatible render target capability checks, allocation and creation | General mips/arrays, integer render target conversion, depth/MSAA generalization, physical qualification |
+| G2 | Canonical typed XG metadata and checked per-subresource transfer planning for layouts 256/257/258/261; generalized allocation metadata RPC and guest routing | Actual generalized GPU tiled-image creation, uploads/downloads and ownership/coherence |
+| G3 | Root register, class, visibility, space, table offsets, unbounded ranges, root descriptors/constants and static sampler resolution | General RDNA2 compiler, cross-stage linkage and physical user-data bindings |
+| G4 | Vulkan raster, depth, stencil, logic and blend-state lowering; reusable dynamic-rendering graphics pipeline constructor; existing raster route uses it | Complete Xbox pipeline decoding and actual general shader/layout/vertex binding integration |
+| G5 | Whole-resource and single-subresource native-owned texture enhanced barriers with conservative dependency and semantic state mapping | Buffer/global, split/discard, multi-subresource barriers, generalized descriptor and command execution |
+| G6 | No new title launch | Serialized pipeline reconstruction, runtime integration and gameplay |
+
+CPU tests include 37 typed formats across five extents and six primary usage masks
+(1,110 decisions), and 148 XG layout configurations across three layers and
+three mips (1,332 subresource roundtrips). These are not measurements of GPU
+execution. Added guest control coverage consists of 16 general plane transfer
+cases (eight with enhanced barriers), 32 color clear/readback cases, and 32
+XG allocation metadata cases. The new explicit XG configurations intentionally
+reject creation until the execution route is implemented.
+
+Successful GitHub Actions CPU build/test gates:
+- 47337626953 — 473b881, native host, Rust unit tests, MinGW provider and fixture.
+- 47337882744 — 1d491f1, including generalized XG geometry tests.
+- 47338667236 — cd7dc4d, including broader resource and metadata routing.
+- 47338984886 — 4a02ee3, including enhanced-barrier and fixture updates.
+
+No new physical qualification or title execution has been performed. Existing
+game-specific shader admission is not removed by the reusable pipeline
+constructor. All generalized paths remain constrained by supported format,
+layout, feature and ownership semantics. No claims of complete compatibility
+or gameplay readiness are made. The D3D12 backend is untouched.
 
 ## Execution policy
 
