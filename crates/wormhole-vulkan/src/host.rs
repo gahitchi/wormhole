@@ -833,6 +833,21 @@ fn qualify_retail_raster(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("V07_RETAIL_PIPELINE_CONTROL=PASS variants=6 validation_errors=0 draw=0 runtime_admitted=0");
     Ok(())
 }
+fn qualify_vertex_input(vs:&Path,ps:&Path)->Result<()>{
+    use std::io::{Cursor,Read};
+    let read=|path:&Path|->Result<Vec<u32>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("vertex input module size limit".into());}
+        Ok(ash::util::read_spv(&mut Cursor::new(bytes))?)
+    };
+    let vs=read(vs)?;let ps=read(ps)?;
+    let context=Context::new_profile_retail(Requirements{graphics:true,..Requirements::default()},false,false,true)?;
+    gpu::qualify_vertex_input(&context.guard.instance,context.physical,&context.device_guard.device,context.family,context.queue,&vs,&ps)?;
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("vertex input Vulkan validation errors".into());}
+    println!("P1 VERTEX_INPUT_QUALIFICATION=PASS validation_errors=0");
+    Ok(())
+}
 fn qualify_general_raster(root:&Path,vs:&Path,ps:&Path,ps2:&Path)->Result<()> {
     use std::io::{Cursor,Read};
     fn bounded(path:&Path)->Result<Vec<u8>>{
@@ -1021,6 +1036,7 @@ fn qualify_integer_wire(root:&Path,vs:&Path,ps:&Path,signed:bool)->Result<()>{
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [flag,vs,ps] if flag=="--vertex-input-control"=>qualify_vertex_input(Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps] if flag=="--descriptor-free-wire-control"=>qualify_descriptor_free_wire(Path::new(root),Path::new(vs),Path::new(ps)),
