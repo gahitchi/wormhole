@@ -833,6 +833,76 @@ fn qualify_retail_raster(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("V07_RETAIL_PIPELINE_CONTROL=PASS variants=6 validation_errors=0 draw=0 runtime_admitted=0");
     Ok(())
 }
+fn qualify_input_runtime(root:&Path,vs:&Path,ps:&Path)->Result<()>{
+    use std::io::Read;
+    use crate::vertex_input::{Spec,DrawRequest};
+    let read=|path:&Path|->Result<Vec<u8>>{
+        let mut bytes=Vec::new();std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("input runtime shader size".into());}Ok(bytes)
+    };
+    let parts=[read(root)?,read(vs)?,read(ps)?];
+    let mut shader=Vec::new();for p in &parts{shader.extend((p.len() as u32).to_le_bytes());}
+    for p in &parts{shader.extend(p);}
+    let spec_words:[u32;21]=[4,2,3,0,12,0,1,8,1,0,0,0,16,1,0,8,28,2,1,0,16];
+    let spec=Spec::decode(&spec_words.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
+    let mut context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},true,false,true)?;
+    let store=context.buffers.as_mut().ok_or("missing persistent store")?;
+    let result=(||->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
+        let key=gpu::RetailRasterKey::legacy(28,0);
+        let pipeline=store.retail_graphics_create_input(&shader,key,Some(spec.clone()))?;
+        let mut different=spec.clone();different.bindings[0].stride=16;
+        let other=store.retail_graphics_create_input(&shader,key,Some(different))?;
+        let image=store.image_create(8,8,28)?;let readback=store.create(256)?;
+        let vertices=store.create(60)?;let instances=store.create(24)?;let indices=store.create(16)?;
+        let mut vertex_bytes=vec![0u8;12];
+        for (x,y) in [(-1f32,-1f32),(0.,-1.),(-1.,1.),(0.,1.)]{
+            vertex_bytes.extend(x.to_le_bytes());vertex_bytes.extend(y.to_le_bytes());vertex_bytes.extend([255,0,0,255]);
+        }
+        let mut instance_bytes=vec![0u8;8];
+        for f in [0f32,0.,1.,0.]{instance_bytes.extend(f.to_le_bytes());}
+        let index_bytes=[99u16,99,0,1,2,2,1,3].into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+        store.write(vertices,0,&vertex_bytes)?;store.write(instances,0,&instance_bytes)?;store.write(indices,0,&index_bytes)?;
+        let mut wire=Vec::new();
+        for n in [image,pipeline]{wire.extend(n.to_le_bytes());}
+        for n in [6u32,2,2,0,2,0,57,0]{wire.extend(n.to_le_bytes());}
+        for n in [indices,0,16]{wire.extend(n.to_le_bytes());}
+        for (slot,resource,offset,bytes) in [(0u32,vertices,12u64,48u64),(1,instances,8,16)]{
+            wire.extend(slot.to_le_bytes());wire.extend(0u32.to_le_bytes());
+            for n in [resource,offset,bytes]{wire.extend(n.to_le_bytes());}
+        }
+        let req=DrawRequest::decode(&wire).map_err(|_|Error::Invalid)?;
+        let mut truncated=wire.clone();truncated.pop();
+        if DrawRequest::decode(&truncated).is_ok(){return Err(Error::Backend);}
+        let one=u64::from(1f32.to_bits());let clear=[1,image,0,0,one,one];let read=[2,image,readback,0,32,0];
+        store.image_batch(&[clear])?;
+        let mut bad=req.clone();bad.vertices[0].bytes=47;
+        if store.retail_input_draw(&bad).is_ok(){return Err(Error::Backend);}
+        let mut bad=req.clone();bad.pipeline=other;
+        if store.retail_input_draw(&bad).is_ok(){return Err(Error::Backend);}
+        let mut bad=req.clone();bad.first=0;
+        if store.retail_input_draw(&bad).is_ok(){return Err(Error::Backend);}
+        if store.image_batch(&[[12,image,pipeline,3,0,0]]).is_ok(){return Err(Error::Backend);}
+        store.image_batch(&[read])?;
+        if store.read(readback,0,256)?.chunks_exact(4).any(|p|p!=[0,0,255,255]){return Err(Error::Backend);}
+        store.retail_input_draw(&req)?;store.image_batch(&[read])?;
+        if !store.read(readback,0,256)?.chunks_exact(4).enumerate().all(|(i,p)|p==if i%8<4{[255,0,0,255]}else{[0,255,0,255]}){
+            return Err(Error::Backend);
+        }
+        // Non-indexed path uses the first three vertices; only require
+        // a real draw, then the indexed oracle independently checks output.
+        let mut non=req.clone();non.index=None;non.first=0;non.count=3;non.instances=1;
+        store.retail_input_draw(&non)?;
+        store.graphics_destroy(other)?;store.graphics_destroy(pipeline)?;store.image_destroy(image)?;
+        for id in [vertices,instances,indices,readback]{store.destroy(id)?;}
+        Ok(())
+    })();
+    result.map_err(|e|format!("input runtime control: {e:?}"))?;
+    drop(context.buffers.take());
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("input runtime Vulkan validation errors".into());}
+    println!("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0");
+    Ok(())
+}
 fn qualify_vertex_input(vs:&Path,ps:&Path)->Result<()>{
     use std::io::{Cursor,Read};
     let read=|path:&Path|->Result<Vec<u32>>{
@@ -1036,6 +1106,7 @@ fn qualify_integer_wire(root:&Path,vs:&Path,ps:&Path,signed:bool)->Result<()>{
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [flag,root,vs,ps] if flag=="--input-runtime-control"=>qualify_input_runtime(Path::new(root),Path::new(vs),Path::new(ps)),
         [flag,vs,ps] if flag=="--vertex-input-control"=>qualify_vertex_input(Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
