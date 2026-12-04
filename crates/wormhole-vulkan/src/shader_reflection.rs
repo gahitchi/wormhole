@@ -16,14 +16,14 @@ enum Type{Int(bool),Float,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sam
 #[derive(Default)]
 struct Decorations{set:Option<u32>,binding:Option<u32>,block:bool,buffer_block:bool,readonly:bool}
 pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
-    reflect_impl(words,model,false)
+    reflect_impl(words,model,false,None)
 }
 /// Graphics may resolve an unsized descriptor array against an explicitly
 /// finite root range. Count zero means runtime-sized, never an empty array.
 pub(crate) fn reflect_graphics(words:&[u32],model:u32)->Result<Inventory>{
-    reflect_impl(words,model,true)
+    reflect_impl(words,model,true,None)
 }
-fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool)->Result<Inventory>{
+fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool,mut variables_out:Option<&mut BTreeMap<u32,Binding>>)->Result<Inventory>{
     if words.len()<5||words.len()>262144||words[0]!=0x07230203||
         words[1]<0x00010000||words[1]>0x00010600||words[1]&0xff0000ff!=0||
         words[3]==0||words[3]>1048576||words[4]!=0{return Err("invalid resource reflection header".into());}
@@ -89,7 +89,7 @@ fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool)->Result<Inventory>{
     for (var,(pointer,storage)) in variables{
         let d=decorations.get(&var).ok_or("missing resource coordinates")?;
         let (set,binding)=(d.set.ok_or("missing descriptor set")?,d.binding.ok_or("missing descriptor binding")?);
-        if !unique.insert((set,binding)){return Err("duplicate physical descriptor coordinate".into());}
+        if !unique.insert((set,binding))&&variables_out.is_none(){return Err("duplicate physical descriptor coordinate".into());}
         let Some(&Type::Pointer(actual,mut base))=types.get(&pointer)else{return Err("missing resource pointer".into());};
         if actual!=storage{return Err("resource pointer storage mismatch".into());}
         let mut count=1u32;
@@ -135,11 +135,71 @@ fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool)->Result<Inventory>{
             },
             _=>return Err("unsupported resource descriptor type".into()),
         };
-        bindings.push(Binding{set,binding,kind,count,image});
+        let reflected=Binding{set,binding,kind,count,image};
+        if let Some(out)=variables_out.as_deref_mut(){out.insert(var,reflected);}
+        bindings.push(reflected);
     }
     bindings.sort_by_key(|b|(b.set,b.binding));
     Ok(Inventory{bindings,push_constants})
 }
+/// A stable descriptor-bank namespace for the Leonida bindless graphics
+/// ABI. Each bank must use the SAME lookup index as the original shared
+/// array. This transform does not authorize an allocation, fallback view,
+/// missing resource, or root-data mapping. A caller must supply a compatible
+/// typed image bank and independently validate the resulting SPIR-V.
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+pub(crate) struct SampledBank{pub binding:u32,pub arrayed:bool,pub scalar:u32}
+pub(crate) fn lower_graphics_sampled_banks(words:&[u32],model:u32)->Result<(Vec<u32>,Vec<SampledBank>)>{
+    if !matches!(model,0|4){return Err("sampled bank requires graphics stage".into());}
+    let mut variables=BTreeMap::new();
+    reflect_impl(words,model,true,Some(&mut variables))?;
+    let mut changes=BTreeMap::new();let mut banks=BTreeSet::new();
+    let mut occupied=BTreeSet::new();
+    for (&id,b) in &variables{
+        if b.set==0&&matches!(b.binding,0|3)&&b.kind==DescriptorKind::SampledImage&&b.count==0{
+            let shape=b.image.ok_or("missing sampled bank shape")?;
+            if shape.dim!=1||shape.depth!=0||shape.multisampled||shape.format!=0||
+                shape.arrayed!=(b.binding==3)||!(1..=3).contains(&shape.sampled_type){
+                return Err("unsupported Leonida sampled bank shape".into());
+            }
+            // Stable across independently translated stages and pipeline variants.
+            let binding=16+3*u32::from(shape.arrayed)+(shape.sampled_type-1);
+            let bank=SampledBank{binding,arrayed:shape.arrayed,scalar:shape.sampled_type};
+            if !banks.insert(bank)||!occupied.insert((0,binding)){
+                return Err("duplicate typed sampled bank".into());
+            }
+            changes.insert(id,(b.binding,binding));
+        }else if !occupied.insert((b.set,b.binding)){
+            return Err("unrelated graphics descriptor alias".into());
+        }
+    }
+    let mut lowered=words.to_vec();
+    let mut seen=BTreeSet::new();let mut i=5;
+    while i<lowered.len(){
+        let n=(lowered[i]>>16) as usize;
+        if lowered[i]&65535==71&&n==4&&lowered[i+2]==33{
+            if let Some(&(old,new))=changes.get(&lowered[i+1]){
+                if lowered[i+3]!=old||!seen.insert(lowered[i+1]){
+                    return Err("sampled bank binding decoration mismatch".into());
+                }
+                lowered[i+3]=new;
+            }
+        }
+        i+=n;
+    }
+    if seen.len()!=changes.len(){return Err("missing sampled bank binding decoration".into());}
+    // The ordinary strict reflector still rejects all unhandled aliases.
+    let mut actual=BTreeMap::new();
+    reflect_impl(&lowered,model,true,Some(&mut actual))?;
+    reflect_graphics(&lowered,model)?;
+    if actual.len()!=variables.len(){return Err("sampled bank resource count changed".into());}
+    for (id,mut original) in variables{
+        if let Some(&(_,binding))=changes.get(&id){original.binding=binding;}
+        if actual.get(&id)!=Some(&original){return Err("sampled bank changed resource semantics".into());}
+    }
+    Ok((lowered,banks.into_iter().collect()))
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;
@@ -158,6 +218,29 @@ mod tests{
             op(&mut w,59,&[ptr,var,storage]);op(&mut w,71,&[var,34,2]);op(&mut w,71,&[var,33,index as u32]);
         }
         op(&mut w,71,&[21,24]);w
+    }
+    #[test]fn lower_shared_sampled_arrays_to_stable_typed_banks(){
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[4,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,22,&[1,32]);op(&mut w,21,&[2,32,1]);op(&mut w,21,&[3,32,0]);
+        for (i,(scalar,arrayed)) in [(1,0),(2,0),(3,0),(1,1),(2,1),(3,1)].into_iter().enumerate(){
+            let at=10+4*i as u32;
+            op(&mut w,25,&[at,scalar,1,0,arrayed,0,1,0]);
+            op(&mut w,29,&[at+1,at]);op(&mut w,32,&[at+2,0,at+1]);
+            op(&mut w,59,&[at+2,at+3,0]);op(&mut w,71,&[at+3,34,0]);
+            op(&mut w,71,&[at+3,33,3*arrayed]);
+        }
+        assert!(reflect_graphics(&w,4).is_err());
+        let (out,banks)=lower_graphics_sampled_banks(&w,4).unwrap();
+        assert_eq!(banks.iter().map(|b|b.binding).collect::<Vec<_>>(),[16,17,18,19,20,21]);
+        assert_eq!(out.len(),w.len());
+        assert_eq!(out.iter().zip(&w).filter(|(a,b)|a!=b).count(),6);
+        assert!(reflect_graphics(&out,4).unwrap().bindings.iter().all(|b|b.count==0));
+        assert!(lower_graphics_sampled_banks(&w,5).is_err());
+        let mut collision=w.clone();
+        op(&mut collision,26,&[80]);op(&mut collision,32,&[81,0,80]);op(&mut collision,59,&[81,82,0]);
+        op(&mut collision,71,&[82,34,0]);op(&mut collision,71,&[82,33,16]);
+        assert!(lower_graphics_sampled_banks(&collision,4).is_err());
     }
     #[test]fn runtime_array_reflection_preserves_element_type(){
         let w=module();let mut runtime=Vec::from(&w[..5]);let mut i=5;
