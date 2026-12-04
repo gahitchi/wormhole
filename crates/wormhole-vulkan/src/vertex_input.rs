@@ -253,12 +253,12 @@ pub struct ResourceView{pub slot:u32,pub resource:u64,pub offset:u64,pub bytes:u
 pub struct IndexView{pub resource:u64,pub offset:u64,pub bytes:u64,pub dxgi:u32}
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct DrawRequest{
-    pub image:u64,pub pipeline:u64,pub count:u32,pub instances:u32,pub first:u32,pub base_vertex:i32,
+    pub image:u64,pub pipeline:u64,pub count:u32,pub instances:u32,pub first:u32,pub base_vertex:i32,pub first_instance:u32,
     pub index:Option<IndexView>,pub vertices:Vec<ResourceView>,pub roots:Vec<(usize,u64,u64)>,
 }
 impl DrawRequest{
     // Header 72 bytes: image/PSO, count/instances/first/baseVertex,
-    // vertex/root counts, index format/reserved, index resource/offset/size.
+    // vertex/root counts, index format/first instance, index resource/offset/size.
     // Vertex rows: slot/reserved/resource/offset/size. Root rows:
     // parameter/reserved/resource/offset. Exact length is mandatory.
     pub fn decode(data:&[u8])->Result<Self>{
@@ -266,9 +266,9 @@ impl DrawRequest{
         let u32at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
         let u64at=|i:usize|u64::from_le_bytes(data[i..i+8].try_into().unwrap());
         let nv=u32at(32) as usize;let nr=u32at(36) as usize;
-        if nv==0||nv>32||nr>32||data.len()!=72+32*nv+24*nr||u32at(44)!=0{return Err("input draw extent".into());}
-        let count=u32at(16);let instances=u32at(20);let first=u32at(24);let base_vertex=u32at(28) as i32;
-        if count==0||instances==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none(){
+        if nv==0||nv>32||nr>32||data.len()!=72+32*nv+24*nr{return Err("input draw extent".into());}
+        let count=u32at(16);let instances=u32at(20);let first=u32at(24);let base_vertex=u32at(28) as i32;let first_instance=u32at(44);
+        if count==0||instances==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none()||first_instance.checked_add(instances-1).is_none(){
             return Err("input draw workload".into());
         }
         let index=match u32at(40){
@@ -287,7 +287,7 @@ impl DrawRequest{
             if u32at(p+4)!=0||u32at(p)>=32{return Err("root row reserved or parameter".into());}
             roots.push((u32at(p) as usize,u64at(p+8),u64at(p+16)));
         }
-        Ok(Self{image:u64at(0),pipeline:u64at(8),count,instances,first,base_vertex,index,vertices,roots})
+        Ok(Self{image:u64at(0),pipeline:u64at(8),count,instances,first,base_vertex,first_instance,index,vertices,roots})
     }
 }
 /// Validate the actual selected indices before recording a synchronous
