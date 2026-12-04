@@ -2488,11 +2488,17 @@ static int addressed_attachment_execution(Resource *r){
        r->backing||r->retail_addressed||r->xg_addressed||
        (!retail_attachment_desc(&r->desc)&&!retail_addressed_color_desc(&r->desc)))return 0;
     uint64_t checked=r->guest_va;
-    if(retail_mapping_error(r->guest_va,r->attachment_bytes,&checked))return 0;
+    const char *reason=retail_mapping_error(r->guest_va,r->attachment_bytes,&checked);
+    if(reason){fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_REJECT reason=%s format=%u samples=%u\n",reason,
+        (unsigned)r->desc.Format,r->desc.SampleDesc.Count);return 0;}
     const uint64_t end=r->guest_va+r->attachment_bytes;
     Device *d=r->obj.parent;
     int ok=1,found=0;
     AcquireSRWLockExclusive(&d->addressed_lock);
+    /* A successful prior claim already excludes later overlapping creation
+     * under this lock. Retain the mapping check, but skip a quadratic scan
+     * across live attachments on every draw/descriptor bind. */
+    if(r->attachment_execution){ReleaseSRWLockExclusive(&d->addressed_lock);return 1;}
     for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
         if(p==r){found=1;continue;}
         const uint64_t bytes=p->xg_addressed?p->xg_bytes:p->attachment_bytes;
@@ -2504,9 +2510,9 @@ static int addressed_attachment_execution(Resource *r){
     const int first=ok&&found&&!r->attachment_execution;
     if(ok&&found)r->attachment_execution=1;
     ReleaseSRWLockExclusive(&d->addressed_lock);
-    if(first)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_OWNED format=%u samples=%u bytes=%llu\\n",
+    if(first)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_OWNED format=%u samples=%u bytes=%llu\n",
         (unsigned)r->desc.Format,r->desc.SampleDesc.Count,(unsigned long long)r->attachment_bytes);
-    if(!ok||!found)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_REJECT reason=alias_or_unregistered format=%u samples=%u\\n",
+    if(!ok||!found)fprintf(stderr,"V07 ADDRESSED_ATTACHMENT_EXECUTION_REJECT reason=alias_or_unregistered format=%u samples=%u\n",
         (unsigned)r->desc.Format,r->desc.SampleDesc.Count);
     return ok&&found;
 }

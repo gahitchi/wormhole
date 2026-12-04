@@ -386,10 +386,11 @@ def main():
     markers={
         "guest.log":("V07 RETAIL_RUNTIME_PSO_RESULT","V07 MULTI_ROOT_DRAW_RECORDED",
                      "V07 RETAIL_DRAW_RECORDED","V07 RETAIL_EXECUTE_FRAME_ACCEPT","V07 MICROTILE_PLACED",
-                     "WORMHOLE_NATIVE_UNSUPPORTED","EXCEPTION_BREAKPOINT"),
+                     "WORMHOLE_NATIVE_UNSUPPORTED","EXCEPTION_BREAKPOINT",
+                     "V07 ADDRESSED_ATTACHMENT_EXECUTION_OWNED","V07 ADDRESSED_ATTACHMENT_EXECUTION_REJECT"),
         "host.log":("V07 RETAIL_RUNTIME_PSO ","V07 RETAIL_RASTER_FAMILY_CREATED",
                     "V07 RETAIL_DRAW_COMPLETED","V07 MULTI_ROOT_DRAW_REJECT","V07 MICROTILE_NATIVE_CREATE",
-                    "V06S PRESENT PASS","Vulkan validation ERROR"),
+                    "V06S PRESENT PASS","Vulkan validation ERROR","P1 INPUT_DRAW_COMPLETED"),
     }
     counts={}
     for name,fragments in markers.items():

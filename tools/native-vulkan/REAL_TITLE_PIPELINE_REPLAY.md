@@ -109,3 +109,8 @@ The title log markers ADDRESSED_ATTACHMENT_EXECUTION_OWNED and
 ADDRESSED_ATTACHMENT_EXECUTION_REJECT distinguish
 ownership admission from actual completed draws and presents. This is a
 candidate until exercised by the original title and validated on hardware.
+
+The title observation summary now counts addressed ownership admissions,
+rejections and completed input draws separately. The exclusive claim is
+cached for the resource lifetime; subsequent use still checks the mapped
+interval but avoids scanning all other resource intervals on each draw.
