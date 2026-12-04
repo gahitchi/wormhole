@@ -2077,6 +2077,27 @@ static HRESULT WINAPI retail_pool_reset_139(List *l,Allocator *a,uintptr_t arg3,
     }
     return hr;
 }
+/* Whole-resource enhanced transitions on native-owned color images.
+ * words[0]==0 is a guest state transition; words[1]==WIRE_GLOBAL_BARRIER
+ * additionally requires a real Vulkan memory dependency at this position.
+ * Native layouts remain tracked independently and transition at use. */
+static int barrier_image_owned(const Resource *r){
+    const unsigned flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+        texture_desc(&r->desc)&&r->desc.MipLevels==1&&r->desc.DepthOrArraySize==1&&
+        (texture_host_flags(&r->desc)&flags)==flags&&!r->reserved&&!r->mapped&&
+        !r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&
+        resource_resident(r);
+}
+static int enhanced_metadata(const ImageOp *op){
+    return !op->words[0]&&op->words[1]==WIRE_GLOBAL_BARRIER&&!op->buffer&&!op->pipeline&&
+        op->before==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&op->after==D3D12_RESOURCE_STATE_RENDER_TARGET&&
+        barrier_image_owned(op->image);
+}
+static int segment_metadata_only(const List *l){
+    for(unsigned i=0;i<l->image_count;i++)if(!enhanced_metadata(&l->images[i]))return 0;
+    return 1;
+}
 static HRESULT WINAPI close_list(List *l){
     if(l->phase==CLOSED)return E_FAIL;
     if(l->phase==OPEN)l->allocator->recording=0;
@@ -2094,7 +2115,7 @@ static HRESULT WINAPI close_list(List *l){
         if(!op->heap&&op->dst&&!backing_live(op->dst))l->error=E_FAIL;
     }
     if(l->wait64_resource&&(l->wait64_position>l->ordered_count||
-       l->image_count||l->dispatch_count||!backing_live(l->wait64_resource)))l->error=E_NOTIMPL;
+       !segment_metadata_only(l)||l->dispatch_count||!backing_live(l->wait64_resource)))l->error=E_NOTIMPL;
     l->phase=CLOSED;return l->error;
 }
 static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src,uint64_t so,uint64_t n){
@@ -2895,6 +2916,66 @@ static void WINAPI clear_rtv(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,const FL
     for(unsigned i=0;i<4;i++){uint32_t bits;memcpy(&bits,&color[i],4);if(!(color[i]>=0&&color[i]<=1)){l->error=E_INVALIDARG;return;}words[i+2]=bits;}
     image_record(l,*slot,NULL,words,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
 }
+/* Slot 146 measured enhanced-barrier ABI, independent of MinGW headers.
+ * Admit only the observed native color UAV -> render target profile.
+ * Unknown sync/access/layout/range combinations remain fail-closed. */
+typedef struct { uint32_t type,count; const void *records; } WhBarrierGroup146;
+typedef struct {
+    uint32_t sync_before,sync_after,access_before,access_after,layout_before,layout_after;
+    Resource *resource; uint32_t subresources[6],flags;
+} WhTextureBarrier146;
+_Static_assert(sizeof(WhBarrierGroup146)==16&&offsetof(WhBarrierGroup146,records)==8,"slot 146 group ABI");
+_Static_assert(sizeof(WhTextureBarrier146)==64&&offsetof(WhTextureBarrier146,resource)==24&&
+    offsetof(WhTextureBarrier146,subresources)==32&&offsetof(WhTextureBarrier146,flags)==56,"slot 146 texture ABI");
+static int read_barrier146(const void *p,void *out,SIZE_T n){
+    SIZE_T got=0;
+    return p&&ReadProcessMemory(GetCurrentProcess(),p,out,n,&got)&&got==n;
+}
+static void WINAPI barrier146(List *l,UINT count,const WhBarrierGroup146 *groups){
+    if(!count)return;
+    if(!state_recording(l,0))return;
+    if(!groups||count>64){l->error=E_INVALIDARG;return;}
+    for(UINT i=0;i<count;i++){
+        WhBarrierGroup146 g={0};
+        uintptr_t gp=(uintptr_t)groups;
+        if(gp>UINTPTR_MAX-i*sizeof(g)||!read_barrier146((const void *)(gp+i*sizeof(g)),&g,sizeof(g))){
+            l->error=E_INVALIDARG;return;
+        }
+        if(g.type!=1||!g.count||g.count>64-l->image_count||!g.records){
+            l->error=E_NOTIMPL;return;
+        }
+        for(UINT j=0;j<g.count;j++){
+            WhTextureBarrier146 b={0};Obj o={0};uintptr_t bp=(uintptr_t)g.records;
+            if(bp>UINTPTR_MAX-j*sizeof(b)||!read_barrier146((const void *)(bp+j*sizeof(b)),&b,sizeof(b))){
+                l->error=E_INVALIDARG;return;
+            }
+            if(b.sync_before!=0x1000||b.sync_after!=0x40||b.access_before!=0x10||b.access_after!=8||
+                b.layout_before!=WH_BARRIER_LAYOUT_UNORDERED_ACCESS||b.layout_after!=WH_BARRIER_LAYOUT_RENDER_TARGET||
+                b.flags||b.subresources[0]!=UINT32_MAX||b.subresources[1]||b.subresources[2]||
+                b.subresources[3]||b.subresources[4]||b.subresources[5]){
+                fprintf(stderr,"V07 BARRIER146_REJECT reason=profile sync=%x,%x access=%x,%x layout=%u,%u flags=%x\n",
+                    b.sync_before,b.sync_after,b.access_before,b.access_after,b.layout_before,b.layout_after,b.flags);
+                l->error=E_NOTIMPL;return;
+            }
+            if(!read_barrier146(b.resource,&o,sizeof(o))||o.vt!=res_vt||o.refs<=0||!child(&o,l->obj.parent,RES)){
+                l->error=E_INVALIDARG;return;
+            }
+            Resource *r=b.resource;
+            if(!barrier_image_owned(r)){
+                fprintf(stderr,"V07 BARRIER146_REJECT reason=resource dim=%u format=%u flags=%x samples=%u layout=%u state=%x\n",
+                    (unsigned)r->desc.Dimension,(unsigned)r->desc.Format,(unsigned)r->desc.Flags,
+                    r->desc.SampleDesc.Count,(unsigned)r->desc.Layout,(unsigned)r->state);
+                l->error=E_NOTIMPL;return;
+            }
+            uint64_t words[6]={0,WIRE_GLOBAL_BARRIER};
+            if(!image_record(l,r,NULL,words,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_RENDER_TARGET))return;
+            static volatile LONG reports;
+            if(InterlockedIncrement(&reports)<=32)
+                fprintf(stderr,"V07 BARRIER146_RECORDED uav_to_rt=1 whole=1 format=%u state=%x\n",
+                    (unsigned)r->desc.Format,(unsigned)r->state);
+        }
+    }
+}
 static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *barriers){
     if(!count)return;
     if(!barriers||count>64){l->error=E_INVALIDARG;return;}
@@ -3037,6 +3118,8 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         ImageOp *op=&l->images[index-128];size_t k=0;
         while(k<used&&resources[k]!=op->image)k++;
         if(k==used){if(used==256)fatal("too many image resources");resources[used]=op->image;states[used++]=op->image->state;}
+        if(!op->words[0]&&op->words[1]==WIRE_GLOBAL_BARRIER&&!enhanced_metadata(op))
+            fatal("slot 146 resource ownership changed");
         if(states[k]!=op->before||(op->buffer&&(op->buffer->mapped||!resource_resident(op->buffer))))fatal("image state or mapping mismatch");
         if(op->words[0]==6){
             Resource *r=op->buffer;
@@ -3195,6 +3278,8 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             encode_ordered_write(p,c);
             if(c->dst&&c->dst->backing&&ordered_write_bytes(c)>scratch_size)scratch_size=(size_t)ordered_write_bytes(c);
         }else if(op==ORDER_GLOBAL_BARRIER)wh_put64(p,WIRE_GLOBAL_BARRIER);
+        else if(op>=128&&op<192&&op-128<l->image_count&&enhanced_metadata(&l->images[op-128]))
+            wh_put64(p,WIRE_GLOBAL_BARRIER);
         else if(op<64&&op<l->count){
             Copy *c=&l->copies[op];
             wh_put64(p,16);wh_put64(p+8,c->src->id);wh_put64(p+16,c->so);
@@ -3261,11 +3346,14 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
-    int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0;
+    int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0,segment_image_unsupported=0;
+    unsigned enhanced_count=0;
     size_t resolved_queries=0;unsigned wait_count=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
+        segment_image_unsupported|=!segment_metadata_only(l);
+        for(unsigned j=0;j<l->image_count;j++)if(enhanced_metadata(&l->images[j]))enhanced_count++;
         if(l->wait64_resource){if(!wait64_live(l))fatal("invalid slot 74 lease");wait_count++;}
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->timestamp_count;j++){
@@ -3286,20 +3374,24 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     }
     /* A transfer-only external DWORD stream publishes each write after
      * its segment retires, including repeated writes to the same address. */
-    if(virtual_dword_backing&&(total_dispatch||total_image))fatal("mixed virtual DWORD graphics/compute unsupported");
+    if(virtual_dword_backing&&(total_dispatch||segment_image_unsupported))fatal("mixed virtual DWORD graphics/compute unsupported");
     if(wait_count){
-        if(total_dispatch||total_image||external_copy)fatal("slot 74 mixed graphics/compute or external copy unsupported");
+        if(total_dispatch||segment_image_unsupported||external_copy)fatal("slot 74 mixed graphics/compute or external copy unsupported");
         preflight_timestamp_backings(count,lists);
         preflight_timestamp_copies(count,lists);
-        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers,1);
+        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers+total_image,1);
+        for(size_t k=0;k<used;k++)resources[k]->state=states[k];
+        if(enhanced_count)printf("V07 BARRIER146_COMPLETED count=%u segmented=1\n",enhanced_count);
         return;
     }
-    if(external_copy||(dword_backing&&!total_dispatch&&!total_image)){
-        if(!timestamp_backing||total_dispatch||total_image||!d->xmem_writeback)
+    if(external_copy||(dword_backing&&!total_dispatch&&!segment_image_unsupported)){
+        if(!timestamp_backing||total_dispatch||segment_image_unsupported||(external_copy&&total_image)||!d->xmem_writeback)
             fatal("XMem mixed copy unsupported");
         preflight_timestamp_backings(count,lists);
         preflight_timestamp_copies(count,lists);
-        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers,0);
+        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers+total_image,0);
+        for(size_t k=0;k<used;k++)resources[k]->state=states[k];
+        if(enhanced_count)printf("V07 BARRIER146_COMPLETED count=%u segmented=1\n",enhanced_count);
         return;
     }
     // Native-only copy/compute may share the ordered packet with external
@@ -3335,7 +3427,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(op->image->xg_addressed||(op->buffer&&(op->buffer->xg_addressed||op->buffer->retail_addressed)))external=1;
     }
     if(external){
-        if(total_dispatch||total_copy||total_timestamps)fatal("external texture/root mixed submission unsupported");
+        if(total_dispatch||total_copy||total_timestamps||enhanced_count)fatal("external texture/root mixed submission unsupported");
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("external texture queue wait failed");}
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             unsigned index=lists[i]->ordered[j];
@@ -3366,7 +3458,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     // validates all records and submits one native command buffer.
     unsigned kinds=(total_dispatch!=0)+(total_copy!=0)+(total_image!=0);
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
-    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps){
+    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
@@ -3385,7 +3477,10 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                 if(index>=l->timestamp_count)fatal("invalid timestamp order");
                 kind=ordered_write_kind(&l->timestamps[index]);
             }else kind=op==ORDER_GLOBAL_BARRIER?WIRE_GLOBAL_BARRIER:op>=128?21:op>=64?38:16;
-            if(kind==21&&!l->images[op-128].words[0])continue;
+            if(kind==21&&!l->images[op-128].words[0]){
+                if(enhanced_metadata(&l->images[op-128]))kind=WIRE_GLOBAL_BARRIER;
+                else continue;
+            }
             if(kind==38&&l->dispatches[op-64].typed)kind=79;
             else if(kind==38&&l->dispatches[op-64].pipeline->root->inline_abi)kind=42;
             if(kind!=previous){groups++;previous=kind;}
@@ -3417,6 +3512,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
         if(packet!=local)free(packet);
         if(rc)fatal("native unified batch failed");
         if(typed_count)printf("V07 RETAIL_TYPED_DISPATCH_COMPLETED count=%llu\n",(unsigned long long)typed_count);
+        if(enhanced_count)printf("V07 BARRIER146_COMPLETED count=%u segmented=0\n",enhanced_count);
         if(timestamp_backing){
             unsigned written=0,dwords=0;
             for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->timestamp_count;j++){
@@ -3838,7 +3934,7 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
             if(!child(l?&l->obj:NULL,d,LIST)||l->phase!=CLOSED||FAILED(l->error)||
                 l->generation!=l->allocator->generation||l->allocator->type!=q->type)
                 fatal("invalid deferred command list");
-            dispatch_or_image|=l->dispatch_count!=0||l->image_count!=0;
+            dispatch_or_image|=l->dispatch_count!=0||!segment_metadata_only(l);
             if(l->wait64_resource){if(!wait64_live(l))fatal("invalid deferred slot 74 lease");virtual_writes=1;}
             for(unsigned j=0;j<l->timestamp_count;j++){
                 TimestampOp *t=&l->timestamps[j];
@@ -4937,7 +5033,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
-    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,74,wait64_at);SLOT(list_vt,139,retail_pool_reset_139);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,74,wait64_at);SLOT(list_vt,146,barrier146);SLOT(list_vt,139,retail_pool_reset_139);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
