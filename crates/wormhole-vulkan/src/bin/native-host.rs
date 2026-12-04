@@ -194,6 +194,19 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=[0u32;513];let code=p::retail_graphics_table_plan(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
+        // General raster PSO: nine profile words followed by the MRT
+        // request body (one or more color slots).
+        112 if (159..=3*1024*1024+3492).contains(&b.len())=>{
+            let profile=std::array::from_fn(|i|u32_at(b,i*4));
+            let b=&b[36..];let count=u32_at(b,0) as usize;let size=u32_at(b,104) as usize;
+            if !(1..=8).contains(&count)||(size!=0&&!(108..=3084).contains(&size)){return Err(INVALID);}
+            let start=108+36*(count-1);let end=start+size;
+            if end>=b.len(){return Err(INVALID);}
+            let state=std::array::from_fn(|i|u32_at(b,4+i*4));
+            let depth=std::array::from_fn(|i|u32_at(b,48+i*4));let mut pipeline=0;
+            let code=p::retail_profile_pipeline_create(id,&b[end..],state,depth,&b[108..start],&b[start..end],profile,&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
