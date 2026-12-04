@@ -2192,7 +2192,7 @@ impl RetailRaster{
         let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
         let required=vk::FormatFeatureFlags::COLOR_ATTACHMENT|if key.blend.is_some(){vk::FormatFeatureFlags::COLOR_ATTACHMENT_BLEND}else{vk::FormatFeatureFlags::empty()};
         if !features(color_format).contains(required)||(key.depth_stencil!=0&&!features(depth_format).contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT)){
-            return Err(format!("unsupported retail attachment capabilities {key:?}"));
+            return Err(format!("unsupported retail attachment capabilities {key:?}").into());
         }
         let raster=Raster{fill:3,cull:1,counter_clockwise:true,depth_clip:key.depth_clip,depth_bias:0.,bias_clamp:0.,slope_bias:0.};
         let face=StencilFace{fail:1,depth_fail:1,pass:1,compare:8};
@@ -2386,7 +2386,7 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
             d.unmap_memory(readback.memory);result
         };
         if let Some((pixel,got))=actual.chunks_exact(4).enumerate().find(|(_,p)|*p!=expected){
-            return Err(format!("general raster readback mismatch case={index} pixel={pixel} got={got:?} expected={expected:?}"));
+            return Err(format!("general raster readback mismatch case={index} pixel={pixel} got={got:?} expected={expected:?}").into());
         }
         println!("V07 GENERAL_RASTER_DRAW PASS case={index} family={family_index} mask={} clip={} blend={} pixels=64",key.mask,key.depth_clip,key.blend.is_some());
     }
