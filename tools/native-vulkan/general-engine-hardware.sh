@@ -73,6 +73,7 @@ expected = dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_d
                 named_input_draws=1,named_input_pixels=64,named_input_negatives=3,
                 input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
                 placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
+                depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
                 validation_errors=0)
 for k, v in expected.items():
     assert r[k] == v, (k, r[k], v)
