@@ -107,6 +107,12 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         22 if b.len()==8=>result(p::wh_native_image_destroy_v2(id,u64_at(b,0)),vec![]),
         23 if (15..=3*1024*1024+12).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::wh_native_graphics_create_v2(id,b.as_ptr(),b.len(),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
         39 if (19..=3*1024*1024+16).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::wh_native_graphics_create_format_v2(id,b[4..].as_ptr(),b.len()-4,u32_at(b,0),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
+        93 if (59..=3*1024*1024+56).contains(&b.len())=>{
+            let mut pipeline=0;
+            let state=std::array::from_fn(|i|u32_at(b,i*4));
+            let code=p::retail_graphics_state_create(id,&b[44..],state,&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
