@@ -4,6 +4,16 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
+marker() {
+    python3 -B - "$1" "$2" <<'PY'
+import pathlib,sys
+p=pathlib.Path(sys.argv[1]); data=p.read_bytes()
+lines=data.decode("utf-8",errors="replace").splitlines()
+if lines.count(sys.argv[2])!=1:
+    raise SystemExit("Required exact marker missing or repeated: "+sys.argv[2])
+print(sys.argv[2])
+PY
+}
 LAB="${WH_LAB:-$HOME/leonida-lab}"
 W="$LAB/wormhole-rtx4050-integration"
 BASE=f899979bf8ca3be47387e8a993126b3fcf73c25e
@@ -97,7 +107,7 @@ WINEPREFIX="$RUN/stock-prefix" timeout 90s wineboot -u
     cd "$RUN/bridge"
     WINEPREFIX="$RUN/stock-prefix" timeout 60s wine native-control.exe --stock
 ) 2>&1 | tee "$RUN/stock.log"
-grep -Fx 'V07 WINE VM STOCK REFUSAL PASS' "$RUN/stock.log"
+marker "$RUN/stock.log" 'V07 WINE VM STOCK REFUSAL PASS'
 WINEPREFIX="$RUN/stock-prefix" timeout 45s wineserver -w
 
 export PATH="$RUN/runtime/bin:$PATH"
@@ -108,12 +118,12 @@ echo "=== PRIVATE RUNTIME ABI AND DIRECT NATIVE LIFETIME ==="
     cd "$RUN/bridge"
     timeout 60s "$WINE" native-control.exe
 ) 2>&1 | tee "$RUN/native.log"
-grep -Fx 'V07 WINE VM NATIVE PASS win32=4 native=6 process_handle=1 guards=1 leases=2 reuse=1 release=1' "$RUN/native.log"
+marker "$RUN/native.log" 'V07 WINE VM NATIVE PASS win32=4 native=6 process_handle=1 guards=1 leases=2 reuse=1 release=1'
 (
     cd "$RUN/bridge"
     timeout 60s "$WINE" bridge-probe.exe
 ) 2>&1 | tee "$RUN/bridge-probe.log"
-grep -Fx 'V07 COOPERATIVE XMEM PROBE PASS original=53 forwarded=52 passive=1 active=1 guards=1 released=1' "$RUN/bridge-probe.log"
+marker "$RUN/bridge-probe.log" 'V07 COOPERATIVE XMEM PROBE PASS original=53 forwarded=52 passive=1 active=1 guards=1 released=1'
 
 echo "=== NATIVE VULKAN GPU LIFETIME ==="
 export WORMHOLE_NATIVE_COMPUTE=1 WORMHOLE_NATIVE_XMEM_ACCESS=1 WORMHOLE_NATIVE_XMEM_WRITEBACK=1
@@ -125,7 +135,7 @@ prime-run python3 -B tools/native-vulkan/test_pe_rpc.py \
     2>&1 | tee "$RUN/qualification.log"
 timeout 45s "$SERVER" -w
 for TYPE in 0 2; do
-    grep -Fx "V07 VIRTUAL DWORD GPU PASS type=$TYPE writes=4 lists=2 busy=2 guards=1 unknown=1 released=1" "$RUN/result/guest.log"
+    marker "$RUN/result/guest.log" "V07 VIRTUAL DWORD GPU PASS type=$TYPE writes=4 lists=2 busy=2 guards=1 unknown=1 released=1"
 done
 grep -F 'V07 VIRTUAL DWORD DEFERRED PASS' "$RUN/result/guest.log"
 sha256sum "$RUN/bridge/"*.dll "$RUN/bridge/"*.exe "$RUN/native.log" "$RUN/stock.log" \
