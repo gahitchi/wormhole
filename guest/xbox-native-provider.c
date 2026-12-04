@@ -743,9 +743,22 @@ static int retail_native_color_desc(const D3D12_RESOURCE_DESC *d){
         ((d->Format==DXGI_FORMAT_A8_UNORM&&(UINT)d->Flags==0x00300001u)||
          (d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT&&(UINT)d->Flags==0x00c00001u));
 }
+/* Measured single-sample, UNKNOWN-layout native color targets. Route
+ * addressed creation through the same general image contract as slot 25;
+ * never reinterpret the Xbox address as linear pixel backing. */
+static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
+    return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+        d->Width&&d->Width<=16384&&d->Height&&d->Height<=16384&&
+        d->DepthOrArraySize==1&&d->MipLevels==1&&d->SampleDesc.Count==1&&
+        !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
+        (!d->Alignment||d->Alignment==65536)&&
+        ((d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
+         (d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT&&(UINT)d->Flags==0x00300005u));
+}
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     unsigned guest=(unsigned)desc->Flags;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     /* Reviewed R8 UNKNOWN-layout native-owned texture profile. The native
      * allocation and creation paths both consume this normalized usage. */
@@ -4250,9 +4263,24 @@ static HRESULT retail_address_texture(Device *d,uint64_t address,const D3D12_RES
 static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
     D3D12_RESOURCE_STATES state,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
-    if(!retail_attachment_desc(desc)||!retail_attachment_state(desc,state)||!retail_attachment_clear(desc,clear))return E_NOTIMPL;
+    const int generic=retail_addressed_color_desc(desc);
+    if((!generic&&!retail_attachment_desc(desc))||!retail_attachment_clear(desc,clear))return E_NOTIMPL;
+    if(generic){
+        const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if(!texture_desc(desc)||!(texture_state(state,1)||(state&&!(state&~shader))||
+            (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))))return E_NOTIMPL;
+    }else if(!retail_attachment_state(desc,state))return E_NOTIMPL;
     uint64_t bytes,align,checked=address;
-    hr=retail_msaa_requirements(d,desc,&bytes,&align);if(FAILED(hr))return hr;
+    if(generic){
+        uint8_t b[36],result[16];
+        const UINT packet=native_texture_wire(b,desc);
+        hr=status(wh_rpc_call(&d->rpc,53,b,packet,result,16));if(FAILED(hr))return hr;
+        bytes=wh_get64(result);align=wh_get64(result+8);
+        if(align<65536||(align&(align-1))||bytes%align||
+           bytes<desc->Width*desc->Height*color_texel(desc->Format))return E_FAIL;
+    }else{
+        hr=retail_msaa_requirements(d,desc,&bytes,&align);if(FAILED(hr))return hr;
+    }
     /* Xbox may place a default-aligned MSAA resource in a small alignment
      * range. Only the actual supported small requirements can authorize it. */
     D3D12_RESOURCE_DESC native=*desc;
@@ -4266,14 +4294,23 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
         if(p->attachment_addressed&&address<p->guest_va+p->attachment_bytes&&p->guest_va<address+bytes){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     }
-    uint8_t b[28],result[8];retail_msaa_wire(b,&native);
-    hr=status(wh_rpc_call(&d->rpc,74,b,sizeof(b),result,8));
+    if(generic)for(Resource *p=d->addressed_buffers;p;p=p->addressed_next){
+        if(address<p->guest_va+p->desc.Width&&p->guest_va<address+bytes){
+            ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;
+        }
+    }
+    uint8_t b[36],result[8];UINT packet;
+    if(generic)packet=native_texture_wire(b,&native);
+    else{retail_msaa_wire(b,&native);packet=28;}
+    hr=status(wh_rpc_call(&d->rpc,generic?20:74,b,packet,result,8));
     if(FAILED(hr)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->guest_va=address;
     r->attachment_addressed=1;r->attachment_bytes=bytes;
     r->heap=(D3D12_HEAP_PROPERTIES){.Type=D3D12_HEAP_TYPE_CUSTOM,.CPUPageProperty=D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,.MemoryPoolPreference=D3D12_MEMORY_POOL_L0,.CreationNodeMask=1,.VisibleNodeMask=1};
     r->addressed_next=d->addressed_attachments;d->addressed_attachments=r;
     ReleaseSRWLockExclusive(&d->addressed_lock);*out=r;
+    if(generic)fprintf(stderr,"V07 ADDRESSED_COLOR_CREATED format=%u flags=%08x state=%u bytes=%llu alignment=%llu\n",
+        (unsigned)desc->Format,(unsigned)desc->Flags,(unsigned)state,(unsigned long long)bytes,(unsigned long long)align);
     fprintf(stderr,"V07 ADDRESS_ATTACHMENT_CREATED format=%u samples=%u bytes=%llu alignment=%llu state=%u\n",(unsigned)desc->Format,desc->SampleDesc.Count,(unsigned long long)bytes,(unsigned long long)align,(unsigned)state);return S_OK;
 }
 static HRESULT retail_address_resource(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
@@ -4282,7 +4319,7 @@ static HRESULT retail_address_resource(Device *d,uint64_t address,const D3D12_RE
         fprintf(stderr,"V07 ADDRESS_1D_REJECT layout=%u format=%u reason=unverified-address-layout\n",(UINT)desc->Layout,(UINT)desc->Format);
         return E_NOTIMPL;
     }
-    if(retail_attachment_desc(desc))return retail_address_attachment(d,address,desc,state,clear,iid,out);
+    if(retail_attachment_desc(desc)||retail_addressed_color_desc(desc))return retail_address_attachment(d,address,desc,state,clear,iid,out);
     if(retail_xg_desc(desc))return retail_address_texture(d,address,desc,state,clear,iid,out);
     return retail_address_buffer(d,address,desc,state,clear,iid,out);
 }
@@ -4292,10 +4329,11 @@ static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12
     if(SUCCEEDED(hr)){
         if(initial==WH_BARRIER_LAYOUT_UNDEFINED||initial==WH_BARRIER_LAYOUT_COMMON)
             hr=retail_address_resource(d,address,desc,D3D12_RESOURCE_STATE_COMMON,clear,iid,out);
-        else if(retail_attachment_desc(desc)){
+        else if(retail_attachment_desc(desc)||retail_addressed_color_desc(desc)){
             D3D12_RESOURCE_STATES state;
             switch((UINT)initial){
             case 2:state=D3D12_RESOURCE_STATE_RENDER_TARGET;break;
+            case 3:state=retail_addressed_color_desc(desc)?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:(D3D12_RESOURCE_STATES)UINT32_MAX;break;
             case 4:state=D3D12_RESOURCE_STATE_DEPTH_WRITE;break;
             case 5:state=D3D12_RESOURCE_STATE_DEPTH_READ;break;
             case 6:state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;break;
