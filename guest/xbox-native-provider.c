@@ -42,7 +42,7 @@ enum {FRESH,OPEN,CLOSED};
 typedef void (WINAPI *Invalidate)(uint64_t,uint64_t);
 typedef void (WINAPI *SetInvalidation)(Invalidate);
 typedef struct { uint64_t base,bytes,token; } PagePool;
-struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,async_ordered,compute_enabled,xmem_writeback,xmem_access,inline_roots; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
+struct Device { Obj obj; BYTE use_descriptor_api; WhRpc rpc; Heap *heaps; SRWLOCK heap_lock; uint64_t next_descriptor; uint32_t descriptor_count; int descriptor_heaps,buffer_tables,sparse_guest,residency_enabled,texture_heaps; HMODULE xmem; SetInvalidation set_invalidation; PagePool pools[64]; uint64_t next_pool; int async_copy,async_compute,async_ordered,compute_enabled,xmem_writeback,xmem_access,inline_roots,input_assembly; WhVaIndex va_index; SRWLOCK addressed_lock; Resource *addressed_buffers,*addressed_attachments,*native_views,*dword_mirrors; unsigned dword_mirror_count; uint64_t next_va; WhFenceDomain fence_domain; Queue *blocked_queues; unsigned deferred_count; LONG closed_pool_lists[2]; WhFrameClock frames; };
 _Static_assert(offsetof(Device,use_descriptor_api)==0x18,"Xbox descriptor API selector offset");
 struct Resource { Obj obj; uint64_t id; D3D12_RESOURCE_DESC desc; D3D12_HEAP_PROPERTIES heap; D3D12_RESOURCE_STATES state; int placed,reserved,pageable,retail_addressed,xg_addressed,attachment_addressed,dword_arena; uint64_t attachment_bytes,xg_bytes; Resource *addressed_next,*view_next,*dword_next; int view_registered; uint32_t residency; MemoryHeap *placed_pool; MemoryHeap **tile_refs; uint8_t *mapped; WhBacking *backing; WhVirtualDwordLease virtual_dword; uint64_t guest_va,pool,va; WhMapping mapping; HMODULE display_module; void *display_memory; SIZE_T display_bytes; void (WINAPI *display_free)(void *,uint64_t); };
 struct MemoryHeap { Obj obj; uint64_t id; D3D12_HEAP_DESC desc; int tile_pool,image_heap; };
@@ -1276,10 +1276,18 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
        desc->Layout!=D3D12_TEXTURE_LAYOUT_ROW_MAJOR||desc->Flags!=D3D12_RESOURCE_FLAG_NONE)return E_NOTIMPL;
     if(!((heap->Type==D3D12_HEAP_TYPE_UPLOAD&&state==D3D12_RESOURCE_STATE_GENERIC_READ)||
          (heap->Type==D3D12_HEAP_TYPE_READBACK&&state==D3D12_RESOURCE_STATE_COPY_DEST)))return E_NOTIMPL;
+    /* Direct upload buffers are native-owned and now participate in the
+     * input VA index. Reserve before creating the host allocation, and
+     * leave existing non-IA and readback address semantics unchanged. */
+    int input_va=d->input_assembly&&heap->Type==D3D12_HEAP_TYPE_UPLOAD;
+    uint64_t va_bytes=(desc->Width+65535)&~UINT64_C(65535);
+    if(input_va&&(!vm_range_fits(d->next_va,va_bytes)||!wh_va_reserve(&d->va_index)))return E_OUTOFMEMORY;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     uint8_t b[8],result[8];wh_put64(b,desc->Width);
     hr=status(wh_rpc_call(&d->rpc,10,b,8,result,8));if(FAILED(hr)){free(r);return hr;}
-    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;r->pageable=d->residency_enabled;r->residency=1;*out=r;return S_OK;
+    init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;r->pageable=d->residency_enabled;r->residency=1;
+    if(input_va){r->va=d->next_va;d->next_va+=va_bytes;if(!wh_va_append(&d->va_index,r->va,r->desc.Width,r))fatal("input VA index publication failed");}
+    *out=r;return S_OK;
 }
 static uint64_t WINAPI gpu_address(Resource *r){if(r->retail_addressed||r->xg_addressed||r->attachment_addressed)return r->guest_va;if(!r->va)fatal("GPU VA unavailable for resource profile");return r->va;}
 static HRESULT retail_address_map(Resource *r,UINT sub,const D3D12_RANGE *read,void **out);
@@ -1940,7 +1948,7 @@ static int wh_raster_color_format(DXGI_FORMAT format){
 /* D3D input-layout metadata has no binding stride. Keep the semantic
  * declarations owned by the pipeline and specialize against recorded views.
  * The zero-stride template is never substituted for a bound draw. */
-static int input_enabled(void){const char *v=getenv("WORMHOLE_NATIVE_INPUT_ASSEMBLY");return v&&!strcmp(v,"1");}
+static int input_enabled(const Device *d){return d->input_assembly;}
 static int capture_input_layout(const D3D12_INPUT_LAYOUT_DESC *desc,WhInputLayout *out){
     if(!desc||!out||!desc->NumElements||desc->NumElements>32||!desc->pInputElementDescs)return 0;
     for(UINT i=0;i<desc->NumElements;i++){
@@ -1967,7 +1975,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     const D3D12_RENDER_TARGET_BLEND_DESC *blend=&p->BlendState.RenderTarget[0];
     if(p->DS.BytecodeLength||p->HS.BytecodeLength||p->GS.BytecodeLength||p->StreamOutput.NumEntries||
-       p->StreamOutput.NumStrides||(p->InputLayout.NumElements&&(!retail_raster||!input_enabled()||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||p->IBStripCutValue||p->Flags||p->CachedPSO.CachedBlobSizeInBytes||
+       p->StreamOutput.NumStrides||(p->InputLayout.NumElements&&(!retail_raster||!input_enabled(d)||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||p->IBStripCutValue||p->Flags||p->CachedPSO.CachedBlobSizeInBytes||
        p->NodeMask>1||p->NumRenderTargets!=1||
        (retail_raster?(!wh_raster_color_format(p->RTVFormats[0])||(p->DSVFormat!=0&&p->DSVFormat!=20)):
           (!retail_legacy_color(p->RTVFormats[0])||p->DSVFormat!=DXGI_FORMAT_UNKNOWN))||
@@ -3186,7 +3194,7 @@ static void WINAPI constants(List *l,UINT index,UINT count,const void *data,UINT
 }
 static void WINAPI topology(List *l,UINT type){
     if(!graphics_recording(l))return;
-    if(type!=4&&(!input_enabled()||type!=5)){l->error=E_NOTIMPL;return;}l->topology=type;
+    if(type!=4&&(!input_enabled(l->obj.parent)||type!=5)){l->error=E_NOTIMPL;return;}l->topology=type;
 }
 static void WINAPI viewport(List *l,UINT n,const D3D12_VIEWPORT *v){
     if(!graphics_recording(l))return;
@@ -3216,7 +3224,7 @@ static int input_resolve(List *l,uint64_t address,UINT bytes,UINT stride,InputBi
 }
 static void WINAPI input_vertices(List *l,UINT first,UINT count,const D3D12_VERTEX_BUFFER_VIEW *views){
     if(!graphics_recording(l))return;
-    if(!input_enabled()||first>32||count>32-first||(count&&!views)){l->error=E_INVALIDARG;return;}
+    if(!input_enabled(l->obj.parent)||first>32||count>32-first||(count&&!views)){l->error=E_INVALIDARG;return;}
     InputBinding pending[32]={0};int valid=1;
     for(UINT i=0;i<count;i++){
         D3D12_VERTEX_BUFFER_VIEW v;SIZE_T got=0;
@@ -3229,7 +3237,7 @@ static void WINAPI input_vertices(List *l,UINT first,UINT count,const D3D12_VERT
 }
 static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
     if(!graphics_recording(l))return;
-    if(!input_enabled()){l->error=E_NOTIMPL;return;}
+    if(!input_enabled(l->obj.parent)){l->error=E_NOTIMPL;return;}
     InputBinding b={0};UINT format=0;
     if(view){
         D3D12_INDEX_BUFFER_VIEW v;SIZE_T got=0;
@@ -3245,7 +3253,7 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
 static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance,int indexed){
     Pipeline *p=l->pipeline;Resource *target=l->target;
     D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
-    if(!input_enabled()||!p||!p->input||!target||!root_equal(p->root,l->root)||
+    if(!input_enabled(l->obj.parent)||!p||!p->input||!target||!root_equal(p->root,l->root)||
        !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=1||p->format!=target->desc.Format||
        p->depth_format!=DXGI_FORMAT_UNKNOWN||(l->topology!=4&&l->topology!=5)||
@@ -5902,7 +5910,7 @@ __declspec(dllexport) HRESULT WINAPI D3D12XboxCreateDevice(void *adapter,const v
     if(retail&&!wh_clzero_cpu_supported())fputs("V07 CPU_CLZERO_COMPAT installed\n",stderr);
     Device *d=calloc(1,sizeof(*d));if(!d)return E_OUTOFMEMORY;
     if(!wh_rpc_connect(&d->rpc)){free(d);return E_FAIL;}
-    uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
+    uint8_t features[4]={0};const char *graphics=getenv("WORMHOLE_NATIVE_GRAPHICS");if(graphics&&strcmp(graphics,"1")==0)features[0]=2;const char *input=getenv("WORMHOLE_NATIVE_INPUT_ASSEMBLY");d->input_assembly=(features[0]&2)&&input&&!strcmp(input,"1");if(d->input_assembly)features[0]|=32;const char *compute=getenv("WORMHOLE_NATIVE_COMPUTE");d->compute_enabled=compute&&strcmp(compute,"1")==0;if(d->compute_enabled)features[0]|=16;const char *inline_roots=getenv("WORMHOLE_NATIVE_INLINE_ROOTS");d->inline_roots=d->compute_enabled&&inline_roots&&strcmp(inline_roots,"1")==0;d->next_va=UINT64_C(0x100000000);const char *sparse=getenv("WORMHOLE_NATIVE_XBOX_SPARSE");d->sparse_guest=sparse&&strcmp(sparse,"1")==0;const char *residency=getenv("WORMHOLE_NATIVE_RESIDENCY");d->residency_enabled=!d->compute_enabled&&residency&&strcmp(residency,"1")==0;const char *textures=getenv("WORMHOLE_NATIVE_TEXTURE_HEAPS");d->texture_heaps=textures&&strcmp(textures,"1")==0;hr=status(wh_rpc_call(&d->rpc,1,features,4,NULL,0));
     if(FAILED(hr)){wh_rpc_disconnect(&d->rpc);free(d);return hr;}
     if (retail) {
         d->use_descriptor_api=1;
