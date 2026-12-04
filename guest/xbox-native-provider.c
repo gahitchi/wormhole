@@ -729,6 +729,24 @@ static int texture_float_plane(const D3D12_RESOURCE_DESC *d){
         d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&d->Width&&d->Width<=4096&&d->Height&&
         d->Width*d->Height<=4096&&(!d->Flags||d->Flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
 }
+/* General native-owned sampled/storage texture contract.
+ * Typed format recognition is independent of dimensions. Do not mask
+ * unknown Xbox flag bits or reinterpret explicit guest tiled layouts. The
+ * shared host requirement/create paths validate actual device capabilities.
+ * Shader dispatch admission remains independent from resource creation. */
+static int texture_native_sampled_storage_plane(const D3D12_RESOURCE_DESC *d){
+    unsigned bytes,components;
+    if(!d||d->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
+       !d->Width||d->Width>16384||!d->Height||d->Height>16384||
+       d->DepthOrArraySize!=1||d->MipLevels!=1||
+       d->SampleDesc.Count!=1||d->SampleDesc.Quality||
+       d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
+       (d->Alignment&&d->Alignment!=65536)||
+       !retail_typed_format(d->Format,&bytes,&components))return 0;
+    const unsigned flags=(unsigned)d->Flags;
+    return (flags==0||flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&
+        !(flags==D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+}
 static int texture_alignment(const D3D12_RESOURCE_DESC *desc){
     return !desc->Alignment||desc->Alignment==65536||(desc->Alignment==4096&&retail_small_rgba(desc));
 }
@@ -741,7 +759,7 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
-    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)){
+    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)||texture_native_sampled_storage_plane(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         return (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
                ((state&~shader)==0&&!(desc->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
@@ -796,6 +814,7 @@ static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
 static int texture_flags(const D3D12_RESOURCE_DESC *desc){
     const unsigned supported=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS|D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     unsigned native=texture_host_flags(desc);
+    if(texture_native_sampled_storage_plane(desc))return 1;
     if(!retail_legacy_color(desc->Format)&&!retail_small_rgba(desc)&&!texture_float_plane(desc))return 0;
     return !(native&~supported)&&native!=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
 }
