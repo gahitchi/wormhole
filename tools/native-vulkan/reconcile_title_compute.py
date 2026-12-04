@@ -171,10 +171,71 @@ def evidence_matches(evidence,kind,space,register,offset):
             p==[(ty,space,register,register)] and
             sum(v[0]==cls and v[2]==register for v in used)==1)
 
+def singleton_uniform_block(module,space,binding):
+    """Independently verify one scalar DWORD, directly in a Uniform Block."""
+    require(len(module)>=20 and len(module)%4==0,"SPIR-V word extent")
+    words=struct.unpack("<"+"I"*(len(module)//4),module)
+    require(words[0]==0x07230203 and 0<words[3]<=1048576,"SPIR-V header")
+    scalars=set();structs={};pointers={};variables={};sets={};binds={};blocks=set()
+    offsets={};other_members=set();i=5
+    def add(d,key,value):
+        require(key not in d,"duplicate singleton layout record")
+        d[key]=value
+    while i<len(words):
+        n,op=words[i]>>16,words[i]&65535
+        require(0<n<=len(words)-i,"SPIR-V instruction extent")
+        w=words[i:i+n]
+        if (op==21 and n==4 and w[2]==32 and w[3]<=1) or (op==22 and n==3 and w[2]==32):
+            scalars.add(w[1])
+        elif op==30 and n==3:add(structs,w[1],w[2])
+        elif op==32 and n==4 and w[2]==2:add(pointers,w[1],w[3])
+        elif op==59 and n==4 and w[3]==2:add(variables,w[2],w[1])
+        elif op==71 and n==4 and w[2] in (33,34):add(binds if w[2]==33 else sets,w[1],w[3])
+        elif op==71 and n==3 and w[2]==2:blocks.add(w[1])
+        elif op==72 and n==5 and w[3]==35:add(offsets,(w[1],w[2]),w[4])
+        elif op==72 and n>=4:other_members.add(w[1])
+        elif op in (73,74,75):return False
+        i+=n
+    match=[p for v,p in variables.items() if sets.get(v)==space and binds.get(v)==binding]
+    if len(match)!=1:return False
+    block=pointers.get(match[0])
+    return (block in blocks and structs.get(block) in scalars and block not in other_members and
+            {k:v for k,v in offsets.items() if k[0]==block}=={(block,0):0})
+
+def inline_constant_matches(evidence,space,register):
+    users,used,psv=evidence
+    return ([v for v in users if v[0]==0 and v[3]==register]==[(0,0,1,register,0x105)] and
+            [v for v in used if v[0]==2 and v[2]==register]==[(2,0,register,0,0x10504)] and
+            [v for v in psv if v[0]==2 and v[2]<=register<=v[3]]==[(2,space,register,register)])
+
+def derive_inline_profile(entry):
+    _,root,shader,module,bindings=entry
+    info=root_inventory(root);params=info["parameters"]
+    if info["flags"]!=0 or len(params)!=2 or params[0]["kind"]!=0 or params[1]["kind"]!=1:
+        return None
+    if any(p["visibility"]!=0 for p in params) or params[1]["words"]!=1:return None
+    p=params[1];space,register=p["space"],p["register"]
+    coordinate=(space,2048+register,2)
+    if coordinate not in bindings:return None
+    evidence=original_physical_evidence(shader)
+    if not inline_constant_matches(evidence,space,register) or not singleton_uniform_block(module,space,2048+register):
+        return None
+    physical=[]
+    for s,b,k in bindings:
+        if k==3 or (s,b,k)==coordinate:continue
+        r=b%1024
+        slots=[offset for offset in range(0,1024,32) if evidence_matches(evidence,k,s,r,offset)]
+        require(len(slots)==1,"inline table mapping not unique")
+        require(any(v["parameter"]==0 and v["space"]==s and v["kind"]==k for v in info["ranges"]),
+                "inline table class/space absent")
+        physical.append(dict(set=s,register=r,kind=k,normalized_binding=b,byte_offset=slots[0]))
+    require(bool(physical),"inline profile requires physical table")
+    return expected_masks(physical)+[1,0]
+
 def check_physical_map(entry,row):
     _,root,shader,_,bindings=entry
     physical=row["physical_resources"]
-    if physical is None:return "absent"
+    if physical is None:return "inline_constant_corroborated" if derive_inline_profile(entry) is not None else "absent"
     require(isinstance(physical,list) and len(physical)<=32,"physical resource count")
     root_info=root_inventory(root)
     if root_info["flags"]!=0 or len(root_info["parameters"])!=1 or root_info["parameters"][0]["kind"]!=0 or root_info["parameters"][0]["visibility"]!=0:
@@ -219,7 +280,7 @@ def expected_masks(physical):
         masks[k]|=bit
     return masks
 
-def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,*,attach_manifest=True):
+def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,*,attach_manifest=True,strict_profile=False):
     """Actual captured PSO create + query + destroy only; no dispatch or fabricated resources."""
     host=host.resolve(strict=True)
     require(host.is_file() and host.stat().st_size<=128*MAX_BLOB,"invalid native host")
@@ -274,6 +335,14 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,
                                         "invalid native descriptor masks")
                                 result["masks"]=masks
                                 if "expected_masks" in row:result["mask_match"]=masks==row["expected_masks"]
+                            if strict_profile and attach_manifest:
+                                profile_code,profile_data=call(sock,115,handle)
+                                result["profile_status"]=profile_code
+                                if profile_code==0:
+                                    require(len(profile_data)==20,"invalid native dispatch profile extent")
+                                    profile=list(struct.unpack("<5I",profile_data))
+                                    result["dispatch_profile"]=profile
+                                    result["profile_match"]=profile==row.get("expected_dispatch_profile") and code==0 and profile[:3]==masks
                             require(call(sock,37,handle)==(0,b""),"pipeline cleanup failed")
                         require(call(sock,2)==(0,b""),"native session close failed")
                     proc.wait(timeout=60)
@@ -299,6 +368,8 @@ def gpu_plan_replay(host,host_sha,device,package_raw,manifest_raw,wire,rows,out,
                 typed_plan_available=sum(r["plan_status"]==0 for r in confirmed),
                 exact_mask_matches=sum(r["mask_match"] is True for r in confirmed),
                 mask_mismatches=sum(r["mask_match"] is False for r in confirmed),
+                dispatch_profile_matches=sum(r.get("profile_match") is True for r in confirmed),
+                dispatch_profile_mismatches=sum(r.get("profile_match") is False for r in confirmed),
                 creation_rejections=dict(Counter(str(r["creation_status"]) for r in confirmed if r["creation_status"] not in (0,None))),
                 manifest_attached=attach_manifest,
                 plan_rejections=dict(Counter(str(r["plan_status"]) for r in confirmed if r["plan_status"] not in (0,None))),
@@ -347,6 +418,7 @@ def main():
     p.add_argument("--host",type=Path,help="optional exact previously qualified physical native host")
     p.add_argument("--expect-host-sha")
     p.add_argument("--device",default="10de:28e1")
+    p.add_argument("--require-all-plans",action="store_true",help="require exact independently predicted RPC 115 profiles for every captured compute request")
     p.add_argument("--creation-baseline",action="store_true",help="also replay exact captured creation without optional binding manifest")
     a=p.parse_args()
     os.umask(0o077)
@@ -358,6 +430,7 @@ def main():
     require(isinstance(manifest,list) and len(manifest)==len(entries),"binding manifest inventory")
     requests,operations,wire=actual_requests(a.capture)
     require((a.host is None)==(a.expect_host_sha is None),"host and expected hash must be paired")
+    require(not a.require_all_plans or a.host is not None,"strict profile qualification requires a host")
     metadata=metadata_by_shader(json.loads(private_read(a.corpus_receipt,64*MAX_BLOB)))
     out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
     rows=[];status=Counter();maps=Counter();matched=set();manifest_status=Counter();reasons=Counter()
@@ -393,6 +466,10 @@ def main():
                 row["physical_map"]=check_physical_map(entry,manifest[i])
                 if row["physical_map"] in ("recorded_map_consistent","compact_table_corroborated"):
                     row["expected_masks"]=expected_masks(manifest[i]["physical_resources"])
+                    row["expected_dispatch_profile"]=row["expected_masks"]+[0,0]
+                elif row["physical_map"]=="inline_constant_corroborated":
+                    row["expected_dispatch_profile"]=derive_inline_profile(entry)
+                    row["expected_masks"]=row["expected_dispatch_profile"][:3]
             except (RuntimeError,ValueError,TypeError,KeyError,struct.error,zlib.error) as e:
                 row["physical_map"]="rejected"
                 row["physical_reason"]=str(e)[:200] if isinstance(e,RuntimeError) else type(e).__name__
@@ -435,12 +512,17 @@ def main():
         if a.creation_baseline:
             baseline=out/"creation-baseline";baseline.mkdir(mode=0o700)
             report["creation_only_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,baseline,attach_manifest=False)
-        report["physical_plan_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,out)
+        report["physical_plan_replay"]=gpu_plan_replay(a.host,a.expect_host_sha,a.device,raw,manifest_raw,wire,rows,out,strict_profile=a.require_all_plans)
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     summary={k:v for k,v in report.items() if k!="entries"}
     for field in ("physical_plan_replay","creation_only_replay"):
         if field in summary:summary[field]={k:v for k,v in summary[field].items() if k!="results"}
     print(json.dumps(summary,indent=2))
+    if a.require_all_plans:
+        replay=report["physical_plan_replay"]
+        if not (len(wire)>0 and replay["typed_plan_available"]==replay["exact_mask_matches"]==
+                replay["dispatch_profile_matches"]==len(wire) and replay["dispatch_profile_mismatches"]==0):
+            return 1
     return 0 if len(matched)==len(requests) and status["exact_identity_and_module_validated"]==len(requests) and manifest_status["identity_consistent"]==len(requests) and not maps["rejected"] and not maps["identity_unresolved"] and (a.host is None or report["physical_plan_replay"]["creation_verified"]==report["physical_plan_replay"]["eligible_requests"]==len(wire)) else 1
 
 def self_test():
@@ -466,6 +548,20 @@ def self_test():
     require(not evidence_matches(evidence,0,0,10,0),"wrong register space")
     require(not evidence_matches((evidence[0]*2,evidence[1],evidence[2]),0,1,10,0),"ambiguous user-data record")
     print("V07 PHYSICAL_COMPUTE_EVIDENCE_CONTRACT PASS")
+    inline=([(0,0,1,37,0x105)],[(2,0,37,0,0x10504)],[(2,0,37,37)])
+    require(inline_constant_matches(inline,0,37),"inline metadata contract")
+    require(not inline_constant_matches(inline,1,37),"wrong inline space")
+    require(not inline_constant_matches((inline[0]*2,inline[1],inline[2]),0,37),"duplicate inline metadata")
+    words=[0x07230203,0x00010500,0,100,0]
+    def op(code,*args):words.extend([((len(args)+1)<<16)|code,*args])
+    op(21,1,32,0);op(30,4,1);op(71,4,2);op(72,4,0,35,0)
+    op(32,5,2,4);op(59,5,6,2);op(71,6,34,0);op(71,6,33,2085)
+    module=struct.pack("<"+"I"*len(words),*words)
+    require(singleton_uniform_block(module,0,2085),"scalar inline block")
+    require(not singleton_uniform_block(module,1,2085),"wrong uniform coordinate")
+    op(72,4,0,24)
+    require(not singleton_uniform_block(struct.pack("<"+"I"*len(words),*words),0,2085),"unsupported member decoration")
+    print("V07 INLINE_DISPATCH_PROFILE_CONTRACT PASS")
 
 if __name__=="__main__":
     if sys.argv[1:]==["--self-test"]:self_test()
