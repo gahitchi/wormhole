@@ -55,3 +55,32 @@ established by retaining the authorized title-run logs locally, not merely by
 the presence of a capture file. A successful replay is a pipeline admission
 result, not proof of correct translation or gameplay. Failed requests can be
 replayed without relaunching the title once their exact data has been retained.
+
+## Offline corpus analysis of original shaders
+
+The corpus analyzer accepts captured requests, existing local WHPSO packages,
+or the original shader container files extracted during previous title
+observations. It does not need another game run or a physical GPU. Supply the
+local pinned Leonida checkout and, for XDAT, the previously built pinned
+TuxBox decoder with its build receipt.
+
+```sh
+python3 tools/native-vulkan/qualify_title_shader_corpus.py \
+  --source /absolute/path/to/local/leonida \
+  --xdat-helper /absolute/path/to/native-xdat-inspect \
+  --xdat-receipt /absolute/path/to/build-receipt.json \
+  --capture /absolute/path/to/private-pipeline-captures/session-PID \
+  --out /absolute/path/to/new/private-corpus-analysis \
+  --translate
+```
+
+Alternatively use repeated `--shader vs=/path/to/original-vs.dxbc` and
+`--shader ps=/path/to/original-ps.dxbc`, or `--package /path/to/local.whpso`.
+Use `--expect-sha SHA256` to enforce previously recorded title identities.
+The tool deduplicates byte-identical stage inputs, validates complete ISA
+encoding coverage, and reports decoder/translator failure families. Both wave
+sizes are probed only when metadata does not establish one. Optional
+`--mcpu gfx1013` and `--mcpu gfx1030` are separate diagnostic probes, not
+proof that a target architecture or ABI is correct. Valid SPIR-V is not
+equivalent to a verified title shader; no module is admitted automatically.
+Temporary copies of original bytes, ISA, listings and modules are removed.

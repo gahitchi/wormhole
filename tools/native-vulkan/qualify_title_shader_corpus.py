@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Inspect and optionally translate original local title shader bytes.
+
+The decoder and translator are pinned. No generated shader, guessed root
+mapping, fallback instruction, or package admission is produced by this tool.
+"""
+import argparse
+from collections import Counter
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+
+from replay_title_pipelines import load, shader_parts, describe_container, word, require
+from qualify_leonida_compiler import PIN, TREE, TRANSLATOR, export
+from build_xdat_helper import PIN as XPIN, TREE as XTREE, DXBC as XDXBC
+
+MAX_BLOB = 1024*1024
+MAX_CORPUS = 256*1024*1024
+ROLE_STAGE = {"vs":1,"ps":0,"cs":5}
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+def bounded(path,limit):
+    with path.open("rb") as f:
+        data=f.read(limit+1)
+    require(0<len(data)<=limit,"input size exceeded")
+    return data
+
+def split(data,count):
+    require(len(data)>=4*count,"truncated package directory")
+    lengths=struct.unpack_from("<"+"I"*count,data)
+    require(all(0<n<=MAX_BLOB for n in lengths) and 4*count+sum(lengths)==len(data),
+            "package extent mismatch")
+    at=4*count
+    out=[]
+    for n in lengths:
+        out.append(data[at:at+n]);at+=n
+    return out
+
+def package_shaders(path):
+    raw=bounded(path,6*MAX_BLOB+32)
+    if raw.startswith(b"WHPSO1\0\0"):
+        parts=split(raw[8:],5)
+    elif raw.startswith(b"WHPSO2\0\0"):
+        parts=split(raw[8:],6)
+    elif raw.startswith(b"WHCPSO1\0"):
+        parts=split(raw[8:],3)
+        return [("cs",parts[1])]
+    else:
+        raise RuntimeError("unsupported exact local shader package")
+    return list(zip(("vs","ps"),parts[1:3]))
+
+def chunks(blob):
+    describe_container(blob)  # validates entire DXBC directory
+    require(blob.startswith(b"DXBC"),"not a DXBC container")
+    out={}
+    for i in range(word(blob,28)):
+        at=word(blob,32+4*i)
+        tag=blob[at:at+4]
+        require(tag not in out,"duplicate DXBC part")
+        out[tag]=blob[at+8:at+8+word(blob,at+4)]
+    return out
+
+def fspx(blob):
+    require(len(blob)>=16 and blob[:4]==b"FSPX" and word(blob,4)==1 and word(blob,12)==len(blob),
+            "invalid FSPX envelope")
+    count=word(blob,8)
+    floor=16+count*16
+    require(0<count<=4096 and floor<=len(blob),"FSPX directory")
+    ranges=[];code=config=None
+    for i in range(count):
+        kind,start,n,_=struct.unpack_from("<4I",blob,16+16*i)
+        require(start+n<=len(blob),"FSPX section bounds")
+        if n:
+            require(start>=floor,"FSPX overlaps directory")
+            ranges.append((start,start+n))
+        if kind==6:
+            require(code is None and n and n%4==0,"FSPX executable section")
+            code=blob[start:start+n]
+        elif kind==0:
+            require(config is None and n>=28,"FSPX configuration")
+            config=struct.unpack_from("<7I",blob,start)
+    ranges.sort()
+    require(all(a[1]<=b[0] for a,b in zip(ranges,ranges[1:])) and code is not None,
+            "overlapping or absent FSPX code")
+    return code,config
+
+def explicit_wave(parts):
+    psv=parts.get(b"PSV0")
+    if psv is None or len(psv)<28:
+        return None
+    size=word(psv,0)
+    if size<24 or size+4>len(psv):
+        return None
+    lo,hi=word(psv,20),word(psv,24)
+    return lo if lo==hi and lo in (32,64) else None
+
+def helper_identity(helper,receipt_path):
+    require(helper is not None and receipt_path is not None,"XDAT needs the pinned local helper and receipt")
+    receipt=json.loads(bounded(receipt_path,1024*1024))
+    require((receipt.get("pin"),receipt.get("tree"),receipt.get("dxbc_tree"))==(XPIN,XTREE,XDXBC),
+            "XDAT helper source mismatch")
+    require(digest(bounded(helper,64*1024*1024))==receipt.get("binary_sha256"),"XDAT helper binary mismatch")
+    return receipt["binary_sha256"]
+
+def variants(role,blob,temp,args):
+    if blob.startswith(b"FSPX"):
+        require(role=="cs","bare FSPX graphics stage is not independently identified")
+        code,cfg=fspx(blob)
+        require(cfg is not None,"bare compute FSPX lacks launch state")
+        return [(code,32 if cfg[4]&(1<<20) else 64,dict(container="FSPX",variant=0))]
+    p=chunks(blob)
+    w=explicit_wave(p)
+    dxil=p.get(b"DXIL",b"")
+    if len(dxil)>=28 and dxil[8:12]==b"DXIL":
+        require(word(dxil,0)>>16==ROLE_STAGE[role],"shader stage mismatch")
+    if len(dxil)>=28 and dxil[24:28]==b"XDAT":
+        binary_hash=helper_identity(args.xdat_helper,args.xdat_receipt)
+        src=temp/"input.dxbc";src.write_bytes(blob)
+        target=temp/"decoded"
+        proc=subprocess.run([str(args.xdat_helper),str(src),str(target)],stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,timeout=60)
+        require(proc.returncode==0,"pinned XDAT container decoder rejected input")
+        manifest=json.loads(bounded(target/"manifest.json",1024*1024))
+        require(manifest.get("stage")==ROLE_STAGE[role] and 0<len(manifest.get("variants",[]))<=128,
+                "XDAT stage or variant mismatch")
+        out=[]
+        for i,v in enumerate(manifest["variants"]):
+            require(v.get("index")==i,"XDAT variant index mismatch")
+            code=bounded(target/f"{i}.isa.bin",MAX_BLOB)
+            require(len(code)==v["isa_bytes"] and len(code)%4==0,"XDAT exact ISA extent")
+            out.append((code,w,dict(container="XDAT",variant=i,layout=v["layout"],slot=v["slot"],
+                                    isa_bytes=v["isa_bytes"],data_bytes=v["data_bytes"],
+                                    helper_sha256=binary_hash)))
+        return out
+    native=[p[tag] for tag in (b"FSPX",b"ACCC") if tag in p and p[tag].startswith(b"FSPX")]
+    require(len(native)==1,"no unique supported native code section")
+    code,cfg=fspx(native[0])
+    if role=="cs" and cfg is not None:
+        cw=32 if cfg[4]&(1<<20) else 64
+        require(w is None or w==cw,"conflicting compute wave metadata")
+        w=cw
+    return [(code,w,dict(container="FSPX",variant=0))]
+
+PROBE = r"""import json,pathlib,re,sys
+sys.path.insert(0,sys.argv[1])
+import rdna2_decode
+raw=pathlib.Path(sys.argv[2]).read_bytes()
+listing,invalid=rdna2_decode.disasm_bytes(raw,mcpu=sys.argv[3],wave32=sys.argv[4]=="32")
+enc=re.findall(r"encoding:\s*\[([^]]+)\]",listing)
+actual=bytes(int(x.strip(),16) for item in enc for x in item.split(","))
+prefix=0
+for a,b in zip(actual,raw):
+    if a!=b:break
+    prefix+=1
+n=invalid if isinstance(invalid,int) else len(invalid)
+exact=not invalid and bool(listing.strip()) and actual==raw
+if exact:pathlib.Path(sys.argv[5]).write_text(listing)
+print(json.dumps(dict(exact=exact,invalid_count=n,encoded_bytes=len(actual),matching_prefix_bytes=prefix,instructions=len(enc))))"""
+
+def probe(upstream,code,mcpu,wave,work):
+    src=work/"code.bin";src.write_bytes(code)
+    listing=work/"exact.s"
+    proc=subprocess.run([sys.executable,"-I","-B","-c",PROBE,str(upstream/"tools"),str(src),
+                         mcpu,str(wave),str(listing)],stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=60)
+    if proc.returncode:
+        return dict(exact=False,failure="decoder_process_rejected"),None
+    report=json.loads(proc.stdout)
+    if report["exact"]:
+        require(listing.is_file(),"decoder exact result omitted listing")
+        return report,listing
+    report["failure"]="invalid_instruction" if report["invalid_count"] else "encoding_coverage_mismatch"
+    return report,None
+
+def translate(upstream,role,blob,listing,wave,work):
+    # This is the actual pinned translator on the exact decoded listing. Its
+    # resulting ABI is reported, not silently mapped to a different root ABI.
+    src=work/"inputs";src.mkdir();dis=src/"disasm";dis.mkdir();meta=src/"fspx";meta.mkdir()
+    name=role+"_actual"
+    (dis/(name+".s")).write_bytes(bounded(listing,8*MAX_BLOB))
+    (src/(name+".dxbc")).write_bytes(blob)
+    (meta/(name+".json")).write_text(json.dumps({"wave32":wave==32}))
+    out=work/"modules"
+    proc=subprocess.run([sys.executable,"-I",str(upstream/"tools/rdna2spirv.py"),str(dis),
+                         "--out",str(out),"--wave64-emulate","--wave64-graphics","error",
+                         "--assembler","python","--pc-tail-ubo"],
+                         stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=180)
+    if proc.returncode or not (out/"index.json").is_file():
+        return dict(translated=False,failure="translator_process_rejected")
+    index=json.loads(bounded(out/"index.json",4*MAX_BLOB))
+    m=index.get(name,{})
+    mod=out/(name+".spv")
+    if m.get("error") or not mod.is_file():
+        return dict(translated=False,failure="translator_instruction_or_abi_rejected")
+    module=bounded(mod,MAX_BLOB)
+    if m.get("src_sha256")!=digest(bounded(listing,8*MAX_BLOB)) or m.get("stage")!=role or m.get("wave64")!=(wave==64):
+        return dict(translated=False,failure="translator_identity_or_stage_mismatch")
+    val=subprocess.run(["spirv-val","--target-env","vulkan1.3",str(mod)],stdout=subprocess.PIPE,
+                       stderr=subprocess.PIPE,timeout=30)
+    return dict(translated=True,spirv_valid=val.returncode==0,module_sha256=digest(module),
+                push_constant_bytes=m.get("push_constant_bytes"),pc_tail=m.get("pc_tail"),
+                bindings=m.get("bindings"),features=m.get("features"),
+                runtime_admitted=False,semantic_equivalence_verified=False)
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--source",type=Path,required=True,help="local Leonida checkout containing pinned compiler")
+    p.add_argument("--xdat-helper",type=Path)
+    p.add_argument("--xdat-receipt",type=Path)
+    p.add_argument("--capture",type=Path,action="append",default=[])
+    p.add_argument("--package",type=Path,action="append",default=[])
+    p.add_argument("--shader",action="append",default=[],help="vs=PATH, ps=PATH or cs=PATH to original title container")
+    p.add_argument("--expect-sha",action="append",default=[],help="require a particular original container SHA-256 in corpus")
+    p.add_argument("--mcpu",action="append",choices=("gfx1010","gfx1013","gfx1030"))
+    p.add_argument("--translate",action="store_true",help="also try exact decoded graphics variants; never admit to runtime")
+    p.add_argument("--limit",type=int,default=128)
+    p.add_argument("--out",type=Path,required=True)
+    a=p.parse_args()
+    require(1<=a.limit<=4096,"invalid corpus limit")
+    require(a.capture or a.package or a.shader,"no original local shader inputs")
+    a.source=a.source.resolve(strict=True)
+    if a.xdat_helper is not None:a.xdat_helper=a.xdat_helper.resolve(strict=True)
+    if a.xdat_receipt is not None:a.xdat_receipt=a.xdat_receipt.resolve(strict=True)
+    os.umask(0o077)
+    corpus={}
+    used=0
+    def add(role,blob):
+        nonlocal used
+        if role=="root":return
+        require(role in ROLE_STAGE and 0<len(blob)<=MAX_BLOB,"invalid original shader role or size")
+        key=(role,digest(blob))
+        if key not in corpus:
+            used+=len(blob)
+            require(used<=MAX_CORPUS and len(corpus)<4096,"corpus budget")
+            corpus[key]=blob
+    for path in a.shader:
+        role,source=path.split("=",1)
+        add(role,bounded(Path(source),MAX_BLOB))
+    for path in a.package:
+        for role,blob in package_shaders(path):add(role,blob)
+    for capture in a.capture:
+        require(capture.is_dir() and not capture.stat().st_mode&0o077,"capture must be private")
+        records=sorted(capture.glob("*.whpc"))
+        require(0<len(records)<=4096 and sum(f.lstat().st_size for f in records)<=MAX_CORPUS,"capture budget")
+        for record in records:
+            _,_,op,body=load(record)
+            for role,blob in shader_parts(op,body):add(role,blob)
+    require(corpus,"no original shader blobs")
+    require(all(re.fullmatch(r"[a-f0-9]{64}",h) and h in {k[1] for k in corpus} for h in a.expect_sha),
+            "expected original shader identity absent")
+    out=a.out.resolve();out.mkdir(mode=0o700,exist_ok=False)
+    rows=[];families=Counter()
+    with tempfile.TemporaryDirectory(prefix="wh-title-corpus-",dir=out) as name:
+        work=Path(name);upstream=work/"upstream"
+        export(a.source,upstream)
+        for i,((role,sha),blob) in enumerate(sorted(corpus.items())[:a.limit]):
+            row=dict(role=role,container_sha256=sha,container_bytes=len(blob),attempts=[])
+            target=work/str(i);target.mkdir()
+            try:
+                extracted=variants(role,blob,target,a)
+                for code,w,meta in extracted:
+                    for mcpu in a.mcpu or ["gfx1030"]:
+                        for wave in (w,) if w is not None else (32,64):
+                            d=target/f"{meta['variant']}-{mcpu}-{wave}";d.mkdir()
+                            attempt=dict(**meta,isa_sha256=digest(code),wave=wave,wave_explicit=w is not None,mcpu=mcpu)
+                            try:
+                                result,listing=probe(upstream,code,mcpu,wave,d)
+                                attempt.update(result)
+                                if listing and a.translate and role in ("vs","ps"):
+                                    attempt["translation"]=translate(upstream,role,blob,listing,wave,d)
+                            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
+                                attempt.update(exact=False,failure="decoder_or_translator_error",error_type=type(exc).__name__)
+                            if attempt.get("failure"):families[attempt["failure"]]+=1
+                            if attempt.get("translation",{}).get("failure"):families[attempt["translation"]["failure"]]+=1
+                            row["attempts"].append(attempt)
+            except (OSError,ValueError,RuntimeError,subprocess.TimeoutExpired) as exc:
+                row["failure"]="container_decode_rejected";row["error"]=str(exc);families[row["failure"]]+=1
+            rows.append(row)
+            print(json.dumps(row,separators=(",",":")),flush=True)
+            # Do not keep multiple proprietary ISA/listing/module copies.
+            import shutil
+            shutil.rmtree(target)
+    attempts=[a for row in rows for a in row["attempts"]]
+    report=dict(scope="original_local_shader_corpus_analysis",compiler_pin=PIN,compiler_tree=TREE,
+                translator_blob=TRANSLATOR,source_provenance="local_inputs_not_independently_authenticated_as_retail",
+                unique_shaders=len(corpus),processed=len(rows),unprocessed=len(corpus)-len(rows),
+                exact_decode_attempts=sum(a.get("exact",False) for a in attempts),
+                validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
+                failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
+                gameplay_verified=False,shaders=rows)
+    (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
+    print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
+    return 0 if all(not r.get("failure") and any(a.get("exact") for a in r["attempts"]) for r in rows) and len(rows)==len(corpus) else 1
+
+if __name__=="__main__":
+    raise SystemExit(main())
