@@ -766,9 +766,30 @@ fn qualify_retail_raster(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     println!("V07_RETAIL_PIPELINE_CONTROL=PASS variants=6 validation_errors=0 draw=0 runtime_admitted=0");
     Ok(())
 }
+fn qualify_general_raster(root:&Path,vs:&Path,ps:&Path,ps2:&Path)->Result<()> {
+    use std::io::{Cursor,Read};
+    fn bounded(path:&Path)->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("general raster module size limit".into());}
+        Ok(bytes)
+    }
+    let root=bounded(root)?;
+    let vs=ash::util::read_spv(&mut Cursor::new(bounded(vs)?))?;
+    let ps=ash::util::read_spv(&mut Cursor::new(bounded(ps)?))?;
+    let ps2=ash::util::read_spv(&mut Cursor::new(bounded(ps2)?))?;
+    let context=Context::new_profile_retail(Requirements{graphics:true,..Requirements::default()},false,false,true)?;
+    let props=unsafe{context.guard.instance.get_physical_device_properties(context.physical)};
+    println!("V07 GENERAL_RASTER_DEVICE vendor={:04x} device={:04x} type={:?}",props.vendor_id,props.device_id,props.device_type);
+    gpu::qualify_general_raster(&context.guard.instance,context.physical,&context.device_guard.device,context.family,context.queue,&root,&vs,&ps,&ps2)?;
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("general raster Vulkan validation errors".into());}
+    println!("V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0");
+    Ok(())
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
         [flag,root,vs,ps] if flag=="--retail-raster-pipelines"=>qualify_retail_raster(Path::new(root),Path::new(vs),Path::new(ps)),
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),
@@ -821,7 +842,7 @@ fn run() -> Result<()> {
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--retail-raster-pipelines ROOT VS PS | --command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--general-raster-control ROOT VS PS PS2 | --retail-raster-pipelines ROOT VS PS | --command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 pub fn cli_main() {
