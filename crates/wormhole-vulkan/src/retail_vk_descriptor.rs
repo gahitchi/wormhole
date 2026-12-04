@@ -43,6 +43,81 @@ impl Counts {
     }
 }
 
+/// Materialize canonical graphics descriptor declarations into Vulkan layout
+/// bindings, with aggregate and per-stage limits checked before driver calls.
+/// Only VS/PS are enabled by the current graphics pipeline profile.
+pub(crate) fn graphics_layout_bindings(plan:&[crate::rootsig::DescriptorBinding],l:&vk::PhysicalDeviceLimits)
+    ->std::result::Result<Vec<Vec<vk::DescriptorSetLayoutBinding<'static>>>,String>{
+    use crate::rootsig::DescriptorKind::*;
+    let set_count=plan.iter().map(|b|b.set).max().map_or(0,|n|n.saturating_add(1));
+    if set_count>32||set_count>l.max_bound_descriptor_sets||plan.len()>128{
+        return Err("graphics descriptor set limit".into());
+    }
+    let mut sets=vec![Vec::new();set_count as usize];
+    let mut total=[0u32;5];let mut stage=[[0u32;5];2];
+    let mut seen=std::collections::BTreeSet::new();
+    for b in plan{
+        if b.stages==0||b.stages&!((1<<1)|(1<<5))!=0||!seen.insert((b.set,b.binding)){
+            return Err("invalid graphics descriptor stages or duplicate binding".into());
+        }
+        let (i,ty)=match b.kind{
+            ConstantBuffer=>(0,vk::DescriptorType::UNIFORM_BUFFER),
+            ReadBuffer|WriteBuffer=>(1,vk::DescriptorType::STORAGE_BUFFER),
+            SampledImage=>(2,vk::DescriptorType::SAMPLED_IMAGE),
+            StorageImage=>(3,vk::DescriptorType::STORAGE_IMAGE),
+            Sampler=>(4,vk::DescriptorType::SAMPLER),
+        };
+        total[i]+=1;
+        let mut flags=vk::ShaderStageFlags::empty();
+        for (index,bit,flag) in [(0,1<<1,vk::ShaderStageFlags::VERTEX),(1,1<<5,vk::ShaderStageFlags::FRAGMENT)]{
+            if b.stages&bit!=0{stage[index][i]+=1;flags|=flag;}
+        }
+        sets[b.set as usize].push(vk::DescriptorSetLayoutBinding::default().binding(b.binding)
+            .descriptor_type(ty).descriptor_count(1).stage_flags(flags));
+    }
+    let max_total=[l.max_descriptor_set_uniform_buffers,l.max_descriptor_set_storage_buffers,
+        l.max_descriptor_set_sampled_images,l.max_descriptor_set_storage_images,l.max_descriptor_set_samplers];
+    let max_stage=[l.max_per_stage_descriptor_uniform_buffers,l.max_per_stage_descriptor_storage_buffers,
+        l.max_per_stage_descriptor_sampled_images,l.max_per_stage_descriptor_storage_images,l.max_per_stage_descriptor_samplers];
+    if (0..5).any(|i|total[i]>max_total[i])||stage.iter().any(|s|
+        (0..5).any(|i|s[i]>max_stage[i])||s[..4].iter().sum::<u32>()>l.max_per_stage_resources){
+        return Err("graphics descriptor device limits".into());
+    }
+    for set in &mut sets{set.sort_by_key(|b|b.binding);}
+    Ok(sets)
+}
+
+#[cfg(test)]
+mod graphics_layout_tests{
+    use super::*;
+    use crate::rootsig::{DescriptorBinding,DescriptorKind,BindingLocation};
+    fn binding(set:u32,binding:u32,kind:DescriptorKind,stages:u32)->DescriptorBinding{
+        DescriptorBinding{set,binding,kind,space:set,register:binding,
+            source:BindingLocation::Address{parameter:0,flags:0},stages}
+    }
+    #[test]fn graphics_layout_sparse_sets_and_shared_counts(){
+        use DescriptorKind::*;
+        let mut l=vk::PhysicalDeviceLimits::default();
+        l.max_bound_descriptor_sets=4;l.max_per_stage_resources=2;
+        l.max_descriptor_set_storage_buffers=2;l.max_per_stage_descriptor_storage_buffers=2;
+        l.max_descriptor_set_uniform_buffers=1;l.max_per_stage_descriptor_uniform_buffers=1;
+        let p=[binding(3,8,ReadBuffer,(1<<1)|(1<<5)),binding(1,7,ConstantBuffer,1<<1),
+            binding(3,9,WriteBuffer,1<<5)];
+        let sets=graphics_layout_bindings(&p,&l).unwrap();
+        assert_eq!(sets.len(),4);assert!(sets[0].is_empty()&&sets[2].is_empty());
+        assert_eq!(sets[3][0].stage_flags,vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT);
+        assert_eq!(sets[1][0].descriptor_type,vk::DescriptorType::UNIFORM_BUFFER);
+        l.max_per_stage_descriptor_storage_buffers=1;
+        assert!(graphics_layout_bindings(&p,&l).is_err());
+        l.max_per_stage_descriptor_storage_buffers=2;l.max_per_stage_resources=1;
+        assert!(graphics_layout_bindings(&p,&l).is_err());
+        l.max_per_stage_resources=2;l.max_descriptor_set_storage_buffers=1;
+        assert!(graphics_layout_bindings(&p,&l).is_err());
+        l.max_descriptor_set_storage_buffers=2;l.max_bound_descriptor_sets=3;
+        assert!(graphics_layout_bindings(&p,&l).is_err());
+    }
+}
+
 /// The native buffer offset is relative to the actual VkBuffer, not its memory
 /// allocation. For a suballocation, base is the offset of the logical resource.
 #[derive(Clone,Copy,Debug)]
