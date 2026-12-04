@@ -674,6 +674,7 @@ pub(crate) struct Store{
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cbs:Vec<vk::CommandBuffer>,progress:TimelineProgress,copy_policy:CopyPolicy,
+    retired_buffers:VecDeque<(u64,Buffer)>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -757,10 +758,10 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,retired_buffers:VecDeque::new(),live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.retired_buffers.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -775,7 +776,7 @@ impl Store{
             logical=logical.checked_add(bytes).ok_or(Error::Backend)?;Ok(())
         };
         if let Some(arena)=&self.arena{charge(arena.backing.heap,arena.backing.allocated)?;}
-        for b in self.live.values(){add_logical(b.size)?;charge(b.heap,b.allocated)?;}
+        for b in self.live.values().chain(self.retired_buffers.iter().map(|(_,b)|b)){add_logical(b.size)?;charge(b.heap,b.allocated)?;}
         for &(_,_,_,slot) in self.table_snapshots.values(){add_logical(slot.size)?;}
         let mut evicted=0u64;
         for bytes in self.evicted.values(){
@@ -1432,14 +1433,25 @@ impl Store{
             let actual=unsafe{self.device.get_semaphore_counter_value(self.timeline)?};
             if actual>last{return Err(Error::Backend);}
             self.progress.retire_through(actual)?;
+            self.collect_retired_buffers()?;
             if self.progress.completed.is_some_and(|done|done>=ticket){return Ok(());}
         }
         unsafe{self.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&[self.timeline]).values(&[ticket]),30_000_000_000)?;}
-        self.progress.retire_through(ticket)
+        self.progress.retire_through(ticket)?;
+        self.collect_retired_buffers()
+    }
+    fn collect_retired_buffers(&mut self)->Result<()>{
+        let done=self.progress.completed.unwrap_or(0);
+        while self.retired_buffers.front().is_some_and(|(ticket,_)|*ticket<=done){
+            let (_,b)=self.retired_buffers.pop_front().ok_or(Error::Backend)?;
+            self.logical=self.logical.checked_sub(b.size).ok_or(Error::Backend)?;
+            self.release_physical_buffer(b);
+        }
+        Ok(())
     }
     pub(crate) fn drain(&mut self)->Result<()>{
         if let Some(ticket)=self.progress.pending{self.wait_through(ticket)?;}
-        Ok(())
+        self.collect_retired_buffers()
     }
     // A separate batch backend uses this semaphore only after draining.
     // Re-observe the actual counter on the next persistent operation.
@@ -3452,6 +3464,25 @@ impl Store{
         self.destroy(r)?;self.destroy(s)?;self.destroy(v)?;
         Ok(())
     }
+    /// Direct owned transfer buffers can invalidate the public handle
+    /// immediately while retaining memory until the last issued ticket.
+    /// GPU-addressable, aliased or other objects retain their old wait path.
+    pub(crate) fn retire_buffer(&mut self,id:u64)->Result<()>{
+        if self.heaps.contains_key(&id)||self.blas.contains_key(&id){return Err(Error::Invalid);}
+        if let Some(ticket)=self.progress.pending{
+            if !self.bda&&self.live.get(&id).is_some_and(|b|b.arena_slot.is_none()&&b.address==0){
+                self.retired_buffers.try_reserve(1).map_err(|_|Error::Limit)?;
+                let b=self.live.remove(&id).ok_or(Error::Backend)?;
+                self.residency_refs.remove(&id);
+                self.retired_buffers.push_back((ticket,b));
+                println!("CORE BUFFER_DEFERRED_RETIRE id={id} ticket={ticket}");
+                return Ok(());
+            }
+        }
+        if !self.live.contains_key(&id)&&!self.evicted.contains_key(&id){return Err(Error::Invalid);}
+        self.drain()?;
+        self.destroy(id)
+    }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
         if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
@@ -3483,6 +3514,7 @@ impl Drop for Store{
             for i in self.images.values(){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
+            for (_,b) in &self.retired_buffers{b.free_owned(&self.device);}
             for b in self.sparse.values(){
                 self.device.destroy_buffer(b.handle,None);
                 for page in b.pages.values(){if let SparsePage::Owned(memory)=page{self.device.free_memory(*memory,None);}}
@@ -4049,5 +4081,38 @@ mod timestamp_execution_controls{
             Ok(())
         }).unwrap();
         context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod core_retirement_tests{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn core_deferred_buffer_retirement_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (src,dst)=context.buffer_op(|s|{
+            let src=s.create(64)?;let dst=s.create(64)?;
+            s.write(src,0,&[0x5a;64])?;
+            Ok((src,dst))
+        }).unwrap();
+        let ticket=context.copy_async_op(&[[src,0,dst,0,64]]).unwrap();
+        context.retire_buffer(src).unwrap();
+        context.metadata_op(|s|{
+            assert_eq!(s.retired_buffers.len(),1);
+            assert_eq!(s.logical,128);
+            assert!(s.range(src,0,4).is_err());
+            s.audit_memory_accounting()
+        }).unwrap();
+        assert!(context.retire_buffer(src).is_err());
+        context.wait_ticket(ticket).unwrap();
+        context.buffer_op(|s|{
+            assert!(s.retired_buffers.is_empty());
+            assert_eq!(s.logical,64);
+            assert_eq!(s.read(dst,0,64)?,vec![0x5a;64]);
+            s.destroy(dst)
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1");
     }
 }

@@ -654,8 +654,22 @@ impl Context {
         }
         result
     }
-    // Only async copies use this entry: no CPU access, destruction, sparse
-    // mutation, or resource allocation is permitted before GPU retirement.
+    pub(crate) fn retire_buffer(&mut self,id:u64)->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
+        if self.failed{return Err(Error::Backend);}
+        let result=(||{
+            let buffers=self.buffers.as_mut().ok_or(Error::Backend)?;
+            let result=buffers.retire_buffer(id);
+            if !matches!(&result,Err(Error::Backend)){buffers.audit_memory_accounting()?;}
+            result
+        })();
+        if matches!(&result,Err(Error::Backend))||self.errors.load(Ordering::Relaxed)!=0{
+            self.failed=true;return Err(Error::Backend);
+        }
+        result
+    }
+    // Async work retains memory until ticket retirement. Ordinary CPU
+    // access, sparse mutation and allocation still use the draining path.
     pub(crate) fn copy_async_op(&mut self,items:&[[u64;5]])->std::result::Result<u64,crate::persistent::Error>{
         use crate::persistent::Error;
         if self.failed{return Err(Error::Backend);}

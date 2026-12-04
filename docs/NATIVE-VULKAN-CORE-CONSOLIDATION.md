@@ -24,3 +24,17 @@ replace the D3D12 backend or authorize any new shader semantics.
   structured telemetry and end-to-end software plus physical qualification.
 
 This is an implementation checkpoint, not a declaration of full core closure.
+
+## Second increment
+- Session initialization is also off the registry lock; an opening capacity
+  reservation survives until publication or failure. A poisoned session can
+  be closed without enabling subsequent execution.
+- Optional host-local driver pipeline cache, keyed by vendor, device, driver
+  and pipeline cache UUID, with a validated bounded header and atomic write.
+  Set WORMHOLE_NATIVE_PIPELINE_CACHE_DIR to an existing absolute private
+  directory. Concurrent writers publish whole files; last writer wins.
+- Direct non-BDA owned buffers can retire asynchronously: handle invalidation
+  is immediate, memory remains charged until actual timeline completion.
+  Addressable/aliased resources still use synchronous safe retirement.
+- Added real software Vulkan deferred-retirement and cold/warm driver cache
+  controls, plus a CPU cache identity/corruption test. Qualification pending.

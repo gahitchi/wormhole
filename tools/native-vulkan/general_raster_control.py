@@ -243,6 +243,20 @@ void main() { color=vec4(1,0,0,1); }
     (empty/"render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
         raise RuntimeError("descriptor-free runtime graphics control failed")
+    # Cold/warm driver cache in independent processes. Real Vulkan cache
+    # bytes, not a mock; each run must independently reproduce the image.
+    disk = empty / "driver-cache"
+    disk.mkdir()
+    env["WORMHOLE_NATIVE_PIPELINE_CACHE_DIR"] = str(disk.resolve())
+    for attempt in ("cold","warm"):
+        result = subprocess.run([host,"--descriptor-free-wire-control",str(root),str(vs),str(ps)],
+                                stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+        (empty/(attempt+"-cache-render.log")).write_text(result.stdout)
+        print(result.stdout,end="",flush=True)
+        marker = "CORE PIPELINE_CACHE_MISS" if attempt=="cold" else "CORE PIPELINE_CACHE_HIT bytes="
+        if (result.returncode or marker not in result.stdout or "CORE PIPELINE_CACHE_SAVED bytes=" not in result.stdout
+                or "G07 DESCRIPTOR_FREE_WIRE PASS" not in result.stdout):
+            raise RuntimeError("driver cache control failed: "+attempt)
     if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3 or wire_draws != 3:
         raise RuntimeError("incomplete matrix")
     if (jit_draws, jit_negatives) != (6, 1):

@@ -230,7 +230,17 @@ pub extern "C" fn wh_native_buffer_copy_v2(id:u64,src:u64,so:u64,dst:u64,doff:u6
 }
 #[no_mangle]
 pub extern "C" fn wh_native_buffer_destroy_v2(id:u64,buffer:u64)->i32{
-    status(||buffer_call(id,|s|s.destroy(buffer)))
+    status(||{
+        use crate::persistent::Error;
+        let slot=session_slot(id)?;
+        let mut guard=slot.lock().map_err(|_|PANIC)?;
+        let session=guard.as_mut().ok_or(INVALID)?;
+        if session.failed{return Err(BACKEND);}
+        match session.context.retire_buffer(buffer){
+            Ok(())=>Ok(()),Err(Error::Invalid)=>Err(INVALID),Err(Error::Limit)=>Err(SIZE),
+            Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
+        }
+    })
 }
 
 /// # Safety

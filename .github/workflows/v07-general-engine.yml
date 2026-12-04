@@ -62,6 +62,8 @@ jobs:
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib generic_projected_mip_vulkan -- --ignored --nocapture | tee /tmp/wh-projected-mip.log
           grep -E '^G05 PROJECTED_MIP_CONTROL PASS cases=3 subresources=30 pixels=[0-9]+$' /tmp/wh-projected-mip.log
           set -o pipefail
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_deferred_buffer_retirement_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement.log
+          grep -Fx "CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1" /tmp/wh-core-retirement.log
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan | tee /tmp/wh-general-raster.log
           python3 -c 'import json; r=json.load(open("/tmp/wh-general-raster/receipt.json")); assert r["scope"]=="synthetic_vulkan_raster_matrix"; assert [(c["space"],c["register"]) for c in r["coordinates"]]==[(3,0),(1,7),(0,19)]; assert all(c["draws"]==7 and c["pixels"]==448 and c["validation_errors"]==0 for c in r["coordinates"]); assert (r["draws"],r["pixels"],r["negatives"],r["validation_errors"])==(21,1344,2,0); assert (r["shared_srv_draws"],r["access_negatives"])==(3,2); assert (r["mixed_draws"],r["mixed_pixels"],r["mixed_missing_rejections"],r["additional_control_draws"],r["additional_control_pixels"])==(3,192,3,21,1344); assert (r["wire_draws"],r["wire_pixels"],r["wire_negatives"])==(3,192,18); assert (r["ordered_draws"],r["ordered_pixels"],r["ordered_split_rejections"])==(3,192,3); assert (r["jit_draws"],r["jit_pixels"],r["jit_negatives"],r["jit_translation_verified"])==(6,384,1,False); assert (r["descriptor_free_draws"],r["descriptor_free_pixels"],r["descriptor_free_negatives"])==(1,64,2); print("RASTER_RECEIPT_VERIFIED")'
       - name: Evidence
@@ -83,5 +85,6 @@ jobs:
             /tmp/wh-packed-5551.log
             /tmp/wh-mip-plane.log
             /tmp/wh-projected-mip.log
+            /tmp/wh-core-retirement.log
           if-no-files-found: warn
           retention-days: 7
