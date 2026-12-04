@@ -181,6 +181,15 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let end=56+8*count;
             result(p::retail_dynamic_draw(id,u64_at(b,0),u32_at(b,8),&b[56..end],&b[16..56],&b[end..]),vec![])
         },
+        // Descriptor table draw extends the dynamic state packet with
+        // a finite set of logical table rows. All counts precede payloads.
+        110 if (132..=7100).contains(&b.len())=>{
+            let count=u32_at(b,12) as usize;let rows=u32_at(b,56) as usize;
+            if count>7||rows>128{return Err(INVALID);}
+            let start=60+8*count;let end=start+40*rows;
+            if end+72>b.len(){return Err(INVALID);}
+            result(p::retail_table_draw(id,u64_at(b,0),u32_at(b,8),&b[60..start],&b[16..56],&b[start..end],&b[end..]),vec![])
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
