@@ -32,7 +32,7 @@ impl TypedLayout {
             return Err("invalid XG geometry".into());
         }
         let flags=match self.layout{
-            256|257|258 if self.flags&!0x0030_0004==0&&!(self.flags&4!=0&&self.format==29)=>self.flags,
+            256|257|258 if self.flags&!0x0030_0004==0&&!(self.flags&4!=0&&matches!(self.format,29|67))=>self.flags,
             261 if matches!(self.flags,0|0x0030_0000)=>0,
             _=>return Err("unsupported typed XG layout/flags".into()),
         };
@@ -135,7 +135,7 @@ impl LinearDesc {
     pub(crate) fn plan(self)->Result<LinearBacking>{
         let Self{dimension,width,height,layers,mips,format,flags,requested}=self;
         let f=crate::retail_format::by_dxgi(format).ok_or("linear format")?;
-        if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && format==29)
+        if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && matches!(format,29|67))
             || !matches!(requested,0|256|4096|65536) {
             return Err("unsupported linear usage or alignment".into());
         }

@@ -4,7 +4,7 @@
 use ash::vk;
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct Typed { pub dxgi:u32, pub vk:vk::Format, pub bytes:u32 }
-pub(crate) const FORMATS:[Typed;37]=[
+pub(crate) const FORMATS:[Typed;38]=[
     Typed{dxgi:2,vk:vk::Format::R32G32B32A32_SFLOAT,bytes:16},
     Typed{dxgi:3,vk:vk::Format::R32G32B32A32_UINT,bytes:16},
     Typed{dxgi:4,vk:vk::Format::R32G32B32A32_SINT,bytes:16},
@@ -42,6 +42,8 @@ pub(crate) const FORMATS:[Typed;37]=[
     Typed{dxgi:62,vk:vk::Format::R8_UINT,bytes:1},
     Typed{dxgi:63,vk:vk::Format::R8_SNORM,bytes:1},
     Typed{dxgi:64,vk:vk::Format::R8_SINT,bytes:1},
+    // Shared-exponent RGB has no alpha channel and is sampled-only.
+    Typed{dxgi:67,vk:vk::Format::E5B9G9R9_UFLOAT_PACK32,bytes:4},
 ];
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.iter().copied().find(|f|f.dxgi==dxgi)}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
@@ -56,7 +58,7 @@ pub(crate) fn float_color(dxgi:u32)->bool{
 pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     -> Option<(vk::ImageUsageFlags,vk::FormatFeatureFlags)> {
     let f=by_dxgi(dxgi)?;
-    if width==0||height==0||flags&!13!=0||flags==8{return None;}
+    if width==0||height==0||flags&!13!=0||flags==8||(dxgi==67&&flags!=0){return None;}
     if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
     if flags&1!=0&&!float_color(dxgi){return None;}
     let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
@@ -93,7 +95,7 @@ mod tests {
                 assert!(p.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST));
                 assert!(!u.intersects(vk::ImageUsageFlags::STORAGE|vk::ImageUsageFlags::COLOR_ATTACHMENT));
                 let storage=native_plane_usage(f.dxgi,4,w,h);
-                if f.dxgi==29{assert!(storage.is_none());}else{
+                if matches!(f.dxgi,29|67){assert!(storage.is_none());}else{
                     let (u,p)=storage.unwrap();
                     assert!(u.contains(vk::ImageUsageFlags::SAMPLED|vk::ImageUsageFlags::STORAGE));
                     assert!(p.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE|vk::FormatFeatureFlags::STORAGE_IMAGE));
@@ -126,6 +128,8 @@ mod tests {
             assert!(f.single_tile(1,1));assert!(!f.single_tile(65,1));}
         assert_eq!(by_dxgi(30).unwrap().vk,vk::Format::R8G8B8A8_UINT);
         assert_eq!(by_dxgi(29).unwrap().vk,vk::Format::R8G8B8A8_SRGB);
+        assert_eq!(by_dxgi(67).unwrap().vk,vk::Format::E5B9G9R9_UFLOAT_PACK32);
+        assert_eq!(by_dxgi(67).unwrap().bytes,4);
         assert!(by_dxgi(27).is_none());assert!(by_dxgi(55).is_none());
     }
 }

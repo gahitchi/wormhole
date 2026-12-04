@@ -600,6 +600,8 @@ static unsigned retail_typed_format(DXGI_FORMAT format,unsigned *bytes,unsigned 
     case 62: *bytes=1;*components=1;return 5;
     case 63: *bytes=1;*components=1;return 2;
     case 64: *bytes=1;*components=1;return 6;
+    /* GFX10 IMG_FORMAT_5_9_9_9_FLOAT (Mesa gfx10-rsrc.json). */
+    case 67: *bytes=4;*components=3;return 132;
     default: *bytes=0;*components=0;return 0;
     }
 }
@@ -636,7 +638,7 @@ static int retail_linear_desc(const D3D12_RESOURCE_DESC *d){
     unsigned bytes,channels;
     if(!d||(UINT)d->Layout!=256||!d->Width||d->Width>16384||!d->Height||d->Height>16384||
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||((UINT)d->Flags&~0x00300004u)||
-       ((d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)||
+       ((d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP))||
        (d->Alignment&&d->Alignment!=256&&d->Alignment!=4096&&d->Alignment!=65536)||
        !retail_typed_format(d->Format,&bytes,&channels))return 0;
     if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D)
@@ -695,7 +697,7 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
     if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
     if(layout<256||layout>258)return 0;
     return (!d->Alignment||d->Alignment==256)&&!(flags&~0x00300004u)&&
-        !((flags&4u)&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+        !((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP));
 }
 static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!typed_xg_query_desc(desc))return E_NOTIMPL;
@@ -774,7 +776,7 @@ static int texture_line_desc(const D3D12_RESOURCE_DESC *d){
        !retail_typed_format(d->Format,&bytes,&channels))return 0;
     const UINT flags=(UINT)d->Flags;
     if(flags!=0&&flags!=0x00300000u&&flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)return 0;
-    if((flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)return 0;
+    if((flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP))return 0;
     return !d->Alignment||d->Alignment==65536||(d->Alignment==4096&&d->Width*bytes*d->DepthOrArraySize<=65536);
 }
 /* Small native planes used by the reflected float image-table profile. */
@@ -799,7 +801,7 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
        (d->Alignment&&d->Alignment!=65536)||
        !retail_typed_format(d->Format,&bytes,&components))return 0;
     const unsigned flags=(unsigned)d->Flags;
-    if((flags&~13u)||flags==8u||((flags&4u)&&d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB))return 0;
+    if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
         /* Float/normalized clear values use the Vulkan float clear union.
          * Integer RTs require a separate typed clear conversion. */
@@ -5136,6 +5138,11 @@ static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape
             0x80000000u|((shape->Height-1)<<14)|(w>>2),(kind<<28)|(last<<16)|select,
             shape->DepthOrArraySize-1u,0x80400000u|(last<<4),0,0};
         store_retail_view(d,70,desc->view.ViewDimension,shape->Format,1,dst,record);return;
+    }
+    if(shape&&desc&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")&&desc->view.Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP){
+        fprintf(stderr,"V07 PACKED_HDR_ADDRESS_SRV dim=%u width=%llu height=%u layers=%u mips=%u format=%u layout=%u flags=%08x alignment=%llu view_dim=%u mapping=%u\n",
+            (UINT)shape->Dimension,(unsigned long long)shape->Width,shape->Height,(UINT)shape->DepthOrArraySize,(UINT)shape->MipLevels,(UINT)shape->Format,(UINT)shape->Layout,(UINT)shape->Flags,(unsigned long long)shape->Alignment,(UINT)desc->view.ViewDimension,desc->view.Shader4ComponentMapping);
+        fflush(stderr);
     }
     unsigned element_bytes,components;
     if(desc&&(desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2D||desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE3D||desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2DARRAY||desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURECUBE||desc->view.ViewDimension==D3D12_SRV_DIMENSION_TEXTURECUBEARRAY)&&

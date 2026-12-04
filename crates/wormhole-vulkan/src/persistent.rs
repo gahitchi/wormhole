@@ -1625,7 +1625,7 @@ impl Store{
         let mips=dimension.mips();
         if line && (height!=1 || samples!=1 || mips==0 || mips>u32::BITS-width.leading_zeros()
             || !matches!(flags,Some(0|4)) || crate::retail_format::by_dxgi(dxgi).is_none()
-            || (dxgi==29 && flags==Some(4))) { return Err(Error::Invalid); }
+            || (matches!(dxgi,29|67) && flags==Some(4))) { return Err(Error::Invalid); }
         let sample_flags=Self::image_sample_flags(samples)?;
         if matches!(flags,Some(2)|Some(10)){
             let (format,texel)=Self::depth_format(dxgi).ok_or(Error::Invalid)?;
@@ -1651,6 +1651,7 @@ impl Store{
         let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
         let flags=flags.unwrap_or(1|8);
+        if dxgi==67&&flags!=0{return Err(Error::Invalid);}
         if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
         let general_plane=if dimension==Plane&&layers==1&&samples==1{
             crate::retail_format::native_plane_usage(dxgi,flags,width,height)

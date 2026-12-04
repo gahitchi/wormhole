@@ -97,6 +97,7 @@ pub(crate) fn retail_color_encoding(dxgi:u32)->Option<(u32,u32)>{
         62=>(5,1),
         63=>(2,1),
         64=>(6,1),
+        67=>(132,3), // GFX10 IMG_FORMAT_5_9_9_9_FLOAT.
         65=>(1,1), // A8: GFX10 8_UNORM, physical X is logical alpha.
         24=>(50,4),26=>(36,3),87=>(56,4),91=>(130,4),_=>return None,
     })
@@ -334,6 +335,8 @@ mod retail_native_view_tests{
         assert!(retail_view_selectors(0x1fff,[4,5,6,7]).is_err());
         assert_eq!(retail_view_selectors(5768,[4,0,0,1]).unwrap(),[4,0,0,1]);
         assert_eq!(retail_color_encoding(65),Some((1,1)));
+        assert_eq!(retail_color_encoding(67),Some((132,3)));
+        assert_eq!(retail_view_selectors(5768,[4,5,6,1]).unwrap(),[4,5,6,1]);
         assert_eq!(retail_view_selectors(5768,[0,0,0,4]).unwrap(),[0,0,0,4]);
         assert_eq!(retail_view_selectors(5768,[0,0,0,7]).unwrap(),[0,0,0,7]);
         // A caller can select alpha into any logical output or use constants.
