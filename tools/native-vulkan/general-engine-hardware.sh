@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Synthetic hardware acceptance only; never launches or modifies a retail title.
+set -euo pipefail
+if [[ $# -lt 1 || $# -gt 2 || ! $1 =~ ^[[:xdigit:]]{4}:[[:xdigit:]]{4}$ ]]; then
+    echo "usage: bash $0 VENDOR:DEVICE [new-output-directory]" >&2
+    exit 2
+fi
+device="${1,,}"
+repo="$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
+revision="$(git -C "$repo" rev-parse HEAD)"
+if [[ -n "$(git -C "$repo" status --porcelain --untracked-files=no)" ]]; then
+    echo "tracked working tree is dirty; use a clean checkout" >&2
+    exit 2
+fi
+for tool in git rustup cargo python3 glslangValidator spirv-val vulkaninfo sha256sum x86_64-w64-mingw32-gcc; do
+    command -v "$tool" >/dev/null || { echo "missing tool: $tool" >&2; exit 2; }
+done
+if [[ $# == 2 ]]; then
+    mkdir -- "$2"
+    out="$(realpath "$2")"
+else
+    out="$(mktemp -d "$HOME/wormhole-general-hardware.XXXXXXXX")"
+fi
+echo "OUTPUT=$out"
+exec > >(tee "$out/qualification.log") 2>&1
+trap 'rc=$?; printf "QUALIFICATION_EXIT=%s\n" "$rc"; exit "$rc"' EXIT
+# Deliberately clear experimental launch-only controls and forced software ICD.
+while IFS= read -r name; do unset "$name"; done < <(compgen -v | grep '^WORMHOLE_' || true)
+unset VK_DRIVER_FILES VK_ICD_FILENAMES
+export WORMHOLE_REQUIRE_DEVICE_ID="$device"
+printf 'REVISION=%s\nDEVICE=%s\n' "$revision" "$device" | tee "$out/identity.txt"
+uname -a
+rustup run 1.85.1 rustc --version
+vulkaninfo --summary > "$out/vulkaninfo.txt" 2>&1
+cd "$repo"
+export CARGO_TARGET_DIR="$out/target"
+cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib
+cargo +1.85.1 build --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --bin native-host --bin wormhole-vulkan
+mkdir "$out/guest"
+x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o "$out/guest/d3d12_xs.dll"
+sha256sum "$CARGO_TARGET_DIR/release/native-host" "$CARGO_TARGET_DIR/release/wormhole-vulkan" "$out/guest/d3d12_xs.dll" > "$out/binaries.sha256"
+python3 tools/native-vulkan/general_raster_control.py --out "$out/render" --host "$CARGO_TARGET_DIR/release/wormhole-vulkan"
+python3 - "$out/render" "$device" <<'PY'
+import json, pathlib, re, sys
+root, device = pathlib.Path(sys.argv[1]), sys.argv[2]
+r = json.loads((root / "receipt.json").read_text())
+assert r["scope"] == "synthetic_vulkan_raster_matrix"
+assert [(c["space"], c["register"]) for c in r["coordinates"]] == [(3,0),(1,7),(0,19)]
+expected = dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
+                mixed_draws=3,mixed_pixels=192,mixed_missing_rejections=3,
+                additional_control_draws=21,additional_control_pixels=1344,
+                wire_draws=3,wire_pixels=192,wire_negatives=18,
+                ordered_draws=3,ordered_pixels=192,ordered_split_rejections=3,
+                validation_errors=0)
+for k, v in expected.items():
+    assert r[k] == v, (k, r[k], v)
+logs = list(root.glob("s*-t*/*render.log"))
+assert len(logs) == 9, logs
+vendor, product = device.split(":")
+for log in logs:
+    data = log.read_text()
+    matches = re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)", data)
+    assert len(matches) == 1, (log, matches)
+    assert matches[0][:2] == (vendor, product) and matches[0][2] != "CPU", (log, matches)
+print("V07 GENERAL_ENGINE_HARDWARE PASS device=" + device + " draws=48 pixels=3072 validation_errors=0")
+PY
+echo "Receipt: $out/render/receipt.json"
+echo "Hardware synthetic qualification only: retail shader translation, Wine guest execution and title launch are separate gates."
