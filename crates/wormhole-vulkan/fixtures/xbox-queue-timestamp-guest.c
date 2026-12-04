@@ -1294,6 +1294,66 @@ static int generic_mip_guest_control(void *dev,void *queue){
     }
     return 0;
 }
+#if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
+typedef void (WINAPI *DepthCreateDsv)(void *,void *,const D3D12_DEPTH_STENCIL_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
+static int depth_attachment_candidate_control(void *dev){
+    const DXGI_FORMAT formats[]={19,39,44,53},typed[]={20,40,45,55},sampled[]={21,41,46,56};
+    const UINT texels[]={8,4,4,2};
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+    unsigned cases=0,views=0,placed=0,negative=0;
+    for(unsigned f=0;f<4;f++)for(unsigned extent=0;extent<2;extent++)for(unsigned deny=0;deny<2;deny++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=extent?2560:17,.Height=extent?1440:9,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags=(D3D12_RESOURCE_FLAGS)(0x00800002u|(deny?8u:0u))};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0},plain={0},bad={0};
+        CHECK(query(&info,dev,1,1,&rd)==&info&&info.SizeInBytes>=rd.Width*rd.Height*texels[f]&&
+            info.SizeInBytes!=UINT64_MAX&&info.Alignment==65536&&info.SizeInBytes%info.Alignment==0);
+        D3D12_RESOURCE_DESC baseline=rd;baseline.Flags=(D3D12_RESOURCE_FLAGS)(2u|(deny?8u:0u));
+        CHECK(query(&plain,dev,1,1,&baseline)==&plain&&plain.SizeInBytes==info.SizeInBytes&&plain.Alignment==info.Alignment);
+        D3D12_RESOURCE_DESC invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)((unsigned)rd.Flags|0x40000000u);
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);negative++;
+        invalid=rd;invalid.SampleDesc.Count=4;
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);negative++;
+        D3D12_CLEAR_VALUE clear={.Format=typed[f],.DepthStencil={1.0f,0}};
+        void *image=NULL,*dsv=NULL,*srvheap=NULL;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear,&IID_ID3D12Resource,&image)==S_OK&&image);
+        D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_DSV,.NumDescriptors=1};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&dsv)==S_OK&&dsv);
+        D3D12_CPU_DESCRIPTOR_HANDLE h={.ptr=METHOD(dsv,9,BarrierCpuHandle)(dsv)};
+        CHECK(h.ptr);METHOD(dev,21,DepthCreateDsv)(dev,image,NULL,h);views++;
+        if(!deny){
+            dh.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            dh.NumDescriptors=(f==0||f==2)?2:1;
+            CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&srvheap)==S_OK&&srvheap);
+            h.ptr=METHOD(srvheap,9,BarrierCpuHandle)(srvheap);CHECK(h.ptr);
+            D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=sampled[f],.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+                .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+            METHOD(dev,18,NativeColorSrv)(dev,image,&sd,h);views++;
+            if(dh.NumDescriptors==2){h.ptr+=32;sd.Format=(DXGI_FORMAT)(sampled[f]+1);sd.Texture2D.PlaneSlice=1;
+                METHOD(dev,18,NativeColorSrv)(dev,image,&sd,h);views++;}
+            CHECK(!METHOD(srvheap,2,Release)(srvheap));
+        }
+        CHECK(!METHOD(dsv,2,Release)(dsv));CHECK(!METHOD(image,2,Release)(image));
+        cases++;
+        if(!extent&&!deny){
+            // Opaque addressed ownership only, no CPU pixel or HTILE mapping.
+            void *base=VirtualAlloc(NULL,(SIZE_T)(info.SizeInBytes+info.Alignment),MEM_RESERVE,PAGE_NOACCESS);
+            CHECK(base);
+            uintptr_t address=((uintptr_t)base+info.Alignment-1)&~(uintptr_t)(info.Alignment-1);
+            void *first=NULL,*overlap=NULL;
+            CHECK(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear,&IID_ID3D12Resource,&first)==S_OK&&first);
+            CHECK(FAILED(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear,&IID_ID3D12Resource,&overlap))&&!overlap);negative++;
+            CHECK(!METHOD(first,2,Release)(first));
+            CHECK(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_DEPTH_READ,&clear,&IID_ID3D12Resource,&first)==S_OK&&first);
+            CHECK(!METHOD(first,2,Release)(first));CHECK(VirtualFree(base,0,MEM_RELEASE));placed++;
+        }
+    }
+    CHECK(cases==16&&views==28&&placed==4&&negative==36);
+    printf("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=%u views=%u addressed=%u negatives=%u\n",cases,views,placed,negative);
+    return 0;
+}
+#endif
 static int microtile_execution_control(Factory create){
     HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
     uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
@@ -1361,6 +1421,9 @@ static int microtile_execution_control(Factory create){
         CHECK(VirtualFree(src_alloc,0,MEM_RELEASE)&&VirtualFree(dst_alloc,0,MEM_RELEASE));
         printf(hdr?"V07 GUEST HDR MICROTILE COPY PASS width=%u height=%u bytes=%llu pixels=%u\n":"V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
     }
+#if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
+    CHECK(depth_attachment_candidate_control(dev)==0);
+#endif
     CHECK(packed_hdr_address_control(dev)==0);
     CHECK(general_xg_abi_matrix(dev)==0);
     CHECK(generic_mip_guest_control(dev,queue)==0);

@@ -122,7 +122,7 @@ def hardware_inputs(hardware, checkout, revision):
     evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,hdr,packed,mip,projected,*render_logs,*binaries]
     return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
 
-def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence):
+def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence, depth_candidate=False):
     module=runpy.run_path(str(observer),run_name="wh_prior_observer")
     a=SimpleNamespace(**{key:Path(cfg0[key]) for key in KEYS})
     old=module["modules"](a.observer)
@@ -138,7 +138,8 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     shutil.copy2(provider,stage/"d3d12_xs.dll")
     verified(stage/"d3d12_xs.dll",evidence[str(provider)])
     fixture=stage/"control.exe"
-    subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp","-std=c11","-O2","-Wall","-Wextra","-Werror",
+    flags=["-DWH_ENABLE_OPAQUE_DEPTH_HINT=1"] if depth_candidate else []
+    subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp","-std=c11","-O2","-Wall","-Wextra","-Werror",*flags,
         "-static-libgcc",str(checkout/"crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c"),"-luuid","-o",str(fixture)],check=True)
     wine=a.runtime/"runtime/bin/wine"
     server=a.runtime/"runtime/bin/wineserver"
@@ -179,6 +180,10 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
     for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",13),("V07 MICROTILE_UPLOAD",8),("V07 MICROTILE_READBACK",4)):
         require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
+    if depth_candidate:
+        require("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=16 views=28 addressed=4 negatives=36" in (control/"guest.log").read_text(errors="replace"),
+                "depth attachment candidate not qualified")
+        print("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE HARDWARE PASS cases=16 views=28 addressed=4 negatives=36",flush=True)
     require("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected" in (control/"guest.log").read_text(errors="replace"),"missing guest projection qualification")
     require("G03 GUEST_MIP_PLANE PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing guest mip copy qualification")
     require(re.search(r"G02 GUEST_XG_MATRIX PASS accepted=[0-9]+ rejected=[0-9]+ total=1056",(control/"guest.log").read_text(errors="replace")),"missing guest XG matrix qualification")
@@ -201,6 +206,7 @@ def main():
         parser.add_argument("--"+key,type=Path,required=True)
     parser.add_argument("--revision",required=True)
     parser.add_argument("--core-hardware",action="store_true",help="reuse exact b3223a0 core runner receipts; compile its guest provider and qualify it before title")
+    parser.add_argument("--depth-candidate-revision",help="explicit pinned guest-only candidate revision; host remains hardware qualified b3223a0")
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--authorize-initialization",action="store_true")
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
@@ -223,6 +229,15 @@ def main():
     require(str(previous) in source and PRIOR_RECEIPT in source,"wrong preceding title observer")
     for k in KEYS: require(Path(cfg0[k]).is_absolute() and Path(cfg0[k]).exists(),"missing prior input: "+k)
     revision=a.revision
+    guest_checkout=checkout
+    guest_revision=revision
+    if a.depth_candidate_revision:
+        require(a.core_hardware and re.fullmatch(r"[0-9a-f]{40}",a.depth_candidate_revision),"depth candidate requires explicit core hardware and revision")
+        guest_checkout=Path(__file__).resolve().parents[2]
+        guest_revision=a.depth_candidate_revision
+        require(subprocess.check_output(["git","-C",str(guest_checkout),"rev-parse","HEAD"],text=True).strip()==guest_revision and
+            not subprocess.check_output(["git","-C",str(guest_checkout),"status","--porcelain","--untracked-files=no"],text=True),
+            "candidate guest source checkout mismatch")
     if a.core_hardware:
         from core_hardware_receipt import hardware_inputs as qualified_core_inputs
         host,evidence=qualified_core_inputs(hw,checkout,revision)
@@ -244,16 +259,17 @@ def main():
         provider=build/"d3d12_xs.dll"
         subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp",
             "-std=c11","-O2","-Wall","-Wextra","-Werror","-Wno-misleading-indentation",
+            *(["-DWH_ENABLE_OPAQUE_DEPTH_HINT=1"] if a.depth_candidate_revision else []),
             "-shared","-static-libgcc","guest/xbox-native-provider.c","guest/rpc-client.c",
             "guest/xmem-backing.c","crates/wormhole-vulkan/fixtures/xbox-native-provider.def",
-            "-lws2_32","-luuid","-o",str(provider)],cwd=checkout,check=True)
+            "-lws2_32","-luuid","-o",str(provider)],cwd=guest_checkout,check=True)
         evidence[str(provider)]=digest(provider)
         for name,sha in evidence.items():verified(Path(name),sha)
         print("CORE CANDIDATE_PROVIDER sha256="+evidence[str(provider)],flush=True)
-    guest_microtile_control(checkout,out,cfg0,observer,host,provider,evidence)
+    guest_microtile_control(guest_checkout,out,cfg0,observer,host,provider,evidence,bool(a.depth_candidate_revision))
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
-        revision=revision,device=DEVICE,production_authorized=False,
+        revision=revision,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
         prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
@@ -322,6 +338,7 @@ def main():
                 for fragment in fragments:row[fragment]+=line.count(fragment)
         counts[name]=row
     result=dict(scope="bounded_general_engine_title_observation",revision=revision,
+                guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),
                 integration_receipt_sha256=receipt_sha,exit=proc.returncode,
                 gameplay_verified=False,production_authorized=False,markers=counts)
     (out/"general-engine-observation.json").write_text(json.dumps(result,indent=2)+"\n")

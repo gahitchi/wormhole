@@ -193,3 +193,23 @@ The original prior-runtime identity checks, guest control, qualified-provider
 receipt, and bounded initialization observer remain in effect. The newer
 mixed-lane code is not substituted into the already hardware-qualified core.
 No title result is inferred from this bridge.
+
+## Launch-critical depth attachment candidate
+Operator title observation b3223a0: all prior core and guest microtile
+controls passed, six graphics PSO requests succeeded, HDR mip metadata
+passed and native mip creation observed; zero presents and zero reported
+Vulkan validation errors. First new rejection: format 19, 2560x1440,
+single sample, UNKNOWN layout, flags 0x00800002.
+The standard native depth format/view path already existed; the high
+console bit was the actual admission issue. Its exact metadata semantics
+are unverified. Only the explicit candidate build WH_ENABLE_OPAQUE_DEPTH_HINT
+normalizes that one observed high bit, for single-sample depth family
+resources with the existing supported low flags. No unrelated bit masking,
+raw Xbox metadata, CPU depth mapping, depth rendering or shader sampling
+execution claims. Opaque addressed resources reject all intersecting
+guest-address ownership, including later addressed buffer insertions.
+The original native host is unchanged and hardware receipts still bind to
+b3223a0; the observer records the separate pinned candidate guest revision,
+compiles the matching fixture, checks the original qualification and new
+depth attachment controls, and hashes actual DLL/fixture outputs.
+The default build continues to reject the unknown high bit.

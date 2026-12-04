@@ -14,6 +14,7 @@
 #include "cpu-clzero.h"
 #include "allocator-callback.h"
 #include "ordered-async-policy.h"
+#include "depth-attachment-policy.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -845,6 +846,9 @@ static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
 }
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     unsigned guest=(unsigned)desc->Flags;
+    unsigned depth=wh_depth_attachment_flags((unsigned)desc->Format,desc->SampleDesc.Count,guest);
+    if(depth!=UINT32_MAX&&desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+       desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN)return depth;
     if(retail_native_color_desc(desc))return D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     if(retail_addressed_color_desc(desc))return guest&0x5u;
     if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&texture_line_desc(desc))return guest&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -898,9 +902,9 @@ static int retail_msaa_desc(const D3D12_RESOURCE_DESC *desc){
         desc->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(desc->Flags==1||desc->Flags==9)&&
         (!desc->Alignment||desc->Alignment==65536||desc->Alignment==4194304);
 }
-/* Depth resources preserve the guest's typeless identity, but the native
- * allocation uses the canonical typed depth/stencil attachment. No depth SRV
- * reinterpretation, depth copies or depth draws are admitted by this pass. */
+/* Depth resources preserve the guest's typeless identity and flags.
+ * Native usage is canonical depth/stencil; aspect views are handled below.
+ * No raw console metadata, depth copies or depth draws are admitted here. */
 static DXGI_FORMAT retail_depth_format(DXGI_FORMAT f){
     switch((unsigned)f){case 19:case 20:return (DXGI_FORMAT)20;case 39:case 40:return (DXGI_FORMAT)40;
     case 44:case 45:return (DXGI_FORMAT)45;case 53:case 55:return (DXGI_FORMAT)55;default:return DXGI_FORMAT_UNKNOWN;}
@@ -912,7 +916,7 @@ static int retail_depth_desc(const D3D12_RESOURCE_DESC *d){
     return d&&d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&d->Width&&d->Width<=16384&&d->Height&&d->Height<=16384&&
         d->DepthOrArraySize==1&&d->MipLevels==1&&retail_depth_format(d->Format)!=DXGI_FORMAT_UNKNOWN&&
         (d->SampleDesc.Count==1||d->SampleDesc.Count==2||d->SampleDesc.Count==4||d->SampleDesc.Count==8)&&!d->SampleDesc.Quality&&
-        d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&(d->Flags==2||d->Flags==10)&&
+        d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&wh_depth_attachment_flags((unsigned)d->Format,d->SampleDesc.Count,(unsigned)d->Flags)!=UINT32_MAX&&
         (!d->Alignment||d->Alignment==65536||(d->SampleDesc.Count>1&&d->Alignment==4194304));
 }
 static int retail_attachment_desc(const D3D12_RESOURCE_DESC *d){return retail_native_color_desc(d)||retail_msaa_desc(d)||retail_depth_desc(d);}
@@ -4569,7 +4573,8 @@ static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t
 static int linear_overlap(Device *d,uint64_t address,uint64_t bytes,int linear){
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
         uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
-        if((linear||retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc)||typed_mip_plane(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
+        if((linear||(r->attachment_addressed&&((unsigned)r->desc.Flags&WH_DEPTH_OPAQUE_HINT))||
+            retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc)||typed_mip_plane(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
     }
     if(linear)for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
         if(address<r->guest_va+r->desc.Width&&r->guest_va<address+bytes)return 1;
@@ -4672,12 +4677,15 @@ static HRESULT retail_address_attachment(Device *d,uint64_t address,const D3D12_
     if(!address||address%align||bytes>UINT64_MAX-address||retail_mapping_error(address,bytes,&checked))return E_INVALIDARG;
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     AcquireSRWLockExclusive(&d->addressed_lock);
-    if(linear_overlap(d,address,bytes,0)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
+    /* Candidate opaque depth ranges must not alias any projected or
+     * addressed buffer/image. Native allocations never expose HTILE bytes. */
+    const int opaque_depth=retail_depth_desc(desc)&&((unsigned)desc->Flags&WH_DEPTH_OPAQUE_HINT)!=0;
+    if(linear_overlap(d,address,bytes,opaque_depth)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     for(Resource *p=d->addressed_attachments;p;p=p->addressed_next){
         const uint64_t extent=p->attachment_addressed?p->attachment_bytes:(generic&&p->xg_addressed?p->xg_bytes:0);
         if(extent&&address<p->guest_va+extent&&p->guest_va<address+bytes){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     }
-    if(generic)for(Resource *p=d->addressed_buffers;p;p=p->addressed_next){
+    if(generic||opaque_depth)for(Resource *p=d->addressed_buffers;p;p=p->addressed_next){
         if(address<p->guest_va+p->desc.Width&&p->guest_va<address+bytes){
             ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;
         }
