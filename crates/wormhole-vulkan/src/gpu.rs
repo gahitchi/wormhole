@@ -2064,7 +2064,7 @@ impl RetailRasterKey{
             return Err("unsupported dynamic or dual-source blend factor".into());
         }
         let target=crate::graphics_state::BlendTarget{enabled:self.blend.is_some(),src,dst,op,src_alpha,dst_alpha,op_alpha,write_mask:self.mask};
-        target.lower(false)?;
+        let _=target.lower(false)?;
         Ok(target)
     }
     pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
@@ -2156,6 +2156,7 @@ impl RetailRaster{
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
         retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
+        crate::stage_interface::link_root_srv_raster(vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
         if props.limits.max_bound_descriptor_sets<4 || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
