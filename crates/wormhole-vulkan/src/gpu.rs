@@ -2327,6 +2327,10 @@ impl RetailRaster{
     }
     pub(crate) fn record_draw_sets(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
         pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],set_index:u32,count:u32,first:u32,initialized:bool){
+        Self::record_draw_instances(d,cb,view,width,height,pipeline,layout,sets,set_index,count,first,1,initialized);
+    }
+    pub(crate) fn record_draw_instances(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
+        pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],set_index:u32,count:u32,first:u32,instances:u32,initialized:bool){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         // DXC used no invert-y switch. Negative viewport converts D3D clip Y.
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
@@ -2337,7 +2341,7 @@ impl RetailRaster{
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
             if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,set_index,sets,&[]);}
-            d.cmd_draw(cb,count,1,first,0);d.cmd_end_rendering(cb);
+            d.cmd_draw(cb,count,instances,first,0);d.cmd_end_rendering(cb);
         }
     }
     pub(crate) fn record_input_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
