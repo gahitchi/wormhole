@@ -137,7 +137,7 @@ impl ImageDimension {
 // A batch holds the registered view until its submission retires. The store
 // retains its image, bound memory and placement while any such pin exists.
 struct RegisteredView { handle:vk::ImageView, descriptor:Option<crate::retail_descriptor::View> }
-struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,packed_storage:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
 struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
 impl Image {
@@ -1592,6 +1592,7 @@ impl Store{
             61=>(vk::Format::R8_UNORM,1),
             // Preserve alpha-only semantics: no red-channel substitution.
             65 if self.maintenance5=>(vk::Format::A8_UNORM_KHR,1),
+            86=>(vk::Format::A1R5G5B5_UNORM_PACK16,2),
             87=>(vk::Format::B8G8R8A8_UNORM,4),
             91=>(vk::Format::B8G8R8A8_SRGB,4),
             _=>{let f=crate::retail_format::by_dxgi(dxgi).ok_or(Error::Invalid)?;(f.vk,u64::from(f.bytes))},
@@ -1646,7 +1647,7 @@ impl Store{
         if volume&&(flags!=Some(0)||!crate::retail_format::by_dxgi(dxgi).is_some_and(|f|f.single_volume_tile(width,height,depth))){return Err(Error::Invalid);}
         if !volume&&(depth==0||depth>64||depth>1&&!line&&(samples!=1||flags!=Some(0))){return Err(Error::Invalid);}
         let layers=if volume{1}else{depth};let image_depth=if volume{depth}else{1};
-        let create_flags=if dimension==Plane&&layers>=6&&width==height{vk::ImageCreateFlags::CUBE_COMPATIBLE}else{vk::ImageCreateFlags::empty()};
+        let mut create_flags=if dimension==Plane&&layers>=6&&width==height{vk::ImageCreateFlags::CUBE_COMPATIBLE}else{vk::ImageCreateFlags::empty()};
         let image_type=dimension.image_type();
         let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
@@ -1668,7 +1669,16 @@ impl Store{
         let limit=if metadata_only||std::env::var_os("WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB").is_some(){16384}else{2048};
         let limit=if dimension==Plane {limit.min(self.max_image_dimension)} else {limit};
         if width==0||height==0||width>limit||height>limit{return Err(Error::Invalid);}
-        let (format,texel)=if general_plane.is_none()&&features==vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST {
+        let packed_storage=dxgi==86&&flags&4!=0;
+        let (format,texel)=if packed_storage{
+            if dimension!=Plane||layers!=1||samples!=1{return Err(Error::Invalid);}
+            // R16_UINT is the bit-identical storage backing; typed color views
+            // retain A1R5G5B5. Do not require STORAGE on the normalized view.
+            self.image_format(86,features&!vk::FormatFeatureFlags::STORAGE_IMAGE)?;
+            self.image_format(57,vk::FormatFeatureFlags::STORAGE_IMAGE)?;
+            create_flags|=vk::ImageCreateFlags::MUTABLE_FORMAT|vk::ImageCreateFlags::EXTENDED_USAGE;
+            (vk::Format::R16_UINT,2)
+        }else if general_plane.is_none()&&features==vk::FormatFeatureFlags::COLOR_ATTACHMENT|vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST {
             self.color_format(dxgi)?
         }else{self.image_format(dxgi,features)?};
         let limits=match unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,image_type,vk::ImageTiling::OPTIMAL,usage,create_flags)}{
@@ -1684,6 +1694,14 @@ impl Store{
             .tiling(vk::ImageTiling::OPTIMAL).usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE).initial_layout(vk::ImageLayout::UNDEFINED);
         Ok((info,texel))
+    }
+    fn create_image_checked(&self,info:&vk::ImageCreateInfo<'_>)->Result<vk::Image>{
+        if info.format==vk::Format::R16_UINT&&info.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT){
+            let formats=[vk::Format::R16_UINT,vk::Format::A1R5G5B5_UNORM_PACK16];
+            let mut list=vk::ImageFormatListCreateInfo::default().view_formats(&formats);
+            let info=(*info).push_next(&mut list);
+            Ok(unsafe{self.device.create_image(&info,None)?})
+        }else{Ok(unsafe{self.device.create_image(info,None)?})}
     }
     fn image_sample_flags(samples:u32)->Result<vk::SampleCountFlags>{
         match samples{1=>Ok(vk::SampleCountFlags::TYPE_1),2=>Ok(vk::SampleCountFlags::TYPE_2),
@@ -1705,7 +1723,7 @@ impl Store{
         if samples==1&&(!(depth||color)||!matches!(alignment,0|65536)){return Err(Error::Invalid);}
         let (info,texel)=self.image_spec_dim(width,height,1,Plane,dxgi,Some(flags),true,samples)?;
         let logical=u64::from(width)*u64::from(height)*texel*u64::from(samples);
-        let handle=unsafe{self.device.create_image(&info,None)?};
+        let handle=self.create_image_checked(&info)?;
         let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
         let (bytes,align)=if samples==1{Self::image_extent(req)?}else{Self::msaa_extent(req,logical,alignment,dedicated)?};
@@ -1729,7 +1747,7 @@ impl Store{
     pub(crate) fn array_requirements(&self,width:u32,height:u32,layers:u32,dxgi:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
         Self::array_profile(width,height,layers,dxgi,flags,alignment)?;
         let (info,_)=self.image_spec_dim(width,height,layers,Plane,dxgi,Some(flags),true,1)?;
-        let handle=unsafe{self.device.create_image(&info,None)?};let (req,dedicated)=self.image_requirements_native(handle);
+        let handle=self.create_image_checked(&info)?;let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
         if alignment==4096{if dedicated{return Err(Error::Invalid);}Self::small_image_extent(req)}else{Self::image_extent(req)}
     }
@@ -1744,7 +1762,7 @@ impl Store{
     pub(crate) fn line_requirements(&self,width:u32,height:u32,layers:u32,mips:u32,format:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
         Self::line_alignment(width,layers,format,alignment)?;
         let (info,_)=self.image_spec_dim(width,height,layers,Line{mips},format,Some(flags),true,1)?;
-        let handle=unsafe{self.device.create_image(&info,None)?};
+        let handle=self.create_image_checked(&info)?;
         let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
         if alignment==4096 {
@@ -1834,7 +1852,7 @@ impl Store{
     pub(crate) fn small_image_requirements(&self,width:u32,height:u32,dxgi:u32,flags:u32,alignment:u64)->Result<(u64,u64)>{
         Self::small_image_profile(width,height,dxgi,flags,alignment)?;
         let (info,_)=self.image_spec(width,height,dxgi,Some(flags),true)?;
-        let handle=unsafe{self.device.create_image(&info,None)?};
+        let handle=self.create_image_checked(&info)?;
         let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
         if dedicated{return Err(Error::Invalid);}
@@ -1847,7 +1865,7 @@ impl Store{
     }
     pub(crate) fn image_requirements_with_usage(&self,width:u32,height:u32,dxgi:u32,flags:Option<u32>)->Result<(u64,u64)>{
         let (info,texel)=self.image_spec(width,height,dxgi,flags,true)?;
-        let handle=unsafe{self.device.create_image(&info,None)?};
+        let handle=self.create_image_checked(&info)?;
         let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
         let (bytes,alignment)=Self::image_extent(req)?;
@@ -1919,13 +1937,14 @@ impl Store{
     fn image_create_dim(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64)->Result<u64>{
         let volume=dimension==Volume;
         let (info,texel)=self.image_spec_dim(width,height,depth,dimension,dxgi,flags,false,samples)?;
-        let format=info.format;
+        let packed_storage=dxgi==86&&info.format==vk::Format::R16_UINT;
+        let format=if packed_storage{vk::Format::A1R5G5B5_UNORM_PACK16}else{info.format};
         let logical=(0..dimension.mips()).map(|m|u64::from(width>>m)*u64::from(height)*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
         if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
             (place.is_none()&&self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit){return Err(Error::Limit);}
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=self.device.clone();
-        let handle=unsafe{d.create_image(&info,None)?};
+        let handle=self.create_image_checked(&info)?;
         let mut memory=vk::DeviceMemory::null();let mut owns_memory=false;
         let result=(||->Result<(vk::ImageView,u64,usize,Option<(u64,u64,u64)>)>{
             let (req,dedicated)=self.image_requirements_native(handle);
@@ -1950,8 +1969,11 @@ impl Store{
                 (req.size,heap,None,0)
             };
             unsafe{d.bind_image_memory(handle,memory,offset)?;}
-            let view=unsafe{d.create_image_view(&vk::ImageViewCreateInfo::default().image(handle).view_type(dimension.view_type(depth))
-                .format(format).subresource_range(Self::image_range().level_count(dimension.mips()).layer_count(if volume{1}else{depth}).aspect_mask(Self::depth_aspects(format))),None)?};
+            let mut view_usage=vk::ImageViewUsageCreateInfo::default().usage(info.usage&!vk::ImageUsageFlags::STORAGE);
+            let mut view_info=vk::ImageViewCreateInfo::default().image(handle).view_type(dimension.view_type(depth))
+                .format(format).subresource_range(Self::image_range().level_count(dimension.mips()).layer_count(if volume{1}else{depth}).aspect_mask(Self::depth_aspects(format)));
+            if packed_storage{view_info=view_info.push_next(&mut view_usage);}
+            let view=unsafe{d.create_image_view(&view_info,None)?};
             Ok((view,allocated,heap,placement))
         })();
         let (view,allocated,heap,placement)=match result{Ok(v)=>v,Err(e)=>{unsafe{d.destroy_image(handle,None);if owns_memory{d.free_memory(memory,None);}}return Err(e);}};
@@ -1963,7 +1985,7 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
+        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,packed_storage,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
         if matches!(flags,Some(2)|Some(10)){println!("V07 DEPTH_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         else if samples!=1{println!("V07 MSAA_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
@@ -3117,7 +3139,7 @@ impl Store{
         // BGR metadata uses physical channel ordering, while VkImageView
         // component mapping uses logical RGBA. Keep these separate.
         let mut encoded=if dxgi==65{retail_view_selectors(mapping,[0,0,0,4]).map_err(|_|Error::Invalid)?}else{sw};
-        if matches!(dxgi,87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
+        if matches!(dxgi,86|87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
         let mut key=retail_native_view_range_key(id,image.width,image.height,image.depth,image.samples,kind,code,encoded,base,count).map_err(|_|Error::Invalid)?;
         if image.dimension.is_line(){key[6]=mip.0 | ((mip.1-1)<<16);}
         if image.retail_views.contains_key(&(key,access)){return Ok(key);}
@@ -3125,10 +3147,14 @@ impl Store{
         let component=|n:u32|match n{0=>vk::ComponentSwizzle::ZERO,1 if aspects!=vk::ImageAspectFlags::COLOR=>vk::ComponentSwizzle::A,1=>vk::ComponentSwizzle::ONE,4=>vk::ComponentSwizzle::R,5=>vk::ComponentSwizzle::G,6=>vk::ComponentSwizzle::B,7=>vk::ComponentSwizzle::A,_=>unreachable!()};
         let mapping=if access==2{vk::ComponentMapping::default()}else{vk::ComponentMapping{r:component(sw[0]),g:component(sw[1]),b:component(sw[2]),a:component(sw[3])}};
         let ty=match kind{8=>vk::ImageViewType::TYPE_1D,12=>vk::ImageViewType::TYPE_1D_ARRAY,10=>vk::ImageViewType::TYPE_3D,11=>vk::ImageViewType::CUBE,16=>vk::ImageViewType::CUBE_ARRAY,13|15=>vk::ImageViewType::TYPE_2D_ARRAY,_=>vk::ImageViewType::TYPE_2D};
+        let packed_uav=image.packed_storage&&access==2;
+        let view_format=if packed_uav{vk::Format::R16_UINT}else{image.format};
         let mut usage=vk::ImageViewUsageCreateInfo::default().usage(required);
         let view=unsafe{self.device.create_image_view(&vk::ImageViewCreateInfo::default().image(image.handle).view_type(ty)
-            .format(image.format).components(mapping).subresource_range(Self::image_range().base_mip_level(mip.0).level_count(mip.1).base_array_layer(if image.dimension==Volume{0}else{base}).layer_count(if image.dimension==Volume{1}else{count}).aspect_mask(aspect)).push_next(&mut usage),None)?};
-        let descriptor=if image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
+            .format(view_format).components(mapping).subresource_range(Self::image_range().base_mip_level(mip.0).level_count(mip.1).base_array_layer(if image.dimension==Volume{0}else{base}).layer_count(if image.dimension==Volume{1}else{count}).aspect_mask(aspect)).push_next(&mut usage),None)?};
+        // Packed UAV metadata is real, but typed shader execution needs
+        // explicit pack/unpack lowering. Do not expose it as a normalized UAV.
+        let descriptor=if !packed_uav && image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
             use crate::retail_descriptor::{View,Resource,Dimension};
             Some(View::Image{resource:Resource{id,generation:id},dimension:if image.dimension.is_line(){Dimension::D1}else{Dimension::D2},
                 writable:access==2,arrayed:matches!(kind,12|13),format:image.format.as_raw() as u32,
@@ -3153,7 +3179,7 @@ impl Store{
         &self,key:&crate::descriptor::Key,access:u32
     )->Result<u64>{
         let id=u64::from(key[0]);
-        if self.images.get(&id).is_some_and(|img|img.microtile){return Err(Error::Invalid);}
+        if self.images.get(&id).is_some_and(|img|img.microtile||(img.packed_storage&&access==2)){return Err(Error::Invalid);}
         if let Some(view)=self.resolve_descriptor_view(key,access){return Ok(view.view.resource().id);}
         if self.images.get(&id).is_some_and(|img|img.retail_views.contains_key(&(*key,access))){return Ok(id);}
         if self.retail_image_key(id,access)?!=*key{

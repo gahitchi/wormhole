@@ -802,7 +802,7 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||
        d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
        (d->Alignment&&d->Alignment!=65536)||
-       !retail_typed_format(d->Format,&bytes,&components))return 0;
+       (d->Format!=DXGI_FORMAT_B5G5R5A1_UNORM&&!retail_typed_format(d->Format,&bytes,&components)))return 0;
     const unsigned flags=(unsigned)d->Flags;
     if((d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP&&flags!=0)||(flags&~13u)||flags==8u||((flags&4u)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP)))return 0;
     if(flags&1u){
@@ -811,7 +811,7 @@ static int texture_native_plane(const D3D12_RESOURCE_DESC *d){
         switch((unsigned)d->Format){
         case 2:case 10:case 11:case 13:case 16:case 28:case 29:case 31:
         case 34:case 35:case 37:case 41:case 49:case 51:case 54:case 56:
-        case 58:case 61:case 63:return 1;
+        case 58:case 61:case 63:case 86:return 1;
         default:return 0;
         }
     }
@@ -870,7 +870,7 @@ static int retail_addressed_color_desc(const D3D12_RESOURCE_DESC *d){
         !d->SampleDesc.Quality&&d->Layout==D3D12_TEXTURE_LAYOUT_UNKNOWN&&
         (!d->Alignment||d->Alignment==65536)&&
         ((d->Format==DXGI_FORMAT_B8G8R8A8_UNORM&&(UINT)d->Flags==0x00300001u)||
-         (d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT&&(UINT)d->Flags==0x00300005u));
+         ((d->Format==DXGI_FORMAT_R16G16B16A16_FLOAT||d->Format==DXGI_FORMAT_B5G5R5A1_UNORM)&&(UINT)d->Flags==0x00300005u));
 }
 static unsigned texture_host_flags(const D3D12_RESOURCE_DESC *desc){
     unsigned guest=(unsigned)desc->Flags;
@@ -890,6 +890,7 @@ static int texture_flags(const D3D12_RESOURCE_DESC *desc){
     const unsigned supported=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET|D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS|D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
     unsigned native=texture_host_flags(desc);
     if(texture_native_plane(desc))return 1;
+    if(retail_addressed_color_desc(desc)&&desc->Format==DXGI_FORMAT_B5G5R5A1_UNORM)return 1;
     if(!retail_legacy_color(desc->Format)&&!retail_small_rgba(desc)&&!texture_float_plane(desc))return 0;
     return !(native&~supported)&&native!=D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
 }
@@ -1118,6 +1119,7 @@ static unsigned color_texel(DXGI_FORMAT format){
     switch(format){
     case DXGI_FORMAT_R8_UNORM:case DXGI_FORMAT_A8_UNORM:return 1;
     case DXGI_FORMAT_R11G11B10_FLOAT:return 4;
+    case DXGI_FORMAT_B5G5R5A1_UNORM:return 2;
     case DXGI_FORMAT_R16G16B16A16_FLOAT:return 8;
     case DXGI_FORMAT_R10G10B10A2_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM:case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
     case DXGI_FORMAT_B8G8R8A8_UNORM:case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:return 4;

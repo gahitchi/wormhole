@@ -51,13 +51,14 @@ pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().fi
 /// Integer render targets need typed clear conversion and are deliberately
 /// not admitted through this float-clear contract.
 pub(crate) fn float_color(dxgi:u32)->bool{
-    matches!(dxgi,2|10|11|13|16|28|29|31|34|35|37|41|49|51|54|56|58|61|63)
+    matches!(dxgi,2|10|11|13|16|28|29|31|34|35|37|41|49|51|54|56|58|61|63|86)
 }
 /// Semantic usage for native-owned typed 2D images. Actual format support,
 /// dimensions and memory limits remain physical Vulkan queries.
 pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     -> Option<(vk::ImageUsageFlags,vk::FormatFeatureFlags)> {
-    let f=by_dxgi(dxgi)?;
+    // Native-only packed format: do not admit an unverified XG swizzle.
+    let f=if dxgi==86{Typed{dxgi:86,vk:vk::Format::A1R5G5B5_UNORM_PACK16,bytes:2}}else{by_dxgi(dxgi)?};
     if width==0||height==0||flags&!13!=0||flags==8||(dxgi==67&&flags!=0){return None;}
     if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
     if flags&1!=0&&!float_color(dxgi){return None;}

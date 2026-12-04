@@ -98,6 +98,7 @@ pub(crate) fn retail_color_encoding(dxgi:u32)->Option<(u32,u32)>{
         63=>(2,1),
         64=>(6,1),
         67=>(132,3), // GFX10 IMG_FORMAT_5_9_9_9_FLOAT.
+        86=>(134,4), // GFX10 1_5_5_5_UNORM, B in low bits.
         65=>(1,1), // A8: GFX10 8_UNORM, physical X is logical alpha.
         24=>(50,4),26=>(36,3),87=>(56,4),91=>(130,4),_=>return None,
     })
