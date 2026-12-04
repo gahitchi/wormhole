@@ -2123,16 +2123,50 @@ fn raster_inventory(words:&[u32],model:u32)->Result<crate::shader_reflection::In
     let inventory=crate::shader_reflection::reflect(words,model)?;
     if inventory.push_constants{return Err("raster push constants need explicit ABI".into());}
     // Physical device features are independently checked at pipeline creation.
-    // Preserve the currently qualified shader capability set.
+    // Admit known indexing capabilities structurally; check exact device
+    // feature support before creating a native pipeline. Runtime arrays
+    // still require a separately defined bindless resource ABI.
     let mut i=5;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
-        if op==17&&(n!=2||!(words[i+1]==1||(model==4&&words[i+1]==5379))){
+        if op==17&&(n!=2||!(matches!(words[i+1],1|28|29|30|31|5301|5306|5307|5308|5309)||(model==4&&words[i+1]==5379))){
             return Err("unsupported raster capability".into());
         }
         i+=n;
     }
     Ok(inventory)
+}
+// Capability numbers are SPIR-V core/descriptor-indexing enumerants.
+// Device creation enables the same supported bits in the graphics profile.
+fn indexing_capability_supported(cap:u32,core:&vk::PhysicalDeviceFeatures,f12:&vk::PhysicalDeviceVulkan12Features<'_>)->bool{
+    let bit=match cap{
+        28=>core.shader_uniform_buffer_array_dynamic_indexing,
+        29=>core.shader_sampled_image_array_dynamic_indexing,
+        30=>core.shader_storage_buffer_array_dynamic_indexing,
+        31=>core.shader_storage_image_array_dynamic_indexing,
+        5301=>f12.shader_uniform_buffer_array_non_uniform_indexing|
+            f12.shader_sampled_image_array_non_uniform_indexing|
+            f12.shader_storage_buffer_array_non_uniform_indexing|
+            f12.shader_storage_image_array_non_uniform_indexing,
+        5306=>f12.shader_uniform_buffer_array_non_uniform_indexing,
+        5307=>f12.shader_sampled_image_array_non_uniform_indexing,
+        5308=>f12.shader_storage_buffer_array_non_uniform_indexing,
+        5309=>f12.shader_storage_image_array_non_uniform_indexing,
+        _=>return true,
+    };
+    bit==vk::TRUE
+}
+fn validate_raster_indexing(words:&[u32],model:u32,core:&vk::PhysicalDeviceFeatures,f12:&vk::PhysicalDeviceVulkan12Features<'_>)->Result<()>{
+    raster_inventory(words,model)?;
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;
+        if words[i]&65535==17&&!indexing_capability_supported(words[i+1],core,f12){
+            return Err(format!("unsupported graphics descriptor indexing capability {}",words[i+1]).into());
+        }
+        i+=n;
+    }
+    Ok(())
 }
 fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<bool>{
     let inventory=raster_inventory(words,model)?;
@@ -2279,7 +2313,12 @@ impl RetailRaster{
         for key in keys{Self::link_colors(vs,ps,*key,&extra_colors,input_layout.as_ref())?;}
         let layout_bindings=crate::retail_vk_descriptor::graphics_layout_bindings(&plan,&props.limits)?;
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
-        unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
+        let mut f12=vk::PhysicalDeviceVulkan12Features::default();
+        let mut features=vk::PhysicalDeviceFeatures2::default().push_next(&mut f13).push_next(&mut f12);
+        unsafe{instance.get_physical_device_features2(physical,&mut features);}
+        let core=features.features;
+        validate_raster_indexing(vs,0,&core,&f12)?;
+        validate_raster_indexing(ps,4,&core,&f12)?;
         if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}
         if unsafe{instance.get_physical_device_features(physical)}.depth_clamp!=vk::TRUE{return Err("retail depth clamp feature unsupported".into());}
         let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
@@ -2736,6 +2775,23 @@ pub(crate) fn qualify_vertex_input(instance:&Instance,physical:vk::PhysicalDevic
 #[cfg(test)]
 mod retail_raster_tests{
     use super::*;
+    #[test]fn descriptor_indexing_feature_admission_is_class_specific(){
+        let core=vk::PhysicalDeviceFeatures::default().shader_uniform_buffer_array_dynamic_indexing(true)
+            .shader_storage_buffer_array_dynamic_indexing(true);
+        let f12=vk::PhysicalDeviceVulkan12Features::default().shader_sampled_image_array_non_uniform_indexing(true);
+        for (cap,want) in [(1,true),(28,true),(29,false),(30,true),(31,false),(5301,true),
+            (5306,false),(5307,true),(5308,false),(5309,false)]{
+            assert_eq!(indexing_capability_supported(cap,&core,&f12),want,"capability {cap}");
+        }
+        let mut w=vec![0x07230203,0x00010300,0,16,0, (2<<16)|17,1,
+            (3<<16)|14,0,1,(5<<16)|15,4,1,u32::from_le_bytes(*b"main"),0];
+        w.extend([(2<<16)|17,28]);
+        assert!(validate_raster_indexing(&w,4,&core,&f12).is_ok());
+        w.extend([(2<<16)|17,29]);
+        assert!(validate_raster_indexing(&w,4,&core,&f12).is_err());
+        w.pop();w.push(5302);
+        assert!(raster_inventory(&w,4).is_err());
+    }
     #[test]fn retail_keys_are_distinct_and_exact(){
         let keys:BTreeSet<_>=[26,28,29].into_iter().flat_map(|color|[0,20].into_iter().map(move |depth_stencil|RetailRasterKey::legacy(color,depth_stencil))).collect();
         assert_eq!(keys.len(),6);for key in keys{assert!(key.formats().is_ok());}

@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -421,6 +421,24 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 array_draw([(0,7,t1,0,0),(0,8,t0,0,0),*rows[2:]])
                 colors(green,green)
                 call(24,struct.pack("<Q",ap))
+                # Dynamic, GPU-read descriptor index (not a compile-time literal).
+                indexed_blobs=[array_root.read_bytes(),vs.read_bytes(),indexed_ps.read_bytes()]
+                indexed_shaders=struct.pack("<3I",*(len(b) for b in indexed_blobs))+b"".join(indexed_blobs)
+                ip=handle(102,state+struct.pack("<I",len(named))+named+indexed_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",ip)))
+                if plan[:9]!=(2,0,9,0,32,0,10,0,32) or any(plan[9:]):
+                    raise RuntimeError("dynamic CBV array plan mismatch")
+                array_body=struct.pack("<QQ3Ii4I3Q",image,ip,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                call(11,struct.pack("<QQ",c0,0)+struct.pack("<4f",0.,0.,1.,1.))
+                call(11,struct.pack("<QQ",c1,0)+struct.pack("<4f",0.,1.,0.,1.))
+                array_draw(rows[2:])
+                colors(blue,blue)
+                call(11,struct.pack("<QQ",c0,0)+struct.pack("<4f",1.,0.,0.,1.))
+                array_draw(rows[2:])
+                colors(green,green)
+                array_draw(rows[2:3],expected=-1)
+                call(24,struct.pack("<Q",ip))
+                print("P1 DYNAMIC_DESCRIPTOR_INDEX PASS draws=2 pixels=128 negatives=1",flush=True)
                 for t in (t0,t1): call(22,struct.pack("<Q",t))
                 for c in (c0,c1): call(15,struct.pack("<Q",c))
                 print("P1 FIXED_DESCRIPTOR_ARRAY PASS draws=3 pixels=192 negatives=3",flush=True)
@@ -818,7 +836,16 @@ void main(){
     array_payload=struct.pack("<"+"I"*len(array_words),*array_words)
     array_root=empty/"graphics-array-root.dxbc"
     array_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(array_payload),1,36,0x30535452,len(array_payload))+array_payload)
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root)
+    indexed_ps=compile_module(empty,"graphics-dynamic-index.frag","""#version 450
+layout(set=0,binding=3) uniform Tint { vec4 value; } tints[2];
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){
+    int index=clamp(int(tints[0].value.x),0,1);
+    color=tints[index].value;
+}
+""")
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -894,6 +921,7 @@ void main() {{ color={ty}({value}); }}
                   graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
                   dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,
                   fixed_array_draws=3,fixed_array_pixels=192,fixed_array_negatives=3,
+                  dynamic_index_draws=2,dynamic_index_pixels=128,dynamic_index_negatives=1,
                   raster_msaa_draws=4,raster_msaa_pixels=256,raster_msaa_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,

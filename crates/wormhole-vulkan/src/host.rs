@@ -460,19 +460,37 @@ impl Context {
         .queue_priorities(&priorities[..if physical_copy_lane{2}else{1}])];
     if persistent_cache&&copy_mode=="1"&&!physical_copy_lane{println!("CORE COPY_LANE unavailable same_family_queues={available_queues}");}
     let mut f11=vk::PhysicalDeviceVulkan11Features::default().shader_draw_parameters(needs_graphics_translation);
+    // Enable optional descriptor indexing features individually. A device
+    // without them remains usable for fixed-index graphics and other paths.
+    let graphics_indexing=retail_raster||needs_graphics_translation;
+    let enabled_indexing=graphics_indexing&&f12_inventory.descriptor_indexing==vk::TRUE;
     let mut f12 = vk::PhysicalDeviceVulkan12Features::default().timeline_semaphore(true).buffer_device_address(needs_bda)
-        .descriptor_indexing(needs_images).runtime_descriptor_array(needs_images);
+        .descriptor_indexing(needs_images||enabled_indexing).runtime_descriptor_array(needs_images)
+        .shader_uniform_buffer_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_uniform_buffer_array_non_uniform_indexing==vk::TRUE)
+        .shader_sampled_image_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_sampled_image_array_non_uniform_indexing==vk::TRUE)
+        .shader_storage_buffer_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_storage_buffer_array_non_uniform_indexing==vk::TRUE)
+        .shader_storage_image_array_non_uniform_indexing(graphics_indexing&&f12_inventory.shader_storage_image_array_non_uniform_indexing==vk::TRUE);
     let mut f13 = vk::PhysicalDeviceVulkan13Features::default()
         .synchronization2(true).dynamic_rendering(true).shader_demote_to_helper_invocation(retail_raster);
     let cube_array=unsafe{instance.get_physical_device_features(physical)}.image_cube_array==vk::TRUE;
     println!("V07 CUBE_ARRAY_FEATURE enabled={cube_array}");
     let independent_blend=retail_raster&&unsafe{instance.get_physical_device_features(physical)}.independent_blend==vk::TRUE;
+    let available_core=unsafe{instance.get_physical_device_features(physical)};
     let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
         .independent_blend(independent_blend)
         .fill_mode_non_solid(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.fill_mode_non_solid==vk::TRUE)
         .depth_bias_clamp(retail_raster&&unsafe{instance.get_physical_device_features(physical)}.depth_bias_clamp==vk::TRUE)
-        .shader_sampled_image_array_dynamic_indexing(needs_images).texture_compression_bc(needs_bc)
+        .shader_sampled_image_array_dynamic_indexing(needs_images||(graphics_indexing&&available_core.shader_sampled_image_array_dynamic_indexing==vk::TRUE))
+        .shader_uniform_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE)
+        .shader_storage_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_buffer_array_dynamic_indexing==vk::TRUE)
+        .shader_storage_image_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_image_array_dynamic_indexing==vk::TRUE)
+        .texture_compression_bc(needs_bc)
         .sparse_binding(sparse).sparse_residency_buffer(sparse);
+    println!("V07 GRAPHICS_DESCRIPTOR_INDEXING dynamic_uniform={} dynamic_sampled={} dynamic_storage_buffer={} dynamic_storage_image={} nonuniform_uniform={} nonuniform_sampled={} nonuniform_storage_buffer={} nonuniform_storage_image={}",
+        core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE,core.shader_sampled_image_array_dynamic_indexing==vk::TRUE,
+        core.shader_storage_buffer_array_dynamic_indexing==vk::TRUE,core.shader_storage_image_array_dynamic_indexing==vk::TRUE,
+        f12.shader_uniform_buffer_array_non_uniform_indexing==vk::TRUE,f12.shader_sampled_image_array_non_uniform_indexing==vk::TRUE,
+        f12.shader_storage_buffer_array_non_uniform_indexing==vk::TRUE,f12.shader_storage_image_array_non_uniform_indexing==vk::TRUE);
     let mut extension_names=if needs_mesh{vec![ash::ext::mesh_shader::NAME.as_ptr()]}else{vec![]};
     // A8 is optional. The instance targets Vulkan 1.3, so use the KHR
     // feature/extension pair rather than requiring a Vulkan 1.4 device.
