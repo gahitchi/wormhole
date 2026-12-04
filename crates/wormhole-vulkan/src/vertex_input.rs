@@ -128,6 +128,101 @@ impl Spec{
         Ok(Self{topology,bindings,attributes})
     }
 }
+/// Semantic keys are case-insensitive in the D3D input layout. Keep the
+/// index separate from the name: TEXCOORD with index 12 is not guessed from
+/// a SPIR-V debug name or inferred from the guest element's array ordinal.
+fn semantic_name(field:&[u8],len:usize)->Result<String>{
+    if len==0||len>63||field.len()!=64||field[len..].iter().any(|b|*b!=0)||
+        !(field[0].is_ascii_alphabetic()||field[0]==b'_')||
+        !field[..len].iter().all(|b|b.is_ascii_alphanumeric()||*b==b'_'){
+        return Err("invalid vertex semantic name".into());
+    }
+    let name=std::str::from_utf8(&field[..len]).map_err(|_|"invalid semantic encoding")?.to_ascii_uppercase();
+    if name.starts_with("SV_"){return Err("system-value input cannot be a vertex attribute".into());}
+    Ok(name)
+}
+#[derive(Clone,Debug,Default,Eq,PartialEq)]
+pub(crate) struct SemanticMap(pub(crate) BTreeMap<(String,u32),u32>);
+impl SemanticMap{
+    /// WHPSO2 trusted translator metadata. Header count, then 76-byte
+    /// records: translated location, semantic index, name length, name[64].
+    pub(crate) fn decode(data:&[u8])->Result<Self>{
+        if data.len()<4{return Err("truncated vertex semantic map".into());}
+        let at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let count=at(0) as usize;
+        if count>32||data.len()!=4+76*count{return Err("vertex semantic map extent".into());}
+        let mut map=BTreeMap::new();let mut locations=std::collections::BTreeSet::new();
+        for i in 0..count{
+            let p=4+76*i;let location=at(p);
+            let name=semantic_name(&data[p+12..p+76],at(p+8) as usize)?;
+            if location>=32||!locations.insert(location)||map.insert((name,at(p+4)),location).is_some(){
+                return Err("duplicate vertex semantic or location".into());
+            }
+        }
+        Ok(Self(map))
+    }
+    pub(crate) fn retained_bytes(&self)->usize{
+        // Conservative bound including tree nodes and String allocations.
+        self.0.len()*256
+    }
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct NamedAttribute{pub name:String,pub index:u32,pub slot:u32,pub offset:u32,pub dxgi:u32}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct NamedSpec{pub topology:u32,pub bindings:Vec<Binding>,pub attributes:Vec<NamedAttribute>}
+impl NamedSpec{
+    // Same 12-byte header and binding rows as Spec, followed by 84-byte
+    // attribute rows: semantic index, slot, offset, DXGI, length, name[64].
+    pub(crate) fn decode(data:&[u8])->Result<Self>{
+        if data.len()<12{return Err("truncated named input layout".into());}
+        let at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let topology=at(0);let nb=at(4) as usize;let na=at(8) as usize;
+        if nb==0||na==0||nb>32||na>32||data.len()!=12+12*nb+84*na{return Err("named input layout extent".into());}
+        self::topology(topology)?;
+        let mut bindings=Vec::with_capacity(nb);let mut attributes=Vec::with_capacity(na);
+        let mut slots=std::collections::BTreeSet::new();
+        for i in 0..nb{
+            let p=12+12*i;let rate=at(p+8);let slot=at(p);
+            if slot>=32||!slots.insert(slot)||rate>1{return Err("invalid named input slot or divisor".into());}
+            bindings.push(Binding{slot,stride:at(p+4),per_instance:rate==1});
+        }
+        let mut names=std::collections::BTreeSet::new();
+        for i in 0..na{
+            let p=12+12*nb+84*i;let name=semantic_name(&data[p+20..p+84],at(p+16) as usize)?;
+            let index=at(p);let slot=at(p+4);
+            if !slots.contains(&slot)||!names.insert((name.clone(),index)){return Err("duplicate or unbound named input".into());}
+            attributes.push(NamedAttribute{name,index,slot,offset:at(p+8),dxgi:at(p+12)});
+        }
+        bindings.sort_by_key(|b|b.slot);
+        Ok(Self{topology,bindings,attributes})
+    }
+    pub(crate) fn resolve(&self,map:&SemanticMap)->Result<Spec>{
+        if self.attributes.len()!=map.0.len(){return Err("named input count differs from translated shader".into());}
+        let mut attributes=Vec::with_capacity(self.attributes.len());
+        let mut locations=std::collections::BTreeSet::new();
+        let mut previous_end=BTreeMap::<u32,u32>::new();
+        for a in &self.attributes{
+            let location=*map.0.get(&(a.name.clone(),a.index)).ok_or("semantic missing from translated shader")?;
+            if !locations.insert(location){return Err("duplicate translated location".into());}
+            let f=format(a.dxgi).ok_or("unsupported named input format")?;
+            let offset=if a.offset==u32::MAX{
+                let end=previous_end.get(&a.slot).copied().unwrap_or(0);
+                end.checked_add(f.alignment-1).ok_or("append offset overflow")? / f.alignment * f.alignment
+            }else{a.offset};
+            previous_end.insert(a.slot,offset.checked_add(f.bytes).ok_or("named element extent overflow")?);
+            attributes.push(Attribute{location,slot:a.slot,offset,dxgi:a.dxgi});
+        }
+        attributes.sort_by_key(|a|a.location);
+        Ok(Spec{topology:self.topology,bindings:self.bindings.clone(),attributes})
+    }
+}
+#[derive(Clone,Debug)]
+pub(crate) enum InputRequest{Explicit(Spec),Named(NamedSpec)}
+impl InputRequest{
+    pub(crate) fn resolve(&self,map:&SemanticMap)->Result<Spec>{
+        match self{Self::Explicit(spec)=>Ok(spec.clone()),Self::Named(spec)=>spec.resolve(map)}
+    }
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct ResourceView{pub slot:u32,pub resource:u64,pub offset:u64,pub bytes:u64}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -191,6 +286,23 @@ mod tests{
     fn limits()->vk::PhysicalDeviceLimits{
         vk::PhysicalDeviceLimits{max_vertex_input_bindings:32,max_vertex_input_attributes:32,
             max_vertex_input_binding_stride:2048,max_vertex_input_attribute_offset:2047,..Default::default()}
+    }
+    #[test]fn named_layout_resolves_identity_not_order(){
+        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),7),(("TEXCOORD".to_string(),12),2)]));
+        let named=NamedSpec{topology:4,bindings:vec![Binding{slot:0,stride:16,per_instance:false}],
+            attributes:vec![NamedAttribute{name:"POSITION".into(),index:0,slot:0,offset:0,dxgi:16},
+                NamedAttribute{name:"TEXCOORD".into(),index:12,slot:0,offset:u32::MAX,dxgi:16}]};
+        let spec=named.resolve(&map).unwrap();
+        assert_eq!(spec.attributes,[Attribute{location:2,slot:0,offset:8,dxgi:16},Attribute{location:7,slot:0,offset:0,dxgi:16}]);
+        let mut wrong=named.clone();wrong.attributes[1].index=0;
+        assert!(wrong.resolve(&map).is_err());
+        let mut wire=1u32.to_le_bytes().to_vec();
+        for n in [7u32,0,8]{wire.extend(n.to_le_bytes());}
+        let mut name=[0u8;64];name[..8].copy_from_slice(b"position");wire.extend(name);
+        assert_eq!(SemanticMap::decode(&wire).unwrap().0[&("POSITION".into(),0)],7);
+        let mut duplicate=wire.clone();duplicate[..4].copy_from_slice(&2u32.to_le_bytes());duplicate.extend(&wire[4..]);
+        assert!(SemanticMap::decode(&duplicate).is_err());
+        wire[79]=1;assert!(SemanticMap::decode(&wire).is_err());
     }
     #[test]fn index_bounds_checked(){
         assert_eq!(index_bounds(&[2,0,9,0,4,0],57,-2).unwrap(),(0,7));
