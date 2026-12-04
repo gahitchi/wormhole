@@ -655,6 +655,9 @@ static int retail_microtile_query_desc(const D3D12_RESOURCE_DESC *d){
         d->Format==DXGI_FORMAT_R32_UINT&&d->SampleDesc.Count==1&&!d->SampleDesc.Quality&&
         (UINT)d->Layout==258&&(UINT)d->Flags==0x00300004u&&(!d->Alignment||d->Alignment==256);
 }
+static int retail_microtile_execution_desc(const D3D12_RESOURCE_DESC *d){
+    return retail_microtile_query_desc(d)&&((d->Width+7)/8)*(((uint64_t)d->Height+7)/8)<=16384;
+}
 static HRESULT retail_microtile_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!retail_microtile_query_desc(desc))return E_NOTIMPL;
     uint8_t b[28],result[16];
@@ -671,6 +674,7 @@ static HRESULT retail_microtile_query(Device *d,const D3D12_RESOURCE_DESC *desc,
     return S_OK;
 }
 static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
+    if(retail_microtile_execution_desc(desc))return retail_microtile_query(d,desc,size,alignment);
     if(!retail_xg_desc(desc))return E_NOTIMPL;
     if(retail_linear_desc(desc)){
         uint8_t b[36],r[16];retail_linear_wire(b,desc);
@@ -689,6 +693,10 @@ static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,
     if(*size!=retail_xg_bytes(desc)||*alignment!=4096)return E_FAIL;return S_OK;
 }
 static HRESULT retail_xg_create_native(Device *d,const D3D12_RESOURCE_DESC *desc,uint8_t result[8]){
+    if(retail_microtile_execution_desc(desc)){
+        uint8_t b[8];wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
+        return status(wh_rpc_call(&d->rpc,88,b,sizeof(b),result,8));
+    }
     if(retail_linear_desc(desc)){
         uint8_t b[36];retail_linear_wire(b,desc);
         return status(wh_rpc_call(&d->rpc,76,b,sizeof(b),result,8));
@@ -741,7 +749,7 @@ static int texture_state(D3D12_RESOURCE_STATES state,int target){
 /* Resolve states are legal only for the native UNKNOWN-layout profile. */
 static int texture_state_with_resolve(const D3D12_RESOURCE_DESC *desc,D3D12_RESOURCE_STATES state,int target){
     if(texture_state(state,target))return 1;
-    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)){
+    if(desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||retail_linear_desc(desc)||texture_float_plane(desc)||retail_microtile_execution_desc(desc)){
         const UINT shader=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         return (state==D3D12_RESOURCE_STATE_UNORDERED_ACCESS&&(desc->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))||
                ((state&~shader)==0&&!(desc->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
@@ -3193,10 +3201,11 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
 }
 static size_t record_size(unsigned kind){return kind==38?24:kind==21?48:40;}
 static HRESULT sync_xg_texture(Resource *r,int download){
-    if(!r||!r->xg_addressed||!retail_xg_desc(&r->desc))return E_INVALIDARG;
+    if(!r||!r->xg_addressed||(!retail_xg_desc(&r->desc)&&!retail_microtile_execution_desc(&r->desc)))return E_INVALIDARG;
+    const int microtile=retail_microtile_execution_desc(&r->desc);
     const size_t bytes=(size_t)r->xg_bytes;uint8_t *packet=malloc(bytes+8);if(!packet)return E_OUTOFMEMORY;
     const int line=retail_linear_desc(&r->desc);
-    const int padded=line||bytes==4096||(r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&r->desc.DepthOrArraySize>1);
+    const int padded=microtile||line||bytes==4096||(r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&r->desc.DepthOrArraySize>1);
     wh_put64(packet,r->id);HRESULT hr=S_OK;
     if(download&&!padded){hr=status(wh_rpc_call(&r->obj.parent->rpc,70,packet,8,packet+8,bytes));if(FAILED(hr)){free(packet);return hr;}}
     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
@@ -3219,7 +3228,7 @@ static HRESULT sync_xg_texture(Resource *r,int download){
             if(!ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,packet+8+pos,(SIZE_T)runs[i].bytes,&actual)||actual!=runs[i].bytes){hr=E_FAIL;break;}
             pos+=actual;
         }
-        if(SUCCEEDED(hr)&&pos==bytes)hr=status(wh_rpc_call(&r->obj.parent->rpc,line?78:70,packet,bytes+8,packet+8,bytes));
+        if(SUCCEEDED(hr)&&pos==bytes)hr=status(wh_rpc_call(&r->obj.parent->rpc,microtile?90:line?78:70,packet,bytes+8,packet+8,bytes));
         else if(SUCCEEDED(hr))hr=E_FAIL;
     }
     size_t pos=0;
@@ -3235,7 +3244,7 @@ static HRESULT sync_xg_texture(Resource *r,int download){
     }
     wh_backing_release(&lease);
     if(SUCCEEDED(hr)&&pos!=bytes)hr=E_FAIL;
-    if(SUCCEEDED(hr)&&!download)hr=status(wh_rpc_call(&r->obj.parent->rpc,line?77:69,packet,bytes+8,NULL,0));
+    if(SUCCEEDED(hr)&&!download)hr=status(wh_rpc_call(&r->obj.parent->rpc,microtile?89:line?77:69,packet,bytes+8,NULL,0));
     free(packet);return hr;
 }
 /* A timestamp batch with no external consumers can publish final mirror bytes after retirement
@@ -3494,6 +3503,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
             }
             if(index<128||index>=192)fatal("external image operation order");
             ImageOp *op=&lists[i]->images[index-128];unsigned kind=(unsigned)op->words[0];if(!kind)continue;
+            if(retail_microtile_execution_desc(&op->image->desc)&&kind!=2&&kind!=4&&kind!=5)fatal("unsupported microtile operation");
             if(op->image->xg_addressed&&kind!=2&&kind!=4&&kind!=5&&kind!=8&&kind!=9&&kind!=10)fatal("unsupported XG image use");
             if(op->buffer&&op->buffer->xg_addressed&&kind!=5&&kind!=10)fatal("unsupported XG source use");
             if((kind==5||kind==10)&&op->image->xg_addressed&&op->buffer->xg_addressed&&
@@ -4218,7 +4228,7 @@ static const char *retail_mapping_error(uint64_t address,uint64_t bytes,uint64_t
 static int linear_overlap(Device *d,uint64_t address,uint64_t bytes,int linear){
     for(Resource *r=d->addressed_attachments;r;r=r->addressed_next){
         uint64_t size=r->xg_addressed?r->xg_bytes:r->attachment_bytes;
-        if((linear||retail_linear_desc(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
+        if((linear||retail_linear_desc(&r->desc)||retail_microtile_execution_desc(&r->desc))&&address<r->guest_va+size&&r->guest_va<address+bytes)return 1;
     }
     if(linear)for(Resource *r=d->addressed_buffers;r;r=r->addressed_next)
         if(address<r->guest_va+r->desc.Width&&r->guest_va<address+bytes)return 1;
@@ -4276,14 +4286,17 @@ static HRESULT retail_address_texture(Device *d,uint64_t address,const D3D12_RES
     Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
     uint8_t result[8];
     AcquireSRWLockExclusive(&d->addressed_lock);
-    if(linear_overlap(d,address,bytes,retail_linear_desc(desc))){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
+    if(linear_overlap(d,address,bytes,retail_linear_desc(desc)||retail_microtile_execution_desc(desc))){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return E_INVALIDARG;}
     hr=retail_xg_create_native(d,desc,result);
     if(FAILED(hr)){ReleaseSRWLockExclusive(&d->addressed_lock);free(r);return hr;}
     init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->state=state;r->guest_va=address;r->xg_addressed=1;r->xg_bytes=bytes;
     r->heap=(D3D12_HEAP_PROPERTIES){.Type=D3D12_HEAP_TYPE_CUSTOM,.CPUPageProperty=D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,.MemoryPoolPreference=D3D12_MEMORY_POOL_L0,.CreationNodeMask=1,.VisibleNodeMask=1};
     r->addressed_next=d->addressed_attachments;d->addressed_attachments=r;
     ReleaseSRWLockExclusive(&d->addressed_lock);
-    *out=r;fprintf(stderr,"V07 RETAIL_XG_PLACED bytes=%llu alignment=%llu\n",(unsigned long long)bytes,(unsigned long long)align);return S_OK;
+    *out=r;
+    if(retail_microtile_execution_desc(desc))fprintf(stderr,"V07 MICROTILE_PLACED width=%llu height=%u bytes=%llu alignment=%llu state=%u\n",
+        (unsigned long long)desc->Width,desc->Height,(unsigned long long)bytes,(unsigned long long)align,(unsigned)state);
+    fprintf(stderr,"V07 RETAIL_XG_PLACED bytes=%llu alignment=%llu\n",(unsigned long long)bytes,(unsigned long long)align);return S_OK;
 }
 /* UNKNOWN-layout render/depth attachments are native-owned, not CPU tiled
  * backing. Reserve the exact guest interval for the lifetime of the proxy;
@@ -4349,7 +4362,7 @@ static HRESULT retail_address_resource(Device *d,uint64_t address,const D3D12_RE
         return E_NOTIMPL;
     }
     if(retail_attachment_desc(desc)||retail_addressed_color_desc(desc))return retail_address_attachment(d,address,desc,state,clear,iid,out);
-    if(retail_xg_desc(desc))return retail_address_texture(d,address,desc,state,clear,iid,out);
+    if(retail_xg_desc(desc)||retail_microtile_execution_desc(desc))return retail_address_texture(d,address,desc,state,clear,iid,out);
     return retail_address_buffer(d,address,desc,state,clear,iid,out);
 }
 static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
@@ -4358,6 +4371,17 @@ static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12
     if(SUCCEEDED(hr)){
         if(initial==WH_BARRIER_LAYOUT_UNDEFINED||initial==WH_BARRIER_LAYOUT_COMMON)
             hr=retail_address_resource(d,address,desc,D3D12_RESOURCE_STATE_COMMON,clear,iid,out);
+        else if(retail_microtile_execution_desc(desc)){
+            D3D12_RESOURCE_STATES state;
+            switch(initial){
+            case 3:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;
+            case 6:state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;break;
+            case WH_BARRIER_LAYOUT_COPY_SOURCE:state=D3D12_RESOURCE_STATE_COPY_SOURCE;break;
+            case WH_BARRIER_LAYOUT_COPY_DEST:state=D3D12_RESOURCE_STATE_COPY_DEST;break;
+            default:state=(D3D12_RESOURCE_STATES)UINT32_MAX;break;
+            }
+            hr=retail_address_texture(d,address,desc,state,clear,iid,out);
+        }
         else if(retail_attachment_desc(desc)||retail_addressed_color_desc(desc)){
             D3D12_RESOURCE_STATES state;
             switch((UINT)initial){
