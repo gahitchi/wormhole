@@ -39,8 +39,9 @@ impl TypedLayout {
         let alignment=match self.layout{
             256|257|258=>256,261=>4096,_=>unreachable!(),
         };
-        if self.alignment!=0&&self.alignment!=alignment{return Err("unsupported XG alignment".into());}
-        let d=Desc{dimension:3,alignment:self.alignment,width:u64::from(self.width),height:self.height,
+        let envelope=self.small_aligned_envelope();
+        if self.alignment!=0&&self.alignment!=alignment&&!envelope{return Err("unsupported XG alignment".into());}
+        let d=Desc{dimension:3,alignment:if envelope{alignment}else{self.alignment},width:u64::from(self.width),height:self.height,
             slices:self.layers as u16,mips:self.mips as u16,format:self.format,samples:1,quality:0,layout:self.layout,flags};
         let p=if matches!(self.layout,257|258){Plane::compute_microtile(&d)}else{Plane::compute(&d)}
             .map_err(|e|format!("typed XG HRESULT={e:#x}"))?;
@@ -48,6 +49,7 @@ impl TypedLayout {
             p.array_size()!=self.layers||p.mip_count()!=self.mips{
             return Err("XG backing geometry mismatch".into());
         }
+        if envelope&&p.size>65536{return Err("small XG reservation exceeds 64 KiB".into());}
         let mut ranges=Vec::new();
         for layer in 0..self.layers{for mip in 0..self.mips{
             let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
@@ -63,8 +65,15 @@ impl TypedLayout {
         if ranges.windows(2).any(|w|w[0].1>w[1].0){return Err("overlapping XG mip backing".into());}
         Ok(p)
     }
+    fn small_aligned_envelope(self)->bool{
+        self.alignment==4096&&self.mips>1&&matches!(self.layout,257|258)
+    }
     pub fn requirements(self)->Result<(u64,u64)>{
-        let p=self.plane()?;Ok((p.size,p.alignment))
+        let p=self.plane()?;
+        // Reserve the entire guest interval, but never expand a projected
+        // subresource into its alignment padding. Plane geometry is unchanged.
+        if self.small_aligned_envelope(){Ok((p.size.next_multiple_of(4096),4096))}
+        else{Ok((p.size,p.alignment))}
     }
     /// Build a checked transfer plan for one subresource. A full allocation
     /// can exceed a transfer budget; do not allocate temporary buffers
@@ -404,6 +413,42 @@ mod tests{
             offset+=size;
         }
         assert_eq!(offset,19665920);
+    }
+    #[test]fn aligned_reservation_preserves_projection_matrix(){
+        let mut cases=0;
+        for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg){
+            for layout in [257,258]{
+                for flags in [0x00300000,0x00300004]{
+                    if flags&4!=0&&!f.xg_storage{continue;}
+                    for (width,height,layers,mips) in [(17,9,1,4),(33,19,2,5),(160,90,1,5)]{
+                        let base=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment:0};
+                        let aligned=TypedLayout{alignment:4096,..base};
+                        let (bytes,alignment)=base.requirements().unwrap();
+                        assert_eq!(alignment,256);
+                        if bytes>65536{assert!(aligned.requirements().is_err());continue;}
+                        let (reserved,a)=aligned.requirements().unwrap();
+                        assert_eq!((reserved,a),(bytes.next_multiple_of(4096),4096));
+                        for layer in 0..layers{for mip in 0..mips{
+                            assert_eq!(base.projected_span(mip,layer).unwrap(),aligned.projected_span(mip,layer).unwrap());
+                            let (off,plan)=aligned.projected_plan(mip,layer).unwrap();
+                            assert!(off+u64::from(plan.source_bytes)<=bytes);
+                            let mut backing=vec![0xa7;reserved as usize];
+                            let input=vec![0x51;plan.linear_bytes as usize];
+                            plan.retile(&input,&mut backing[off as usize..off as usize+plan.source_bytes as usize]).unwrap();
+                            assert!(backing[bytes as usize..].iter().all(|&b|b==0xa7));
+                        }}
+                        cases+=1;
+                    }
+                }
+            }
+        }
+        let exact=TypedLayout{width:160,height:90,layers:1,mips:5,format:54,layout:258,flags:0x00300004,alignment:4096};
+        assert_eq!(exact.requirements().unwrap(),(45056,4096));
+        assert!(TypedLayout{width:1024,..exact}.requirements().is_err());
+        assert!(TypedLayout{mips:1,..exact}.requirements().is_err());
+        assert!(TypedLayout{alignment:8192,..exact}.requirements().is_err());
+        assert!(cases>100);
+        println!("P0 XG_RESERVATION_MATRIX PASS cases={cases}");
     }
     #[test]fn general_typed_layout_roundtrip_matrix(){
         for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg).map(|f|f.typed) {

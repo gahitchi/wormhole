@@ -680,10 +680,7 @@ static void typed_xg_wire(uint8_t b[36],const D3D12_RESOURCE_DESC *desc){
     wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
     wh_put32(b+8,desc->DepthOrArraySize);wh_put32(b+12,desc->MipLevels);
     wh_put32(b+16,(UINT)desc->Format);wh_put32(b+20,(UINT)desc->Layout);
-    wh_put32(b+24,(UINT)desc->Flags);
-    /* Explicit small mip-chain alignment is a guest reservation envelope.
-     * The XG subresource offsets and native projection remain canonical. */
-    wh_put64(b+28,desc->Alignment==4096&&((UINT)desc->Layout==257||(UINT)desc->Layout==258)?256:desc->Alignment);
+    wh_put32(b+24,(UINT)desc->Flags);wh_put64(b+28,desc->Alignment);
 }
 static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t *size,uint64_t *alignment){
     if(!typed_xg_query_desc(desc))return E_NOTIMPL;
@@ -697,14 +694,9 @@ static HRESULT typed_xg_query(Device *d,const D3D12_RESOURCE_DESC *desc,uint64_t
         minimum+=(w?w:1)*(h?h:1)*texel*desc->DepthOrArraySize;
     }
     *size=wh_get64(result);*alignment=wh_get64(result+8);
-    const uint64_t expected=(UINT)desc->Layout==261?4096:256;
+    const uint64_t expected=(UINT)desc->Layout==261||desc->Alignment==4096?4096:256;
     if(*size<minimum||*alignment!=expected||*size%expected)return E_FAIL;
-    if(desc->Alignment==4096&&expected==256){
-        /* Bounded small allocation profile only. Reserve the tail padding
-         * but do not expose it through projected subresource transfers. */
-        if(*size>65536)return E_INVALIDARG;
-        *size=(*size+4095)&~UINT64_C(4095);*alignment=4096;
-    }
+    if(desc->Alignment==4096&&(UINT)desc->Layout!=261&&*size>65536)return E_FAIL;
     fprintf(stderr,"V07 GENERAL_XG_ALLOCATION format=%u layout=%u width=%llu height=%u layers=%u mips=%u size=%llu alignment=%llu metadata_only=1\n",
         (unsigned)desc->Format,(unsigned)desc->Layout,(unsigned long long)desc->Width,desc->Height,
         (unsigned)desc->DepthOrArraySize,(unsigned)desc->MipLevels,(unsigned long long)*size,(unsigned long long)*alignment);
@@ -1139,8 +1131,6 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);if(FAILED(hr))return hr;
     if(!heap||!desc)return E_INVALIDARG;
     if(typed_mip_plane(desc)){
-        uint64_t extent,alignment;
-        if(desc->Alignment==4096&&FAILED(typed_xg_query(d,desc,&extent,&alignment)))return E_INVALIDARG;
         if(flags||clear||heap->Type!=D3D12_HEAP_TYPE_DEFAULT||heap->CPUPageProperty!=D3D12_CPU_PAGE_PROPERTY_UNKNOWN||
            heap->MemoryPoolPreference!=D3D12_MEMORY_POOL_UNKNOWN||heap->CreationNodeMask>1||heap->VisibleNodeMask>1||
            !texture_state_with_resolve(desc,state,0))return E_NOTIMPL;

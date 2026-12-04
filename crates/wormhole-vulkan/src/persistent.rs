@@ -4988,3 +4988,35 @@ mod integer_attachment_controls{
         context.close().unwrap();
     }
 }
+
+#[cfg(test)]
+mod aligned_reservation_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn aligned_mip_reservation_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let desc=crate::xg::TypedLayout{width:160,height:90,layers:1,mips:5,format:54,layout:258,flags:0x00300004,alignment:4096};
+            assert_eq!(desc.requirements().unwrap(),(45056,4096));
+            let image=s.typed_xg_create(desc,None)?;
+            let mut end=0;
+            for m in 0..5{
+                let (off,size)=s.typed_xg_span(image,m)?;
+                end=end.max(off+size);
+                let (_,plan)=desc.projected_plan(m,0).unwrap();
+                let input=vec![0x51;plan.linear_bytes as usize];
+                let mut tiled=vec![0xa7;size as usize];
+                plan.retile(&input,&mut tiled).unwrap();
+                s.typed_xg_transfer(image,m,&tiled,false)?;
+                assert_eq!(s.typed_xg_transfer(image,m,&vec![0xa7;size as usize],true)?,tiled);
+            }
+            assert_eq!(end,41984);
+            assert!(s.typed_xg_create(crate::xg::TypedLayout{width:1024,..desc},None).is_err());
+            s.image_destroy(image)?;
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("P0 ALIGNED_MIP_RESERVATION PASS mips=5 payload=41984 reservation=45056");
+    }
+}

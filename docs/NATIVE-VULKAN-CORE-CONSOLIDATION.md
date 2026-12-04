@@ -273,3 +273,11 @@ format/usage attempts including the exact title extent. Legacy routes,
 raw console metadata, typeless aliases, depth execution and graphics
 shader compatibility are not generalized by this change. No new title
 launch until the broader compatibility pass has been qualified.
+
+### P0 authoritative XG reservation contract
+Move bounded small-chain alignment from the guest-side wire rewrite and
+rounding to TypedLayout itself. Metadata queries and host resource creation
+now validate the same requested alignment and reservation extent; projected
+mip offsets still refer only to canonical payload. Added cross-format
+roundtrip/padding checks and an exact Vulkan transfer control. Historical
+hardware receipts for the previous host do not certify the changed host.
