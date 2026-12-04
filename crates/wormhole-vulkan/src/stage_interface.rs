@@ -187,6 +187,20 @@ fn raster_output_class(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input::L
     }
     Ok(class)
 }
+/// A translator's semantic map must cover exactly the actual non-builtin
+/// vertex inputs. No debug names, aliases or undeclared locations are used.
+pub(crate) fn validate_semantic_locations(vs:&[u32],map:&crate::vertex_input::SemanticMap)->Result<()>{
+    let interface=reflect(vs,0)?;
+    let mut locations=BTreeSet::new();
+    for (&(location,component),input) in &interface.inputs{
+        if component!=0||input.shape.aggregate()||!locations.insert(location){
+            return Err("unsupported named vertex input shape".into());
+        }
+    }
+    let mapped=map.0.values().copied().collect::<BTreeSet<_>>();
+    if mapped.len()!=map.0.len()||mapped!=locations{return Err("translator semantic map differs from reflected inputs".into());}
+    Ok(())
+}
 /// Structural validation independent of a particular attachment variant.
 pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
     // Package validation establishes inter-stage linkage only. Pipeline
