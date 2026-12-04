@@ -2347,7 +2347,7 @@ impl RetailRaster{
     pub(crate) fn record_input_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,
         pipeline:vk::Pipeline,layout:vk::PipelineLayout,sets:&[vk::DescriptorSet],
         buffers:&[(u32,vk::Buffer,u64)],index:Option<(vk::Buffer,u64,vk::IndexType,i32)>,
-        count:u32,instances:u32,first:u32,initialized:bool){
+        count:u32,instances:u32,first:u32,first_instance:u32,initialized:bool){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
         let attachments=[vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2359,8 +2359,8 @@ impl RetailRaster{
             if !sets.is_empty(){d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,0,sets,&[]);}
             for &(slot,buffer,offset) in buffers{d.cmd_bind_vertex_buffers(cb,slot,&[buffer],&[offset]);}
             if let Some((buffer,offset,ty,base))=index{
-                d.cmd_bind_index_buffer(cb,buffer,offset,ty);d.cmd_draw_indexed(cb,count,instances,first,base,0);
-            }else{d.cmd_draw(cb,count,instances,first,0);}
+                d.cmd_bind_index_buffer(cb,buffer,offset,ty);d.cmd_draw_indexed(cb,count,instances,first,base,first_instance);
+            }else{d.cmd_draw(cb,count,instances,first,first_instance);}
             d.cmd_end_rendering(cb);
         }
     }
