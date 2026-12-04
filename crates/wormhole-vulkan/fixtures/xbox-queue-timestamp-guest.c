@@ -463,6 +463,86 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
     printf("V07 VIRTUAL DWORD GPU PASS type=%u writes=4 lists=2 busy=2 guards=1 unknown=1 released=1\n",(unsigned)type);
     return 0;
 }
+/* Slot 74 candidate: execute-time satisfied waits only. A producer in the
+ * prefix makes the condition true; the suffix must observe that ordering.
+ * A separate negative mode deliberately exercises fail-closed execution. */
+typedef void (WINAPI *Wait64At)(void *,UINT64,UINT,UINT64,UINT);
+static int wait64_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE type){
+    CHECK(getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"));
+    CHECK(getenv("WORMHOLE_TEST_TIMESTAMP_AUTO_VIRTUAL"));
+    HMODULE xm=LoadLibraryW(L"xmem.dll");CHECK(xm);
+    FullVirtualAllocate allocate=(FullVirtualAllocate)(Slot)GetProcAddress(xm,"XMemVirtualAlloc");
+    FullVirtualFree free_owned=(FullVirtualFree)(Slot)GetProcAddress(xm,"WormholeVirtualFreeV1");
+    CHECK(allocate&&free_owned);
+    uint64_t base=0;CHECK(control_virtual_allocate(NULL,allocate,&base)==S_OK&&base);
+    uint64_t *counter=(uint64_t *)(uintptr_t)base;
+    uint32_t *payload=(uint32_t *)(uintptr_t)(base+8);
+    *counter=UINT64_C(0x100000001);*payload=0xa7a7a7a7;
+    void *alloc=NULL,*list=NULL;UINT ld[4]={type,0,1,0};
+    CHECK(METHOD(dev,9,CreateAlloc)(dev,type,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+    CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+    Wait64At wait=METHOD(list,74,Wait64At);
+    DwordAt dw=METHOD(list,71,DwordAt);
+    dw(list,base,2,0,0);
+    uint64_t reference=UINT64_C(0x100000002);
+    if(getenv("WORMHOLE_TEST_TIMESTAMP_WAIT64_UNSATISFIED"))reference++;
+    wait(list,base,7,reference,1);
+    dw(list,base+8,0x12345678,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(*counter==UINT64_C(0x100000001)&&*payload==0xa7a7a7a7);
+    CHECK(control_virtual_free(NULL,free_owned,base)==HRESULT_FROM_WIN32(ERROR_BUSY));
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(!getenv("WORMHOLE_TEST_TIMESTAMP_WAIT64_UNSATISFIED"));
+    CHECK(*counter==UINT64_C(0x100000002)&&*payload==0x12345678);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    /* Wait-only list. CPU changes the counter after Close, across the
+     * signed/unsigned boundary. A recording-time or signed check fails. */
+    *counter=0;
+    wait(list,base,7,UINT64_C(0x7fffffffffffffff),1);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    *counter=UINT64_C(0x8000000000000000);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    wait(list,base+4,7,0,1);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    wait(list,base,7,0,3);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    wait(list,base,6,0,1);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    void *unowned=VirtualAlloc(NULL,65536,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(unowned);
+    wait(list,(uintptr_t)unowned,7,0,1);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(VirtualFree(unowned,0,MEM_RELEASE));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    wait(list,base,7,0,1);wait(list,base,7,0,1);
+    CHECK(FAILED(METHOD(list,9,NoArg)(list)));
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    /* An existing fence dependency must snapshot and retain the wait. */
+    void *fence=NULL;
+    CHECK(METHOD(dev,36,CreateFence)(dev,0,D3D12_FENCE_FLAG_NONE,&IID_ID3D12Fence,&fence)==S_OK);
+    *counter=0;*payload=0;
+    wait(list,base,7,9,1);
+    dw(list,base+8,0xabcdef01,0,0);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    CHECK(METHOD(queue,15,QueueFence)(queue,fence,1)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(!METHOD(list,2,Release)(list));
+    CHECK(control_virtual_free(NULL,free_owned,base)==HRESULT_FROM_WIN32(ERROR_BUSY));
+    CHECK(*payload==0);
+    *counter=9;
+    typedef HRESULT (WINAPI *CpuSignal)(void *,UINT64);
+    CHECK(METHOD(fence,10,CpuSignal)(fence,1)==S_OK);
+    CHECK(*payload==0xabcdef01);
+    CHECK(!METHOD(alloc,2,Release)(alloc));CHECK(!METHOD(fence,2,Release)(fence));
+    CHECK(control_virtual_free(NULL,free_owned,base)==S_OK);
+    FreeLibrary(xm);
+    printf("V07 WAIT64 ORDERED CONTROL PASS type=%u prefix=1 suffix=1 unsigned=1 invalid=5 deferred=1 release=1\n",(unsigned)type);
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -488,6 +568,7 @@ static int base_control(Factory create){
         CHECK(!query_control(dev,q,type,0));CHECK(!address_control(dev,q,type,0));
         if(!i&&getenv("WORMHOLE_TEST_TIMESTAMP_XMEM"))CHECK(!base_xmem_control(dev,q,type));
         if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL")||getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
+        if(getenv("WORMHOLE_TEST_TIMESTAMP_WAIT64"))CHECK(!wait64_control(dev,q,type));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
