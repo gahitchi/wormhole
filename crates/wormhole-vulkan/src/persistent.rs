@@ -2269,8 +2269,8 @@ impl Store{
     // shadow initialization state before any GPU work. Every image returns
     // to GENERAL between operations. The C ABI is explicitly not guest state.
     fn plan_images(&self,items:&[[u64;6]],initialized:&mut ImageWrites)->Result<Vec<ImageCommand>>{
-        if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
-        let mut native=Vec::with_capacity(items.len());
+        if items.is_empty()||items.len()>6464||items.iter().filter(|r|r[0]!=11).count()>256{return Err(Error::Invalid);}
+        let mut native=Vec::with_capacity(items.len().min(256));
         // Binding rows are local to the immediately following draw, never
         // mutable pipeline state or state that can leak across submissions.
         let mut pending=BTreeMap::<usize,(u64,u64)>::new();
@@ -2872,7 +2872,7 @@ impl Store{
                     plans.push(Plan::Compute(values,addresses,base));
                 },
                 21=>{
-                    images+=group.len();if images>256{return Err(Error::Invalid);}
+                    images+=group.iter().filter(|r|r[1]!=11).count();if images>256{return Err(Error::Invalid);}
                     let values:Vec<[u64;6]>=group.iter().map(|r|r[1..].try_into().unwrap()).collect();
                     plans.push(Plan::Image(self.plan_images(&values,&mut initialized)?));
                 },
