@@ -5,14 +5,14 @@
 use std::{fs,io::{Read,Cursor},path::Path,collections::HashMap,hash::{BuildHasher,RandomState}};
 use crate::containers;
 const MAX_BLOB:usize=1024*1024;
-const MAX_PACKAGE:usize=5*MAX_BLOB+28;
+const MAX_PACKAGE:usize=5*MAX_BLOB+32+4+76*32;
 const MAX_LIBRARY:usize=64*1024*1024;
 #[derive(Clone,Debug)]
-pub(crate) struct Package{pub root:Vec<u8>,pub vs_code:Vec<u8>,pub ps_code:Vec<u8>,pub vs:Vec<u32>,pub ps:Vec<u32>}
+pub(crate) struct Package{pub root:Vec<u8>,pub vs_code:Vec<u8>,pub ps_code:Vec<u8>,pub vs:Vec<u32>,pub ps:Vec<u32>,pub semantics:crate::vertex_input::SemanticMap}
 impl Package{
     pub(crate) fn retained_bytes(&self)->usize{
         self.root.capacity()+self.vs_code.capacity()+self.ps_code.capacity()+
-            4*(self.vs.capacity()+self.ps.capacity())
+            4*(self.vs.capacity()+self.ps.capacity())+self.semantics.retained_bytes()
     }
 }
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
@@ -30,12 +30,17 @@ fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
 }
 pub(crate) fn request(data:&[u8])->Result<[&[u8];3],String>{let p=split::<3>(data,MAX_BLOB)?;for b in &p{containers::validate_if_container(b)?;}Ok(p)}
 fn parse(data:&[u8])->Result<Package,String>{
-    if !data.starts_with(b"WHPSO1\0\0"){return Err("invalid package magic".into());}
-    let p=split::<5>(&data[8..],MAX_BLOB)?;
+    let (p,semantics)=if data.starts_with(b"WHPSO1\0\0"){
+        (split::<5>(&data[8..],MAX_BLOB)?,crate::vertex_input::SemanticMap::default())
+    }else if data.starts_with(b"WHPSO2\0\0"){
+        let parts=split::<6>(&data[8..],MAX_BLOB)?;
+        ([parts[0],parts[1],parts[2],parts[3],parts[4]],crate::vertex_input::SemanticMap::decode(parts[5])?)
+    }else{return Err("invalid package magic".into());};
     for blob in &p[..3]{containers::validate_if_container(blob)?;}
     let vs=ash::util::read_spv(&mut Cursor::new(p[3])).map_err(|e|e.to_string())?;
     let ps=ash::util::read_spv(&mut Cursor::new(p[4])).map_err(|e|e.to_string())?;
-    Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps})
+    if data.starts_with(b"WHPSO2\0\0"){crate::stage_interface::validate_semantic_locations(&vs,&semantics)?;}
+    Ok(Package{root:p[0].to_vec(),vs_code:p[1].to_vec(),ps_code:p[2].to_vec(),vs,ps,semantics})
 }
 /// Admit only an exact response to a validated request. A compiler cannot
 /// substitute a different root or stage identity. Driver-specific admission
@@ -49,7 +54,7 @@ fn runtime_graphics_response(data:&[u8],parts:[&[u8];3])->Result<Package,String>
     Ok(package)
 }
 /// Host-configured local compiler protocol: stdin is the exact three-blob
-/// graphics request, stdout is one WHPSO1 package. No guest-controlled path,
+/// graphics request, stdout is one WHPSO1 or WHPSO2 package. No guest-controlled path,
 /// shell interpolation, unbounded stdout or implicit shader substitutions.
 pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,String>{
     let Some(script)=std::env::var_os("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT")else{return Ok(None);};
@@ -167,7 +172,7 @@ impl Library{
 mod tests{
     use super::*;
     #[test]fn graphics_identity_exact_all_three_parts(){
-        let make=|root:u8,vs:u8,ps:u8|Package{root:vec![root],vs_code:vec![vs],ps_code:vec![ps],vs:vec![],ps:vec![]};
+        let make=|root:u8,vs:u8,ps:u8|Package{root:vec![root],vs_code:vec![vs],ps_code:vec![ps],vs:vec![],ps:vec![],semantics:Default::default()};
         let mut lib=Library::new();
         for p in [make(1,2,3),make(1,2,4),make(1,5,3),make(6,2,3)]{lib.insert(p).unwrap();}
         for (i,(r,v,p)) in [(1,2,3),(1,2,4),(1,5,3),(6,2,3)].into_iter().enumerate(){
@@ -177,7 +182,7 @@ mod tests{
         assert!(lib.lookup(&[1,0],&[2],&[3]).is_none());
     }
     #[test]fn graphics_index_exact_collision_and_limit(){
-        let make=|i:u8|Package{root:vec![1],vs_code:vec![2],ps_code:vec![i],vs:vec![],ps:vec![]};
+        let make=|i:u8|Package{root:vec![1],vs_code:vec![2],ps_code:vec![i],vs:vec![],ps:vec![],semantics:Default::default()};
         let mut lib=Library::new();
         // Force a collision independent of randomized hash behavior.
         for i in 0..128u8{lib.insert_keyed(42,make(i)).unwrap();}
@@ -192,7 +197,7 @@ mod tests{
         let mut lib=Library::new();
         let dxbc:Vec<u8>=[0x43425844u32,0,0,0,0,1,48,1,36,0x41414141,4,7]
             .into_iter().flat_map(u32::to_le_bytes).collect();
-        let make=|r:&[u8],v:&[u8],p:&[u8]|Package{root:r.to_vec(),vs_code:v.to_vec(),ps_code:p.to_vec(),vs:vec![],ps:vec![]};
+        let make=|r:&[u8],v:&[u8],p:&[u8]|Package{root:r.to_vec(),vs_code:v.to_vec(),ps_code:p.to_vec(),vs:vec![],ps:vec![],semantics:Default::default()};
         let packet=|parts:[&[u8];3]|{
             let mut data=Vec::new();
             for p in parts{data.extend((p.len() as u32).to_le_bytes());}
