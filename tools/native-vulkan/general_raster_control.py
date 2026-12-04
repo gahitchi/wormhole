@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -258,6 +258,44 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(11,struct.pack("<QQ",vertices,0)+vb)
                 call(16,struct.pack("<5Q",vertices,0,pv,0,60))
                 print("P1 DEPTH_STENCIL_RPC PASS draws=4 pixel_checks=5 negatives=8",flush=True)
+                # The translated fragment program writes independent float
+                # and integer outputs. Check both images, including exact
+                # write masks and target-order validation.
+                if mrt_ps is None:
+                    raise RuntimeError("missing MRT fragment module")
+                mrt_blobs=[root.read_bytes(),vs.read_bytes(),mrt_ps.read_bytes()]
+                mrt_shaders=struct.pack("<3I",*(len(b) for b in mrt_blobs))+b"".join(mrt_blobs)
+                mrt_state=struct.pack("<11I",28,0,0,9,0,0,0,0,0,0,0)
+                mrt_extra=struct.pack("<9I",42,1,0,0,0,0,0,0,0)
+                def mrt_create(extra=mrt_extra):
+                    return struct.pack("<I",2)+mrt_state+bytes(56)+struct.pack("<I",len(named))+extra+named+mrt_shaders
+                call(107,mrt_create(struct.pack("<9I",42,1,1,2,1,1,2,1,1)),expected=-1)
+                mp=handle(107,mrt_create())
+                aux=handle(20,struct.pack("<3I",8,8,42))
+                small=handle(20,struct.pack("<3I",4,4,42))
+                wrong=handle(20,struct.pack("<3I",8,8,28))
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                call(21,struct.pack("<6Q",1,aux,0,0,0,0))
+                body=struct.pack("<QQ3Ii4I3Q",image,mp,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                def mdraw(target,expected=0):
+                    call(108,struct.pack("<QIIQ",0,0,1,target)+body,expected)
+                mdraw(image,expected=-1)
+                mdraw(small,expected=-1)
+                mdraw(wrong,expected=-1)
+                call(101,body,expected=-1)
+                colors(blue,blue)
+                call(21,struct.pack("<6Q",2,aux,readback,0,32,0))
+                if call(12,struct.pack("<QQI",readback,0,256))!=bytes(256):
+                    raise RuntimeError("rejected MRT draw changed auxiliary target")
+                mdraw(aux)
+                colors([255,0,255,255],blue)
+                call(21,struct.pack("<6Q",2,aux,readback,0,32,0))
+                if call(12,struct.pack("<QQI",readback,0,256))!=struct.pack("<I",37)*64:
+                    raise RuntimeError("MRT integer output mismatch")
+                call(24,struct.pack("<Q",mp))
+                for ident in (aux,small,wrong):
+                    call(22,struct.pack("<Q",ident))
+                print("P1 MRT_RPC PASS draws=1 targets=2 pixels=128 negatives=5",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -559,7 +597,13 @@ void main(){color=value;}
     (empty/"input-runtime-render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0")!=1:
         raise RuntimeError("persistent input runtime qualification failed")
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input)
+    mrt_ps=compile_module(empty,"mrt.frag","""#version 450
+layout(location=0) in vec4 value;
+layout(location=0) out vec4 color;
+layout(location=1) out uint objectId;
+void main(){color=value;objectId=37u;}
+""")
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -630,6 +674,7 @@ void main() {{ color={ty}({value}); }}
                   input_specializations=2,input_specialization_pixels=64,input_specialization_negatives=5,
                   placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
                   depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
+                  mrt_draws=1,mrt_targets=2,mrt_pixels=128,mrt_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
