@@ -515,6 +515,9 @@ pub fn retail_named_input_pipeline_create(id:u64,data:&[u8],state:[u32;11],spec:
         blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
     status(||{*out=buffer_call(id,|s|s.retail_graphics_create_named(data,key,input))?;Ok(())})
 }
+pub fn retail_input_specialize(id:u64,template:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.retail_input_specialize(template,data))?;Ok(())})
+}
 pub fn retail_input_draw(id:u64,data:&[u8])->i32{
     let Ok(request)=crate::vertex_input::DrawRequest::decode(data)else{return INVALID;};
     status(||buffer_call(id,|s|s.retail_input_draw(&request)))
