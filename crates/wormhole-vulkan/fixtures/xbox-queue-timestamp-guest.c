@@ -598,6 +598,28 @@ static int barrier146_control(void *dev,void *queue){
     }
     DwordAt dw=METHOD(list,71,DwordAt);
     Wait64At wait=METHOD(list,74,Wait64At);
+    /* Match the observed title list: virtual DWORD and enhanced barrier,
+     * without a recorded Wait64 in this list. Verify its resulting state. */
+    void *plain=NULL;hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,NULL,&IID_ID3D12Resource,&plain)==S_OK);
+    b.resource=plain;
+    dw(list,base+8,0x44332211,0,0);
+    barrier(list,1,&g);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(*payload==0x44332211);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    D3D12_RESOURCE_BARRIER verify_state={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+    verify_state.Transition.pResource=plain;
+    verify_state.Transition.Subresource=UINT32_MAX;
+    verify_state.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;
+    verify_state.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+    METHOD(list,26,BarrierLegacy)(list,1,&verify_state);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    CHECK(!METHOD(plain,2,Release)(plain));
+    b.resource=image;*payload=0;
     dw(list,base,1,0,0);
     barrier(list,1,&g);
     wait(list,base,7,1,1);
@@ -660,7 +682,7 @@ static int barrier146_control(void *dev,void *queue){
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     FreeLibrary(xm);
-    puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=32 unified=1");
+    puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=32 unified=1 no_wait=1");
     return 0;
 }
 static int base_control(Factory create){
