@@ -124,6 +124,16 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             result(code,pipeline.to_le_bytes().to_vec())
         },
         101 if (104..=1864).contains(&b.len())=>result(p::retail_input_draw(id,b),vec![]),
+        // Named D3D input layout. Resolve only using the exact translator's
+        // WHPSO2 semantic map; explicit-location opcode 100 remains unchanged.
+        102 if (159..=3*1024*1024+3144).contains(&b.len())=>{
+            let size=u32_at(b,44) as usize;
+            if !(108..=3084).contains(&size)||48+size>=b.len(){return Err(INVALID);}
+            let state=std::array::from_fn(|i|u32_at(b,i*4));
+            let mut pipeline=0;
+            let code=p::retail_named_input_pipeline_create(id,&b[48+size..],state,&b[48..48+size],&mut pipeline);
+            result(code,pipeline.to_le_bytes().to_vec())
+        },
         67 if (23..=3*1024*1024+20).contains(&b.len())=>{
             let mut pipeline=0;
             let code=p::retail_graphics_create(id,&b[8..],u32_at(b,0),u32_at(b,4),&mut pipeline);
