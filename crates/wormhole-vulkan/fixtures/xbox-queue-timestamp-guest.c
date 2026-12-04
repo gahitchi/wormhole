@@ -1216,6 +1216,28 @@ static int microtile_execution_control(Factory create){
         printf(hdr?"V07 GUEST HDR MICROTILE COPY PASS width=%u height=%u bytes=%llu pixels=%u\n":"V07 GUEST MICROTILE PASS width=%u height=%u bytes=%llu pixels=%u\n",w,h,(unsigned long long)size,w*h);
     }
     CHECK(packed_hdr_address_control(dev)==0);
+    {
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=2560,.Height=1440,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=DXGI_FORMAT_B5G5R5A1_UNORM,.SampleDesc={1,0},
+            .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=(D3D12_RESOURCE_FLAGS)0x00300005u};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes>=UINT64_C(7372800)&&info.Alignment>=65536&&info.SizeInBytes%info.Alignment==0);
+        D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+        void *image=NULL,*heap=NULL;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+        D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+        METHOD(dev,18,NativeColorSrv)(dev,image,&srv,handle);
+        uint32_t words[8];memcpy(words,(const void *)handle.ptr,sizeof(words));
+        CHECK(((words[1]>>20)&511u)==134u);
+        CHECK((words[3]&4095u)==(6u|(5u<<3)|(4u<<6)|(7u<<9)));
+        CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));
+        printf("V07 GUEST PACKED_5551 PASS width=2560 height=1440 bytes=%llu alignment=%llu\n",(unsigned long long)info.SizeInBytes,(unsigned long long)info.Alignment);
+    }
     CHECK(!METHOD(queue,2,Release)(queue));CHECK(!METHOD(dev,2,Release)(dev));FreeLibrary(xm);
     puts("V07 GUEST MICROTILE EXECUTION PASS cases=4 pixels=1843362");
     return 0;

@@ -81,6 +81,10 @@ def hardware_inputs(hardware, checkout, revision):
     require(ht.splitlines().count("V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6")==1,"missing packed HDR hardware marker")
     require(ht.splitlines().count("V07 PACKED_HDR_MICROTILE_TRANSFER PASS width=1280 height=720 bytes=3686400")==1,"missing packed HDR microtile hardware marker")
     require("Vulkan validation ERROR" not in ht and re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",ht),"packed HDR device or validation failure")
+    packed=hardware/"packed-5551.log"
+    pt=packed.read_text(errors="replace")
+    require(pt.splitlines().count("V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134")==1,"missing packed 5551 hardware marker")
+    require("Vulkan validation ERROR" not in pt and re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",pt),"packed 5551 device or validation failure")
     r=load(hardware/"render/receipt.json")
     expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
         mixed_draws=3,mixed_pixels=192,mixed_missing_rejections=3,
@@ -106,7 +110,7 @@ def hardware_inputs(hardware, checkout, revision):
     require(set(hashes)==expected_paths,"incomplete binary hashes")
     for name,sha in hashes.items():verified(Path(name),sha)
     require(os.access(binaries[0],os.X_OK),"native host is not executable")
-    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,hdr,*render_logs,*binaries]
+    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,hdr,packed,*render_logs,*binaries]
     return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
 
 def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence):
@@ -166,6 +170,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
     for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",13),("V07 MICROTILE_UPLOAD",8),("V07 MICROTILE_READBACK",4)):
         require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
+    require(re.search(r"V07 GUEST PACKED_5551 PASS width=2560 height=1440 bytes=[0-9]+ alignment=[0-9]+",(control/"guest.log").read_text(errors="replace")),"missing guest packed 5551 qualification")
     for name,sha in report["logs"].items():verified(control/name,sha)
     for p in (fixture,*stage.glob("*.dll"),control/"supervision.json",*(control/name for name in report["logs"])):
         evidence[str(p)]=digest(p)

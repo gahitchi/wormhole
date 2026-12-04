@@ -3436,6 +3436,37 @@ mod retail_msaa_tests{
 mod retail_microtile_controls {
     #[test]
     #[ignore="requires Vulkan and validation layer"]
+    fn retail_packed_5551_vulkan() {
+        let mut context=crate::host::Context::session(2).unwrap();
+        context.buffer_op(|s|{
+            let (w,h)=(2560u32,1440u32);
+            let (bytes,alignment)=s.image_requirements_with_usage(w,h,86,Some(5))?;
+            assert!(bytes>=u64::from(w)*u64::from(h)*2&&alignment>=65536&&bytes%alignment==0);
+            let image=s.image_create_with_usage(w,h,86,5,None)?;
+            assert!(s.images[&image].packed_storage);
+            let srv=s.retail_native_view(image,1,86,5768,9,None,(0,1))?;
+            let uav=s.retail_native_view(image,2,86,5768,9,None,(0,1))?;
+            assert_eq!((srv[1]>>20)&511,134);
+            assert_eq!(srv[3]&4095,6|(5<<3)|(4<<6)|(7<<9));
+            assert!(s.resolve_descriptor_view(&srv,1).is_some());
+            assert!(s.resolve_descriptor_view(&uav,2).is_none());
+            assert!(s.resolve_retail_image(&uav,2).is_err());
+            let staging=s.create(u64::from(w)*u64::from(h)*2)?;
+            for (rgba,word) in [([1.0f32,0.0,0.0,1.0],0xfc00u16),([0.0,0.0,1.0,0.0],0x001fu16)] {
+                let [r,g,b,a]=rgba.map(|v|u64::from(v.to_bits()));
+                s.image_batch(&[[1,image,r,g,b,a],[2,image,staging,0,u64::from(w)*2,0]])?;
+                let data=s.read(staging,0,(w*h*2) as usize)?;
+                assert!(data.chunks_exact(2).all(|p|p==word.to_le_bytes()));
+            }
+            s.destroy(staging)?;
+            s.image_destroy(image)?;
+            println!("V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
     fn retail_packed_hdr_transfer_vulkan() {
         let mut context=crate::host::Context::session(0).unwrap();
         context.buffer_op(|s|{
