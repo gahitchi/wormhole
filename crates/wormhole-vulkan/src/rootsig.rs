@@ -101,6 +101,96 @@ pub fn table_spans(ranges:&[Range])->Result<Vec<TableSpan>,String>{
     }
     Ok(spans)
 }
+/// A logical shader register is not a Vulkan binding number. Resolve it
+/// against the decoded signature first, preserving table offsets and space.
+/// Stage values match D3D shader visibility (0 is all, 1..7 graphics stages).
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum RegisterClass { Srv,Uav,Cbv,Sampler }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum BindingLocation {
+    Table{parameter:usize,descriptor:u32,flags:u32},
+    Address{parameter:usize,flags:u32},
+    Constants{parameter:usize,words:u32},
+    StaticSampler{index:usize},
+}
+fn visible(visibility:u32,stage:u32)->bool {visibility==0||visibility==stage}
+fn range_class(kind:u32)->Option<RegisterClass>{
+    match kind{0=>Some(RegisterClass::Srv),1=>Some(RegisterClass::Uav),
+        2=>Some(RegisterClass::Cbv),3=>Some(RegisterClass::Sampler),_=>None}
+}
+fn address_class(kind:u32)->Option<RegisterClass>{
+    match kind{2=>Some(RegisterClass::Cbv),3=>Some(RegisterClass::Srv),
+        4=>Some(RegisterClass::Uav),_=>None}
+}
+impl Signature {
+    /// Resolve a single reflected register without materializing unbounded
+    /// descriptor ranges. Ambiguous overlapping declarations fail closed.
+    /// This does not assign physical SGPRs or authorize native execution.
+    pub fn resolve_register(&self,class:RegisterClass,space:u32,register:u32,stage:u32)
+        ->Result<Option<BindingLocation>,String>{
+        if stage>7{return Err("invalid shader visibility".into());}
+        let mut result=None;
+        let mut put=|value|->Result<(),String>{
+            if result.is_some(){return Err("ambiguous root register".into());}
+            result=Some(value);Ok(())
+        };
+        for (parameter,p) in self.parameters.iter().enumerate(){
+            if !visible(p.visibility,stage){continue;}
+            match &p.binding{
+                Binding::Table(ranges)=>{
+                    for (r,span) in ranges.iter().zip(table_spans(ranges)?){
+                        if range_class(r.kind)!=Some(class)||r.space!=space||register<r.register{continue;}
+                        let delta=register-r.register;
+                        if span.count.is_some_and(|n|delta>=n){continue;}
+                        let descriptor=span.start.checked_add(delta).ok_or("descriptor index overflow")?;
+                        put(BindingLocation::Table{parameter,descriptor,flags:r.flags})?;
+                    }
+                },
+                Binding::Address{kind,register:r,space:s,flags}
+                    if address_class(*kind)==Some(class)&&*r==register&&*s==space=>
+                        put(BindingLocation::Address{parameter,flags:*flags})?,
+                Binding::Constants{register:r,space:s,words}
+                    if class==RegisterClass::Cbv&&*r==register&&*s==space=>
+                        put(BindingLocation::Constants{parameter,words:*words})?,
+                _=>{}
+            }
+        }
+        if class==RegisterClass::Sampler{
+            for (index,s) in self.static_samplers.iter().enumerate(){
+                if s[10]==register&&s[11]==space&&visible(s[12],stage){
+                    put(BindingLocation::StaticSampler{index})?;
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+#[cfg(test)]
+mod general_binding_tests {
+    use super::*;
+    #[test]fn general_register_resolution(){
+        let mut sampler=[0;13];sampler[10]=3;sampler[11]=9;sampler[12]=5;
+        let mut s=Signature{version:2,flags:0,static_samplers:vec![sampler],parameters:vec![
+            Parameter{visibility:1,binding:Binding::Table(vec![
+                Range{kind:0,count:4,register:10,space:2,flags:1,offset:8},
+                Range{kind:1,count:u32::MAX,register:0,space:3,flags:2,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Address{kind:3,register:10,space:4,flags:0}},
+            Parameter{visibility:5,binding:Binding::Constants{register:7,space:2,words:8}},
+        ]};
+        assert_eq!(s.resolve_register(RegisterClass::Srv,2,12,1).unwrap(),Some(BindingLocation::Table{parameter:0,descriptor:10,flags:1}));
+        assert_eq!(s.resolve_register(RegisterClass::Srv,2,12,5).unwrap(),None);
+        assert_eq!(s.resolve_register(RegisterClass::Uav,3,200,1).unwrap(),Some(BindingLocation::Table{parameter:0,descriptor:212,flags:2}));
+        assert!(s.resolve_register(RegisterClass::Uav,3,u32::MAX,1).is_err());
+        assert_eq!(s.resolve_register(RegisterClass::Srv,4,10,5).unwrap(),Some(BindingLocation::Address{parameter:1,flags:0}));
+        assert_eq!(s.resolve_register(RegisterClass::Cbv,2,7,5).unwrap(),Some(BindingLocation::Constants{parameter:2,words:8}));
+        assert_eq!(s.resolve_register(RegisterClass::Sampler,9,3,5).unwrap(),Some(BindingLocation::StaticSampler{index:0}));
+        assert_eq!(s.resolve_register(RegisterClass::Sampler,9,3,1).unwrap(),None);
+        s.parameters.push(Parameter{visibility:0,binding:Binding::Address{kind:3,register:12,space:2,flags:0}});
+        assert!(s.resolve_register(RegisterClass::Srv,2,12,1).is_err());
+        assert!(s.resolve_register(RegisterClass::Srv,2,12,8).is_err());
+    }
+}
+
 /// Bounded metadata profile for root objects that have not yet been lowered
 /// to a native pipeline layout. Never authorizes GPU execution.
 pub(crate) fn retained_root_cost(s:&Signature)->Result<u32,String>{
