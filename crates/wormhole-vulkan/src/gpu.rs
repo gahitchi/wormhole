@@ -2249,6 +2249,10 @@ impl RetailRaster{
             max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool})
     }
     fn create_variant(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey)->Result<vk::Pipeline>{
+        Self::create_variant_with_input(instance,physical,d,cache,layout,stages,key,None,vk::PrimitiveTopology::TRIANGLE_LIST)
+    }
+    fn create_variant_with_input(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey,
+        input:Option<&crate::vertex_input::Layout>,topology:vk::PrimitiveTopology)->Result<vk::Pipeline>{
         use crate::graphics_state::{DepthStencil,StencilFace,Raster,PipelineDesc,PipelineFeatures};
         let (color_format,depth_format)=key.formats()?;
         let features=|format|unsafe{instance.get_physical_device_format_properties(physical,format)}.optimal_tiling_features;
@@ -2261,8 +2265,10 @@ impl RetailRaster{
         let depth=DepthStencil{depth_test:false,depth_write:false,depth_compare:8,stencil_test:false,
             front:face,back:face,read_mask:255,write_mask:255};
         let targets=[key.target()?];let mask=[u32::MAX];let formats=[color_format];
-        let request=PipelineDesc{stages,bindings:&[],attributes:&[],
-            topology:vk::PrimitiveTopology::TRIANGLE_LIST,primitive_restart:false,raster,depth,
+        let bindings=input.map_or(&[][..],|v|v.bindings.as_slice());
+        let attributes=input.map_or(&[][..],|v|v.attributes.as_slice());
+        let request=PipelineDesc{stages,bindings,attributes,
+            topology,primitive_restart:false,raster,depth,
             blend:&targets,independent_blend:false,logic:None,samples:vk::SampleCountFlags::TYPE_1,
             sample_mask:&mask,alpha_to_coverage:false,color:&formats,depth_format,stencil_format:depth_format,layout};
         let pipeline=unsafe{request.create(d,cache,PipelineFeatures{depth_clamp:true,..Default::default()})}?;
