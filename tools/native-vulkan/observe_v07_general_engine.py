@@ -13,8 +13,10 @@ import re
 import shutil
 import subprocess
 import sys
+import runpy
+from types import SimpleNamespace
 
-REV = "3279f8b00e93f463128aa62c2ea199d70ec5327e"
+MIN_REV = "1ab2b10b951680d2d4b33a8fac9c700aa12308d9"
 DEVICE = "10de:28e1"
 PRIOR_RECEIPT = "5f6f61853dffb50d1877a0149b89a0dd787bad8e024192064c7166836ee431dc"
 KEYS = ("observer", "run", "baseline", "control", "runtime", "auto")
@@ -54,16 +56,26 @@ def replace_host(source, replacement):
     raw = source.encode("utf-8")
     return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
-def hardware_inputs(hardware, checkout):
-    require(subprocess.check_output(["git","-C",str(checkout),"rev-parse","HEAD"],text=True).strip()==REV,
+def hardware_inputs(hardware, checkout, revision):
+    require(re.fullmatch(r"[0-9a-f]{40}",revision) is not None,"explicit revision required")
+    require(subprocess.run(["git","-C",str(checkout),"merge-base","--is-ancestor",MIN_REV,revision]).returncode==0,
+            "candidate predates microtile guest qualification")
+    require(subprocess.check_output(["git","-C",str(checkout),"rev-parse","HEAD"],text=True).strip()==revision,
             "hardware-qualified checkout revision mismatch")
     require(not subprocess.check_output(["git","-C",str(checkout),"status","--porcelain","--untracked-files=no"],text=True),
             "hardware-qualified tracked checkout dirty")
-    require((hardware/"identity.txt").read_text().splitlines()==["REVISION="+REV,"DEVICE="+DEVICE],
+    require((hardware/"identity.txt").read_text().splitlines()==["REVISION="+revision,"DEVICE="+DEVICE],
             "hardware identity mismatch")
     log=(hardware/"qualification.log").read_text(errors="replace").splitlines()
     require(log.count(MARKER)==1 and log.count("QUALIFICATION_EXIT=0")==1,
             "hardware qualification did not complete successfully")
+    micro=hardware/"microtile.log"
+    mt=micro.read_text(errors="replace")
+    for marker in ("V07 MICROTILE_TRANSFER_CONTROL PASS width=9 height=9 bytes=1024",
+                   "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400"):
+        require(mt.splitlines().count(marker)==1,"missing microtile hardware marker")
+    require("Vulkan validation ERROR" not in mt,"microtile validation failure")
+    require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",mt),"wrong microtile adapter")
     r=load(hardware/"render/receipt.json")
     expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
         mixed_draws=3,mixed_pixels=192,mixed_missing_rejections=3,
@@ -89,13 +101,66 @@ def hardware_inputs(hardware, checkout):
     require(set(hashes)==expected_paths,"incomplete binary hashes")
     for name,sha in hashes.items():verified(Path(name),sha)
     require(os.access(binaries[0],os.X_OK),"native host is not executable")
-    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",*render_logs,*binaries]
+    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",micro,*render_logs,*binaries]
     return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
+
+def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evidence):
+    module=runpy.run_path(str(observer),run_name="wh_prior_observer")
+    a=SimpleNamespace(**{key:Path(cfg0[key]) for key in KEYS})
+    old=module["modules"](a.observer)
+    cfg,records,hashes,bundle,compiler=module["inputs"](a,old)
+    stage=out/"guest-microtile-input"
+    stage.mkdir(mode=0o700)
+    for name in ("xmem.dll","wh_actual_xmem.dll","tuxbox_xhttp.dll"):
+        rows=[r for r in records if r["name"].casefold()==name]
+        require(len(rows)==1 and rows[0]["kind"]=="provider","missing bridge: "+name)
+        source=verified(Path(rows[0]["source"]),hashes[rows[0]["name"]])
+        shutil.copy2(source,stage/name)
+        verified(stage/name,hashes[rows[0]["name"]])
+    shutil.copy2(provider,stage/"d3d12_xs.dll")
+    verified(stage/"d3d12_xs.dll",evidence[str(provider)])
+    fixture=stage/"control.exe"
+    subprocess.run(["x86_64-w64-mingw32-gcc","-Wl,--no-insert-timestamp","-std=c11","-O2","-Wall","-Wextra","-Werror",
+        "-static-libgcc",str(checkout/"crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c"),"-luuid","-o",str(fixture)],check=True)
+    wine=a.runtime/"runtime/bin/wine"
+    server=a.runtime/"runtime/bin/wineserver"
+    env=old.mvp.environment(os.environ,out,bundle,compiler,False,DEVICE)
+    env.update(cfg["capacity_profile"])
+    env.update(WINELOADER=str(wine),WINESERVER=str(server),
+        PATH=str(wine.parent)+os.pathsep+os.environ["PATH"],
+        WINEDLLOVERRIDES="d3d12_xs=n;xmem=n;wh_actual_xmem=n;tuxbox_xhttp=n;d3d12=b;mscoree=d;mshtml=d;winemenubuilder.exe=d",
+        WORMHOLE_NATIVE_COMPUTE="1",WORMHOLE_NATIVE_XMEM_ACCESS="1",
+        WORMHOLE_NATIVE_XMEM_WRITEBACK="1",WORMHOLE_WINE_VM_ACTIVATE="1",
+        WORMHOLE_TEST_MICROTILE_EXECUTION="1",WORMHOLE_NATIVE_XG_CONTROL="1",
+        XDG_CACHE_HOME=str(out/"control-cache"),XDG_CONFIG_HOME=str(out/"control-config"))
+    control=out/"guest-microtile"
+    old.sup.run_peer(host,fixture,bundle,control,env,str(wine),str(server),
+        marker="V07 GUEST MICROTILE EXECUTION PASS cases=2 pixels=921681",
+        guest_markers=("V07 GUEST MICROTILE PASS width=9 height=9 bytes=1024 pixels=81",
+            "V07 GUEST MICROTILE PASS width=1280 height=720 bytes=3686400 pixels=921600"),
+        host_markers=(old.GPU,old.BACKEND,"V07 MICROTILE_NATIVE_CREATE","V07 MICROTILE_UPLOAD","V07 MICROTILE_READBACK"),
+        guard=old.sample,timeout=180)
+    report=load(control/"supervision.json")
+    require(report["passed"] is True and report["phase"]=="complete" and report["guest_exit"]==0 and report["host_exit"]==0,
+            "guest microtile control did not retire")
+    require("Vulkan validation ERROR" not in (control/"host.log").read_text(errors="replace"),"guest microtile validation failure")
+    for name,sha in report["logs"].items():verified(control/name,sha)
+    for p in (fixture,*stage.glob("*.dll"),control/"supervision.json",*(control/name for name in report["logs"])):
+        evidence[str(p)]=digest(p)
+    for name,sha in evidence.items():verified(Path(name),sha)
+    prefix=control/"wine-prefix"
+    require(prefix.is_dir() and not prefix.is_symlink() and prefix.resolve()==prefix,"unexpected control prefix")
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        mount=line.split()[4].replace(r"\040"," ").replace(r"\134","\\")
+        require(not (mount==str(prefix) or mount.startswith(str(prefix)+"/")),"mounted control prefix")
+    shutil.rmtree(prefix)
+    print("V07 GUEST MICROTILE HARDWARE PASS pixels=921681",flush=True)
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     for key in ("hardware","checkout","prior","prior-observer","out"):
         parser.add_argument("--"+key,type=Path,required=True)
+    parser.add_argument("--revision",required=True)
     parser.add_argument("--authorize-initialization",action="store_true")
     parser.add_argument("--timeout",type=int,default=120)
     a=parser.parse_args()
@@ -115,16 +180,18 @@ def main():
     source=observer.read_text()
     require(str(previous) in source and PRIOR_RECEIPT in source,"wrong preceding title observer")
     for k in KEYS: require(Path(cfg0[k]).is_absolute() and Path(cfg0[k]).exists(),"missing prior input: "+k)
-    host,provider,evidence=hardware_inputs(hw,checkout)
+    revision=a.revision
+    host,provider,evidence=hardware_inputs(hw,checkout,revision)
     # This first invocation validates all previous runtime, package and
     # provider controls before the new observer is generated.
     argv=[sys.executable,"-E","-B",str(observer)]
     for key in KEYS: argv+=["--"+key,cfg0[key]]
     subprocess.run(argv+["--check-inputs"],check=True)
     out.mkdir(mode=0o700)
+    guest_microtile_control(checkout,out,cfg0,observer,host,provider,evidence)
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
-        revision=REV,device=DEVICE,production_authorized=False,
+        revision=revision,device=DEVICE,production_authorized=False,
         prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
@@ -134,7 +201,7 @@ def main():
     addition=f'''
     general_receipt=load(verified(Path({str(receipt)!r}),{receipt_sha!r}))
     require(general_receipt["scope"]=="local_general_engine_hardware_to_title"
-        and general_receipt["revision"]=={REV!r}
+        and general_receipt["revision"]=={revision!r}
         and general_receipt["production_authorized"] is False
         and general_receipt["prior_provider_sha256"]==hashes["d3d12_xs.dll"],
         "general engine integration identity mismatch")
@@ -173,10 +240,10 @@ def main():
     # the summary. A rejected call is not a successful pipeline or draw.
     markers={
         "guest.log":("V07 RETAIL_RUNTIME_PSO_RESULT","V07 MULTI_ROOT_DRAW_RECORDED",
-                     "V07 RETAIL_DRAW_RECORDED","V07 RETAIL_EXECUTE_FRAME_ACCEPT",
+                     "V07 RETAIL_DRAW_RECORDED","V07 RETAIL_EXECUTE_FRAME_ACCEPT","V07 MICROTILE_PLACED",
                      "WORMHOLE_NATIVE_UNSUPPORTED","EXCEPTION_BREAKPOINT"),
         "host.log":("V07 RETAIL_RUNTIME_PSO ","V07 RETAIL_RASTER_FAMILY_CREATED",
-                    "V07 RETAIL_DRAW_COMPLETED","V07 MULTI_ROOT_DRAW_REJECT",
+                    "V07 RETAIL_DRAW_COMPLETED","V07 MULTI_ROOT_DRAW_REJECT","V07 MICROTILE_NATIVE_CREATE",
                     "V06S PRESENT PASS","Vulkan validation ERROR"),
     }
     counts={}
@@ -188,7 +255,7 @@ def main():
             for line in log:
                 for fragment in fragments:row[fragment]+=line.count(fragment)
         counts[name]=row
-    result=dict(scope="bounded_general_engine_title_observation",revision=REV,
+    result=dict(scope="bounded_general_engine_title_observation",revision=revision,
                 integration_receipt_sha256=receipt_sha,exit=proc.returncode,
                 gameplay_verified=False,production_authorized=False,markers=counts)
     (out/"general-engine-observation.json").write_text(json.dumps(result,indent=2)+"\n")
