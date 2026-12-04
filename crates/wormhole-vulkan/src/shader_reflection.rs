@@ -190,14 +190,23 @@ mod tests{
     }
 }
 
-/// A root constant is a raw DWORD. Admit only an exact scalar 32-bit block
-/// at offset zero, not a vector, array, padded tail or inferred layout.
+/// A root constant is a raw DWORD. Preserve the existing compute singleton
+/// contract while sharing the packed-layout validator with graphics.
 pub(crate) fn singleton_root_uniform(words:&[u32],set:u32,binding:u32)->bool{
-    let Ok(inventory)=reflect(words,5) else{return false;};
+    packed_root_uniform(words,5,set,binding,1)
+}
+/// Prove an exact contiguous 32-bit uniform block for a declared root
+/// constant extent. Only scalar/vector members are supported; no arrays,
+/// matrices, padding, offsets inferred from types or descriptor aliases.
+/// This validates layout, not the original shader's resource identity.
+pub(crate) fn packed_root_uniform(words:&[u32],model:u32,set:u32,binding:u32,dwords:u32)->bool{
+    if !matches!(model,0|4|5)||!(1..=64).contains(&dwords){return false;}
+    let Ok(inventory)=(if model==5{reflect(words,model)}else{reflect_graphics(words,model)}) else{return false;};
     if !inventory.bindings.iter().any(|b|b.set==set&&b.binding==binding&&
         b.kind==DescriptorKind::ConstantBuffer&&b.count==1){return false;}
     let mut scalars=BTreeSet::new();
-    let mut structs=BTreeMap::new();let mut pointers=BTreeMap::new();
+    let mut vectors=BTreeMap::new();
+    let mut structs=BTreeMap::<u32,Vec<u32>>::new();let mut pointers=BTreeMap::new();
     let mut variables=BTreeMap::new();let mut sets=BTreeMap::new();let mut binds=BTreeMap::new();
     let mut offsets=BTreeMap::new();let mut other_members=BTreeSet::new();
     let mut i=5;
@@ -206,7 +215,8 @@ pub(crate) fn singleton_root_uniform(words:&[u32],set:u32,binding:u32)->bool{
         match words[i]&65535{
             21 if n==4&&a[2]==32&&a[3]<=1=>{scalars.insert(a[1]);},
             22 if n==3&&a[2]==32=>{scalars.insert(a[1]);},
-            30 if n==3=>{structs.insert(a[1],a[2]);},
+            23 if n==4&&(2..=4).contains(&a[3])=>{if vectors.insert(a[1],(a[2],a[3])).is_some(){return false;}},
+            30 if n>=3&&n<=66=>{if structs.insert(a[1],a[2..].to_vec()).is_some(){return false;}},
             32 if n==4&&a[2]==2=>{pointers.insert(a[1],a[3]);},
             59 if n==4&&a[3]==2=>{variables.insert(a[2],a[1]);},
             71 if n==4&&a[2]==33=>{binds.insert(a[1],a[3]);},
@@ -223,9 +233,18 @@ pub(crate) fn singleton_root_uniform(words:&[u32],set:u32,binding:u32)->bool{
     let Some((_,ptr))=matching.next() else{return false;};
     if matching.next().is_some(){return false;}
     let Some(block)=pointers.get(ptr) else{return false;};
-    let Some(scalar)=structs.get(block) else{return false;};
-    scalars.contains(scalar)&&!other_members.contains(block)&&
-        offsets.get(&(*block,0))==Some(&0)&&offsets.keys().filter(|(b,_)|b==block).count()==1
+    let Some(members)=structs.get(block) else{return false;};
+    if other_members.contains(block)||offsets.keys().filter(|(b,_)|b==block).count()!=members.len(){return false;}
+    let mut cursor=0u32;
+    for (index,ty) in members.iter().enumerate(){
+        let size=if scalars.contains(ty){1}else if let Some(&(component,width))=vectors.get(ty){
+            if !scalars.contains(&component){return false;}width
+        }else{return false;};
+        if offsets.get(&(*block,index as u32))!=Some(&(cursor*4)){return false;}
+        cursor+=size;
+        if cursor>dwords{return false;}
+    }
+    cursor==dwords
 }
 #[cfg(test)]
 mod singleton_root_tests{
@@ -238,6 +257,26 @@ mod singleton_root_tests{
         op(&mut w,30,&[4,if vector{2}else{1}]);op(&mut w,71,&[4,2]);
         op(&mut w,72,&[4,0,35,offset]);op(&mut w,32,&[5,2,4]);
         op(&mut w,59,&[5,6,2]);op(&mut w,71,&[6,34,0]);op(&mut w,71,&[6,33,2055]);w
+    }
+    #[test]fn packed_graphics_block_layout(){
+        fn pair(model:u32,offset:u32,vector:bool)->Vec<u32>{
+            let mut w=vec![0x07230203,0x00010500,0,100,0];
+            op(&mut w,14,&[0,1]);op(&mut w,15,&[model,90,u32::from_le_bytes(*b"main"),0]);
+            op(&mut w,21,&[1,32,0]);op(&mut w,22,&[2,32]);op(&mut w,23,&[3,1,2]);
+            if vector{op(&mut w,30,&[4,3]);}else{op(&mut w,30,&[4,1,2]);}
+            op(&mut w,71,&[4,2]);op(&mut w,72,&[4,0,35,0]);
+            if !vector{op(&mut w,72,&[4,1,35,offset]);}
+            op(&mut w,32,&[5,2,4]);op(&mut w,59,&[5,6,2]);
+            op(&mut w,71,&[6,34,0]);op(&mut w,71,&[6,33,500]);w
+        }
+        for stage in [0,4,5]{
+            assert!(packed_root_uniform(&pair(stage,4,false),stage,0,500,2));
+            assert!(packed_root_uniform(&pair(stage,4,true),stage,0,500,2));
+            assert!(!packed_root_uniform(&pair(stage,8,false),stage,0,500,2));
+            assert!(!packed_root_uniform(&pair(stage,0,false),stage,0,500,2));
+            assert!(!packed_root_uniform(&pair(stage,4,false),stage,0,500,1));
+            assert!(!packed_root_uniform(&pair(stage,4,true),stage,0,500,3));
+        }
     }
     #[test]fn singleton_block_layout(){
         assert!(singleton_root_uniform(&module(0,false),0,2055));
