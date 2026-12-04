@@ -60,7 +60,8 @@ jobs:
           fi
           echo "Lavapipe ICD: $VK_DRIVER_FILES"
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib general_integer_attachment_vulkan -- --ignored --nocapture | tee /tmp/wh-integer-attachment.log
-          grep -E '^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=[0-9]+ unsupported=[0-9]+ pixels=[0-9]+ exact_r32=1 -- --ignored --nocapture | tee /tmp/wh-microtile.log
+          grep -E '^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=[0-9]+ unsupported=[0-9]+ pixels=[0-9]+ exact_r32=1$' /tmp/wh-integer-attachment.log
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_microtile_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-microtile.log
           grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400" /tmp/wh-microtile.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_packed_hdr_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-packed-hdr.log
           grep -Fx "V07 PACKED_HDR_TRANSFER_CONTROL PASS format=67 encoding=132 pixels=6" /tmp/wh-packed-hdr.log
