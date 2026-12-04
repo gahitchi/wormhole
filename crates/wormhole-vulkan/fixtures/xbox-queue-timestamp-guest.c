@@ -685,6 +685,75 @@ static int barrier146_control(void *dev,void *queue){
     puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=32 unified=1 no_wait=1");
     return 0;
 }
+/* Explicit hidden-sret ABI used by Xbox Device slot 25. */
+typedef D3D12_RESOURCE_ALLOCATION_INFO *(WINAPI *NativeColorAllocation)(D3D12_RESOURCE_ALLOCATION_INFO *,void *,UINT,UINT,const D3D12_RESOURCE_DESC *);
+static int native_color_control(void *dev,void *queue){
+    const DXGI_FORMAT formats[2]={DXGI_FORMAT_A8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT};
+    const UINT widths[2]={3840,1280},heights[2]={2160,720},bytes[2]={1,8};
+    const UINT flags[2]={0x00300001,0x00c00001};
+    NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    for(unsigned i=0;i<2;i++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=widths[i],.Height=heights[i],
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[i],.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            .Flags=(D3D12_RESOURCE_FLAGS)flags[i]};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(query(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes!=UINT64_MAX&&info.SizeInBytes>=rd.Width*rd.Height*bytes[i]&&
+            info.Alignment==65536&&info.SizeInBytes%info.Alignment==0);
+        D3D12_RESOURCE_DESC invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)(flags[i]|0x40000000u);
+        D3D12_RESOURCE_ALLOCATION_INFO rejected={0};
+        CHECK(query(&rejected,dev,1,1,&invalid)==&rejected&&rejected.SizeInBytes==UINT64_MAX);
+        void *large=NULL;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&large)==S_OK);
+        CHECK(!METHOD(large,2,Release)(large));
+        printf("V07 NATIVE_COLOR_EXACT PASS format=%u width=%u height=%u size=%llu alignment=%llu\n",
+            (unsigned)formats[i],widths[i],heights[i],(unsigned long long)info.SizeInBytes,(unsigned long long)info.Alignment);
+        rd.Width=4;rd.Height=4;
+        void *image=NULL,*dst=NULL,*heap=NULL,*alloc=NULL,*list=NULL;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK);
+        D3D12_HEAP_PROPERTIES readback=hp;readback.Type=D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=1024,.Height=1,.DepthOrArraySize=1,.MipLevels=1,
+            .SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        CHECK(METHOD(dev,27,CreateRes)(dev,&readback,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&dst)==S_OK);
+        D3D12_DESCRIPTOR_HEAP_DESC hd={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&hd,&IID_ID3D12DescriptorHeap,&heap)==S_OK);
+        D3D12_CPU_DESCRIPTOR_HANDLE handle={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        CHECK(handle.ptr);
+        METHOD(dev,20,BarrierCreateRtv)(dev,image,NULL,handle);
+        UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+        CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+        CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+        const FLOAT alpha[4]={0,0.5f,0.25f,1};
+        METHOD(list,52,BarrierClearRtv)(list,handle,alpha,0,NULL);
+        D3D12_RESOURCE_BARRIER legacy={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        legacy.Transition.pResource=image;legacy.Transition.Subresource=UINT32_MAX;
+        legacy.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;legacy.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        METHOD(list,26,BarrierLegacy)(list,1,&legacy);
+        D3D12_TEXTURE_COPY_LOCATION from={.pResource=image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=0};
+        D3D12_TEXTURE_COPY_LOCATION to={.pResource=dst,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint={.Offset=0,.Footprint={.Format=formats[i],.Width=4,.Height=4,.Depth=1,.RowPitch=256}}};
+        METHOD(list,16,BarrierCopyTexture)(list,&to,0,0,0,&from,NULL);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+        METHOD(queue,10,Execute)(queue,1,&list);
+        void *mapped=NULL;D3D12_RANGE read={0,1024},written={0,0};
+        CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+        const uint16_t half[4]={0,0x3800,0x3400,0x3c00};
+        for(unsigned y=0;y<4;y++)for(unsigned x=0;x<4;x++){
+            const unsigned char *p=(const unsigned char *)mapped+y*256+x*bytes[i];
+            if(!i){CHECK(*p==255);}else{CHECK(!memcmp(p,half,sizeof(half)));}
+        }
+        METHOD(dst,9,Unmap)(dst,0,&written);
+        CHECK(!METHOD(list,2,Release)(list));
+        CHECK(!METHOD(alloc,2,Release)(alloc));
+        CHECK(!METHOD(heap,2,Release)(heap));
+        CHECK(!METHOD(image,2,Release)(image));
+        CHECK(!METHOD(dst,2,Release)(dst));
+        printf("V07 NATIVE_COLOR_READBACK PASS format=%u pixels=16\n",(unsigned)formats[i]);
+    }
+    puts("V07 NATIVE_COLOR CONTROL PASS exact=2 readback=32 invalid=2");
+    return 0;
+}
 static int base_control(Factory create){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     void *dev=NULL;CHECK(create(NULL,params,&IID_ID3D12Device,&dev)==S_OK&&dev);
@@ -712,6 +781,7 @@ static int base_control(Factory create){
         if(getenv("WORMHOLE_TEST_TIMESTAMP_XMEM")||getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL")||getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"))CHECK(!virtual_dword_control(dev,q,type));
         if(getenv("WORMHOLE_TEST_TIMESTAMP_WAIT64"))CHECK(!wait64_control(dev,q,type));
         if(!i&&getenv("WORMHOLE_TEST_BARRIER146"))CHECK(!barrier146_control(dev,q));
+        if(!i&&getenv("WORMHOLE_TEST_NATIVE_COLOR"))CHECK(!native_color_control(dev,q));
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
