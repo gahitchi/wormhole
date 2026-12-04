@@ -805,8 +805,8 @@ fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     for p in &parts{request.extend_from_slice(p);}
     let mut context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},true,false,true)?;
     let store=context.buffers.as_mut().ok_or("missing persistent store")?;
-    let result=(||->std::result::Result<(),wormhole_vulkan::runtime::Error>{
-        use wormhole_vulkan::runtime::Error;
+    let result=(||->std::result::Result<(),crate::persistent::Error>{
+        use crate::persistent::Error;
         let key=gpu::RetailRasterKey::legacy(28,0);
         let pipeline=store.retail_graphics_create(&request,key)?;
         let srv=store.create(64)?;let cbv=store.create(256)?;let readback=store.create(256)?;
