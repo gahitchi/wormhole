@@ -789,10 +789,69 @@ fn qualify_general_raster(root:&Path,vs:&Path,ps:&Path,ps2:&Path)->Result<()> {
     println!("V07_GENERAL_RASTER_QUALIFICATION=PASS validation_errors=0");
     Ok(())
 }
+/// Exercise the production persistent image-batch decoder, resource lookup,
+/// package identity, Vulkan recording and timeline retirement on synthetic data.
+fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
+    use std::io::Read;
+    fn bounded(path:&Path)->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("wire control module size limit".into());}
+        Ok(bytes)
+    }
+    let parts=[bounded(root)?,bounded(vs)?,bounded(ps)?];
+    let mut request=Vec::new();
+    for p in &parts{request.extend_from_slice(&(p.len() as u32).to_le_bytes());}
+    for p in &parts{request.extend_from_slice(p);}
+    let mut context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},true,false,true)?;
+    let store=context.buffers.as_mut().ok_or("missing persistent store")?;
+    let result=(||->std::result::Result<(),wormhole_vulkan::runtime::Error>{
+        use wormhole_vulkan::runtime::Error;
+        let key=gpu::RetailRasterKey::legacy(28,0);
+        let pipeline=store.retail_graphics_create(&request,key)?;
+        let srv=store.create(64)?;let cbv=store.create(256)?;let readback=store.create(256)?;
+        let target=store.image_create(8,8,28)?;
+        let vertices:[f32;16]=[-1.,-1.,0.,1.,3.,-1.,0.,1.,-1.,3.,0.,1.,1.,0.,0.,1.];
+        let tint:[f32;4]=[-1.,1.,0.,0.];
+        let bytes=|v:&[f32]|v.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        store.write(srv,0,&bytes(&vertices))?;store.write(cbv,0,&bytes(&tint))?;
+        let one=u64::from(1f32.to_bits());
+        let clear=[1,target,0,0,one,one];
+        let read=[2,target,readback,0,32,0];
+        let a=[11,target,pipeline,0,srv,0];
+        let b=[11,target,pipeline,1,cbv,0];
+        let draw=[12,target,pipeline,3,0,2];
+        store.image_batch(&[clear])?;
+        let mut missing=draw;missing[5]=1;
+        let mut bad_offset=b;bad_offset[5]=4;
+        let mut bad_count=draw;bad_count[5]=3;
+        let negatives=[vec![draw],vec![a,missing],vec![a,a,draw],vec![a,b,bad_count],vec![a,bad_offset,draw],vec![a,b]];
+        for rows in &negatives{
+            if store.image_batch(rows).is_ok(){return Err(Error::Backend);}
+        }
+        store.image_batch(&[read])?;
+        if store.read(readback,0,256)?.chunks_exact(4).any(|p|p!=[0,0,255,255]){
+            return Err(Error::Backend);
+        }
+        store.image_batch(&[a,b,draw,read])?;
+        if store.read(readback,0,256)?.chunks_exact(4).any(|p|p!=[0,255,0,255]){
+            return Err(Error::Backend);
+        }
+        store.graphics_destroy(pipeline)?;store.image_destroy(target)?;
+        store.destroy(srv)?;store.destroy(cbv)?;store.destroy(readback)?;
+        Ok(())
+    })();
+    result.map_err(|e|format!("multi-root wire control: {e:?}"))?;
+    drop(context.buffers.take());
+    if context.errors.load(Ordering::Relaxed)!=0{return Err("multi-root wire Vulkan validation errors".into());}
+    println!("V07 MULTI_ROOT_WIRE PASS draws=1 pixels=64 negatives=6 validation_errors=0");
+    Ok(())
+}
 fn run() -> Result<()> {
     let args:Vec<_>=std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [flag,root,vs,ps,ps2] if flag=="--general-raster-control"=>qualify_general_raster(Path::new(root),Path::new(vs),Path::new(ps),Path::new(ps2)),
+        [flag,root,vs,ps] if flag=="--multi-root-wire-control"=>qualify_multi_root_wire(Path::new(root),Path::new(vs),Path::new(ps)),
         [flag,root,vs,ps] if flag=="--retail-raster-pipelines"=>qualify_retail_raster(Path::new(root),Path::new(vs),Path::new(ps)),
         []=>probe(None,false,None),
         [flag] if flag=="--recycle"=>probe(None,true,None),
@@ -845,7 +904,7 @@ fn run() -> Result<()> {
             let wire=std::fs::read(path)?;
             probe(Some((Path::new(dir),&wire)),false,None)
         },
-        _=>Err("usage: wormhole-vulkan [--general-raster-control ROOT VS PS PS2 | --retail-raster-pipelines ROOT VS PS | --command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
+        _=>Err("usage: wormhole-vulkan [--multi-root-wire-control ROOT VS PS | --general-raster-control ROOT VS PS PS2 | --retail-raster-pipelines ROOT VS PS | --command-stream SHADER_DIR INPUT | --lower-command-stream INPUT OUTPUT | --translated-sampler MODULE | --translated-image MODULE | --translated-wave MODULE 32|64 full|tail | --recycle | --emit-spirv DIR | --write-fixture FILE | --foundation SHADER_DIR [WIRE_FILE] | --heap-bridge SHADER_DIR INPUT]".into()),
     }
 }
 pub fn cli_main() {
