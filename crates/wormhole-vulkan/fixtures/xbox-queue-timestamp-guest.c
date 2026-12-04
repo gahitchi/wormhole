@@ -384,7 +384,11 @@ static int virtual_dword_control(void *dev,void *queue,D3D12_COMMAND_LIST_TYPE t
         full_alloc=(FullVirtualAllocate)(Slot)GetProcAddress(xm,"XMemVirtualAlloc");
         full_free=(FullVirtualFree)(Slot)GetProcAddress(xm,"WormholeVirtualFreeV1");
         CHECK(!configure&&!allocate&&!free_owned&&enable&&full_alloc&&full_free);
-        CHECK(enable()==S_OK);
+        const char *automatic=getenv("WORMHOLE_TEST_TIMESTAMP_AUTO_VIRTUAL");
+        if(automatic){
+            const char *activate=getenv("WORMHOLE_WINE_VM_ACTIVATE");
+            CHECK(!strcmp(automatic,"1")&&activate&&!strcmp(activate,"1"));
+        }else CHECK(enable()==S_OK);
     }else{
         CHECK(allocate&&free_owned);
         if(getenv("WORMHOLE_TEST_TIMESTAMP_REAL_VIRTUAL"))CHECK(!configure);
@@ -487,6 +491,10 @@ static int base_control(Factory create){
         CHECK(!METHOD(q,2,Release)(q));
     }
     CHECK(!METHOD(dev,2,Release)(dev));
+    if(getenv("WORMHOLE_TEST_TIMESTAMP_AUTO_VIRTUAL")){
+        CHECK(getenv("WORMHOLE_TEST_TIMESTAMP_FULL_VIRTUAL"));
+        puts("V07 GPU AUTO VIRTUAL PASS explicit_enable=0 queues=2");
+    }
     puts("V07 PRODUCTION BASE TIMESTAMP PASS queues=2 query=2 address=2");
     return 0;
 }

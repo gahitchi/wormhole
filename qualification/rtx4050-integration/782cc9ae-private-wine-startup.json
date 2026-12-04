@@ -1,0 +1,34 @@
+{
+  "scope": "isolated_private_wine_startup_activation",
+  "revision": "782cc9ae649af005b6910d8aa28c0e053a3c684c",
+  "runtime_build_revision": "80568518cf10bbff4139e7a8d9f3db548288084d",
+  "runtime_receipt": "64dbacd-private-wine-hardware.json",
+  "stock_refusal": true,
+  "passive_delegation": true,
+  "invalid_opt_in_rejected": true,
+  "automatic_first_allocation": true,
+  "explicit_enable_calls": 0,
+  "native_control": {
+    "win32": 4,
+    "native": 6,
+    "process_handle": 1,
+    "guards": 1,
+    "leases": 2,
+    "reuse": 1,
+    "release": 1
+  },
+  "elapsed_seconds": 19,
+  "passed": true,
+  "production_authorized": false,
+  "title_started": false,
+  "automatic_gpu_execution_verified": false,
+  "sha256": {
+    "bridge/xmem.dll": "153de0cebbdac3cad037ccc5836bfb0c2df33685dd81cde44a205b6d12643805",
+    "bridge/native-control.exe": "0cadf1a296050e86417570e086118b7d6c36f2bdd4287854dab80bcfac87dce9",
+    "automatic.log": "1ab5303c906b635d7711e9cb0aa86551030115d4383bc443e170551a629190e4",
+    "invalid.log": "d4c21f73d4eb4805ab61dfd485ee6995ca7b3b23beacec2e3f23eff78c172fa0",
+    "passive.log": "222dbe7a26bbdb9e931fda6eb1efaac5907005976d4c17f811c8af84b423c8c6",
+    "stock.log": "0616ba6552e3cf5a61cc9377afa3b72c2d68f5dd340a5bbf4733cea2c3314da4"
+  },
+  "evidence": "User-reported local terminal output. Automatic activation of the exact reviewed allocation profile passed; no GPU or title execution in this control."
+}
