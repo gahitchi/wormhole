@@ -261,12 +261,13 @@ impl DrawRequest{
     // vertex/root counts, index format/first instance, index resource/offset/size.
     // Vertex rows: slot/reserved/resource/offset/size. Root rows:
     // parameter/reserved/resource/offset. Exact length is mandatory.
-    pub fn decode(data:&[u8])->Result<Self>{
+    pub fn decode(data:&[u8])->Result<Self>{Self::decode_profile(data,false)}
+    pub(crate) fn decode_profile(data:&[u8],allow_empty:bool)->Result<Self>{
         if data.len()<72{return Err("truncated input draw".into());}
         let u32at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
         let u64at=|i:usize|u64::from_le_bytes(data[i..i+8].try_into().unwrap());
         let nv=u32at(32) as usize;let nr=u32at(36) as usize;
-        if nv==0||nv>32||nr>32||data.len()!=72+32*nv+24*nr{return Err("input draw extent".into());}
+        if (!allow_empty&&nv==0)||nv>32||nr>32||data.len()!=72+32*nv+24*nr{return Err("input draw extent".into());}
         let count=u32at(16);let instances=u32at(20);let first=u32at(24);let base_vertex=u32at(28) as i32;let first_instance=u32at(44);
         if count==0||instances==0||u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none()||first_instance.checked_add(instances-1).is_none(){
             return Err("input draw workload".into());
