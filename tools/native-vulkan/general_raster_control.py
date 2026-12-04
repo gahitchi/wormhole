@@ -243,6 +243,41 @@ void main() { color=vec4(1,0,0,1); }
     (empty/"render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
         raise RuntimeError("descriptor-free runtime graphics control failed")
+    # Real interpolation and flat integer aggregate linkage through the
+    # existing descriptor-free execution ABI, not a synthetic reflection-only test.
+    aggregate_vs = compile_module(empty, "aggregate.vert", """#version 450
+layout(location=0) out mat2 matrixValue;
+layout(location=2) out vec2 arrayValue[2];
+layout(location=4) flat out uvec2 ids[2];
+void main() {
+    const vec2 p[3]=vec2[3](vec2(-1,-1),vec2(3,-1),vec2(-1,3));
+    gl_Position=vec4(p[gl_VertexIndex],0,1);
+    matrixValue=mat2(1,2,3,4);
+    arrayValue[0]=vec2(5,6); arrayValue[1]=vec2(7,8);
+    ids[0]=uvec2(9,10); ids[1]=uvec2(11,12);
+}
+""")
+    aggregate_ps = compile_module(empty, "aggregate.frag", """#version 450
+layout(location=0) in mat2 matrixValue;
+layout(location=2) in vec2 arrayValue[2];
+layout(location=4) flat in uvec2 ids[2];
+layout(location=0) out vec4 color;
+void main() {
+    bool ok=all(lessThan(abs(matrixValue[0]-vec2(1,2)),vec2(0.001))) &&
+            all(lessThan(abs(matrixValue[1]-vec2(3,4)),vec2(0.001))) &&
+            all(lessThan(abs(arrayValue[0]-vec2(5,6)),vec2(0.001))) &&
+            all(lessThan(abs(arrayValue[1]-vec2(7,8)),vec2(0.001))) &&
+            all(equal(ids[0],uvec2(9,10))) && all(equal(ids[1],uvec2(11,12)));
+    color=ok?vec4(1,0,0,1):vec4(0,1,0,1);
+}
+""")
+    result = subprocess.run([host,"--descriptor-free-wire-control",str(root),str(aggregate_vs),str(aggregate_ps)],
+                            stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+    print(result.stdout,end="",flush=True)
+    (empty/"aggregate-render.log").write_text(result.stdout)
+    if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
+        raise RuntimeError("aggregate stage linkage execution failed")
+    print("P1 AGGREGATE_STAGE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0",flush=True)
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
@@ -285,6 +320,7 @@ void main() {{ color={ty}({value}); }}
                   ordered_draws=wire_draws, ordered_pixels=64*wire_draws, ordered_split_rejections=wire_draws,
                   jit_draws=jit_draws, jit_pixels=64*jit_draws, jit_negatives=jit_negatives,
                   jit_translation_verified=False, descriptor_free_draws=1,descriptor_free_pixels=64,descriptor_free_negatives=2,
+                  aggregate_stage_draws=1,aggregate_stage_pixels=64,aggregate_stage_negatives=2,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
