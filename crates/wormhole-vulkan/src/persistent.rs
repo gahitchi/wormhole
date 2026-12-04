@@ -2206,8 +2206,9 @@ impl Store{
         Ok(id)
     }
     // Distinct handles cannot enter the fixture draw path or its push-constant ABI.
-    pub(crate) fn retail_graphics_create(&mut self,data:&[u8],color:u32,depth_stencil:u32)->Result<u64>{
-        if !self.graphics || !matches!(color,26|28|29) || !matches!(depth_stencil,0|20){return Err(Error::Invalid);}
+    pub(crate) fn retail_graphics_create(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey)->Result<u64>{
+        if !self.graphics || key.formats().is_err(){return Err(Error::Invalid);}
+        let color=key.color;let depth_stencil=key.depth_stencil;
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
@@ -2232,15 +2233,16 @@ impl Store{
             };
             if !matches(&package){return Err(Error::Invalid);}
             if self.retail_rasters.len()>=128{return Err(Error::Limit);}
-            let raster=crate::gpu::RetailRaster::new(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps)
+            let raster=crate::gpu::RetailRaster::new_with_keys(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key])
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
             let index=self.retail_rasters.len();
             self.retail_rasters.push((package,raster));
             println!("V07 RETAIL_RASTER_FAMILY_CREATED family={index}");
             index
         };
-        let key=crate::gpu::RetailRasterKey{color,depth_stencil};
-        if !self.retail_rasters[family].1.contains_key(key){return Err(Error::Invalid);}
+        let (package,raster)=&mut self.retail_rasters[family];
+        raster.ensure_variant(&self.instance,self.physical,self.cache,&package.vs,&package.ps,key)
+            .map_err(|why|{eprintln!("V07 RETAIL_VARIANT_ERROR {why}");Error::Invalid})?;
         let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
         self.retail_handles.insert(id,(family,key));
         println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
