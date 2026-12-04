@@ -84,6 +84,7 @@ def hardware_inputs(hardware, checkout, revision):
     packed=hardware/"packed-5551.log"
     pt=packed.read_text(errors="replace")
     require(pt.splitlines().count("V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134")==1,"missing packed 5551 hardware marker")
+    require(pt.splitlines().count("V07 PACKED_5551_PLACEMENT PASS overlap_rejected=1 reuse=1 stale_view_rejected=1")==1,"missing packed 5551 placement marker")
     require("Vulkan validation ERROR" not in pt and re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",pt),"packed 5551 device or validation failure")
     r=load(hardware/"render/receipt.json")
     expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
@@ -170,7 +171,7 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
     require(re.search(r"selected_identity vendor=10de device=28e1 type=DISCRETE_GPU",host_log),"wrong guest control device")
     for fragment,minimum in (("V07 MICROTILE_NATIVE_CREATE",13),("V07 MICROTILE_UPLOAD",8),("V07 MICROTILE_READBACK",4)):
         require(host_log.count(fragment)>=minimum,"guest transfer coverage missing: "+fragment)
-    require(re.search(r"V07 GUEST PACKED_5551 PASS width=2560 height=1440 bytes=[0-9]+ alignment=[0-9]+",(control/"guest.log").read_text(errors="replace")),"missing guest packed 5551 qualification")
+    require(re.search(r"V07 GUEST PACKED_5551 PASS width=2560 height=1440 bytes=[0-9]+ alignment=[0-9]+ addressed=1 uav=1 reuse=1",(control/"guest.log").read_text(errors="replace")),"missing guest packed 5551 qualification")
     for name,sha in report["logs"].items():verified(control/name,sha)
     for p in (fixture,*stage.glob("*.dll"),control/"supervision.json",*(control/name for name in report["logs"])):
         evidence[str(p)]=digest(p)

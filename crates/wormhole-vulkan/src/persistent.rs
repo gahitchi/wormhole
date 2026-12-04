@@ -3460,6 +3460,16 @@ mod retail_microtile_controls {
             }
             s.destroy(staging)?;
             s.image_destroy(image)?;
+            assert!(s.resolve_descriptor_view(&srv,1).is_none());
+            let pool=s.image_heap_create(bytes)?;
+            let placed=s.image_create_with_usage(w,h,86,5,Some((pool,0)))?;
+            assert!(s.image_create_with_usage(w,h,86,5,Some((pool,0))).is_err());
+            s.image_destroy(placed)?;
+            let reused=s.image_create_with_usage(w,h,86,5,Some((pool,0)))?;
+            assert_ne!(placed,reused);
+            s.image_destroy(reused)?;
+            s.image_heap_destroy(pool)?;
+            println!("V07 PACKED_5551_PLACEMENT PASS overlap_rejected=1 reuse=1 stale_view_rejected=1");
             println!("V07 PACKED_5551_CONTROL PASS width=2560 height=1440 pixels=7372800 encoding=134");
             Ok(())
         }).unwrap();
