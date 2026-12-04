@@ -3,6 +3,7 @@
 """Synthetic shader inputs; no game data required."""
 import argparse
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -71,6 +72,7 @@ def main():
     negatives = 0
     access_negatives = 0
     mixed_draws = 0
+    wire_draws = 0
     for space, register in [(3, 0), (1, 7), (0, 19)]:
         directory = args.out / f"s{space}-t{register}"
         directory.mkdir()
@@ -130,6 +132,22 @@ def main():
         if result.returncode or any(lines.count(marker)!=1 for marker in expected):
             raise RuntimeError(f"mixed raster qualification failed: {result.returncode}")
         mixed_draws += 1
+        # Exact identity package for the actual persistent runtime path.
+        # Synthetic SPIR-V bytes serve as opaque original shader identities.
+        blobs = [mixed_root.read_bytes(), vs.read_bytes(), mixed.read_bytes(), vs.read_bytes(), mixed.read_bytes()]
+        package = directory / "mixed.whpso"
+        package.write_bytes(b"WHPSO1\0\0" + struct.pack("<5I", *(len(b) for b in blobs)) + b"".join(blobs))
+        env = os.environ.copy()
+        env.pop("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY", None)
+        env["WORMHOLE_NATIVE_RETAIL_PSO"] = str(package.resolve())
+        result = subprocess.run([host, "--multi-root-wire-control", str(mixed_root), str(vs), str(mixed)],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120, env=env)
+        print(result.stdout, end="", flush=True)
+        (directory / "wire-render.log").write_text(result.stdout)
+        marker = "V07 MULTI_ROOT_WIRE PASS draws=1 pixels=64 negatives=6 validation_errors=0"
+        if result.returncode or result.stdout.splitlines().count(marker)!=1:
+            raise RuntimeError(f"persistent multi-root wire qualification failed: {result.returncode}")
+        wire_draws += 1
         if space == 3:
             bad = compile_module(directory, "mismatch.frag",
                 PS.replace("in vec4 value", "in vec3 value").replace("color = value;", "color = vec4(value,1);"))
@@ -160,7 +178,7 @@ def main():
             access_negatives = 2
             print("V07 GENERAL_RASTER ACCESS NEGATIVE PASS visibility=1 writable=1", flush=True)
             print("V07 GENERAL_RASTER NEGATIVE PASS stage=1 root=1", flush=True)
-    if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3:
+    if len(receipts) != 3 or negatives != 2 or access_negatives != 2 or mixed_draws != 3 or wire_draws != 3:
         raise RuntimeError("incomplete matrix")
     report = dict(scope="synthetic_vulkan_raster_matrix", coordinates=receipts,
                   families_per_coordinate=2, draws=sum(r["draws"] for r in receipts),
@@ -168,6 +186,7 @@ def main():
                   shared_srv_draws=len(receipts), access_negatives=access_negatives,
                   mixed_draws=mixed_draws, mixed_pixels=64*mixed_draws, mixed_missing_rejections=mixed_draws,
                   additional_control_draws=7*mixed_draws, additional_control_pixels=448*mixed_draws,
+                  wire_draws=wire_draws, wire_pixels=64*wire_draws, wire_negatives=6*wire_draws,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
