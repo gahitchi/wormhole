@@ -82,6 +82,19 @@ pub struct DepthStencil {
     pub front:StencilFace,pub back:StencilFace,pub read_mask:u32,pub write_mask:u32,
 }
 impl DepthStencil{
+    pub(crate) fn decode(words:[u32;14],format:vk::Format)->Result<Self>{
+        let [test,write,compare,stencil,read_mask,write_mask,ff,fd,fp,fc,bf,bd,bp,bc]=words;
+        if test>1||write>1||stencil>1||write>test{return Err("invalid depth enable or write state".into());}
+        let result=Self{depth_test:test!=0,depth_write:write!=0,depth_compare:compare,stencil_test:stencil!=0,
+            front:StencilFace{fail:ff,depth_fail:fd,pass:fp,compare:fc},
+            back:StencilFace{fail:bf,depth_fail:bd,pass:bp,compare:bc},read_mask,write_mask};
+        let has_stencil=matches!(format,vk::Format::D32_SFLOAT_S8_UINT|vk::Format::D24_UNORM_S8_UINT);
+        result.lower(format!=vk::Format::UNDEFINED,has_stencil,0)?;
+        if format==vk::Format::UNDEFINED||(!result.depth_test&&!result.stencil_test){
+            return Err("depth execution requires active depth or stencil state".into());
+        }
+        Ok(result)
+    }
     pub fn lower(self,has_depth:bool,has_stencil:bool,reference:u32)->Result<vk::PipelineDepthStencilStateCreateInfo<'static>>{
         if (self.depth_test&&!has_depth)||(self.stencil_test&&!has_stencil)||self.read_mask>255||self.write_mask>255||reference>255{
             return Err("depth/stencil attachment or mask mismatch".into());
@@ -211,6 +224,17 @@ impl PipelineDesc<'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn depth_execution_contract(){
+        let words=[1,1,2,1,255,255,1,1,3,8,1,1,3,8];
+        let d=DepthStencil::decode(words,vk::Format::D32_SFLOAT_S8_UINT).unwrap();
+        assert!(d.depth_test&&d.depth_write&&d.stencil_test);
+        assert!(DepthStencil::decode(words,vk::Format::D32_SFLOAT).is_err());
+        assert!(DepthStencil::decode(words,vk::Format::UNDEFINED).is_err());
+        for (index,value) in [(0,2),(1,2),(2,9),(3,2),(4,256),(6,9),(13,0)]{
+            let mut bad=words;bad[index]=value;
+            assert!(DepthStencil::decode(bad,vk::Format::D32_SFLOAT_S8_UINT).is_err());
+        }
+    }
     #[test]fn state_matrix(){
         for n in 1..=8 {assert!(comparison(n).is_ok());assert!(stencil_op(n).is_ok());}
         assert!(comparison(0).is_err());assert!(stencil_op(9).is_err());
