@@ -75,7 +75,7 @@ typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT form
 typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
-typedef struct { Resource *resource; uint64_t offset,bytes; UINT parameter,descriptor,kind,stages; } GraphicsTableRow;
+typedef struct { Resource *resource; uint64_t offset,bytes; UINT parameter,descriptor,kind,stages; uint64_t sampler; } GraphicsTableRow;
 typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; UINT table_count; GraphicsTableRow *table; } InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
 #define WH_DEPTH_CLEAR_OP UINT64_C(4097)
@@ -1939,9 +1939,10 @@ static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsign
             if(bytes-at<8)return -1;
             UINT ranges=wh_get32(root+at),range_at=wh_get32(root+at+4),range_stride=version==2?24:20;
             if(!ranges||ranges>128||range_at<24||range_at%4||range_at>bytes||ranges>(bytes-range_at)/range_stride)return -1;
+            int sampler_table=wh_get32(root+range_at)==3;
             for(UINT j=0;j<ranges;j++){
                 const uint8_t *range=root+range_at+j*range_stride;UINT type=wh_get32(range);
-                if((type!=0&&type!=2)||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
+                if((type!=0&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
                    (version==2&&wh_get32(range+16)))return -1;
             }
         }else if((kind!=2&&kind!=3)||bytes-at<stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
@@ -2828,7 +2829,7 @@ static void WINAPI bind_descriptor_heaps(List *l,UINT n,Heap *const *heaps){
         }
         next[h->desc.Type]=h;
     }
-    if(next[0]!=l->bound_heaps[0])memset(l->graphics_tables,0,sizeof(l->graphics_tables));
+    if(next[0]!=l->bound_heaps[0]||next[1]!=l->bound_heaps[1])memset(l->graphics_tables,0,sizeof(l->graphics_tables));
     if(next[0]!=l->bound_heaps[0]&&l->compute_root&&l->compute_root->metadata_only)l->args.table_handle=0;
     if(next[0]!=l->bound_heaps[0]&&l->compute_root&&l->compute_root->inline_abi){
         for(unsigned i=0;i<l->compute_root->layout[0];i++){
@@ -2846,11 +2847,14 @@ static void WINAPI unimplemented_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_H
 static void WINAPI bind_graphics_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_HANDLE handle){
     if(!graphics_recording(l))return;
     unsigned kinds[32];unsigned count=wh_retail_raster_roots(l->root,kinds,NULL);
-    Heap *h=l->bound_heaps[0];uint64_t base=h?gpu_handle(h):0;
-    if(!input_enabled(l->obj.parent)||index>=count||kinds[index]!=0||!base||h->free_arena||
-        handle.ptr<base||(handle.ptr-base)%WH_DESCRIPTOR_STRIDE||(handle.ptr-base)/WH_DESCRIPTOR_STRIDE>=h->desc.NumDescriptors){
-        l->error=E_INVALIDARG;return;
+    if(!input_enabled(l->obj.parent)||index>=count||kinds[index]!=0){l->error=E_INVALIDARG;return;}
+    int valid=0;
+    for(UINT i=0;i<2;i++){
+        Heap *h=l->bound_heaps[i];uint64_t base=h?gpu_handle(h):0;
+        if(base&&!h->free_arena&&handle.ptr>=base&&(handle.ptr-base)%WH_DESCRIPTOR_STRIDE==0&&
+           (handle.ptr-base)/WH_DESCRIPTOR_STRIDE<h->desc.NumDescriptors)valid=1;
     }
+    if(!valid){l->error=E_INVALIDARG;return;}
     l->graphics_tables[index]=handle.ptr;
 }
 static void WINAPI bind_pipeline(List *l,Pipeline *p){
@@ -3374,17 +3378,26 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
 }
 static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
     if(!p->table_count)return S_OK;
-    Heap *h=l->bound_heaps[0];uint64_t base=h?gpu_handle(h):0;
-    if(!base||h->free_arena||p->table_count>128)return E_NOTIMPL;
+    if(p->table_count>128)return E_NOTIMPL;
     s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
     for(UINT i=0;i<p->table_count;i++){
         const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2],stages=plan[3];
-        if(param>=32||!stages||(stages&~34u)||kind>2)return E_INVALIDARG;
+        if(param>=32||!stages||(stages&~34u)||kind>3)return E_INVALIDARG;
+        Heap *h=l->bound_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
+        if(!base||h->free_arena)return E_NOTIMPL;
         uint64_t handle=l->graphics_tables[param];
         if(handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
         uint64_t first=(handle-base)/WH_DESCRIPTOR_STRIDE;
         if(first>=h->desc.NumDescriptors||slot>=h->desc.NumDescriptors-first)return E_INVALIDARG;
         Descriptor *v=&h->slots[first+slot];Resource *r=v->resource;uint64_t offset=0,bytes=0;
+        if(kind==3){
+            if(v->kind!=VIEW_SAMPLER||r)return E_INVALIDARG;
+            const D3D12_SAMPLER_DESC *d=&v->data.sampler;
+            UINT mode=(UINT)d->Filter|((UINT)d->AddressU<<8)|((UINT)d->AddressV<<16)|((UINT)d->AddressW<<24);
+            uint32_t bias,lo,hi;memcpy(&bias,&d->MipLODBias,4);memcpy(&lo,&d->MinLOD,4);memcpy(&hi,&d->MaxLOD,4);
+            s->table[s->table_count++]=(GraphicsTableRow){NULL,(uint64_t)lo|((uint64_t)hi<<32),0,param,slot,kind,stages,(uint64_t)mode|((uint64_t)bias<<32)};
+            continue;
+        }
         if(kind==0){
             if(v->kind!=VIEW_CBV||!input_buffer(r)||v->data.cbv.BufferLocation<r->va)return E_INVALIDARG;
             offset=v->data.cbv.BufferLocation-r->va;bytes=v->data.cbv.SizeInBytes;
@@ -3404,7 +3417,7 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
             }else if(v->kind!=VIEW_SRV||v->data.srv.ViewDimension!=D3D12_SRV_DIMENSION_TEXTURE2D||
                 v->data.srv.Format!=r->desc.Format)return E_INVALIDARG;
         }
-        addref(&r->obj);s->table[s->table_count++]=(GraphicsTableRow){r,offset,bytes,param,slot,kind,stages};
+        addref(&r->obj);s->table[s->table_count++]=(GraphicsTableRow){r,offset,bytes,param,slot,kind,stages,0};
     }
     return S_OK;
 }
@@ -3834,6 +3847,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 validate_input_binding(&s->bindings.index,D3D12_RESOURCE_STATE_INDEX_BUFFER,resources,states,&used);
             for(UINT slot=0;slot<s->table_count;slot++){
                 GraphicsTableRow *t=&s->table[slot];Resource *r=t->resource;
+                if(t->kind==3){if(r)fatal("invalid sampler snapshot");continue;}
                 UINT required=t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     ((t->stages&2?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:0)|(t->stages&32?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:0));
                 if(t->kind==2){if(!barrier_image_owned(r))fatal("table image ownership changed");}
@@ -4331,7 +4345,7 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
                     for(UINT i=0;i<input->extra_count;i++)wh_put64(draw_wire+60+8*i,input->extra[i]->id);
                     for(UINT i=0;i<input->table_count;i++){
                         const GraphicsTableRow *t=&input->table[i];uint8_t *at=draw_wire+60+8*input->extra_count+40*i;
-                        wh_put64(at,t->parameter);wh_put64(at+8,t->descriptor);wh_put64(at+16,t->resource->id);wh_put64(at+24,t->offset);wh_put64(at+32,t->bytes);
+                        wh_put64(at,t->parameter);wh_put64(at+8,t->descriptor);wh_put64(at+16,t->kind==3?t->sampler:t->resource->id);wh_put64(at+24,t->offset);wh_put64(at+32,t->bytes);
                     }
                     size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,1);
                     if(!draw_bytes||wh_rpc_call(&d->rpc,110,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
