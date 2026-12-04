@@ -243,6 +243,26 @@ void main() { color=vec4(1,0,0,1); }
     (empty/"render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("G07 DESCRIPTOR_FREE_WIRE PASS draws=1 pixels=64 negatives=2 validation_errors=0")!=1:
         raise RuntimeError("descriptor-free runtime graphics control failed")
+    instanced_vs = compile_module(empty,"instanced.vert","""#version 450
+layout(location=0) flat out vec4 value;
+void main() {
+    const vec2 p[6]=vec2[6](vec2(-1,-1),vec2(0,-1),vec2(-1,1),
+                             vec2(-1,1),vec2(0,-1),vec2(0,1));
+    gl_Position=vec4(p[gl_VertexIndex]+vec2(float(gl_InstanceIndex),0),0,1);
+    value=gl_InstanceIndex==0?vec4(1,0,0,1):vec4(0,1,0,1);
+}
+""")
+    instanced_ps = compile_module(empty,"instanced.frag","""#version 450
+layout(location=0) flat in vec4 value;
+layout(location=0) out vec4 color;
+void main() { color=value; }
+""")
+    result=subprocess.run([host,"--instanced-wire-control",str(root),str(instanced_vs),str(instanced_ps)],
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,timeout=220,env=env)
+    print(result.stdout,end="",flush=True)
+    (empty/"instanced-render.log").write_text(result.stdout)
+    if result.returncode or result.stdout.splitlines().count("P1 INSTANCED_WIRE PASS draws=3 pixels=192 negatives=5 validation_errors=0")!=1:
+        raise RuntimeError("instanced raster execution failed")
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
@@ -285,6 +305,7 @@ void main() {{ color={ty}({value}); }}
                   ordered_draws=wire_draws, ordered_pixels=64*wire_draws, ordered_split_rejections=wire_draws,
                   jit_draws=jit_draws, jit_pixels=64*jit_draws, jit_negatives=jit_negatives,
                   jit_translation_verified=False, descriptor_free_draws=1,descriptor_free_pixels=64,descriptor_free_negatives=2,
+                  instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
     (args.out / "receipt.json").write_text(json.dumps(report, indent=2) + "\n")
     print("V07 GENERAL_RASTER MATRIX PASS coordinates=3 families_per_coordinate=2 draws=21 pixels=1344 negatives=2", flush=True)
