@@ -2069,14 +2069,8 @@ impl RetailRasterKey{
     }
     pub(crate) fn formats(self)->Result<(vk::Format,vk::Format)>{
         self.target()?;
-        let color=match self.color{
-            26=>vk::Format::B10G11R11_UFLOAT_PACK32,
-            87=>vk::Format::B8G8R8A8_UNORM,
-            91=>vk::Format::B8G8R8A8_SRGB,
-            dxgi if crate::retail_format::float_color(dxgi)=>
-                crate::retail_format::by_dxgi(dxgi).ok_or("typed retail color format")?.vk,
-            _=>return Err("unsupported retail color format".into()),
-        };
+        let color=crate::retail_format::info(self.color).filter(|f|f.float_clear)
+            .ok_or("unsupported retail color format")?.typed.vk;
         let depth=match self.depth_stencil{
             0=>vk::Format::UNDEFINED,
             20=>vk::Format::D32_SFLOAT_S8_UINT,
@@ -2095,7 +2089,7 @@ fn retail_root(root:&[u8])->Result<(u32,u32,u32)> {
     let s=crate::containers::root_signature(root)?;
     // Admit the actual executable binding contract independently of the
     // DXBC envelope size, version and stage visibility encoding.
-    if s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.len()!=1 ||
+    if !s.explicit_graphics_flags() || !s.static_samplers.is_empty() || s.parameters.len()!=1 ||
         !matches!(s.parameters[0].visibility,0|1|5){
         return Err("unsupported retail raster root".into());
     }
@@ -2106,7 +2100,10 @@ fn retail_root(root:&[u8])->Result<(u32,u32,u32)> {
     // descriptor set is the register space. Match both against reflection.
     if space>=32||register>=1024{return Err("retail descriptor coordinate limit".into());}
     use crate::rootsig::{RegisterClass,BindingLocation};
-    let visibility=s.parameters[0].visibility;
+    let visibility=match (s.parameters[0].visibility,s.stage_allowed(1),s.stage_allowed(5)){
+        (0,true,true)=>0,(0|1,true,false)=>1,(0|5,false,true)=>5,
+        (1,true,_)=>1,(5,_,true)=>5,_=>return Err("root address visibility denied".into()),
+    };
     for stage in [1,5]{
         if (visibility==0||visibility==stage) &&
             s.resolve_register(RegisterClass::Srv,space,register,stage)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
@@ -2244,7 +2241,7 @@ impl RetailRaster{
         let signature=crate::containers::root_signature(root)?;
         if signature.parameters.len()>1||signature.parameters.first().is_some_and(|p|matches!(p.binding,crate::rootsig::Binding::Address{kind:2,..})){
             use crate::rootsig::Binding;
-            if signature.flags!=0||!signature.static_samplers.is_empty()||signature.parameters.len()>32||
+            if !signature.explicit_graphics_flags()||!signature.static_samplers.is_empty()||signature.parameters.len()>32||
                 signature.parameters.iter().any(|p|!matches!(p.binding,Binding::Address{kind:2|3,flags:0,..})){
                 return Err("unsupported multi-root raster signature".into());
             }

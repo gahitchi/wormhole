@@ -137,11 +137,11 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         },
         77|78 if (264..=2*1024*1024+8).contains(&b.len())&&(b.len()-8)%256==0=>
             p::retail_xg_line_transfer(id,u64_at(b,0),&b[8..],op==78),
-        92|93 if b.len()==36=>{
+        92|94 if b.len()==36=>{
             let desc=wormhole_vulkan::xg::TypedLayout{width:u32_at(b,0),height:u32_at(b,4),
                 layers:u32_at(b,8),mips:u32_at(b,12),format:u32_at(b,16),layout:u32_at(b,20),
                 flags:u32_at(b,24),alignment:u64_at(b,28)};
-            if op==93{let mut out=0;let code=p::typed_xg_create(id,desc,&mut out);return result(code,out.to_le_bytes().to_vec());}
+            if op==94{let mut out=0;let code=p::typed_xg_create(id,desc,&mut out);return result(code,out.to_le_bytes().to_vec());}
             let mut out=[0u64;2];let code=p::typed_xg_requirements(id,desc,&mut out);
             result(code,out.into_iter().flat_map(u64::to_le_bytes).collect())
         },

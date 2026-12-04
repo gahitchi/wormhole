@@ -126,9 +126,17 @@ impl Signature {
     /// Resolve a single reflected register without materializing unbounded
     /// descriptor ranges. Ambiguous overlapping declarations fail closed.
     /// This does not assign physical SGPRs or authorize native execution.
+    /// D3D12 IA permission and stage-specific root access restrictions.
+    /// No semantics are inferred for local roots, stream output or bindless heaps.
+    pub fn explicit_graphics_flags(&self)->bool{self.flags&!0x33f==0}
+    pub fn stage_allowed(&self,stage:u32)->bool{
+        let deny=match stage{0=>0,1=>2,2=>4,3=>8,4=>16,5=>32,6=>0x100,7=>0x200,_=>return false};
+        self.flags&deny==0
+    }
     pub fn resolve_register(&self,class:RegisterClass,space:u32,register:u32,stage:u32)
         ->Result<Option<BindingLocation>,String>{
         if stage>7{return Err("invalid shader visibility".into());}
+        if !self.stage_allowed(stage){return Ok(None);}
         let mut result=None;
         let mut put=|value|->Result<(),String>{
             if result.is_some(){return Err("ambiguous root register".into());}
@@ -234,16 +242,19 @@ pub struct DescriptorBinding {
 /// feature. Those contracts are enforced by the subsequent native materializer.
 pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<DescriptorBinding>,String>{
     use std::collections::BTreeMap;
-    if signature.flags!=0{return Err("descriptor plan requires explicit root flag semantics".into());}
+    if !signature.explicit_graphics_flags()||(uses.first().is_some_and(|u|u.stage==0)&&signature.flags!=0){
+        return Err("descriptor plan requires explicit root flag semantics".into());
+    }
     retained_root_cost(signature)?;
     if uses.len()>128{return Err("descriptor use budget".into());}
     let mut result=BTreeMap::<(u32,u32),DescriptorBinding>::new();
-    for (i,u) in uses.iter().enumerate(){
+    let mut logical=std::collections::BTreeSet::new();
+    for u in uses{
         if u.stage>7||u.set>=32{return Err("descriptor stage or set limit".into());}
         // Compute and graphics are separate pipeline bind points.
         if (u.stage==0)!=(uses[0].stage==0){return Err("mixed compute and graphics stages".into());}
-        if uses[..i].iter().any(|v|v.stage==u.stage&&v.kind.class()==u.kind.class()&&
-            v.space==u.space&&v.register==u.register){
+        let class=match u.kind.class(){RegisterClass::Cbv=>0,RegisterClass::Srv=>1,RegisterClass::Uav=>2,RegisterClass::Sampler=>3};
+        if !logical.insert((u.stage,class,u.space,u.register)){
             return Err("duplicate logical descriptor use in stage".into());
         }
         let source=signature.resolve_register(u.kind.class(),u.space,u.register,u.stage)?
@@ -305,6 +316,18 @@ mod descriptor_plan_tests {
         assert_eq!(p[6].source,BindingLocation::Table{parameter:2,descriptor:14,flags:0});
         let mut reversed=uses;reversed.reverse();
         assert_eq!(p,descriptor_plan(&s,&reversed).unwrap());
+    }
+    #[test]fn explicit_graphics_root_flags(){
+        use DescriptorKind::*;
+        let mut s=signature();let vs=use_at(1,ReadBuffer,0,20);let ps=use_at(5,ReadBuffer,0,20);
+        for flags in 0..=0xfffu32{
+            s.flags=flags;
+            let vs_ok=flags&!0x33f==0&&flags&2==0;
+            let ps_ok=flags&!0x33f==0&&flags&32==0;
+            assert_eq!(descriptor_plan(&s,&[vs]).is_ok(),vs_ok,"flags {flags:x}");
+            assert_eq!(descriptor_plan(&s,&[ps]).is_ok(),ps_ok,"flags {flags:x}");
+            assert_eq!(descriptor_plan(&s,&[vs,ps]).is_ok(),vs_ok&&ps_ok,"flags {flags:x}");
+        }
     }
     #[test]fn rejects_alias_visibility_and_unsupported_source(){
         use DescriptorKind::*;

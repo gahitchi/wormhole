@@ -54,7 +54,7 @@ def root_file(directory, space, register, visibility=0):
 def mixed_root_file(directory, space, register, uniform_space, uniform_register):
     # Two distinct root addresses: SRV visible to VS/PS, CBV visible to PS.
     words = [0x43425844, 0, 0, 0, 0, 1, 116, 1, 36,
-             0x30535452, 72, 2, 2, 24, 0, 72, 0,
+             0x30535452, 72, 2, 2, 24, 0, 72, 1,
              3, 0, 48, 2, 5, 60,
              register, space, 0, uniform_register, uniform_space, 0]
     root = directory / "mixed-root.dxbc"

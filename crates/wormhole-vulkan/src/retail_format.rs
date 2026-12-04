@@ -7,10 +7,10 @@ pub(crate) struct Typed { pub dxgi:u32, pub vk:vk::Format, pub bytes:u32 }
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct FormatInfo{pub typed:Typed,pub gfx:u32,pub components:u32,pub xg:bool,pub general:bool,pub float_clear:bool,pub xg_storage:bool}
 include!(concat!(env!("OUT_DIR"),"/retail_formats.rs"));
-pub(crate) fn info(dxgi:u32)->Option<FormatInfo>{ALL_FORMATS.iter().copied().find(|f|f.typed.dxgi==dxgi)}
+pub(crate) fn info(dxgi:u32)->Option<FormatInfo>{ALL_FORMATS.binary_search_by_key(&dxgi,|f|f.typed.dxgi).ok().map(|i|ALL_FORMATS[i])}
 pub(crate) fn xg_format(dxgi:u32)->Option<Typed>{info(dxgi).filter(|f|f.xg).map(|f|f.typed)}
 pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_storage)}
-pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.iter().copied().find(|f|f.dxgi==dxgi)}
+pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.binary_search_by_key(&dxgi,|f|f.dxgi).ok().map(|i|FORMATS[i])}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
 /// Native typed colors whose Vulkan clear union uses float32 components.
 /// Integer render targets need typed clear conversion and are deliberately

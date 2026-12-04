@@ -1118,7 +1118,7 @@ static HRESULT WINAPI create_resource(Device *d,const D3D12_HEAP_PROPERTIES *hea
            !texture_state_with_resolve(desc,state,0))return E_NOTIMPL;
         Resource *r=calloc(1,sizeof(*r));if(!r)return E_OUTOFMEMORY;
         uint8_t b[36],result[8];typed_xg_wire(b,desc);
-        hr=status(wh_rpc_call(&d->rpc,93,b,sizeof(b),result,8));if(FAILED(hr)){free(r);return hr;}
+        hr=status(wh_rpc_call(&d->rpc,94,b,sizeof(b),result,8));if(FAILED(hr)){free(r);return hr;}
         init_obj(&r->obj,res_vt,RES,d);r->id=wh_get64(result);r->desc=*desc;r->heap=*heap;r->state=state;*out=r;
         fprintf(stderr,"G03 MIP_PLANE_COMMITTED format=%u layers=%u mips=%u\n",(UINT)desc->Format,desc->DepthOrArraySize,desc->MipLevels);return S_OK;
     }
@@ -1808,7 +1808,10 @@ static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned
     }
     if(!root||bytes<24)return 0;
     UINT version=wh_get32(root),p=wh_get32(root+8),params=wh_get32(root+4);
-    if((version!=1&&version!=2)||!params||params>32||wh_get32(root+12)||wh_get32(root+20)||
+    const UINT root_flags=wh_get32(root+20);
+    /* IA permission and per-stage deny flags have explicit semantics.
+       Stream output, local roots and directly indexed heaps remain gated. */
+    if((version!=1&&version!=2)||!params||params>32||wh_get32(root+12)||(root_flags&~0x33fu)||
         p<24||p%4||p>bytes||params>(bytes-p)/12)return 0;
     UINT stride=version==2?12:8;
     for(UINT i=0;i<params;i++){
@@ -1817,19 +1820,20 @@ static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned
         if((kind!=2&&kind!=3)||(visibility!=0&&visibility!=1&&visibility!=5)||
             at<24||at%4||at>bytes-stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
             (version==2&&wh_get32(root+at+8)))return 0;
+        UINT effective=visibility;
+        if(!visibility){
+            if((root_flags&0x22u)==0x22u)return 0;
+            if(root_flags&2u)effective=5;
+            if(root_flags&0x20u)effective=1;
+        }else if((visibility==1&&(root_flags&2u))||(visibility==5&&(root_flags&0x20u)))return 0;
         if(kinds)kinds[i]=kind;
-        if(visibility_out)visibility_out[i]=visibility;
+        if(visibility_out)visibility_out[i]=effective;
     }
     return params;
 }
 static int wh_retail_raster_candidate(const Root *r){return wh_retail_raster_roots(r,NULL,NULL)!=0;}
 static int wh_raster_color_format(DXGI_FORMAT format){
-    switch((unsigned)format){
-    case 2:case 10:case 11:case 13:case 16:case 26:case 28:case 29:case 31:
-    case 34:case 35:case 37:case 41:case 49:case 51:case 54:case 56:
-    case 58:case 61:case 63:case 87:case 91:return 1;
-    default:return 0;
-    }
+    unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,4)!=0;
 }
 static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);

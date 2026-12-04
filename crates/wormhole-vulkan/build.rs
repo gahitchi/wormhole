@@ -4,11 +4,12 @@ fn main(){
     let path=std::path::Path::new("../../guest/retail-formats.def");
     println!("cargo:rerun-if-changed={}",path.display());
     let source=std::fs::read_to_string(path).expect("canonical format registry");
-    let mut all=Vec::new();let mut execution=Vec::new();let mut ids=std::collections::BTreeSet::new();
+    let mut all=Vec::new();let mut execution=Vec::new();let mut ids=std::collections::BTreeSet::new();let mut previous=None;
     for line in source.lines().map(str::trim).filter(|l|!l.is_empty()&&!l.starts_with("//")){
         let fields:Vec<_>=line.strip_prefix("WH_FORMAT(").and_then(|l|l.strip_suffix(')')).expect("format row").split(',').map(str::trim).collect();
         assert_eq!(fields.len(),10);
         let id=fields[0].parse::<u32>().unwrap();assert!(ids.insert(id),"duplicate DXGI format");
+        assert!(previous.is_none_or(|p|p<id),"format registry must be sorted");previous=Some(id);
         let bytes=fields[2].parse::<u32>().unwrap();assert!(matches!(bytes,1|2|4|8|16));
         assert!((1..=511).contains(&fields[3].parse::<u32>().unwrap()));
         assert!((1..=4).contains(&fields[4].parse::<u32>().unwrap()));
