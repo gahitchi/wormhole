@@ -630,14 +630,37 @@ static int barrier146_control(void *dev,void *queue){
     }
     METHOD(dst,9,Unmap)(dst,0,&written);
     CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
+    /* Also exercise the unified native image path: barrier and first
+     * consumer in one command list, not the segmented transfer path. */
+    void *second=NULL;
+    hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,NULL,&IID_ID3D12Resource,&second)==S_OK);
+    METHOD(dev,20,BarrierCreateRtv)(dev,second,NULL,handle);
+    b.resource=second;legacy.Transition.pResource=second;from.pResource=second;
+    barrier(list,1,&g);
+    const FLOAT green[4]={0,1,0,1};
+    METHOD(list,52,BarrierClearRtv)(list,handle,green,0,NULL);
+    METHOD(list,26,BarrierLegacy)(list,1,&legacy);
+    METHOD(list,16,BarrierCopyTexture)(list,&to,0,0,0,&from,NULL);
+    CHECK(METHOD(list,9,NoArg)(list)==S_OK);
+    METHOD(queue,10,Execute)(queue,1,&list);
+    mapped=NULL;
+    CHECK(METHOD(dst,8,Map)(dst,0,&read,&mapped)==S_OK&&mapped);
+    for(unsigned y=0;y<4;y++)for(unsigned x=0;x<4;x++){
+        const unsigned char *p=(const unsigned char *)mapped+y*256+x*4;
+        CHECK(p[0]==0&&p[1]==255&&p[2]==0&&p[3]==255);
+    }
+    METHOD(dst,9,Unmap)(dst,0,&written);
+    CHECK(METHOD(list,10,ResetList)(list,alloc,NULL)==S_OK);
     CHECK(METHOD(list,9,NoArg)(list)==S_OK);
     CHECK(!METHOD(heap,2,Release)(heap));
     CHECK(!METHOD(image,2,Release)(image));
+    CHECK(!METHOD(second,2,Release)(second));
     CHECK(!METHOD(dst,2,Release)(dst));
     CHECK(!METHOD(list,2,Release)(list));
     CHECK(!METHOD(alloc,2,Release)(alloc));
     FreeLibrary(xm);
-    puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=16");
+    puts("V07 BARRIER146 CONTROL PASS invalid=5 mixed_dword=1 wait64=1 pixels=32 unified=1");
     return 0;
 }
 static int base_control(Factory create){
