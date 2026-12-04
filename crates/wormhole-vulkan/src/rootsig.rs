@@ -684,3 +684,143 @@ mod retail_constant_profile_tests{
         assert!(retail_constant_profile(&bad).is_err());
     }
 }
+
+/// Compiler ABI word coordinates, NOT original SGPR numbers. The producer
+/// must independently establish the mapping from original shader metadata
+/// and exact translated module accesses before using this plan.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum GraphicsWordSource{
+    Constant{parameter:usize,word:u32},
+    TableWord{parameter:usize,descriptor:u32,word:u32},
+    AddressWord{parameter:usize,word:u32},
+    /// A separately verified runtime input, not a guest descriptor.
+    RuntimeWord{slot:u32},
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsWordMapping{
+    pub destination:u32,pub stages:u32,pub source:GraphicsWordSource,
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsAbiPayload{pub push:[u32;32],pub tail:[u32;4]}
+impl GraphicsAbiPayload{
+    pub(crate) fn tail_bytes(&self)->[u8;16]{
+        let mut bytes=[0;16];
+        for (i,w) in self.tail.iter().enumerate(){bytes[4*i..4*i+4].copy_from_slice(&w.to_le_bytes());}
+        bytes
+    }
+}
+/// An immutable draw argument plan. Shared push/UBO words must agree
+/// between both stages; an unsupported stage-dependent value is rejected.
+/// No original root flag, heap capability, pointer translation or shader
+/// semantic correctness is inferred from this structural plan.
+pub(crate) struct GraphicsArgumentPlan{
+    signature:Signature,mappings:Vec<GraphicsWordMapping>,
+}
+impl GraphicsArgumentPlan{
+    pub(crate) fn new(signature:&Signature,vertex_reads:u64,fragment_reads:u64,
+        mappings:&[GraphicsWordMapping])->Result<Self,String>{
+        retained_root_cost(signature)?;
+        if (vertex_reads|fragment_reads)>>36!=0||mappings.len()>72{
+            return Err("graphics argument word budget".into());
+        }
+        let mut covered=[0u64;2];
+        for m in mappings{
+            if m.destination>=36||m.stages==0||m.stages&!34!=0{return Err("graphics argument coordinate".into());}
+            let check=|stage:u32|->Result<(),String>{
+                if !signature.stage_allowed(stage){return Err("graphics root stage denied".into());}
+                let parameter=match m.source{
+                    GraphicsWordSource::Constant{parameter,..}|GraphicsWordSource::TableWord{parameter,..}|
+                    GraphicsWordSource::AddressWord{parameter,..}=>parameter,
+                    GraphicsWordSource::RuntimeWord{slot}=>{
+                        if slot>=64{return Err("graphics runtime word index".into());}return Ok(());
+                    },
+                };
+                let p=signature.parameters.get(parameter).ok_or("graphics root parameter index")?;
+                if !visible(p.visibility,stage){return Err("graphics argument visibility".into());}
+                match (m.source,&p.binding){
+                    (GraphicsWordSource::Constant{word,..},Binding::Constants{words,..}) if word<*words=>{},
+                    (GraphicsWordSource::AddressWord{word,..},Binding::Address{..}) if word<2=>{},
+                    (GraphicsWordSource::TableWord{descriptor,word,..},Binding::Table(ranges))=>{
+                        let spans=table_spans(ranges)?;
+                        let mut matches=0;
+                        for (r,span) in ranges.iter().zip(spans){
+                            if descriptor>=span.start&&span.count.is_none_or(|n|descriptor-span.start<n){
+                                // Native raw resource records contain eight DWORDs;
+                                // CBV and sampler records expose only four here.
+                                let extent=if matches!(r.kind,2|3){4}else{8};
+                                if word>=extent{return Err("graphics table word extent".into());}
+                                matches+=1;
+                            }
+                        }
+                        if matches!=1{return Err("graphics table slot unresolved".into());}
+                    },
+                    _=>return Err("graphics argument source mismatch".into()),
+                }
+                Ok(())
+            };
+            for (i,stage,reads) in [(0,1,vertex_reads),(1,5,fragment_reads)]{
+                if m.stages&(1<<stage)==0{continue;}
+                let bit=1u64<<m.destination;
+                if reads&bit==0||covered[i]&bit!=0{return Err("graphics argument read coverage".into());}
+                check(stage)?;covered[i]|=bit;
+            }
+        }
+        if covered!=[vertex_reads,fragment_reads]{return Err("unmapped graphics argument read".into());}
+        Ok(Self{signature:signature.clone(),mappings:mappings.to_vec()})
+    }
+    pub(crate) fn snapshot(&self,signature:&Signature,
+        mut resolve:impl FnMut(GraphicsWordSource)->Option<u32>)->Result<GraphicsAbiPayload,String>{
+        if self.signature!=*signature{return Err("graphics argument signature mismatch".into());}
+        let mut words=[None;36];
+        let mut cached=Vec::<(GraphicsWordSource,u32)>::new();
+        for m in &self.mappings{
+            let value=if let Some((_,v))=cached.iter().find(|(source,_)|*source==m.source){*v}else{
+                let v=resolve(m.source).ok_or("uninitialized graphics argument")?;
+                cached.push((m.source,v));v
+            };
+            let slot=&mut words[m.destination as usize];
+            if slot.is_some_and(|v|v!=value){return Err("shared graphics argument stage conflict".into());}
+            *slot=Some(value);
+        }
+        // Only words outside the independently supplied read masks are
+        // zeroed. All consumed words must have a resolved source.
+        let packed=words.map(|v|v.unwrap_or(0));
+        Ok(GraphicsAbiPayload{push:packed[..32].try_into().unwrap(),tail:packed[32..].try_into().unwrap()})
+    }
+}
+#[cfg(test)]
+mod graphics_argument_plan_tests{
+    use super::*;
+    #[test]fn graphics_arguments_are_bounded_and_immutable(){
+        let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![
+                Range{kind:0,count:1,register:2,space:1,flags:1,offset:u32::MAX},
+                Range{kind:2,count:1,register:0,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:2}},
+        ]};
+        let c=GraphicsWordSource::Constant{parameter:1,word:0};
+        let t=GraphicsWordSource::TableWord{parameter:0,descriptor:1,word:3};
+        let mappings=[GraphicsWordMapping{destination:4,stages:34,source:c},
+            GraphicsWordMapping{destination:35,stages:32,source:t}];
+        let plan=GraphicsArgumentPlan::new(&sig,1<<4,(1<<4)|(1u64<<35),&mappings).unwrap();
+        let mut value=9;
+        let mut resolve=|source|Some(if source==c{value}else{7});
+        let first=plan.snapshot(&sig,&mut resolve).unwrap();
+        assert_eq!(first.push[4],9);assert_eq!(first.tail,[0,0,0,7]);
+        assert_eq!(first.tail_bytes()[12..],7u32.to_le_bytes());
+        value=11;
+        let second=plan.snapshot(&sig,|source|Some(if source==c{value}else{7})).unwrap();
+        assert_eq!(first.push[4],9);assert_eq!(second.push[4],11);
+        assert!(plan.snapshot(&sig,|_|None).is_err());
+        assert!(GraphicsArgumentPlan::new(&sig,1<<4,1<<4,&mappings).is_err());
+        assert!(GraphicsArgumentPlan::new(&sig,1<<4,(1<<4)|(1u64<<35),&mappings[..1]).is_err());
+        let bad=[mappings[0],GraphicsWordMapping{source:GraphicsWordSource::TableWord{
+            parameter:0,descriptor:1,word:4},..mappings[1]}];
+        assert!(GraphicsArgumentPlan::new(&sig,1<<4,(1<<4)|(1u64<<35),&bad).is_err());
+        let alias=[GraphicsWordMapping{destination:4,stages:2,source:c},
+            GraphicsWordMapping{destination:4,stages:32,source:t}];
+        let p=GraphicsArgumentPlan::new(&sig,1<<4,1<<4,&alias).unwrap();
+        assert!(p.snapshot(&sig,|source|Some(if source==c{1}else{2})).is_err());
+        assert!(p.snapshot(&sig,|_|Some(1)).is_ok());
+    }
+}
