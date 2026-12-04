@@ -26,6 +26,7 @@ typedef struct {
     uint64_t image,pipeline;
     uint32_t count,instances,first;
     int32_t base_vertex;
+    uint32_t first_instance;
     WhInputIndex index;
     uint32_t view_count,root_count;
     WhInputView views[WH_INPUT_SLOTS];
@@ -102,7 +103,7 @@ static inline size_t wh_ia_spec(const WhInputLayout *layout,uint32_t topology,
  * validation here is independent of the host's physical resource checks. */
 static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){
     if(!d||!out||!d->image||!d->pipeline||!d->count||!d->instances||
-       (uint64_t)d->count*d->instances>1048576||d->first>UINT32_MAX-(d->count-1)||
+       (uint64_t)d->count*d->instances>1048576||d->first>UINT32_MAX-(d->count-1)||d->first_instance>UINT32_MAX-(d->instances-1)||
        !d->view_count||d->view_count>32||d->root_count>32)return 0;
     const WhInputIndex *idx=&d->index;
     if(!idx->format){
@@ -126,7 +127,7 @@ static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){
     size_t bytes=72u+32u*d->view_count+24u*d->root_count;if(cap<bytes)return 0;
     memset(out,0,bytes);wh_ia_u64(out,d->image);wh_ia_u64(out+8,d->pipeline);
     wh_ia_u32(out+16,d->count);wh_ia_u32(out+20,d->instances);wh_ia_u32(out+24,d->first);wh_ia_u32(out+28,(uint32_t)d->base_vertex);
-    wh_ia_u32(out+32,d->view_count);wh_ia_u32(out+36,d->root_count);wh_ia_u32(out+40,idx->format);
+    wh_ia_u32(out+32,d->view_count);wh_ia_u32(out+36,d->root_count);wh_ia_u32(out+40,idx->format);wh_ia_u32(out+44,d->first_instance);
     wh_ia_u64(out+48,idx->resource);wh_ia_u64(out+56,idx->offset);wh_ia_u64(out+64,idx->bytes);
     size_t at=72;
     for(unsigned i=0;i<d->view_count;i++){
