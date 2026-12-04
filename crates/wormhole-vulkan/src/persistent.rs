@@ -174,7 +174,8 @@ enum ImageCommand{
     Upload(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32,bool),Copy(vk::Image,vk::Image,u32,u32,u32,u32,bool),
     Resolve(vk::Image,vk::Image,u32,u32,bool),
     Draw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[u8;128],[u32;4]),
-    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,u32,bool)}
+    RetailDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32,u32,u32,bool),
+    RetailMultiDraw(vk::Image,vk::ImageView,u32,u32,vk::Pipeline,vk::PipelineLayout,[vk::DescriptorSet;32],usize,u32,u32,bool)}
 // Dynamic state reuse is limited to the exact same persistent pipeline.
 // A pipeline change or non-draw command resets every tracked value.
 #[derive(Clone,Copy,PartialEq,Eq)]
@@ -2270,7 +2271,20 @@ impl Store{
     fn plan_images(&self,items:&[[u64;6]],initialized:&mut ImageWrites)->Result<Vec<ImageCommand>>{
         if items.is_empty()||items.len()>256{return Err(Error::Invalid);}
         let mut native=Vec::with_capacity(items.len());
+        // Binding rows are local to the immediately following draw, never
+        // mutable pipeline state or state that can leak across submissions.
+        let mut pending=BTreeMap::<usize,(u64,u64)>::new();
+        let mut pending_draw=None;
         for &[op,id,a,b,c,e] in items{
+            if op==11{
+                let parameter=usize::try_from(b).map_err(|_|Error::Invalid)?;
+                if parameter>=32||!self.images.contains_key(&id)||!self.retail_handles.contains_key(&a)||
+                    pending_draw.is_some_and(|p|p!=(id,a))||pending.insert(parameter,(c,e)).is_some(){
+                    return Err(Error::Invalid);
+                }
+                pending_draw=Some((id,a));continue;
+            }
+            if op!=12&&pending_draw.is_some(){return Err(Error::Invalid);}
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
             if img.dimension.is_line() {
                 match op {
@@ -2405,9 +2419,58 @@ impl Store{
                     native.push(ImageCommand::RetailDraw(img.handle,img.view,img.width,img.height,pipeline,layout,set,set_index,count,first,old));
                     initialized.whole.insert(id);
                 },
+                12=>{
+                    // [12, target, PSO, vertex count, first vertex, binding rows]
+                    if pending_draw!=Some((id,a))||e!=pending.len() as u64||!self.bda||
+                        !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
+                    let (family,key)=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
+                    if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
+                    let count=u32::try_from(b).map_err(|_|Error::Invalid)?;
+                    let first=u32::try_from(c).map_err(|_|Error::Invalid)?;
+                    if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
+                    let (package,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
+                    let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
+                    use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
+                    use crate::retail_vk_descriptor::GraphicsView;
+                    let mut views=BTreeMap::new();
+                    for (&parameter,&(resource,start)) in &pending{
+                        let p=signature.parameters.get(parameter).ok_or(Error::Invalid)?;
+                        let Binding::Address{kind,flags:0,..}=p.binding else{return Err(Error::Invalid);};
+                        if !matches!(kind,2|3)||start%(if kind==2{256}else{4})!=0{return Err(Error::Invalid);}
+                        let (size,physical_size)=if let Some(p)=self.placed.get(&resource){
+                            let heap=self.live.get(&p.heap).ok_or(Error::Backend)?;
+                            let physical=if heap.arena_slot.is_some(){self.arena.as_ref().ok_or(Error::Backend)?.backing.size}else{heap.size};
+                            (p.size,physical)
+                        }else{
+                            if self.heaps.contains_key(&resource){return Err(Error::Invalid);}
+                            let buf=self.live.get(&resource).ok_or(Error::Invalid)?;
+                            if buf.arena_slot.is_some(){return Err(Error::Invalid);}
+                            (buf.size,buf.size)
+                        };
+                        let remaining=size.checked_sub(start).filter(|n|*n>0).ok_or(Error::Invalid)?;
+                        let bytes=if kind==2{remaining.min(65536)}else{remaining};
+                        if kind==3&&bytes%4!=0{return Err(Error::Invalid);}
+                        let (buffer,offset)=self.transfer_range(resource,start,bytes)?;
+                        let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
+                        views.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage});
+                    }
+                    if raster.root_bindings().iter().any(|b|!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer)){
+                        return Err(Error::Invalid);
+                    }
+                    let (pipeline,layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
+                        BindingLocation::Address{parameter,..}=>views.get(&parameter).copied(),_=>None,
+                    }).map_err(|e|{eprintln!("V07 MULTI_ROOT_DRAW_REJECT {e}");Error::Invalid})?;
+                    if sets.len()>32{return Err(Error::Limit);}
+                    let mut handles=[vk::DescriptorSet::null();32];handles[..sets.len()].copy_from_slice(&sets);
+                    let old=img.initialized||initialized.whole.contains(&id);
+                    native.push(ImageCommand::RetailMultiDraw(img.handle,img.view,img.width,img.height,pipeline,layout,handles,sets.len(),count,first,old));
+                    initialized.whole.insert(id);
+                    pending.clear();pending_draw=None;
+                },
                 _=>return Err(Error::Invalid)
             }
         }
+        if pending_draw.is_some(){return Err(Error::Invalid);}
         Ok(native)
     }
     fn record_images(d:&Device,cb:vk::CommandBuffer,native:&[ImageCommand]){
@@ -2497,6 +2560,11 @@ impl Store{
                         transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
                         crate::gpu::RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,set_index,count,first,old);
                         transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+                    },
+                    ImageCommand::RetailMultiDraw(image,view,width,height,pipeline,layout,sets,n,count,first,old)=>{
+                        transition(d,cb,image,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+                        crate::gpu::RetailRaster::record_draw_sets(d,cb,view,width,height,pipeline,layout,&sets[..n],0,count,first,old);
+                        transition(d,cb,image,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
                     }
                 }
                 // Also orders overlapping destination buffer writes.
@@ -2516,7 +2584,7 @@ impl Store{
                 let f=crate::retail_format::by_vk(image.format).ok_or(Error::Backend)?;
                 println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
             }
-            let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6=>true,_=>continue};
+            let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6|12=>true,_=>continue};
             self.images.get_mut(&id).ok_or(Error::Backend)?.retail_drawn=flag;
         }Ok(())
     }
@@ -2527,7 +2595,7 @@ impl Store{
         Ok(())
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
-        let draws=items.iter().filter(|r|r[0]==6).count();
+        let draws=items.iter().filter(|r|matches!(r[0],6|12)).count();
         if draws!=0{self.prepare_retail_draw_batch()?;}
         let mut initialized=ImageWrites::default();
         let native=self.plan_images(items,&mut initialized)?;
