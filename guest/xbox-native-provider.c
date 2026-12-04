@@ -81,7 +81,10 @@ typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs ar
 typedef struct { Obj obj; uintptr_t write_cursor,reserved1[2],packet_end;
     uint8_t reserved2[0x540-0x38],pipeline_packets[32];
     unsigned barrier_count; int pool_list;
-    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next; } List;
+    Allocator *allocator; uint64_t generation; int phase; HRESULT error; unsigned count; Copy copies[64]; unsigned image_count; ImageOp images[64]; Root *root,*compute_root; Heap *bound_heaps[2]; Pipeline *pipeline; Resource *target,*graphics_srv; uint64_t graphics_srv_offset; D3D12_VIEWPORT viewport; RECT scissor; UINT topology,mask; uint32_t constants[4]; int has_viewport,has_scissor; Resource *uav; uint64_t uav_offset; RootArgs args; unsigned dispatch_count,dispatch_capacity; ComputeDispatch *dispatches; unsigned ordered_count; uint8_t ordered[192]; unsigned timestamp_count; TimestampOp timestamps[WH_TIMESTAMP_OPS]; NativeQueryHeap *timestamp_page; UINT timestamp_next;
+    /* One ordered, leased CPU counter wait per list in the initial transfer profile. */
+    Resource *wait64_resource; uint64_t wait64_offset,wait64_reference; unsigned wait64_position;
+} List;
 _Static_assert(offsetof(List,write_cursor)==0x18 && offsetof(List,packet_end)==0x30 &&
                offsetof(List,pipeline_packets)==0x540,"retail command list packet layout");
 enum { ORDER_GLOBAL_BARRIER=192, ORDER_TIMESTAMP_FIRST=193, WIRE_GLOBAL_BARRIER=60, WIRE_TIMESTAMP_WRITE=83, WIRE_TIMESTAMP_RESOLVE=84, WIRE_DWORD_WRITE=87 };
@@ -314,6 +317,8 @@ static void typed_release(TypedDispatch *t){
 }
 static void clear_args(RootArgs *a){for(unsigned i=0;i<32;i++)if(a->views[i])release(&a->views[i]->obj);if(a->table_backing)release(&a->table_backing->obj);memset(a,0,sizeof(*a));}
 static void clear_list(List *l){
+    if(l->wait64_resource)release(&l->wait64_resource->obj);
+    l->wait64_resource=NULL;l->wait64_offset=0;l->wait64_reference=0;l->wait64_position=0;
     for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
     for(unsigned i=0;i<l->count;i++){release(&l->copies[i].src->obj);release(&l->copies[i].dst->obj);}
     l->count=0;
@@ -2088,6 +2093,8 @@ static HRESULT WINAPI close_list(List *l){
         TimestampOp *op=&l->timestamps[i];
         if(!op->heap&&op->dst&&!backing_live(op->dst))l->error=E_FAIL;
     }
+    if(l->wait64_resource&&(l->wait64_position>l->ordered_count||
+       l->image_count||l->dispatch_count||!backing_live(l->wait64_resource)))l->error=E_NOTIMPL;
     l->phase=CLOSED;return l->error;
 }
 static void WINAPI copy_buffer(List *l,Resource *dst,uint64_t doff,Resource *src,uint64_t so,uint64_t n){
@@ -2615,6 +2622,57 @@ static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT 
     static volatile LONG reports;
     if(InterlockedIncrement(&reports)<=32)fprintf(stderr,"V07 DWORD_WRITE_RECORDED domain=%s type=%u\n",domain,(unsigned)l->allocator->type);
 }
+/* V07 initial slot 74 subset: observed unsigned GE comparison=7,
+ * flags=1, and an authoritative private virtual XMem lease. Recording
+ * never samples the counter. Unsatisfied waits are fail-closed at execution
+ * until asynchronous memory-wait scheduling is implemented. */
+static int wait64_live(const List *l){
+    Resource *r=l->wait64_resource;
+    return r&&r->obj.parent==l->obj.parent&&r->dword_arena&&r->virtual_dword.module&&
+        r->virtual_dword.cookie&&r->virtual_dword.base==r->guest_va&&
+        r->virtual_dword.bytes==WH_PAGE&&!(l->wait64_offset&7)&&
+        l->wait64_offset<=WH_PAGE-8&&l->wait64_position<=l->ordered_count&&backing_live(r);
+}
+static void WINAPI wait64_at(List *l,uint64_t address,UINT comparison,uint64_t reference,UINT flags){
+    if(!timestamp_recording(l))return;
+    if(comparison!=7||flags!=1||l->wait64_resource){l->error=E_NOTIMPL;return;}
+    if(!address||(address&7)||address>UINT64_MAX-8){l->error=E_INVALIDARG;return;}
+    Device *d=l->obj.parent;uint64_t offset=0;int ambiguous=0;
+    Resource *native=wh_va_find(&d->va_index,address,8);
+    Resource *external=retain_addressed_buffer(d,address,&offset,&ambiguous);
+    int known_external=external!=NULL;
+    if(external)release(&external->obj);
+    if(native||known_external||ambiguous){l->error=E_NOTIMPL;return;}
+    uint64_t base=address&~(WH_PAGE-1);
+    Resource *r=NULL;HRESULT hr=dword_arena_mirror(d,base,&r);
+    if(FAILED(hr)){l->error=hr;return;}
+    if(!r->virtual_dword.module||!backing_live(r)){
+        release(&r->obj);l->error=E_NOTIMPL;return;
+    }
+    l->wait64_resource=r;l->wait64_offset=address-base;
+    l->wait64_reference=reference;l->wait64_position=l->ordered_count;
+    static volatile LONG reports;
+    if(InterlockedIncrement(&reports)<=32)
+        fprintf(stderr,"V07 WAIT64_RECORDED domain=xmem-virtual comparison=7 flags=1 position=%u\n",l->wait64_position);
+}
+static void wait64_consume(const List *l){
+    if(!wait64_live(l))fatal("slot 74 virtual lease retired");
+    /* Aligned AMD64 atomic acquire load from the retained, owned page.
+     * The private Wine lease excludes free/decommit/protection changes.
+     * No pointer supplied by an unowned allocation is read. */
+    _Static_assert(__atomic_always_lock_free(8,0),"slot 74 requires atomic 64-bit load");
+    uint64_t value=__atomic_load_n((const uint64_t *)(uintptr_t)
+        (l->wait64_resource->virtual_dword.base+l->wait64_offset),__ATOMIC_ACQUIRE);
+    if(value<l->wait64_reference){
+        fprintf(stderr,"V07 WAIT64_UNSATISFIED value=%016llx reference=%016llx\n",
+            (unsigned long long)value,(unsigned long long)l->wait64_reference);
+        fatal("unsatisfied slot 74 scheduling unsupported");
+    }
+    static volatile LONG reports;
+    if(InterlockedIncrement(&reports)<=32)
+        fprintf(stderr,"V07 WAIT64_SATISFIED value=%016llx reference=%016llx\n",
+            (unsigned long long)value,(unsigned long long)l->wait64_reference);
+}
 static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UINT mode){
     if(!timestamp_recording(l))return;
     if(arg||flags||mode!=1||!address||address%8||
@@ -3118,10 +3176,10 @@ static void flush_timestamp_rows(Device *d,uint8_t *packet,size_t *rows){
  * remain batched, including writes preceding a resolve. Each segment
  * is host-preflighted; an error is fatal, not an atomic rollback of
  * earlier completed segments. */
-static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const *lists,size_t capacity){
+static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const *lists,size_t capacity,int has_wait){
     Device *d=queue->obj.parent;
-    if(!capacity||capacity>6464)fatal("invalid timestamp segment capacity");
-    uint8_t *packet=calloc(capacity,56);
+    if((!capacity&&!has_wait)||capacity>6464)fatal("invalid timestamp segment capacity");
+    uint8_t *packet=calloc(capacity?capacity:1,56);
     if(!packet)fatal("timestamp segment allocation");
     size_t rows=0,scratch_size=0;unsigned writes=0,dwords=0,external_copies=0;
     /* Construct and validate the entire wire sequence before any upload,
@@ -3144,9 +3202,9 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
             if((c->src->backing||c->dst->backing)&&c->n>scratch_size)scratch_size=(size_t)c->n;
         }else fatal("unsupported timestamp segment operation");
     }
-    if(rows!=capacity||wh_rpc_call(&d->rpc,86,packet,rows*56,NULL,0))
+    if(rows!=capacity||(rows&&wh_rpc_call(&d->rpc,86,packet,rows*56,NULL,0)))
         fatal("native timestamp whole-sequence preflight failed");
-    if(!scratch_size||scratch_size>16u*1024u*1024u)fatal("invalid timestamp transfer scratch capacity");
+    if((!scratch_size&&!has_wait)||scratch_size>16u*1024u*1024u)fatal("invalid timestamp transfer scratch capacity");
     uint8_t local[4096];
     uint8_t *scratch=scratch_size<=sizeof(local)?local:malloc(scratch_size);
     if(!scratch)fatal("timestamp transfer scratch allocation");
@@ -3157,8 +3215,14 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
         if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("timestamp dependency queue wait failed");
     }
     size_t first=0,index=0,pending=0;
-    for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++,index++){
-        List *l=lists[i];unsigned op=l->ordered[j];
+    for(UINT i=0;i<count;i++)for(unsigned j=0;j<=lists[i]->ordered_count;j++,index++){
+        List *l=lists[i];
+        if(l->wait64_resource&&j==l->wait64_position){
+            flush_timestamp_rows(d,packet+first*56,&pending);first=index;
+            wait64_consume(l);
+        }
+        if(j==l->ordered_count)break;
+        unsigned op=l->ordered[j];
         if(op>=ORDER_TIMESTAMP_FIRST){
             TimestampOp *c=&l->timestamps[op-ORDER_TIMESTAMP_FIRST];
             pending++;
@@ -3198,10 +3262,11 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     size_t used=validate_images(count,lists,resources,states);
     size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0;
     int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0;
-    size_t resolved_queries=0;
+    size_t resolved_queries=0;unsigned wait_count=0;
     for(UINT i=0;i<count;i++){
         List *l=lists[i];total_dispatch+=l->dispatch_count;total_copy+=l->count;total_image+=l->image_count;
         total_barriers+=l->barrier_count;total_timestamps+=l->timestamp_count;
+        if(l->wait64_resource){if(!wait64_live(l))fatal("invalid slot 74 lease");wait_count++;}
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
         for(unsigned j=0;j<l->timestamp_count;j++){
             TimestampOp *op=&l->timestamps[j];
@@ -3222,12 +3287,19 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     /* A transfer-only external DWORD stream publishes each write after
      * its segment retires, including repeated writes to the same address. */
     if(virtual_dword_backing&&(total_dispatch||total_image))fatal("mixed virtual DWORD graphics/compute unsupported");
+    if(wait_count){
+        if(total_dispatch||total_image||external_copy)fatal("slot 74 mixed graphics/compute or external copy unsupported");
+        preflight_timestamp_backings(count,lists);
+        preflight_timestamp_copies(count,lists);
+        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers,1);
+        return;
+    }
     if(external_copy||(dword_backing&&!total_dispatch&&!total_image)){
         if(!timestamp_backing||total_dispatch||total_image||!d->xmem_writeback)
             fatal("XMem mixed copy unsupported");
         preflight_timestamp_backings(count,lists);
         preflight_timestamp_copies(count,lists);
-        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers);
+        execute_timestamp_copy_segments(queue,count,lists,total_copy+total_timestamps+total_barriers,0);
         return;
     }
     // Native-only copy/compute may share the ordered packet with external
@@ -3417,7 +3489,7 @@ static void execute_now(Queue *queue,UINT count,List *const *lists){
         int addressed=0,only_copies=1;
         for(UINT i=0;i<count;i++){
             List *l=lists[i];
-            if(l->ordered_count!=l->count)only_copies=0;
+            if(l->ordered_count!=l->count||l->wait64_resource)only_copies=0;
             for(unsigned j=0;j<l->count;j++)
                 if(l->copies[j].src->retail_addressed||l->copies[j].dst->retail_addressed)addressed=1;
         }
@@ -3641,6 +3713,7 @@ static List *snapshot_list(List *l){
         if(s->images[i].buffer)addref(&s->images[i].buffer->obj);
         if(s->images[i].pipeline)addref(&s->images[i].pipeline->obj);
     }
+    if(s->wait64_resource)addref(&s->wait64_resource->obj);
     if(s->timestamp_page)addref(&s->timestamp_page->obj);
     for(unsigned i=0;i<s->timestamp_count;i++){
         if(s->timestamps[i].heap)addref(&s->timestamps[i].heap->obj);
@@ -3766,6 +3839,7 @@ static void WINAPI execute(Queue *q,UINT count,List *const *lists){
                 l->generation!=l->allocator->generation||l->allocator->type!=q->type)
                 fatal("invalid deferred command list");
             dispatch_or_image|=l->dispatch_count!=0||l->image_count!=0;
+            if(l->wait64_resource){if(!wait64_live(l))fatal("invalid deferred slot 74 lease");virtual_writes=1;}
             for(unsigned j=0;j<l->timestamp_count;j++){
                 TimestampOp *t=&l->timestamps[j];
                 if(t->dst&&t->dst->virtual_dword.module){
@@ -4863,7 +4937,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,unimplemented_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
-    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,139,retail_pool_reset_139);
+    SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,74,wait64_at);SLOT(list_vt,139,retail_pool_reset_139);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
