@@ -144,6 +144,7 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
         // to be declared in exactly one root range.
         crate::rootsig::retained_root_cost(&sig)?;
         if sig.flags!=0{return Err("unsupported compute root flags".into());}
+        let crate::rootsig::Binding::Table(ranges)=&sig.parameters[0].binding else{unreachable!()};
         let mut offsets=BTreeMap::new();let mut physical_slots=BTreeSet::new();let mut compact=false;
         for p in physical{
             let set=number(p,"set")?;let register=number(p,"register")?;let kind=number(p,"kind")?;
@@ -162,7 +163,8 @@ fn build_plan(row:&Value,entry:&Entry)->Result<Option<PlanWithSamplers>,String>{
             // descriptor byte offset with a logical register number.
             match sig.resolve_register(class,set,register,0)?{
                 Some(crate::rootsig::BindingLocation::Table{parameter:0,..})=>{},
-                None=>compact=true,
+                None if ranges.iter().any(|r|r.kind==kind&&r.space==set)=>compact=true,
+                None=>return Err("physical descriptor class/space absent from table".into()),
                 _=>return Err("physical descriptor resolves to non-table source".into()),
             }
         }

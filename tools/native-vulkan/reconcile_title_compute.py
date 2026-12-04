@@ -96,7 +96,6 @@ def check_manifest_identity(index,entry,row):
 def original_physical_evidence(shader):
     # Independent Python metadata parser. The native host independently
     # verifies original bytes; neither parser trusts the historical offsets.
-    from replay_title_pipelines import shader_parts as _unused
     def u32(b,p):return struct.unpack_from("<I",b,p)[0]
     def u64(b,p):return struct.unpack_from("<Q",b,p)[0]
     def region(b,p,n):
@@ -193,7 +192,10 @@ def check_physical_map(entry,row):
                  v["kind"]==k and v["register"]<=b and
                  (v["unbounded"] or b-v["register"]<v["count"])]
         require(len(matches)<=1,"ambiguous physical binding root declaration")
-        if not matches:compact=True
+        if not matches:
+            require(any(v["parameter"]==0 and v["kind"]==k and v["space"]==s for v in root_info["ranges"]),
+                    "physical descriptor class/space absent from table")
+            compact=True
         actual.add(key);offsets.add(offset)
     require(actual==expected,"incomplete physical binding manifest")
     # Identity and consistency, not independent evidence that the historical

@@ -293,6 +293,47 @@ mod tests{
         m.used.push([0x300,24,10,0,0x408]);assert!(!m.corroborates(0,1,10,0));m.used.pop();
         m.used[0][4]=0x10408;assert!(!m.corroborates(0,1,10,0));
     }
+    // Structural wire regression, not shader execution or a title fixture.
+    #[test]fn physical_compute_container_roundtrip(){
+        fn put(b:&mut [u8],at:usize,n:u32){b[at..at+4].copy_from_slice(&n.to_le_bytes());}
+        fn wide(b:&mut [u8],at:usize,n:u64){b[at..at+8].copy_from_slice(&n.to_le_bytes());}
+        fn container(program:&[u8],extra:bool)->Vec<u8>{
+            let mut compressed=miniz_oxide::deflate::compress_to_vec_zlib(program,6);
+            if extra{compressed.push(0);}
+            let mut dxil=vec![0u8;48];put(&mut dxil,0,0x50060);
+            dxil[8..12].copy_from_slice(b"DXIL");dxil[24..28].copy_from_slice(b"XDAT");
+            put(&mut dxil,28,1);put(&mut dxil,32,36);put(&mut dxil,36,13);
+            put(&mut dxil,40,48);put(&mut dxil,44,(24+compressed.len()) as u32);
+            dxil.extend(b"XBCH");dxil.extend(3u32.to_le_bytes());dxil.extend((compressed.len() as u64).to_le_bytes());
+            dxil.extend((program.len() as u64).to_le_bytes());dxil.extend(compressed);
+            while dxil.len()%4!=0{dxil.push(0);}
+            let dxil_words=(dxil.len()/4) as u32;put(&mut dxil,4,dxil_words);
+            let mut psv=vec![0u8;52];put(&mut psv,0,48);psv[28]=5;
+            put(&mut psv,40,8);put(&mut psv,44,8);put(&mut psv,48,1);
+            psv.extend(bytes(&[1,16,3,1,10,10]));
+            let mut out=vec![0u8;40];out[..4].copy_from_slice(b"DXBC");
+            put(&mut out,20,1);put(&mut out,28,2);put(&mut out,32,40);
+            out.extend(b"DXIL");out.extend((dxil.len() as u32).to_le_bytes());out.extend(dxil);
+            let at=out.len() as u32;put(&mut out,36,at);
+            out.extend(b"PSV0");out.extend((psv.len() as u32).to_le_bytes());out.extend(psv);
+            let len=out.len() as u32;put(&mut out,24,len);out
+        }
+        let mut f=vec![0u8;340];
+        f[..8].copy_from_slice(b"FSSM\x01\x01\0\0");wide(&mut f,8,324);wide(&mut f,16,6);
+        for i in 0..11{wide(&mut f,24+8*i,0xdead_beef_dead_beef);}
+        wide(&mut f,112,104);wide(&mut f,120,252);wide(&mut f,128,4);
+        wide(&mut f,0xe8,272);wide(&mut f,0xf0,292);put(&mut f,0xf8,1);put(&mut f,0xfc,1);
+        put(&mut f,268,0xbf810000);
+        f[288..308].copy_from_slice(&bytes(&[3,0,1,10,4]));
+        f[308..328].copy_from_slice(&bytes(&[0x300,0,10,0,0x408]));
+        let d=container(&f,false);
+        assert!(PhysicalComputeBindings::parse(&d).unwrap().corroborates(0,1,10,0));
+        assert!(PhysicalComputeBindings::parse(&container(&f,true)).is_err());
+        for len in [0,32,d.len()-1]{assert!(PhysicalComputeBindings::parse(&d[..len]).is_err());}
+        let mut bad=f.clone();wide(&mut bad,0xe8,252);assert!(PhysicalComputeBindings::parse(&container(&bad,false)).is_err());
+        put(&mut f,300,11);
+        assert!(!PhysicalComputeBindings::parse(&container(&f,false)).unwrap().corroborates(0,1,10,0));
+    }
     #[test]fn checked_dxbc(){
         let d=bytes(&[0x43425844,0,0,0,0,1,52,2,40,44,0x41414141,4,0]);
         assert!(validate_dxbc(&d).is_err()); // second part overlaps first
