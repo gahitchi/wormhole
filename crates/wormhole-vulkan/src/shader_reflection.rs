@@ -6,13 +6,13 @@ use std::collections::{BTreeMap,BTreeSet};
 use crate::{Result,rootsig::DescriptorKind};
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub(crate) struct ImageShape{pub dim:u32,pub depth:u32,pub arrayed:bool,pub multisampled:bool,pub format:u32}
+pub(crate) struct ImageShape{pub dim:u32,pub depth:u32,pub arrayed:bool,pub multisampled:bool,pub format:u32,pub sampled_type:u32}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) struct Binding{pub set:u32,pub binding:u32,pub kind:DescriptorKind,pub count:u32,pub image:Option<ImageShape>}
 #[derive(Debug)]
 pub(crate) struct Inventory{pub bindings:Vec<Binding>,pub push_constants:bool}
 #[derive(Clone,Copy,Debug)]
-enum Type{Int,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sampler,Combined,Array(u32,u32),RuntimeArray}
+enum Type{Int(bool),Float,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sampler,Combined,Array(u32,u32),RuntimeArray}
 #[derive(Default)]
 struct Decorations{set:Option<u32>,binding:Option<u32>,block:bool,buffer_block:bool,readonly:bool}
 pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
@@ -37,10 +37,11 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
         match op{
             14=>{if n!=3{return Err("invalid resource memory model".into());}models+=1;},
             15=>{if n<5||a[1]!=model||!id(a[2])||a[3]!=u32::from_le_bytes(*b"main")||a[4]!=0{return Err("resource entry mismatch".into());}entries+=1;},
-            21 if n==4&&a[2]==32&&a[3]<=1=>ty(a[1],Type::Int)?,
+            21 if n==4&&a[2]==32&&a[3]<=1=>ty(a[1],Type::Int(a[3]!=0))?,
+            22 if n==3&&a[2]==32=>ty(a[1],Type::Float)?,
             25 if n==9||n==10=>{
                 if !id(a[2])||a[4]>2||a[5]>1||a[6]>1||a[7]>2{return Err("invalid resource image type".into());}
-                ty(a[1],Type::Image(a[7],ImageShape{dim:a[3],depth:a[4],arrayed:a[5]!=0,multisampled:a[6]!=0,format:a[8]}))?;
+                ty(a[1],Type::Image(a[7],ImageShape{dim:a[3],depth:a[4],arrayed:a[5]!=0,multisampled:a[6]!=0,format:a[8],sampled_type:a[2]}))?;
             },
             26 if n==2=>ty(a[1],Type::Sampler)?,
             27 if n==3=>ty(a[1],Type::Combined)?,
@@ -91,7 +92,7 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
                 Some(&Type::Array(element,length))=>{
                     if depth==4{return Err("resource array nesting limit".into());}
                     let &(integer,n)=constants.get(&length).ok_or("nonliteral descriptor array length")?;
-                    if !matches!(types.get(&integer),Some(Type::Int))||n==0{return Err("invalid descriptor array length".into());}
+                    if !matches!(types.get(&integer),Some(Type::Int(_)))||n==0{return Err("invalid descriptor array length".into());}
                     count=count.checked_mul(n).filter(|n|*n<=4096).ok_or("descriptor array budget")?;base=element;
                 },
                 Some(Type::RuntimeArray)=>return Err("runtime descriptor array requires explicit bindless ABI".into()),
@@ -100,8 +101,15 @@ pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
         }
         let (kind,image)=match (storage,types.get(&base)){
             (0,Some(Type::Sampler))=>(DescriptorKind::Sampler,None),
-            (0,Some(&Type::Image(sampled,shape))) if matches!(sampled,1|2)=>
-                (if sampled==1{DescriptorKind::SampledImage}else{DescriptorKind::StorageImage},Some(shape)),
+            (0,Some(&Type::Image(sampled,mut shape))) if matches!(sampled,1|2)=>{
+                // Resolve the sampled scalar ID to a stable numeric class:
+                // 1 float, 2 signed integer, 3 unsigned integer.
+                shape.sampled_type=match types.get(&shape.sampled_type){
+                    Some(Type::Float)=>1,Some(Type::Int(true))=>2,Some(Type::Int(false))=>3,
+                    _=>return Err("unsupported image sampled scalar".into()),
+                };
+                (if sampled==1{DescriptorKind::SampledImage}else{DescriptorKind::StorageImage},Some(shape))
+            },
             (0,Some(Type::Combined))=>return Err("combined image/sampler needs explicit lowering".into()),
             (2|12,Some(&Type::Struct(n))) if n>0=>{
                 let block=decorations.get(&base).ok_or("missing resource block decoration")?;
@@ -144,6 +152,8 @@ mod tests{
         assert_eq!(got.bindings.iter().map(|b|b.kind).collect::<Vec<_>>(),[ConstantBuffer,ReadBuffer,WriteBuffer,SampledImage,StorageImage,Sampler]);
         assert_eq!(got.bindings[3].count,3);
         assert!(got.bindings[3].image.unwrap().arrayed);
+        assert_eq!(got.bindings[3].image.unwrap().sampled_type,1);
+        assert_eq!(got.bindings[4].image.unwrap().sampled_type,3);
         assert_eq!(got.bindings[4].image.unwrap().format,33);
         assert!(!got.push_constants);
         let mut bad=w.clone();op(&mut bad,71,&[20,33,1]);assert!(reflect(&bad,5).is_err());
