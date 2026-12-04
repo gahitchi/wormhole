@@ -2670,12 +2670,15 @@ impl Store{
         self.retail_graphics_create_input(data,key,None)
     }
     pub(crate) fn retail_graphics_create_input(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::Spec>)->Result<u64>{
-        self.retail_graphics_create_request(data,key,input.map(crate::vertex_input::InputRequest::Explicit))
+        self.retail_graphics_create_request(data,key,input.map(crate::vertex_input::InputRequest::Explicit),None)
     }
     pub(crate) fn retail_graphics_create_named(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:crate::vertex_input::NamedSpec)->Result<u64>{
-        self.retail_graphics_create_request(data,key,Some(crate::vertex_input::InputRequest::Named(input)))
+        self.retail_graphics_create_request(data,key,Some(crate::vertex_input::InputRequest::Named(input)),None)
     }
-    fn retail_graphics_create_request(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::InputRequest>)->Result<u64>{
+    pub(crate) fn retail_graphics_create_depth(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::NamedSpec>,depth:crate::graphics_state::DepthStencil)->Result<u64>{
+        self.retail_graphics_create_request(data,key,input.map(crate::vertex_input::InputRequest::Named),Some(depth))
+    }
+    fn retail_graphics_create_request(&mut self,data:&[u8],key:crate::gpu::RetailRasterKey,input:Option<crate::vertex_input::InputRequest>,depth_state:Option<crate::graphics_state::DepthStencil>)->Result<u64>{
         if !self.graphics || key.formats().is_err(){return Err(Error::Invalid);}
         let color=key.color;let depth_stencil=key.depth_stencil;
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
@@ -2689,7 +2692,7 @@ impl Store{
         // path never clones shader blobs or invokes the compiler again.
         let normalized=if let Some(p)=existing{normalize(p)?}else{None};
         let family=if let Some(index)=self.retail_rasters.iter().find_map(|(&i,(p,r))|
-            (existing.is_some()&&matches(p)&&r.input_spec==normalized).then_some(i)){
+            (existing.is_some()&&matches(p)&&r.input_spec==normalized&&r.depth_state==depth_state).then_some(i)){
             index
         }else{
             // A library is a translation cache, not a bypass for shader
@@ -2726,7 +2729,7 @@ impl Store{
             self.reserve_raster_family(bytes)?;
             let index=self.retail_next_family;
             let next=index.checked_add(1).ok_or(Error::Limit)?;
-            let raster=crate::gpu::RetailRaster::new_with_input(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key],input)
+            let raster=crate::gpu::RetailRaster::new_with_state(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps,&[key],input,depth_state)
                 .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
             self.retail_rasters.insert(index,(package,raster));
             self.retail_next_family=next;self.retail_bytes+=bytes;
@@ -2762,7 +2765,8 @@ impl Store{
         request.try_reserve_exact(size).map_err(|_|Error::Limit)?;
         for p in parts{request.extend((p.len() as u32).to_le_bytes());}
         for p in parts{request.extend(p);}
-        self.retail_graphics_create_input(&request,key,Some(spec))
+        let depth_state=raster.depth_state;
+        self.retail_graphics_create_request(&request,key,Some(crate::vertex_input::InputRequest::Explicit(spec)),depth_state)
     }
     /// Resolve guest logical extent separately from native backing extent.
     /// Placed buffers may share one VkBuffer (including an arena offset).
@@ -2801,6 +2805,10 @@ impl Store{
     /// part of the family identity. Index bytes are inspected after draining,
     /// so same-batch GPU-generated indices cannot bypass bounds checks.
     pub(crate) fn retail_input_draw(&mut self,request:&crate::vertex_input::DrawRequest)->Result<()>{
+        self.retail_input_draw_depth(request,None)
+    }
+    pub(crate) fn retail_input_draw_depth(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>)->Result<()>{
+
         use crate::vertex_input::{View,Draw,index_bounds};
         use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
         use crate::retail_vk_descriptor::GraphicsView;
@@ -2808,7 +2816,9 @@ impl Store{
             u64::from(request.count)*u64::from(request.instances)>1048576{return Err(Error::Invalid);}
         self.drain()?;
         let (family,key)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
-        if self.retail_rasters.get(&family).and_then(|(_,r)|r.input_layout.as_ref()).is_none(){return Err(Error::Invalid);}
+        let (_,candidate)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+        if candidate.input_layout.is_none()&&(!request.vertices.is_empty()||request.index.is_some()||depth.is_none()){return Err(Error::Invalid);}
+        if candidate.depth_state.is_some()!=depth.is_some(){return Err(Error::Invalid);}
         // Resolve selected indices before borrowing the pipeline or image:
         // staging can submit and retire a transfer on this same Store.
         let mut draw=Draw{first_vertex:request.first,vertices:request.count,first_instance:request.first_instance,instances:request.instances};
@@ -2832,9 +2842,9 @@ impl Store{
             if request.base_vertex!=0{return Err(Error::Invalid);}None
         };
         let (package,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-        let layout=raster.input_layout.as_ref().ok_or(Error::Invalid)?;
+        let layout=raster.input_layout.as_ref();
         let img=self.images.get(&request.image).ok_or(Error::Invalid)?;
-        if img.dimension!=Plane||img.depth!=1||img.samples!=1||key.depth_stencil!=0||
+        if img.dimension!=Plane||img.depth!=1||img.samples!=1||(key.depth_stencil!=0)!=depth.is_some()||
             key.formats().map_err(|_|Error::Invalid)?.0!=img.format||
             !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
         let mut views=Vec::new();let mut buffers=Vec::new();
@@ -2842,7 +2852,8 @@ impl Store{
             let (size,_)=self.input_extent(v.resource)?;
             views.push(View{slot:v.slot,offset:v.offset,bytes:v.bytes,buffer_bytes:size});
         }
-        let ranges=layout.ranges(&views,draw).map_err(|_|Error::Invalid)?;
+        let ranges=if let Some(layout)=layout{layout.ranges(&views,draw).map_err(|_|Error::Invalid)?}
+            else if views.is_empty(){BTreeMap::new()}else{return Err(Error::Invalid);};
         let mut accesses=Vec::new();
         for v in &request.vertices{
             let (begin,end)=ranges[&v.slot];
@@ -2871,6 +2882,16 @@ impl Store{
             if roots.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage}).is_some(){return Err(Error::Invalid);}
         }
         if raster.root_bindings().iter().any(|b|!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer)){return Err(Error::Invalid);}
+        let depth_attachment=if let Some((id,reference))=depth{
+            let state=raster.depth_state.ok_or(Error::Invalid)?;
+            let z=self.images.get(&id).ok_or(Error::Invalid)?;
+            if id==request.image||reference>255||!z.initialized||z.dimension!=Plane||z.depth!=1||
+                z.samples!=img.samples||z.width!=img.width||z.height!=img.height||
+                key.formats().map_err(|_|Error::Invalid)?.1!=z.format||
+                !z.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
+            let aspects=Self::depth_aspects(z.format);
+            Some((z.handle,z.view,aspects,state.stencil_test.then_some(reference)))
+        }else{None};
         raster.reset_draw_pool().map_err(|_|Error::Backend)?;
         let (pipeline,pipeline_layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
             BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),_=>None,
@@ -2885,14 +2906,58 @@ impl Store{
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
                 unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
             };
+            let depth_transition=|from,to|{
+                if let Some((z,_,aspects,_))=depth_attachment{
+                    let barriers=[vk::ImageMemoryBarrier2::default().image(z).subresource_range(Self::image_range().aspect_mask(aspects))
+                        .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                    unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+                }
+            };
             transition(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            depth_transition(vk::ImageLayout::GENERAL,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
             crate::gpu::RetailRaster::record_input_draw(d,cb,view,width,height,pipeline,pipeline_layout,&sets,
-                &buffers,index,request.count,request.instances,request.first,request.first_instance,old);
+                &buffers,index,request.count,request.instances,request.first,request.first_instance,old,
+                depth_attachment.map(|(_,v,aspects,reference)|(v,aspects.contains(vk::ImageAspectFlags::STENCIL),reference)));
+            depth_transition(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
             transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
         })?;
         let img=self.images.get_mut(&request.image).ok_or(Error::Backend)?;
         img.initialized=true;img.retail_drawn=true;
         println!("P1 INPUT_DRAW_COMPLETED indexed={} instances={}",index.is_some(),request.instances);
+        Ok(())
+    }
+    /// Full native depth/stencil clear via dynamic rendering. No transfer
+    /// usage or synthetic color clear is required. Combined formats clear
+    /// both aspects before the first LOAD.
+    pub(crate) fn retail_depth_clear(&mut self,id:u64,depth:f32,stencil:u32)->Result<()>{
+        if !self.graphics||!depth.is_finite()||!(0.0..=1.0).contains(&depth)||stencil>255{return Err(Error::Invalid);}
+        self.drain()?;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if img.dimension!=Plane||img.depth!=1||img.samples!=1||!img.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT){return Err(Error::Invalid);}
+        let (image,view,width,height,old,aspects)=(img.handle,img.view,img.width,img.height,img.initialized,Self::depth_aspects(img.format));
+        if !aspects.contains(vk::ImageAspectFlags::STENCIL)&&stencil!=0{return Err(Error::Invalid);}
+        self.submit(|d,cb|{
+            let transition=|from,to|{
+                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range().aspect_mask(aspects))
+                    .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(if from==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::ALL_COMMANDS})
+                    .src_access_mask(if from==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+            };
+            transition(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            let attachment=vk::RenderingAttachmentInfo::default().image_view(view).image_layout(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
+                .load_op(vk::AttachmentLoadOp::CLEAR).store_op(vk::AttachmentStoreOp::STORE)
+                .clear_value(vk::ClearValue{depth_stencil:vk::ClearDepthStencilValue{depth,stencil}});
+            let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
+            let mut rendering=vk::RenderingInfo::default().render_area(rect).layer_count(1).depth_attachment(&attachment);
+            if aspects.contains(vk::ImageAspectFlags::STENCIL){rendering=rendering.stencil_attachment(&attachment);}
+            unsafe{d.cmd_begin_rendering(cb,&rendering);d.cmd_end_rendering(cb);}
+            transition(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+        })?;
+        self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;
         Ok(())
     }
     // Retired families remain reusable until pressure, but cannot accumulate
