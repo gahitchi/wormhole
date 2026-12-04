@@ -530,6 +530,36 @@ pub fn retail_depth_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words
     };
     status(||{*out=buffer_call(id,|s|s.retail_graphics_create_depth(data,key,input,depth))?;Ok(())})
 }
+pub fn retail_mrt_pipeline_create(id:u64,data:&[u8],state:[u32;11],depth_words:[u32;14],extra:&[u8],spec:&[u8],out:&mut u64)->i32{
+    let [color,depth_stencil,clip,mask,blend,src,dst,op,sa,da,oa]=state;
+    if clip>1||blend>1||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6])||extra.is_empty()||extra.len()%36!=0||extra.len()>7*36{return INVALID;}
+    let key=crate::gpu::RetailRasterKey{color,depth_stencil,depth_clip:clip!=0,mask,
+        blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
+    let Ok((_,format))=key.formats()else{return INVALID;};
+    let depth=if depth_stencil==0{
+        if depth_words!=[0;14]{return INVALID;}None
+    }else{
+        let Ok(d)=crate::graphics_state::DepthStencil::decode(depth_words,format)else{return INVALID;};Some(d)
+    };
+    let mut keys=Vec::new();
+    for row in extra.chunks_exact(36){
+        let [color,mask,blend,src,dst,op,sa,da,oa]=std::array::from_fn(|i|u32::from_le_bytes(row[i*4..i*4+4].try_into().unwrap()));
+        if blend>1||(blend==0&&[src,dst,op,sa,da,oa]!=[0;6]){return INVALID;}
+        let extra=crate::gpu::RetailRasterKey{color,depth_stencil:0,depth_clip:clip!=0,mask,blend:(blend!=0).then_some([src,dst,op,sa,da,oa])};
+        if extra.formats().is_err(){return INVALID;}keys.push(extra);
+    }
+    let input=if spec.is_empty(){None}else{
+        let Ok(input)=crate::vertex_input::NamedSpec::decode(spec)else{return INVALID;};Some(input)
+    };
+    status(||{*out=buffer_call(id,|s|s.retail_graphics_create_mrt(data,key,input,depth,keys))?;Ok(())})
+}
+pub fn retail_mrt_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],data:&[u8])->i32{
+    if extra.is_empty()||extra.len()%8!=0||extra.len()>56||reference>255||(depth_image==0&&reference!=0){return INVALID;}
+    let extra:Vec<_>=extra.chunks_exact(8).map(|p|u64::from_le_bytes(p.try_into().unwrap())).collect();
+    let Ok(request)=crate::vertex_input::DrawRequest::decode_profile(data,true)else{return INVALID;};
+    let depth=(depth_image!=0).then_some((depth_image,reference));
+    status(||buffer_call(id,|s|s.retail_input_draw_mrt(&request,depth,&extra)))
+}
 pub fn retail_depth_clear(id:u64,image:u64,depth:f32,stencil:u32)->i32{
     status(||buffer_call(id,|s|s.retail_depth_clear(image,depth,stencil)))
 }
