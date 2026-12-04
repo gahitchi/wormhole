@@ -1,0 +1,72 @@
+{
+  "scope": "user_reported_bounded_title_observation",
+  "date": "2026-12-04",
+  "revision": "0a90fea3f99afa9c4ed3b198ed5a53dab358dc97",
+  "driver_revision": "ba1ca347ad660978435d1d79a9ce52cd9239a8df",
+  "provider_sha256": "250382f1a96d3955f1e9a6e419666d893250192639dd15eb810e307c87ea5451",
+  "native_host_sha256": "d853589a3682fc51ff92d31bb6a7462a056f56b9b379f99323d85bed94cf8e25",
+  "integration_receipt_sha256": "753dc5059ab48337f2a8f88b346fcb486bbb8eda749c102c2796b4d45cce7afe",
+  "retail_timestamp_passed": true,
+  "retail_device_passed": true,
+  "title_started": true,
+  "a8_title_srv_registered": true,
+  "fp16_1280x720_allocation_passed": true,
+  "blockers": [
+    {
+      "slot": 25,
+      "format": 87,
+      "width": 2048,
+      "height": 2048,
+      "flags": "00300001",
+      "allocation_rejected": true,
+      "breakpoint_rva": "0x344196"
+    },
+    {
+      "slot": 133,
+      "format": 10,
+      "width": 2560,
+      "height": 1440,
+      "flags": "00300005",
+      "size": 31457280,
+      "alignment": 65536,
+      "initial_layout": 3,
+      "hr": "80004001"
+    }
+  ],
+  "guest_exit": 3,
+  "host_exit": -15,
+  "unsupported_vtable_calls": 0,
+  "successful_presents": 0,
+  "reported_vulkan_validation_errors": 0,
+  "retail_execute_frame_accept": 1,
+  "pipeline_results": [
+    {
+      "slot": 57,
+      "hr": "80004001",
+      "count": 10241
+    },
+    {
+      "slot": 62,
+      "hr": "00000000",
+      "count": 42
+    },
+    {
+      "slot": 67,
+      "hr": "80004001",
+      "count": 42
+    },
+    {
+      "slot": 86,
+      "hr": "00000000",
+      "count": 6
+    }
+  ],
+  "host_log_bytes": 21628,
+  "local_receipts": "native-color-srv-integrated.20261204-130828",
+  "reported_disk_free": "11 GiB",
+  "next_candidate": "515cda94a62e6dcdb645532375f46d0f7623a379",
+  "candidate_hardware_verified": false,
+  "shader_sampling_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
