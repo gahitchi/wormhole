@@ -1794,13 +1794,33 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
         (unsigned)p->NumRenderTargets,(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)p->InputLayout.NumElements,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)p->PrimitiveTopologyType,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!r->metadata_only);
     if(len>0&&(size_t)len<sizeof(state)&&wh_raster_capture_blob(dir,"state.json",state,(SIZE_T)len))fprintf(stderr,"V07 PRIVATE_RASTER_CAPTURE complete seq=%ld\n",(long)seq);
 }
-/* A hash is used only to choose the candidate RPC route. The host compares
- * every original byte against the private package and checks the parsed root. */
+/* Select by the implemented binding ABI, not a title hash. The Rust host
+ * independently validates the complete root and exact translated program.
+ * This classifier authorizes routing only, never shader execution. */
 static int wh_retail_raster_candidate(const Root *r){
-    if(!getenv("WORMHOLE_NATIVE_RETAIL_PSO")||!r||r->len!=92)return 0;
-    uint64_t h=UINT64_C(14695981039346656037);
-    for(size_t i=0;i<r->len;i++)h=(h^r->bytes[i])*UINT64_C(1099511628211);
-    return h==UINT64_C(0x5d19f626ee727316);
+    if((!getenv("WORMHOLE_NATIVE_RETAIL_PSO")&&!getenv("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"))||
+        !r||r->len<36||r->len>1048576||memcmp(r->bytes,"DXBC",4))return 0;
+    const uint8_t *b=r->bytes,*root=NULL;size_t n=r->len,bytes=0;
+    if(wh_get32(b+20)!=1||wh_get32(b+24)!=n)return 0;
+    UINT count=wh_get32(b+28);
+    if(!count||count>4096||count>(n-32)/4)return 0;
+    for(UINT i=0;i<count;i++){
+        size_t off=wh_get32(b+32+4*i);
+        if(off<32+4*count||off>n-8)return 0;
+        size_t size=wh_get32(b+off+4);
+        if(size>n-off-8)return 0;
+        if(!memcmp(b+off,"RTS0",4)){
+            if(root)return 0;
+            root=b+off+8;bytes=size;
+        }
+    }
+    if(!root||bytes<24)return 0;
+    UINT version=wh_get32(root),p=wh_get32(root+8);
+    if((version!=1&&version!=2)||wh_get32(root+4)!=1||wh_get32(root+12)||wh_get32(root+20)||
+        p<24||p%4||p>bytes-12)return 0;
+    UINT visibility=wh_get32(root+p+4),at=wh_get32(root+p+8),stride=version==2?12:8;
+    if(wh_get32(root+p)!=3||visibility>1||at<24||at%4||at>bytes-stride)return 0;
+    return wh_get32(root+at)==0&&wh_get32(root+at+4)==3&&(version==1||!wh_get32(root+at+8));
 }
 static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,UINT extensions,const void *ext,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
@@ -1828,12 +1848,12 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             (unsigned)!!p->DS.BytecodeLength,(unsigned)!!p->HS.BytecodeLength,(unsigned)!!p->GS.BytecodeLength,(unsigned)p->StreamOutput.NumEntries,(unsigned)p->StreamOutput.NumStrides,(unsigned)p->InputLayout.NumElements,(unsigned)p->IBStripCutValue,(unsigned)p->Flags,(unsigned)!!p->CachedPSO.CachedBlobSizeInBytes,(unsigned)p->NodeMask,(unsigned)p->NumRenderTargets,(unsigned)p->PrimitiveTopologyType,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)!!p->BlendState.AlphaToCoverageEnable,(unsigned)!!p->BlendState.IndependentBlendEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)!!p->BlendState.RenderTarget[0].LogicOpEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->RasterizerState.DepthClipEnable,(unsigned)!!p->RasterizerState.DepthBias,(unsigned)!!p->RasterizerState.DepthBiasClamp,(unsigned)!!p->RasterizerState.SlopeScaledDepthBias,(unsigned)!!p->RasterizerState.MultisampleEnable,(unsigned)!!p->RasterizerState.AntialiasedLineEnable,(unsigned)p->RasterizerState.ForcedSampleCount,(unsigned)p->RasterizerState.ConservativeRaster);
         return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
     }
-    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=retail_raster?20:16,n=header+92+v+f;
+    size_t v=p->VS.BytecodeLength,f=p->PS.BytecodeLength,header=retail_raster?20:16,n=header+r->len+v+f;
     uint8_t *b=malloc(n),result[8];Pipeline *o=calloc(1,sizeof(*o));if(!b||!o){free(b);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,E_OUTOFMEMORY);}
     wh_put32(b,(uint32_t)p->RTVFormats[0]);
     if(retail_raster)wh_put32(b+4,(uint32_t)p->DSVFormat);
-    wh_put32(b+header-12,92);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
-    memcpy(b+header,r->bytes,92);memcpy(b+header+92,p->VS.pShaderBytecode,v);memcpy(b+header+92+v,p->PS.pShaderBytecode,f);
+    wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
+    memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
     hr=status(wh_rpc_call(&d->rpc,retail_raster?67:39,b,n,result,8));free(b);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
     if(FAILED(hr)){free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
