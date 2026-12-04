@@ -2819,6 +2819,11 @@ impl Store{
         self.retail_draw_dynamic(request,depth,extra,None)
     }
     pub(crate) fn retail_draw_dynamic(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
+        self.retail_draw_tables(request,depth,extra,dynamic,&[])
+    }
+    // Table rows name the root parameter and logical descriptor offset,
+    // never a Vulkan set or raw GPU address. Exact coverage is mandatory.
+    pub(crate) fn retail_draw_tables(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>,table:&[[u64;5]])->Result<()>{
 
         use crate::vertex_input::{View,Draw,index_bounds};
         use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
@@ -2888,7 +2893,7 @@ impl Store{
         }
         let signature=crate::containers::root_signature(&package.root).map_err(|_|Error::Invalid)?;
         let mut roots=BTreeMap::new();
-        if request.roots.len()>32||request.roots.is_empty()!=raster.root_bindings().is_empty(){return Err(Error::Invalid);}
+        if request.roots.len()>32||table.len()>128{return Err(Error::Invalid);}
         for &(parameter,resource,start) in &request.roots{
             let p=signature.parameters.get(parameter).ok_or(Error::Invalid)?;
             let Binding::Address{kind,flags:0,..}=p.binding else{return Err(Error::Invalid);};
@@ -2904,7 +2909,54 @@ impl Store{
             let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
             if roots.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage}).is_some(){return Err(Error::Invalid);}
         }
-        if raster.root_bindings().iter().any(|b|!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer)){return Err(Error::Invalid);}
+        let required_roots:std::collections::BTreeSet<_>=raster.root_bindings().iter().filter_map(|b|match b.source{
+            BindingLocation::Address{parameter,..}=>Some(parameter),_=>None,
+        }).collect();
+        if required_roots.len()!=roots.len()||required_roots.iter().any(|i|!roots.contains_key(i)){return Err(Error::Invalid);}
+        let mut table_rows=BTreeMap::new();
+        for &[parameter,descriptor,id,offset,bytes] in table{
+            let parameter=usize::try_from(parameter).map_err(|_|Error::Invalid)?;
+            let descriptor=u32::try_from(descriptor).map_err(|_|Error::Invalid)?;
+            if table_rows.insert((parameter,descriptor),(id,offset,bytes)).is_some(){return Err(Error::Invalid);}
+        }
+        let mut used_rows=std::collections::BTreeSet::new();
+        let mut table_views=BTreeMap::new();
+        for binding in raster.root_bindings(){
+            let BindingLocation::Table{parameter,descriptor,..}=binding.source else{continue;};
+            let &(id,offset,bytes)=table_rows.get(&(parameter,descriptor)).ok_or(Error::Invalid)?;
+            used_rows.insert((parameter,descriptor));
+            let view=match binding.kind{
+                DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer=>{
+                    if bytes==0||self.sparse.contains_key(&id){return Err(Error::Invalid);}
+                    let (size,physical)=self.input_extent(id)?;
+                    if offset.checked_add(bytes).is_none_or(|end|end>size){return Err(Error::Invalid);}
+                    let (buffer,offset)=self.transfer_range(id,offset,bytes)?;
+                    let usage=if binding.kind==DescriptorKind::ConstantBuffer{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
+                    GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical,usage}
+                },
+                DescriptorKind::SampledImage=>{
+                    if offset!=0||bytes!=0||color_ids.contains(&id)||depth.is_some_and(|(z,_)|z==id){return Err(Error::Invalid);}
+                    let t=self.images.get(&id).ok_or(Error::Invalid)?;
+                    let shape=raster.sampled_shapes.get(&(binding.set,binding.binding)).ok_or(Error::Invalid)?;
+                    if shape.sampled_type!=1||t.dimension!=Plane||t.depth!=1||t.samples!=1||!t.initialized||
+                        t.microtile||t.packed_storage||t.typed_backing.is_some()||t.linear_backing.is_some()||
+                        Self::depth_aspects(t.format)!=vk::ImageAspectFlags::COLOR||
+                        !t.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
+                    // A float sampled image cannot bind an integer view.
+                    let supported=[28,29,26,10,24,41,61,87,91,16,34,35,54,56,65,67].into_iter()
+                        .any(|dxgi|crate::retail_format::info(dxgi).is_some_and(|f|f.typed.vk==t.format)&&crate::retail_format::float_color(dxgi));
+                    if !supported{return Err(Error::Invalid);}
+                    if raster.static_samplers.values().any(|s|s.linear)&&
+                        !unsafe{self.instance.get_physical_device_format_properties(self.physical,t.format)}.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){
+                        return Err(Error::Invalid);
+                    }
+                    GraphicsView::Image{view:t.view,layout:vk::ImageLayout::GENERAL,usage:t.usage}
+                },
+                _=>return Err(Error::Invalid),
+            };
+            table_views.insert((binding.set,binding.binding),view);
+        }
+        if used_rows.len()!=table_rows.len(){return Err(Error::Invalid);}
         let depth_attachment=if let Some((id,reference))=depth{
             let state=raster.depth_state.ok_or(Error::Invalid)?;
             let z=self.images.get(&id).ok_or(Error::Invalid)?;
@@ -2917,7 +2969,8 @@ impl Store{
         }else{None};
         raster.reset_draw_pool().map_err(|_|Error::Backend)?;
         let (pipeline,pipeline_layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
-            BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),_=>None,
+            BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),
+            BindingLocation::Table{..}=>table_views.get(&(binding.set,binding.binding)).copied(),_=>None,
         }).map_err(|_|Error::Invalid)?;
         let (width,height)=(img.width,img.height);
         let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
