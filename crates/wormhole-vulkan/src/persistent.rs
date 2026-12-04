@@ -2759,7 +2759,7 @@ impl Store{
         let mut rows=BTreeMap::<(usize,u32),(u32,u32)>::new();
         for b in raster.root_bindings(){
             if let BindingLocation::Table{parameter,descriptor,flags:0}=b.source{
-                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,_=>return Err(Error::Invalid)};
+                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,_=>return Err(Error::Invalid)};
                 let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
                 if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
             }
@@ -2936,6 +2936,20 @@ impl Store{
             let descriptor=u32::try_from(descriptor).map_err(|_|Error::Invalid)?;
             if table_rows.insert((parameter,descriptor),(id,offset,bytes)).is_some(){return Err(Error::Invalid);}
         }
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        // Keep transient sampler objects alive until the synchronous draw
+        // retires. Deduplicate identical logical slots across stages.
+        let mut dynamic_samplers=BTreeMap::new();
+        for b in raster.root_bindings(){
+            if b.kind!=DescriptorKind::Sampler{continue;}
+            if let BindingLocation::Table{parameter,descriptor,..}=b.source{
+                let &(packed,lods,reserved)=table_rows.get(&(parameter,descriptor)).ok_or(Error::Invalid)?;
+                if !dynamic_samplers.contains_key(&(parameter,descriptor)){
+                    dynamic_samplers.insert((parameter,descriptor),crate::retail_compute::NativeSampler::from_graphics_wire(&self.device,packed,lods,reserved,&limits).map_err(|_|Error::Invalid)?);
+                }
+            }
+        }
+        let linear=raster.static_samplers.values().any(|s|s.linear)||dynamic_samplers.values().any(|s|s.linear);
         let mut used_rows=std::collections::BTreeSet::new();
         let mut table_views=BTreeMap::new();
         for binding in raster.root_bindings(){
@@ -2963,12 +2977,13 @@ impl Store{
                     let supported=[28,29,26,10,24,41,61,87,91,16,34,35,54,56,65,67].into_iter()
                         .any(|dxgi|crate::retail_format::info(dxgi).is_some_and(|f|f.typed.vk==t.format)&&crate::retail_format::float_color(dxgi));
                     if !supported{return Err(Error::Invalid);}
-                    if raster.static_samplers.values().any(|s|s.linear)&&
+                    if linear&&
                         !unsafe{self.instance.get_physical_device_format_properties(self.physical,t.format)}.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){
                         return Err(Error::Invalid);
                     }
                     GraphicsView::Image{view:t.view,layout:vk::ImageLayout::GENERAL,usage:t.usage}
                 },
+                DescriptorKind::Sampler=>GraphicsView::Sampler(dynamic_samplers.get(&(parameter,descriptor)).ok_or(Error::Invalid)?.handle),
                 _=>return Err(Error::Invalid),
             };
             table_views.insert((binding.set,binding.binding),view);
