@@ -296,6 +296,29 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 for ident in (aux,small,wrong):
                     call(22,struct.pack("<Q",ident))
                 print("P1 MRT_RPC PASS draws=1 targets=2 pixels=128 negatives=5",flush=True)
+                # Full quad occupies the left half in clip space. Shift
+                # viewport, clip by signed scissor, and verify exact rectangle.
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                dynamic_body=struct.pack("<QQ3Ii4I3Q",image,pipeline,6,1,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                def dynamic_draw(vp,scissor,expected=0):
+                    call(109,bytes(16)+struct.pack("<6f4i",*vp,*scissor)+dynamic_body,expected)
+                good=(2.,2.,4.,4.,0.25,0.75)
+                for vp,sc in [((2.,2.,0.,4.,0.,1.),(0,0,8,8)),
+                              ((float("nan"),2.,4.,4.,0.,1.),(0,0,8,8)),
+                              ((2.,2.,4.,4.,0.8,0.2),(0,0,8,8)),
+                              (good,(5,0,1,8))]:
+                    dynamic_draw(vp,sc,expected=-1)
+                colors(blue,blue)
+                dynamic_draw(good,(3,-10,100,5))
+                call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                expect=b"".join(bytes(red if x==3 and 2<=y<5 else blue) for y in range(8) for x in range(8))
+                if call(12,struct.pack("<QQI",readback,0,256))!=expect:
+                    raise RuntimeError("dynamic viewport/scissor pixel mismatch")
+                dynamic_draw(good,(9,9,10,10))
+                call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                if call(12,struct.pack("<QQI",readback,0,256))!=expect:
+                    raise RuntimeError("empty scissor modified image")
+                print("P1 DYNAMIC_DRAW PASS draws=2 pixels=128 negatives=4",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -675,6 +698,7 @@ void main() {{ color={ty}({value}); }}
                   placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
                   depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
                   mrt_draws=1,mrt_targets=2,mrt_pixels=128,mrt_negatives=5,
+                  dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
