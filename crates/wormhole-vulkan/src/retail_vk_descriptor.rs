@@ -248,23 +248,29 @@ pub(crate) enum HeapSource{
     Sampler{key:Option<[u32;4]>},
     Lookup,
     UniformTail,
+    VertexWords,
+    VertexTail,
 }
 #[derive(Clone,Copy,Debug)]
 struct HeapSlot{set:usize,binding:u32,index:u32,kind:crate::rootsig::DescriptorKind,source:HeapSource}
 /// Preflight all slots before allocating. Every hole, including index zero,
 /// must be resolved by an explicit, correctly typed caller policy.
 fn heap_slots(plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)->std::result::Result<Vec<HeapSlot>,String>{
+    heap_slots_mode(plan,limits,false)
+}
+fn heap_slots_mode(plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits,split:bool)->std::result::Result<Vec<HeapSlot>,String>{
     use crate::rootsig::DescriptorKind::*;
     let n=plan.image_count.checked_mul(plan.banks.len() as u32).ok_or("graphics heap count overflow")?;
-    let total=n.checked_add(plan.sampler_count).and_then(|v|v.checked_add(2)).ok_or("graphics heap count overflow")?;
+    let total=n.checked_add(plan.sampler_count).and_then(|v|v.checked_add(if split{4}else{2})).ok_or("graphics heap count overflow")?;
     if plan.banks.is_empty()||plan.banks.len()>6||plan.image_count==0||plan.sampler_count==0||
         plan.image_count as usize!=plan.images.len()+1||plan.sampler_count as usize!=plan.samplers.len()+1||
         total>16384||limits.max_bound_descriptor_sets<2||limits.max_push_constants_size<128||
         n>limits.max_descriptor_set_sampled_images||n>limits.max_per_stage_descriptor_sampled_images||
         plan.sampler_count>limits.max_descriptor_set_samplers||plan.sampler_count>limits.max_per_stage_descriptor_samplers||
-        limits.max_descriptor_set_storage_buffers<1||limits.max_per_stage_descriptor_storage_buffers<1||
-        limits.max_descriptor_set_uniform_buffers<1||limits.max_per_stage_descriptor_uniform_buffers<1||
-        total>limits.max_per_stage_resources||limits.max_uniform_buffer_range<16||
+        limits.max_descriptor_set_storage_buffers<(if split{2}else{1})||limits.max_per_stage_descriptor_storage_buffers<1||
+        limits.max_descriptor_set_uniform_buffers<(if split{2}else{1})||limits.max_per_stage_descriptor_uniform_buffers<1||
+        total-u32::from(split)*2>limits.max_per_stage_resources||limits.max_uniform_buffer_range<16||
+        (split&&limits.max_storage_buffer_range<128)||
         plan.lookup.words().len()*4>limits.max_storage_buffer_range as usize{
         return Err("graphics heap native limits".into());
     }
@@ -296,11 +302,15 @@ fn heap_slots(plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)->std::res
     }
     slots.push(HeapSlot{set:0,binding:2,index:0,kind:ReadBuffer,source:HeapSource::Lookup});
     slots.push(HeapSlot{set:1,binding:0,index:0,kind:ConstantBuffer,source:HeapSource::UniformTail});
+    if split{
+        slots.push(HeapSlot{set:1,binding:1,index:0,kind:ReadBuffer,source:HeapSource::VertexWords});
+        slots.push(HeapSlot{set:1,binding:2,index:0,kind:ConstantBuffer,source:HeapSource::VertexTail});
+    }
     Ok(slots)
 }
 pub(crate) struct GraphicsHeapLayout{
     device:Device,sets:[vk::DescriptorSetLayout;2],pipeline:vk::PipelineLayout,
-    banks:Vec<SampledBank>,image_count:u32,sampler_count:u32,limits:vk::PhysicalDeviceLimits,
+    banks:Vec<SampledBank>,image_count:u32,sampler_count:u32,limits:vk::PhysicalDeviceLimits,split:bool,
 }
 pub(crate) struct HeapResolved<T:?Sized>{pub view:GraphicsView,pub pin:Arc<T>}
 pub(crate) struct GraphicsHeapBatch<T:?Sized>{
@@ -313,17 +323,32 @@ impl GraphicsHeapLayout{
     /// All batches/layouts must retire before device destruction.
     pub(crate) unsafe fn new(device:&Device,plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)
         ->std::result::Result<Arc<Self>,Box<dyn std::error::Error>>{
-        let slots=heap_slots(plan,limits)?;
+        unsafe{Self::new_mode(device,plan,limits,false)}
+    }
+    /// Split argument ABI: fragment retains the original push block and tail.
+    /// Vertex uses a read-only std430 storage block at (1,1) and UBO at
+    /// (1,2). Only explicitly lowered/validated vertex modules may bind it.
+    pub(crate) unsafe fn new_split(device:&Device,plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits)
+        ->std::result::Result<Arc<Self>,Box<dyn std::error::Error>>{
+        unsafe{Self::new_mode(device,plan,limits,true)}
+    }
+    unsafe fn new_mode(device:&Device,plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits,split:bool)
+        ->std::result::Result<Arc<Self>,Box<dyn std::error::Error>>{
+        let slots=heap_slots_mode(plan,limits,split)?;
         let mut declarations=[Vec::new(),Vec::new()];
         for slot in slots.iter().filter(|s|s.index==0){
             let (ty,count)=match slot.source{
                 HeapSource::Image{..}=>(vk::DescriptorType::SAMPLED_IMAGE,plan.image_count),
                 HeapSource::Sampler{..}=>(vk::DescriptorType::SAMPLER,plan.sampler_count),
                 HeapSource::Lookup=>(vk::DescriptorType::STORAGE_BUFFER,1),
-                HeapSource::UniformTail=>(vk::DescriptorType::UNIFORM_BUFFER,1),
+                HeapSource::UniformTail|HeapSource::VertexTail=>(vk::DescriptorType::UNIFORM_BUFFER,1),
+                HeapSource::VertexWords=>(vk::DescriptorType::STORAGE_BUFFER,1),
             };
-            let stages=if slot.set==1{vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT}
-                else{vk::ShaderStageFlags::FRAGMENT};
+            let stages=match slot.source{
+                HeapSource::VertexWords|HeapSource::VertexTail=>vk::ShaderStageFlags::VERTEX,
+                HeapSource::UniformTail if !split=>vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,
+                _=>vk::ShaderStageFlags::FRAGMENT,
+            };
             declarations[slot.set].push(vk::DescriptorSetLayoutBinding::default().binding(slot.binding)
                 .descriptor_type(ty).descriptor_count(count).stage_flags(stages));
         }
@@ -335,14 +360,14 @@ impl GraphicsHeapLayout{
                 Err(e)=>{for &set in &sets[..i]{unsafe{device.destroy_descriptor_set_layout(set,None);}}return Err(e.into());}
             }
         }
-        let ranges=[vk::PushConstantRange::default().offset(0).size(128)
-            .stage_flags(vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT)];
+        let stages=if split{vk::ShaderStageFlags::FRAGMENT}else{vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT};
+        let ranges=[vk::PushConstantRange::default().offset(0).size(128).stage_flags(stages)];
         let pipeline=match unsafe{device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default()
             .set_layouts(&sets).push_constant_ranges(&ranges),None)}{
             Ok(p)=>p,Err(e)=>{for set in sets{unsafe{device.destroy_descriptor_set_layout(set,None);}}return Err(e.into());}
         };
         Ok(Arc::new(Self{device:device.clone(),sets,pipeline,banks:plan.banks.clone(),
-            image_count:plan.image_count,sampler_count:plan.sampler_count,limits:*limits}))
+            image_count:plan.image_count,sampler_count:plan.sampler_count,limits:*limits,split}))
     }
     pub(crate) fn pipeline_layout(&self)->vk::PipelineLayout{self.pipeline}
     /// Safety: the resolver supplies matching, retained native typed views.
@@ -355,7 +380,7 @@ impl GraphicsHeapLayout{
         if self.banks!=plan.banks||self.image_count!=plan.image_count||self.sampler_count!=plan.sampler_count{
             return Err("graphics heap layout/snapshot mismatch".into());
         }
-        let slots=heap_slots(plan,&self.limits)?;
+        let slots=heap_slots_mode(plan,&self.limits,self.split)?;
         let lookup_bytes=plan.lookup.words().len() as u64*4;
         let mut pins=Vec::with_capacity(slots.len());let mut payloads=Vec::with_capacity(slots.len());
         let mut counts=std::collections::BTreeMap::<i32,u32>::new();
@@ -364,8 +389,10 @@ impl GraphicsHeapLayout{
             match slot.source{
                 HeapSource::Lookup if !matches!(r.view,GraphicsView::Buffer{bytes,..} if bytes==lookup_bytes)=>
                     return Err("graphics lookup range mismatch".into()),
-                HeapSource::UniformTail if !matches!(r.view,GraphicsView::Buffer{bytes:16,..})=>
+                HeapSource::UniformTail|HeapSource::VertexTail if !matches!(r.view,GraphicsView::Buffer{bytes:16,..})=>
                     return Err("graphics uniform tail range mismatch".into()),
+                HeapSource::VertexWords if !matches!(r.view,GraphicsView::Buffer{bytes:128,..})=>
+                    return Err("graphics vertex word range mismatch".into()),
                 _=>{}
             }
             let (ty,p)=graphics_payload(slot.kind,r.view,&self.limits)?;
@@ -407,7 +434,7 @@ impl<T:?Sized> GraphicsHeapBatch<T>{
             self.layout.device.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,
                 self.layout.pipeline,0,&self.sets,&[]);
             self.layout.device.cmd_push_constants(cb,self.layout.pipeline,
-                vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT,0,&bytes);
+                if self.layout.split{vk::ShaderStageFlags::FRAGMENT}else{vk::ShaderStageFlags::VERTEX|vk::ShaderStageFlags::FRAGMENT},0,&bytes);
         }
     }
 }
@@ -437,6 +464,13 @@ mod graphics_heap_native_tests{
         assert_eq!(slots.iter().filter(|s|matches!(s.source,HeapSource::Image{key:None,..})).count(),3);
         limits.max_per_stage_resources=7;assert!(heap_slots(&plan,&limits).is_err());
         limits.max_per_stage_resources=8;limits.max_push_constants_size=124;assert!(heap_slots(&plan,&limits).is_err());
+        limits.max_push_constants_size=128;
+        assert!(heap_slots_mode(&plan,&limits,true).is_err());
+        limits.max_descriptor_set_storage_buffers=2;limits.max_descriptor_set_uniform_buffers=2;
+        let split=heap_slots_mode(&plan,&limits,true).unwrap();
+        assert_eq!(split.len(),10);
+        assert!(split.iter().any(|s|s.set==1&&s.binding==1&&s.source==HeapSource::VertexWords));
+        assert!(split.iter().any(|s|s.set==1&&s.binding==2&&s.source==HeapSource::VertexTail));
     }
 }
 
