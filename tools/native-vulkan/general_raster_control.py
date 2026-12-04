@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -117,6 +117,11 @@ def qualify_input_rpc(directory, host, root, vs, ps, env):
                 named+=element("instanceOffset",3,1,0,16)
                 named+=element("position",0,0,0,16)
                 named+=element("color",7,0,0xffffffff,28)
+                if guest_layout is not None:
+                    actual=guest_layout.read_bytes()
+                    if actual!=named:
+                        raise RuntimeError("guest C and host named-layout wire differ")
+                    named=actual
                 def named_create(spec):
                     return state+struct.pack("<I",len(spec))+spec+shaders
                 call(102,named_create(named.replace(b"position",b"unknown_")),expected=-1)
@@ -166,6 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=pathlib.Path, required=True)
     parser.add_argument("--host", type=pathlib.Path, required=True)
+    parser.add_argument("--guest-input-layout", type=pathlib.Path)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=False)
     host = str(args.host.resolve())
@@ -416,7 +422,7 @@ void main(){color=value;}
     (empty/"input-runtime-render.log").write_text(result.stdout)
     if result.returncode or result.stdout.splitlines().count("P1 INPUT_RUNTIME PASS indexed=1 nonindexed=1 pixels=64 negatives=5 validation_errors=0")!=1:
         raise RuntimeError("persistent input runtime qualification failed")
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env)
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout)
     # Native integer fragment outputs through the exact same program/PSO
     # and command wire path, with numeric-class and blend negatives.
     for kind,ty,value,signed in [("signed","ivec4",-7,1),("unsigned","uvec4",7,0)]:
