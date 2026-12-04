@@ -2975,10 +2975,14 @@ impl Store{
                 _=>return Err(Error::Invalid),
             }
         };
-        let sw=retail_view_selectors(mapping,channels).map_err(|_|Error::Invalid)?;
+        // Native A8 stores alpha in the Vulkan A component, but GFX10's
+        // single physical 8_UNORM component is X. Keep both mappings
+        // distinct, including caller-selected constants and alpha replication.
+        if dxgi==65&&access!=1{return Err(Error::Invalid);}
+        let sw=retail_view_selectors(mapping,if dxgi==65{[0,0,0,7]}else{channels}).map_err(|_|Error::Invalid)?;
         // BGR metadata uses physical channel ordering, while VkImageView
         // component mapping uses logical RGBA. Keep these separate.
-        let mut encoded=sw;
+        let mut encoded=if dxgi==65{retail_view_selectors(mapping,[0,0,0,4]).map_err(|_|Error::Invalid)?}else{sw};
         if matches!(dxgi,87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
         let mut key=retail_native_view_range_key(id,image.width,image.height,image.depth,image.samples,kind,code,encoded,base,count).map_err(|_|Error::Invalid)?;
         if image.dimension.is_line(){key[6]=mip.0 | ((mip.1-1)<<16);}
@@ -2997,6 +3001,7 @@ impl Store{
                 first_mip:mip.0,mips:mip.1,total_mips:image.dimension.mips(),first_layer:base,layers:count,total_layers:image.depth})
         }else{None};
         self.images.get_mut(&id).expect("live image").retail_views.insert((key,access),std::sync::Arc::new(RegisteredView{handle:view,descriptor}));
+        if dxgi==65{println!("V07 A8_SRV_REGISTER physical={encoded:?} vulkan={sw:?}");}
         println!("V07 NATIVE_VIEW_REGISTER format={dxgi} kind={kind} access={access} samples={} id={id}",self.images[&id].samples);
         println!("V07 NATIVE_LAYER_VIEW format={dxgi} kind={kind} access={access} base={base} count={count}");
         Ok(key)
