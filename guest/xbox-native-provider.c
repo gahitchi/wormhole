@@ -1820,7 +1820,7 @@ static int wh_retail_raster_candidate(const Root *r){
         p<24||p%4||p>bytes-12)return 0;
     UINT visibility=wh_get32(root+p+4),at=wh_get32(root+p+8),stride=version==2?12:8;
     if(wh_get32(root+p)!=3||visibility>1||at<24||at%4||at>bytes-stride)return 0;
-    return wh_get32(root+at)==0&&wh_get32(root+at+4)==3&&(version==1||!wh_get32(root+at+8));
+    return wh_get32(root+at)<1024&&wh_get32(root+at+4)<32&&(version==1||!wh_get32(root+at+8));
 }
 static int wh_raster_color_format(DXGI_FORMAT format){
     switch((unsigned)format){
