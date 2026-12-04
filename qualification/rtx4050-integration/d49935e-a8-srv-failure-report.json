@@ -1,0 +1,48 @@
+{
+  "scope": "user_reported_bounded_title_observation_analysis",
+  "revision": "d49935ef7b94e404a3445744afc4bd9d801d91e5",
+  "date": "2026-12-04",
+  "observation": "native-color-integrated.20261204-125448/title",
+  "analysis": "native-color-failure.BR5WIaeI",
+  "guest_log_sha256": "31913335e2d6870a1604afa54de6fcdd1a918bde7a08a9e171772bdbefb5b498",
+  "host_log_sha256": "0f2807780bbbdcf9b138ff446e405044f50b8624f11f8c912194cbc82f668259",
+  "allocation_contract": {
+    "seq": 49,
+    "format": 65,
+    "width": 3840,
+    "height": 2160,
+    "flags": "00300001",
+    "size": 8388608,
+    "alignment": 65536,
+    "rejected": false
+  },
+  "addressed_attachment": {
+    "slot": 133,
+    "initial_layout": 6,
+    "state": 192,
+    "hr": "00000000",
+    "native_id": 63
+  },
+  "first_host_rejection": {
+    "request": 172,
+    "opcode": 61,
+    "status": -1
+  },
+  "guest_descriptor_rejection": {
+    "slot": 18,
+    "dimension": 4,
+    "format": 65,
+    "reason": "image-profile"
+  },
+  "termination": {
+    "guest_exit": 1,
+    "host_exit": 1,
+    "host_log": "peer disconnected with live session"
+  },
+  "source_audit": "DXGI 65 present in image_format but absent from retail_color_encoding; alpha-only logical channel mapping required.",
+  "candidate_revision": "0a90fea3f99afa9c4ed3b198ed5a53dab358dc97",
+  "candidate_hardware_verified": false,
+  "shader_sampling_verified": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
