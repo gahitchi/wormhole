@@ -837,8 +837,22 @@ fn qualify_multi_root_wire(root:&Path,vs:&Path,ps:&Path)->Result<()> {
         if store.read(readback,0,256)?.chunks_exact(4).any(|p|p!=[0,255,0,255]){
             return Err(Error::Backend);
         }
+        // A copy in the same ordered batch changes the next draw's CBV.
+        // No host read or implicit submit is allowed between copy and draw.
+        let staging=store.create(256)?;
+        store.write(staging,0,&bytes(&[-1.,0.,1.,0.]))?;
+        let image_row=|r:[u64;6]|[21,r[0],r[1],r[2],r[3],r[4],r[5]];
+        let copy=[16,staging,0,cbv,0,16,0];
+        let barrier=[60,0,0,0,0,0,0];
+        let malformed=[image_row(a),barrier,image_row(b),image_row(draw)];
+        if store.ordered_batch(&malformed).is_ok(){return Err(Error::Backend);}
+        store.ordered_batch(&[copy,barrier,image_row(a),image_row(b),image_row(draw),image_row(read)])?;
+        if store.read(readback,0,256)?.chunks_exact(4).any(|p|p!=[0,0,255,255]){
+            return Err(Error::Backend);
+        }
+        println!("V07 MULTI_ROOT_ORDERED PASS copies=1 draws=1 pixels=64 split_rejected=1");
         store.graphics_destroy(pipeline)?;store.image_destroy(target)?;
-        store.destroy(srv)?;store.destroy(cbv)?;store.destroy(readback)?;
+        store.destroy(srv)?;store.destroy(cbv)?;store.destroy(readback)?;store.destroy(staging)?;
         Ok(())
     })();
     result.map_err(|e|format!("multi-root wire control: {e:?}"))?;
