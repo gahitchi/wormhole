@@ -51,6 +51,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8])->Reply{
         22 if b.len()==8=>result(p::wh_native_image_destroy_v2(id,u64_at(b,0)),vec![]),
         23 if (15..=3*1024*1024+12).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::wh_native_graphics_create_v2(id,b.as_ptr(),b.len(),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
         39 if (19..=3*1024*1024+16).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::wh_native_graphics_create_format_v2(id,b[4..].as_ptr(),b.len()-4,u32_at(b,0),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
+        59 if (23..=3*1024*1024+20).contains(&b.len())=>{let mut pipeline=0;let code=unsafe{p::graphics_create_state(id,b[8..].as_ptr(),b.len()-8,u32_at(b,0),u32_at(b,4),&mut pipeline)};result(code,pipeline.to_le_bytes().to_vec())},
         24 if b.len()==8=>result(p::wh_native_graphics_destroy_v2(id,u64_at(b,0)),vec![]),
         25 if b.len()==8=>{let mut h=0;let code=unsafe{p::wh_native_heap_create_v2(id,u64_at(b,0),&mut h)};result(code,h.to_le_bytes().to_vec())},
         26 if b.len()==8=>result(p::wh_native_heap_destroy_v2(id,u64_at(b,0)),vec![]),

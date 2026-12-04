@@ -71,7 +71,7 @@ enum OrderedGroup{
 pub(crate) struct Store{
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,props:vk::PhysicalDeviceMemoryProperties,
-    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,
+    library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32,u32)>,
     queue:vk::Queue,timeline:vk::Semaphore,pool:vk::CommandPool,cb:vk::CommandBuffer,pending:Option<u64>,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,
 }
@@ -1062,7 +1062,8 @@ impl Store{
         for &[_,_,offset] in items{println!("V06Q DISPATCH words=64 offset={offset}");}
         println!("V06 COMPUTE_BATCH dispatches={} submissions=1",items.len());Ok(())
     }
-    pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8],dxgi:u32)->Result<u64>{
+    pub(crate) fn graphics_create(&mut self,dir:&std::path::Path,data:&[u8],dxgi:u32,write_mask:u32)->Result<u64>{
+        if write_mask&!15!=0{return Err(Error::Invalid);}
         let (format,_)=self.color_format(dxgi)?;
         if !self.graphics{return Err(Error::Invalid);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
@@ -1071,15 +1072,14 @@ impl Store{
             self.library=Some(crate::programs::Library::load(dir).map_err(|e|{eprintln!("V06I library: {e}");Error::Backend})?);
         }
         let (index,package)=self.library.as_ref().and_then(|l|l.lookup(parts[0],parts[1],parts[2])).ok_or(Error::Invalid)?;
-        // Fixed graphics state is validated by the PE boundary; format is
-        // the one variable native pipeline state in this bounded profile.
-        let identity=(index,dxgi);
+        // All variable native pipeline state participates in the exact identity.
+        let identity=(index,dxgi,write_mask);
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         if let Some((_,refs))=self.pipelines.get_mut(&identity){
             *refs=refs.checked_add(1).ok_or(Error::Limit)?;
             println!("V06I PIPELINE_REUSE id={id} refs={refs}");
         }else{
-            let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format)
+            let pipeline=crate::gpu::PersistentGraphics::new(&self.instance,self.physical,&self.device,self.cache,&package.vs,&package.ps,format,write_mask)
                 .map_err(|e|{eprintln!("V06I pipeline: {e}");Error::Backend})?;
             self.pipelines.insert(identity,(pipeline,1));
             println!("V06I PIPELINE_CREATE id={id} live={}",self.pipelines.len());
