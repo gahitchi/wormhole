@@ -61,7 +61,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -358,6 +358,39 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(22,struct.pack("<Q",uninit))
                 call(15,struct.pack("<Q",uniform))
                 print("P1 GRAPHICS_TABLE PASS draws=2 pixels=128 negatives=7",flush=True)
+                sampler_blobs=[sampler_root.read_bytes(),vs.read_bytes(),sampler_ps.read_bytes()]
+                sampler_shaders=struct.pack("<3I",*(len(b) for b in sampler_blobs))+b"".join(sampler_blobs)
+                sp=handle(102,state+struct.pack("<I",len(named))+named+sampler_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",sp)))
+                if plan[:9]!=(2,0,7,2,32,1,4,3,32) or any(plan[9:]):
+                    raise RuntimeError("dynamic sampler plan mismatch")
+                tex=handle(20,struct.pack("<4I",2,1,28,1))
+                staging=handle(10,struct.pack("<Q",8))
+                call(11,struct.pack("<QQ",staging,0)+bytes([255,0,0,255,0,255,0,255]))
+                call(21,struct.pack("<6Q",3,tex,staging,0,8,0))
+                sample_body=struct.pack("<QQ3Ii4I3Q",image,sp,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                def sample_draw(mode,bias=0,lods=0,reserved=0,expected=0):
+                    rows=[(0,7,tex,0,0),(1,4,mode|(bias<<32),lods,reserved)]
+                    prefix=bytes(16)+struct.pack("<6f4iI",0.,0.,8.,8.,0.,1.,0,0,8,8,2)
+                    call(110,prefix+b"".join(struct.pack("<5Q",*row) for row in rows)+sample_body,expected)
+                clamp=0x03030300
+                wrap=0x03030100
+                call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                sample_draw(0,expected=-1)
+                sample_draw(clamp|128,expected=-1)
+                sample_draw(clamp,bias=0x7fc00000,expected=-1)
+                sample_draw(clamp,reserved=1,expected=-1)
+                colors(blue,blue)
+                sample_draw(wrap)
+                colors(red,red)
+                sample_draw(clamp)
+                colors(green,green)
+                sample_draw(clamp|0x15)
+                colors(green,green)
+                call(24,struct.pack("<Q",sp))
+                call(22,struct.pack("<Q",tex))
+                call(15,struct.pack("<Q",staging))
+                print("P1 DYNAMIC_SAMPLER PASS draws=3 pixels=192 negatives=4",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -681,7 +714,20 @@ void main(){color=texture(sampler2D(sourceTexture,sourceSampler),vec2(0.5))*tint
     table_payload=struct.pack("<"+"I"*len(table_words),*table_words)
     table_root=empty/"graphics-table-root.dxbc"
     table_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(table_payload),1,36,0x30535452,len(table_payload))+table_payload)
-    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root)
+    sampler_ps=compile_module(empty,"graphics-sampler.frag","""#version 450
+layout(set=0,binding=1) uniform texture2D sourceTexture;
+layout(set=0,binding=2) uniform sampler sourceSampler;
+layout(location=0) in vec4 ignored;
+layout(location=0) out vec4 color;
+void main(){color=texture(sampler2D(sourceTexture,sourceSampler),vec2(1.25,0.5));}
+""")
+    # Two descriptor tables, distinct heap classes, explicit offsets.
+    sampler_words=[2,2,24,0,112,1,0,5,48,0,5,56,1,64,1,88,
+                   0,1,1,0,0,7,3,1,2,0,0,4]
+    sampler_payload=struct.pack("<"+"I"*len(sampler_words),*sampler_words)
+    sampler_root=empty/"graphics-sampler-root.dxbc"
+    sampler_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(sampler_payload),1,36,0x30535452,len(sampler_payload))+sampler_payload)
+    qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -755,6 +801,7 @@ void main() {{ color={ty}({value}); }}
                   mrt_draws=1,mrt_targets=2,mrt_pixels=128,mrt_negatives=5,
                   dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
                   graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
+                  dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
