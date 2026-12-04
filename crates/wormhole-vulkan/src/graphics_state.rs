@@ -132,6 +132,27 @@ impl Raster{
             .depth_bias_constant_factor(self.depth_bias).depth_bias_clamp(self.bias_clamp).depth_bias_slope_factor(self.slope_bias))
     }
 }
+/// Immutable graphics state that must participate in native PSO identity.
+/// Floats are stored as exact bits; invalid encodings are rejected before use.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct RasterProfile(pub [u32;9]);
+impl Default for RasterProfile{
+    fn default()->Self{Self([1,u32::MAX,0,3,1,1,0,0,0])}
+}
+impl RasterProfile{
+    pub(crate) fn decode(words:[u32;9])->Result<Self>{
+        let [samples,_,alpha,fill,cull,ccw,_,clamp,slope]=words;
+        if !matches!(samples,1|2|4|8)||alpha>1||!matches!(fill,2|3)||!matches!(cull,1|2|3)||ccw>1||
+            !f32::from_bits(clamp).is_finite()||!f32::from_bits(slope).is_finite()||
+            (alpha!=0&&samples==1){return Err("unsupported raster/multisample state".into());}
+        Ok(Self(words))
+    }
+    pub(crate) fn samples(self)->u32{self.0[0]}
+    pub(crate) fn raster(self,clip:bool)->Raster{
+        Raster{fill:self.0[3],cull:self.0[4],counter_clockwise:self.0[5]!=0,depth_clip:clip,
+            depth_bias:(self.0[6] as i32) as f32,bias_clamp:f32::from_bits(self.0[7]),slope_bias:f32::from_bits(self.0[8])}
+    }
+}
 /// D3D viewport and signed scissor are snapshotted at draw recording.
 #[derive(Clone,Copy,Debug,PartialEq)]
 pub(crate) struct DrawState{pub viewport:[f32;6],pub scissor:[i32;4]}
@@ -249,6 +270,15 @@ impl PipelineDesc<'_>{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn raster_profile_validation(){
+        let mut words=RasterProfile::default().0;
+        words[0]=4;words[2]=1;words[4]=3;words[6]=(-2i32) as u32;
+        let p=RasterProfile::decode(words).unwrap();
+        assert_eq!(p.samples(),4);assert_eq!(p.raster(true).depth_bias,-2.);
+        for (i,v) in [(0,3),(2,2),(3,0),(4,4),(5,2),(7,f32::NAN.to_bits()),(8,f32::INFINITY.to_bits())]{
+            let mut bad=words;bad[i]=v;assert!(RasterProfile::decode(bad).is_err());
+        }
+    }
     #[test]fn dynamic_draw_bounds(){
         let limits=vk::PhysicalDeviceLimits{max_viewport_dimensions:[4096,4096],viewport_bounds_range:[-8192.,8191.],..Default::default()};
         let state=DrawState{viewport:[2.,3.,5.,4.,0.2,0.8],scissor:[-1,2,100,6]};
