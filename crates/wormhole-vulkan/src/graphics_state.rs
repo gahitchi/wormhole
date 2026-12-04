@@ -119,6 +119,91 @@ impl Raster{
             .depth_bias_constant_factor(self.depth_bias).depth_bias_clamp(self.bias_clamp).depth_bias_slope_factor(self.slope_bias))
     }
 }
+/// A native dynamic-rendering graphics pipeline request. Shader translation,
+/// stage-interface linkage, descriptor layouts and enabled device features
+/// must be validated by the caller before constructing this request.
+pub struct PipelineDesc<'a>{
+    pub stages:&'a [vk::PipelineShaderStageCreateInfo<'a>],
+    pub bindings:&'a [vk::VertexInputBindingDescription],
+    pub attributes:&'a [vk::VertexInputAttributeDescription],
+    pub topology:vk::PrimitiveTopology,
+    pub primitive_restart:bool,
+    pub raster:Raster,
+    pub depth:DepthStencil,
+    pub blend:&'a [BlendTarget],
+    pub independent_blend:bool,
+    pub logic:Option<u32>,
+    pub samples:vk::SampleCountFlags,
+    pub sample_mask:&'a [u32],
+    pub alpha_to_coverage:bool,
+    pub color:&'a [vk::Format],
+    pub depth_format:vk::Format,
+    pub stencil_format:vk::Format,
+    pub layout:vk::PipelineLayout,
+}
+#[derive(Clone,Copy,Debug,Default)]
+pub struct PipelineFeatures {
+    pub wireframe:bool,pub depth_clamp:bool,pub bias_clamp:bool,
+    pub dual_source_blend:bool,pub independent_blend:bool,pub logic_op:bool,
+}
+impl PipelineDesc<'_>{
+    /// Caller supplies enabled features, not merely features supported by
+    /// the physical device. All raw shader/layout handles must be live and
+    /// owned by d; their reflected interfaces must already be linked.
+    /// On success the caller owns the returned pipeline.
+    pub unsafe fn create(&self,d:&ash::Device,cache:vk::PipelineCache,features:PipelineFeatures)->Result<vk::Pipeline>{
+        if self.layout==vk::PipelineLayout::null()||self.color.len()>8||
+            self.blend.len()!=self.color.len()||
+            self.stages.len()!=2||
+            self.stages.iter().filter(|s|s.stage==vk::ShaderStageFlags::VERTEX).count()!=1||
+            self.stages.iter().filter(|s|s.stage==vk::ShaderStageFlags::FRAGMENT).count()!=1||
+            self.stages.iter().any(|s|s.module==vk::ShaderModule::null())||
+            !matches!(self.topology,vk::PrimitiveTopology::POINT_LIST|vk::PrimitiveTopology::LINE_LIST|
+                vk::PrimitiveTopology::LINE_STRIP|vk::PrimitiveTopology::TRIANGLE_LIST|vk::PrimitiveTopology::TRIANGLE_STRIP)||
+            (self.primitive_restart&&!matches!(self.topology,vk::PrimitiveTopology::LINE_STRIP|vk::PrimitiveTopology::TRIANGLE_STRIP))||
+            !matches!(self.samples,vk::SampleCountFlags::TYPE_1|vk::SampleCountFlags::TYPE_2|vk::SampleCountFlags::TYPE_4|
+                vk::SampleCountFlags::TYPE_8|vk::SampleCountFlags::TYPE_16|vk::SampleCountFlags::TYPE_32|vk::SampleCountFlags::TYPE_64)||
+            self.sample_mask.len()!=self.samples.as_raw().div_ceil(32) as usize{
+            return Err("invalid or unsupported native graphics pipeline shape".into());
+        }
+        let mut binding_ids=std::collections::BTreeSet::new();
+        for b in self.bindings{if !binding_ids.insert(b.binding){return Err("duplicate vertex binding".into());}}
+        let mut locations=std::collections::BTreeSet::new();
+        for a in self.attributes{
+            if !locations.insert(a.location)||!binding_ids.contains(&a.binding)||a.format==vk::Format::UNDEFINED{
+                return Err("invalid vertex attribute".into());
+            }
+        }
+        if self.independent_blend&&!features.independent_blend{return Err("independent blending unavailable".into());}
+        if self.blend.windows(2).any(|p|p[0]!=p[1])&&!self.independent_blend{return Err("non-independent blend target mismatch".into());}
+        if self.logic.is_some()&&(!features.logic_op||self.blend.iter().any(|b|b.enabled)){
+            return Err("unsupported logic/blend combination".into());
+        }
+        let vertex=vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(self.bindings).vertex_attribute_descriptions(self.attributes);
+        let assembly=vk::PipelineInputAssemblyStateCreateInfo::default().topology(self.topology).primitive_restart_enable(self.primitive_restart);
+        let viewport=vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster=self.raster.lower(features.wireframe,features.depth_clamp,features.bias_clamp)?;
+        let samples=vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples)
+            .sample_mask(self.sample_mask).alpha_to_coverage_enable(self.alpha_to_coverage);
+        let depth=self.depth.lower(self.depth_format!=vk::Format::UNDEFINED,self.stencil_format!=vk::Format::UNDEFINED,0)?;
+        let targets=self.blend.iter().map(|b|b.lower(features.dual_source_blend)).collect::<Result<Vec<_>>>()?;
+        let mut blend=vk::PipelineColorBlendStateCreateInfo::default().attachments(&targets);
+        if let Some(op)=self.logic{blend=blend.logic_op_enable(true).logic_op(logic_op(op)?);}
+        let dynamics=[vk::DynamicState::VIEWPORT,vk::DynamicState::SCISSOR,vk::DynamicState::BLEND_CONSTANTS,vk::DynamicState::STENCIL_REFERENCE];
+        let dynamic=vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamics);
+        let mut rendering=vk::PipelineRenderingCreateInfo::default().color_attachment_formats(self.color)
+            .depth_attachment_format(self.depth_format).stencil_attachment_format(self.stencil_format);
+        let info=vk::GraphicsPipelineCreateInfo::default().stages(self.stages).vertex_input_state(&vertex)
+            .input_assembly_state(&assembly).viewport_state(&viewport).rasterization_state(&raster)
+            .multisample_state(&samples).depth_stencil_state(&depth).color_blend_state(&blend)
+            .dynamic_state(&dynamic).layout(self.layout).push_next(&mut rendering);
+        match unsafe{d.create_graphics_pipelines(cache,&[info],None)}{
+            Ok(mut p) if p.len()==1=>Ok(p.remove(0)),
+            Ok(p)=>{for v in p{unsafe{d.destroy_pipeline(v,None)}}Err("unexpected pipeline count".into())},
+            Err((p,e))=>{for v in p{if v!=vk::Pipeline::null(){unsafe{d.destroy_pipeline(v,None)}}}Err(e.to_string())}
+        }
+    }
+}
 #[cfg(test)]
 mod tests{
     use super::*;
