@@ -70,6 +70,15 @@ fn read_entries(mut input:&[u8])->Result<Vec<Entry>,String>{
             if set>1||kind>3||binding/1024!=kind||!unique.insert((set,binding)){return Err("invalid compute binding namespace".into());}
             bindings.push(Binding{set,binding,kind});
         }
+        let inventory=crate::shader_reflection::reflect(&words,5)?;
+        if inventory.push_constants||inventory.bindings.len()!=bindings.len(){return Err("compute shader/layout inventory mismatch".into());}
+        for actual in &inventory.bindings{
+            use crate::rootsig::DescriptorKind;
+            let kind=match actual.kind{DescriptorKind::SampledImage=>0,DescriptorKind::StorageImage=>1,DescriptorKind::ConstantBuffer=>2,DescriptorKind::Sampler=>3,_=>return Err("compute shader descriptor kind unsupported".into())};
+            if actual.count!=1||!bindings.iter().any(|b|b.set==actual.set&&b.binding==actual.binding&&b.kind==kind){
+                return Err("compute shader/layout coordinate or kind mismatch".into());
+            }
+        }
         if entries.iter().any(|e|e.root==root&&e.shader==shader){return Err("duplicate compute identity".into());}
         entries.push(Entry{root:root.to_vec(),shader:shader.to_vec(),words,bindings,plan:None,samplers:BTreeMap::new()});
     }
@@ -113,6 +122,7 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
                number(p,"normalized_binding")?!=register+1024*kind||
                offsets.insert((set,register,kind),offset).is_some(){return Err("invalid physical binding".into());}
         }
+        let inventory=crate::shader_reflection::reflect(&entry.words,5)?;
         let mut reqs=Vec::new();
         for b in &entry.bindings{
             let mut matching=reflected.iter().filter(|v|v["set"]==b.set&&v["binding"]==b.binding);
@@ -124,6 +134,13 @@ fn attach_plans(entries:&mut [Entry],bytes:&[u8])->Result<(),String>{
                     let dimension=match v["dimension"].as_str(){Some("1D")=>rd::Dimension::D1,Some("2D")=>rd::Dimension::D2,_=>return Err("unsupported image dimension".into())};
                     let arrayed=number(v,"arrayed")?;
                     if arrayed>1||number(v,"multisampled")?!=0{return Err("unsupported image shape".into());}
+                    let actual=inventory.bindings.iter().find(|r|r.set==b.set&&r.binding==b.binding)
+                        .and_then(|r|r.image).ok_or("missing SPIR-V image shape")?;
+                    let dim=match dimension{rd::Dimension::D1=>0,rd::Dimension::D2=>1};
+                    let image_format=match v["format"].as_str(){Some("Unknown")=>0,Some("Rgba32f")=>1,Some("R32ui")=>33,_=>return Err("unsupported reflected image format".into())};
+                    if actual.dim!=dim||actual.arrayed!=(arrayed!=0)||actual.multisampled||actual.format!=image_format{
+                        return Err("manifest/SPIR-V image shape mismatch".into());
+                    }
                     let storage_format=match (k,v["format"].as_str()){
                         (0,Some("Unknown"))=>None,(1,Some("Rgba32f"))=>Some(vk::Format::R32G32B32A32_SFLOAT),
                         (1,Some("R32ui"))=>Some(vk::Format::R32_UINT),_=>return Err("unsupported shader format".into()),

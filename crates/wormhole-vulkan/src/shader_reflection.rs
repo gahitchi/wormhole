@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Structural descriptor reflection for translated SPIR-V. The shader is
+//! still independently validated by spirv-val before packaging. Reflection
+//! never invents logical register coordinates or authorizes shader execution.
+use std::collections::{BTreeMap,BTreeSet};
+use crate::{Result,rootsig::DescriptorKind};
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct ImageShape{pub dim:u32,pub depth:u32,pub arrayed:bool,pub multisampled:bool,pub format:u32}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct Binding{pub set:u32,pub binding:u32,pub kind:DescriptorKind,pub count:u32,pub image:Option<ImageShape>}
+#[derive(Debug)]
+pub(crate) struct Inventory{pub bindings:Vec<Binding>,pub push_constants:bool}
+#[derive(Clone,Copy,Debug)]
+enum Type{Int,Pointer(u32,u32),Struct(u32),Image(u32,ImageShape),Sampler,Combined,Array(u32,u32),RuntimeArray}
+#[derive(Default)]
+struct Decorations{set:Option<u32>,binding:Option<u32>,block:bool,buffer_block:bool,readonly:bool}
+pub(crate) fn reflect(words:&[u32],model:u32)->Result<Inventory>{
+    if words.len()<5||words.len()>262144||words[0]!=0x07230203||
+        words[1]<0x00010000||words[1]>0x00010600||words[1]&0xff0000ff!=0||
+        words[3]==0||words[3]>1048576||words[4]!=0{return Err("invalid resource reflection header".into());}
+    let id=|v:u32|v!=0&&v<words[3];
+    let mut types=BTreeMap::<u32,Type>::new();
+    let mut variables=BTreeMap::<u32,(u32,u32)>::new();
+    let mut decorations=BTreeMap::<u32,Decorations>::new();
+    let mut constants=BTreeMap::<u32,(u32,u32)>::new();
+    let mut members=BTreeSet::new();
+    let (mut entries,mut models,mut push_constants)=(0,0,false);
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;
+        if n==0||n>words.len()-i{return Err("invalid resource instruction extent".into());}
+        let a=&words[i..i+n];
+        let mut ty=|key:u32,value:Type|->Result<()>{
+            if !id(key)||types.insert(key,value).is_some(){return Err("duplicate or invalid resource type".into());}Ok(())
+        };
+        match op{
+            14=>{if n!=3{return Err("invalid resource memory model".into());}models+=1;},
+            15=>{if n<5||a[1]!=model||!id(a[2])||a[3]!=u32::from_le_bytes(*b"main")||a[4]!=0{return Err("resource entry mismatch".into());}entries+=1;},
+            21 if n==4&&a[2]==32&&a[3]<=1=>ty(a[1],Type::Int)?,
+            25 if n==9||n==10=>{
+                if !id(a[2])||a[4]>2||a[5]>1||a[6]>1||a[7]>2{return Err("invalid resource image type".into());}
+                ty(a[1],Type::Image(a[7],ImageShape{dim:a[3],depth:a[4],arrayed:a[5]!=0,multisampled:a[6]!=0,format:a[8]}))?;
+            },
+            26 if n==2=>ty(a[1],Type::Sampler)?,
+            27 if n==3=>ty(a[1],Type::Combined)?,
+            28 if n==4=>ty(a[1],Type::Array(a[2],a[3]))?,
+            29 if n==3=>ty(a[1],Type::RuntimeArray)?,
+            30 if n>=2=>ty(a[1],Type::Struct((n-2) as u32))?,
+            32 if n==4=>ty(a[1],Type::Pointer(a[2],a[3]))?,
+            43 if n==4=>{if !id(a[2])||constants.insert(a[2],(a[1],a[3])).is_some(){return Err("invalid resource constant".into());}},
+            59 if n==4||n==5=>{
+                if !id(a[2]){return Err("invalid resource variable".into());}
+                if matches!(a[3],0|2|12){
+                    if variables.insert(a[2],(a[1],a[3])).is_some(){return Err("duplicate resource variable".into());}
+                }else if a[3]==9{push_constants=true;}
+            },
+            71 if n>=3&&matches!(a[2],2|3|24|33|34)=>{
+                if !id(a[1]){return Err("invalid resource decoration ID".into());}
+                let d=decorations.entry(a[1]).or_default();
+                match a[2]{
+                    2 if n==3=>{if d.block{return Err("duplicate Block".into());}d.block=true;},
+                    3 if n==3=>{if d.buffer_block{return Err("duplicate BufferBlock".into());}d.buffer_block=true;},
+                    24 if n==3=>{d.readonly=true;},
+                    33|34 if n==4=>{let slot=if a[2]==33{&mut d.binding}else{&mut d.set};if slot.replace(a[3]).is_some(){return Err("duplicate descriptor coordinate".into());}},
+                    _=>return Err("invalid resource decoration".into()),
+                }
+            },
+            72 if n==4&&a[3]==24=>{if !id(a[1]){return Err("invalid resource member".into());}members.insert((a[1],a[2]));},
+            73..=75=>return Err("grouped resource decorations unsupported".into()),
+            _=>{},
+        }
+        i+=n;
+    }
+    if entries!=1||models!=1||variables.len()>128{return Err("resource entry/model or descriptor limit".into());}
+    if decorations.iter().any(|(key,d)|(d.set.is_some()||d.binding.is_some())&&!variables.contains_key(key)){
+        return Err("descriptor coordinate without resource variable".into());
+    }
+    let mut bindings=Vec::new();let mut unique=BTreeSet::new();
+    for (var,(pointer,storage)) in variables{
+        let d=decorations.get(&var).ok_or("missing resource coordinates")?;
+        let (set,binding)=(d.set.ok_or("missing descriptor set")?,d.binding.ok_or("missing descriptor binding")?);
+        if !unique.insert((set,binding)){return Err("duplicate physical descriptor coordinate".into());}
+        let Some(&Type::Pointer(actual,mut base))=types.get(&pointer)else{return Err("missing resource pointer".into());};
+        if actual!=storage{return Err("resource pointer storage mismatch".into());}
+        let mut count=1u32;
+        // A runtime array is not a finite descriptor inventory. Fixed arrays
+        // are reflected, but callers must explicitly support descriptor_count.
+        for depth in 0..=4{
+            match types.get(&base){
+                Some(&Type::Array(element,length))=>{
+                    if depth==4{return Err("resource array nesting limit".into());}
+                    let &(integer,n)=constants.get(&length).ok_or("nonliteral descriptor array length")?;
+                    if !matches!(types.get(&integer),Some(Type::Int))||n==0{return Err("invalid descriptor array length".into());}
+                    count=count.checked_mul(n).filter(|n|*n<=4096).ok_or("descriptor array budget")?;base=element;
+                },
+                Some(Type::RuntimeArray)=>return Err("runtime descriptor array requires explicit bindless ABI".into()),
+                _=>break,
+            }
+        }
+        let (kind,image)=match (storage,types.get(&base)){
+            (0,Some(Type::Sampler))=>(DescriptorKind::Sampler,None),
+            (0,Some(&Type::Image(sampled,shape))) if matches!(sampled,1|2)=>
+                (if sampled==1{DescriptorKind::SampledImage}else{DescriptorKind::StorageImage},Some(shape)),
+            (0,Some(Type::Combined))=>return Err("combined image/sampler needs explicit lowering".into()),
+            (2|12,Some(&Type::Struct(n))) if n>0=>{
+                let block=decorations.get(&base).ok_or("missing resource block decoration")?;
+                if block.block&&block.buffer_block{return Err("ambiguous resource block".into());}
+                let kind=if storage==2&&block.block{DescriptorKind::ConstantBuffer}
+                    else if (storage==12&&block.block)||(storage==2&&block.buffer_block){
+                        if d.readonly||(0..n).all(|m|members.contains(&(base,m))){DescriptorKind::ReadBuffer}else{DescriptorKind::WriteBuffer}
+                    }else{return Err("resource block/storage mismatch".into());};
+                (kind,None)
+            },
+            _=>return Err("unsupported resource descriptor type".into()),
+        };
+        bindings.push(Binding{set,binding,kind,count,image});
+    }
+    bindings.sort_by_key(|b|(b.set,b.binding));
+    Ok(Inventory{bindings,push_constants})
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn op(w:&mut Vec<u32>,code:u32,a:&[u32]){w.push(((a.len() as u32+1)<<16)|code);w.extend_from_slice(a);}
+    fn module()->Vec<u32>{
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[5,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,21,&[1,32,0]);op(&mut w,22,&[2,32]);op(&mut w,43,&[1,3,3]);
+        op(&mut w,30,&[4,1]);op(&mut w,71,&[4,2]);
+        op(&mut w,32,&[5,2,4]);op(&mut w,32,&[6,12,4]);
+        op(&mut w,25,&[7,2,1,0,1,0,1,0]);op(&mut w,25,&[8,1,1,0,0,0,2,33]);
+        op(&mut w,26,&[9]);op(&mut w,28,&[10,7,3]);
+        op(&mut w,32,&[11,0,10]);op(&mut w,32,&[12,0,8]);op(&mut w,32,&[13,0,9]);
+        for (index,(ptr,storage)) in [(5,2),(6,12),(6,12),(11,0),(12,0),(13,0)].into_iter().enumerate(){
+            let var=20+index as u32;
+            op(&mut w,59,&[ptr,var,storage]);op(&mut w,71,&[var,34,2]);op(&mut w,71,&[var,33,index as u32]);
+        }
+        op(&mut w,71,&[21,24]);w
+    }
+    #[test]fn reflects_all_six_classes_and_fixed_arrays(){
+        let w=module();let got=reflect(&w,5).unwrap();
+        use DescriptorKind::*;
+        assert_eq!(got.bindings.iter().map(|b|b.kind).collect::<Vec<_>>(),[ConstantBuffer,ReadBuffer,WriteBuffer,SampledImage,StorageImage,Sampler]);
+        assert_eq!(got.bindings[3].count,3);
+        assert!(got.bindings[3].image.unwrap().arrayed);
+        assert_eq!(got.bindings[4].image.unwrap().format,33);
+        assert!(!got.push_constants);
+        let mut bad=w.clone();op(&mut bad,71,&[20,33,1]);assert!(reflect(&bad,5).is_err());
+        let mut bad=w.clone();op(&mut bad,71,&[99,33,1]);assert!(reflect(&bad,5).is_err());
+        assert!(reflect(&w,4).is_err());
+        let mut bad=w.clone();bad.push(0);assert!(reflect(&bad,5).is_err());
+    }
+}

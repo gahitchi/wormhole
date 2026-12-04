@@ -2114,114 +2114,44 @@ fn retail_root(root:&[u8])->Result<(u32,u32,u32)> {
 }
 // Check the small reflected resource contract before creating driver objects.
 // The pinned local inputs must also pass spirv-val; this is not a full validator.
-fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<bool> {
-    if words.len()<5 || words[0]!=0x07230203{return Err("invalid retail SPIR-V".into());}
-    let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();let mut storage=BTreeMap::new();
-    let mut pointers=BTreeMap::new();let mut structs=BTreeMap::new();
-    let mut readonly=BTreeSet::new();let mut readonly_members=BTreeSet::new();
+fn raster_inventory(words:&[u32],model:u32)->Result<crate::shader_reflection::Inventory>{
+    let inventory=crate::shader_reflection::reflect(words,model)?;
+    if inventory.push_constants{return Err("raster push constants need explicit ABI".into());}
+    // Physical device features are independently checked at pipeline creation.
+    // Preserve the currently qualified shader capability set.
     let mut i=5;
     while i<words.len(){
         let n=(words[i]>>16) as usize;let op=words[i]&65535;
-        if n==0 || n>words.len()-i{return Err("invalid retail instruction length".into());}
-        let a=&words[i..i+n];
-        match op{
-            17=>if n!=2 || !(a[1]==1 || (model==4 && a[1]==5379)){return Err("unsupported retail capability".into());},
-            15=>{if n<5 || a[1]!=model || a[3]!=u32::from_le_bytes(*b"main") || a[4]!=0{return Err("retail entry mismatch".into());}entries+=1;},
-            73..=75=>return Err("grouped retail decorations unsupported".into()),
-            71 if n>=3 && matches!(a[2],33|34)=>{
-                if n!=4{return Err("invalid retail descriptor decoration".into());}
-                let m=if a[2]==33{&mut bindings}else{&mut sets};
-                if m.insert(a[1],a[3]).is_some(){return Err("duplicate retail descriptor decoration".into());}
-            },
-            30 if n>=2=>{structs.insert(a[1],(n-2) as u32);},
-            32 if n==4&&a[2]==12=>{pointers.insert(a[1],a[3]);},
-            71 if n==3&&a[2]==24=>{readonly.insert(a[1]);},
-            72 if n==4&&a[3]==24=>{readonly_members.insert((a[1],a[2]));},
-            59 if n>=4=>match a[3]{
-                12=>{if storage.insert(a[2],a[1]).is_some(){return Err("duplicate retail storage variable".into());}},
-                0|2|9=>return Err("unsupported retail variable storage".into()),
-                _=>{},
-            },
-            _=>{},
+        if op==17&&(n!=2||!(words[i+1]==1||(model==4&&words[i+1]==5379))){
+            return Err("unsupported raster capability".into());
         }
         i+=n;
     }
-    if entries!=1{return Err("retail entry count".into());}
-    if storage.is_empty()&&sets.is_empty()&&bindings.is_empty(){return Ok(false);}
+    Ok(inventory)
+}
+fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<bool>{
+    let inventory=raster_inventory(words,model)?;
+    if inventory.bindings.is_empty(){return Ok(false);}
     let (space,register)=coordinate.ok_or("retail root SRV stage visibility mismatch")?;
-    if storage.len()!=1||sets.len()!=1||bindings.len()!=1||
-        storage.keys().any(|id|sets.get(id)!=Some(&space)||bindings.get(id)!=Some(&register)){
+    let [b]=inventory.bindings.as_slice()else{return Err("retail descriptor count mismatch".into());};
+    if b.set!=space||b.binding!=register||b.count!=1{
         return Err(if model==0{"retail vertex root SRV mismatch"}else{"retail fragment root SRV mismatch"}.into());
     }
-    let (&id,&ptr)=storage.iter().next().ok_or("missing retail storage variable")?;
-    let base=*pointers.get(&ptr).ok_or("invalid retail storage pointer")?;
-    let members=*structs.get(&base).ok_or("retail storage block must be a struct")?;
-    // NonWritable on the variable or every block member is an explicit SRV
-    // contract. Do not silently interpret an arbitrary UAV as read-only.
-    if members==0||(!readonly.contains(&id)&&!(0..members).all(|m|readonly_members.contains(&(base,m)))){
-        return Err("retail root SRV missing read-only contract".into());
-    }
+    if b.kind!=crate::rootsig::DescriptorKind::ReadBuffer{return Err("retail root SRV missing read-only contract".into());}
     Ok(true)
 }
-
-// Reflect the currently executable root-buffer ABI. Logical register space
-// and register are explicitly mapped one-to-one to set and binding here.
-// Other translator conventions require an explicit mapping, never a guess.
+// Logical-to-physical one-to-one coordinates remain the qualified root
+// buffer ABI; the common reflector can inventory all resource classes.
 fn reflect_root_buffers(words:&[u32],model:u32)->Result<Vec<crate::rootsig::DescriptorUse>>{
     use crate::rootsig::{DescriptorKind,DescriptorUse};
-    if words.len()<5||words.len()>262144||words[0]!=0x07230203||
-        words[3]==0||words[3]>1048576||words[4]!=0{return Err("invalid raster module header".into());}
-    let id=|v:u32|v!=0&&v<words[3];
-    let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();
-    let mut vars=BTreeMap::new();let mut pointers=BTreeMap::new();let mut structs=BTreeMap::new();
-    let mut block=BTreeSet::new();let mut readonly=BTreeSet::new();let mut members=BTreeSet::new();
-    let mut i=5;
-    while i<words.len(){
-        let n=(words[i]>>16) as usize;let op=words[i]&65535;
-        if n==0||n>words.len()-i{return Err("invalid raster instruction length".into());}
-        let a=&words[i..i+n];
-        match op{
-            17=>if n!=2||!(a[1]==1||(model==4&&a[1]==5379)){return Err("unsupported raster capability".into());},
-            15=>{if n<5||a[1]!=model||a[3]!=u32::from_le_bytes(*b"main")||a[4]!=0{return Err("raster entry mismatch".into());}entries+=1;},
-            30 if n>=2=>{if !id(a[1])||structs.insert(a[1],(n-2) as u32).is_some(){return Err("invalid raster struct".into());}},
-            32 if n==4=>{if !id(a[1])||pointers.insert(a[1],(a[2],a[3])).is_some(){return Err("invalid raster pointer".into());}},
-            59 if n>=4=>match a[3]{
-                2|12=>{if !id(a[2])||vars.insert(a[2],(a[1],a[3])).is_some(){return Err("invalid raster variable".into());}},
-                0|9=>return Err("raster resource class not implemented".into()),
-                _=>{},
-            },
-            71 if n>=3&&matches!(a[2],33|34)=>{
-                if n!=4||!id(a[1]){return Err("invalid raster descriptor decoration".into());}
-                let map=if a[2]==33{&mut bindings}else{&mut sets};
-                if map.insert(a[1],a[3]).is_some(){return Err("duplicate raster descriptor decoration".into());}
-            },
-            71 if n==3&&a[2]==2=>{block.insert(a[1]);},
-            71 if n==3&&a[2]==24=>{readonly.insert(a[1]);},
-            72 if n==4&&a[3]==24=>{members.insert((a[1],a[2]));},
-            73..=75=>return Err("grouped raster decorations unsupported".into()),
-            _=>{},
+    let inventory=raster_inventory(words,model)?;
+    if inventory.bindings.len()>64{return Err("raster descriptor count limit".into());}
+    inventory.bindings.into_iter().map(|b|{
+        if b.count!=1||!matches!(b.kind,DescriptorKind::ConstantBuffer|DescriptorKind::ReadBuffer){
+            return Err("raster resource class requires table/array execution ABI".into());
         }
-        i+=n;
-    }
-    if entries!=1||vars.len()!=sets.len()||vars.len()!=bindings.len()||vars.len()>64{
-        return Err("invalid raster descriptor declarations".into());
-    }
-    let mut uses=Vec::new();
-    for (var,(ptr,storage)) in vars{
-        let &(actual,base)=pointers.get(&ptr).ok_or("missing raster pointer")?;
-        let &count=structs.get(&base).ok_or("descriptor arrays unsupported")?;
-        if actual!=storage||count==0||!block.contains(&base){return Err("invalid raster block".into());}
-        let kind=if storage==2{DescriptorKind::ConstantBuffer}else{
-            if !readonly.contains(&var)&&!(0..count).all(|m|members.contains(&(base,m))){
-                return Err("writable raster buffer not admitted".into());
-            }
-            DescriptorKind::ReadBuffer
-        };
-        let set=*sets.get(&var).ok_or("missing raster descriptor set")?;
-        let binding=*bindings.get(&var).ok_or("missing raster descriptor binding")?;
-        uses.push(DescriptorUse{stage:if model==0{1}else{5},kind,space:set,register:binding,set,binding});
-    }
-    Ok(uses)
+        Ok(DescriptorUse{stage:if model==0{1}else{5},kind:b.kind,space:b.set,register:b.binding,set:b.set,binding:b.binding})
+    }).collect()
 }
 
 // Ownership is separate from PersistentGraphics, whose record_images path

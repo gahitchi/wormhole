@@ -19,6 +19,7 @@ pub mod suballoc;
 pub mod placement;
 pub mod recycle;
 pub mod shader;
+mod shader_reflection;
 pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
