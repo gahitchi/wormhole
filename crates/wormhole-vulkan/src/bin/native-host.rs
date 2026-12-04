@@ -115,7 +115,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
         },
         // Explicit-location input pipeline: eleven state words, layout
         // byte count, exact layout bytes, then the original shader request.
-        100 if (75..=3*1024*1024+956).contains(&b.len())=>{
+        100 if (75..=3*1024*1024+968).contains(&b.len())=>{
             let size=u32_at(b,44) as usize;
             if !(12..=908).contains(&size)||48+size>=b.len(){return result(-1,vec![]);}
             let state=std::array::from_fn(|i|u32_at(b,i*4));
