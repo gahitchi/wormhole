@@ -11,6 +11,7 @@ mod programs;
 mod retail_compute;
 pub mod containers;
 pub mod rootsig;
+pub mod graphics_state;
 mod presentation;
 pub mod memory;
 pub mod suballoc;
