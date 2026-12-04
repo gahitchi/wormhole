@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Local-only bounded initialization using a previously qualified general engine.
+Preserves earlier observer admission and read-only mounts; does not qualify gameplay.
+"""
+import argparse
+import ast
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+REV = "3279f8b00e93f463128aa62c2ea199d70ec5327e"
+DEVICE = "10de:28e1"
+PRIOR_RECEIPT = "5f6f61853dffb50d1877a0149b89a0dd787bad8e024192064c7166836ee431dc"
+KEYS = ("observer", "run", "baseline", "control", "runtime", "auto")
+MARKER = "V07 GENERAL_ENGINE_HARDWARE PASS device=10de:28e1 draws=48 pixels=3072 validation_errors=0"
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+def digest(p):
+    require(p.is_file() and not p.is_symlink(), "invalid evidence file: " + str(p))
+    with p.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+def verified(p, expected):
+    require(digest(p) == expected, "identity mismatch: " + str(p))
+    return p
+
+def load(p):
+    return json.loads(p.read_text())
+
+def replace_host(source, replacement):
+    # Replace precisely the existing observer's host expression, not a string
+    # matched elsewhere in its receipts or evidence. Preserve other arguments.
+    tree = ast.parse(source)
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Attribute) and node.func.attr == "run_peer"
+             and ast.unparse(node.func.value) == "old.sup"]
+    require(len(calls) == 1 and len(calls[0].args) >= 2, "observer host invocation is ambiguous")
+    arg = calls[0].args[0]
+    lines = source.splitlines(keepends=True)
+    offsets = [0]
+    for line in lines:
+        offsets.append(offsets[-1] + len(line.encode("utf-8")))
+    start = offsets[arg.lineno-1] + arg.col_offset
+    end = offsets[arg.end_lineno-1] + arg.end_col_offset
+    raw = source.encode("utf-8")
+    return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
+
+def hardware_inputs(hardware, checkout):
+    require(subprocess.check_output(["git","-C",str(checkout),"rev-parse","HEAD"],text=True).strip()==REV,
+            "hardware-qualified checkout revision mismatch")
+    require(not subprocess.check_output(["git","-C",str(checkout),"status","--porcelain","--untracked-files=no"],text=True),
+            "hardware-qualified tracked checkout dirty")
+    require((hardware/"identity.txt").read_text().splitlines()==["REVISION="+REV,"DEVICE="+DEVICE],
+            "hardware identity mismatch")
+    log=(hardware/"qualification.log").read_text(errors="replace").splitlines()
+    require(log.count(MARKER)==1 and log.count("QUALIFICATION_EXIT=0")==1,
+            "hardware qualification did not complete successfully")
+    r=load(hardware/"render/receipt.json")
+    expected=dict(draws=21,pixels=1344,negatives=2,access_negatives=2,shared_srv_draws=3,
+        mixed_draws=3,mixed_pixels=192,mixed_missing_rejections=3,
+        additional_control_draws=21,additional_control_pixels=1344,
+        wire_draws=3,wire_pixels=192,wire_negatives=18,
+        ordered_draws=3,ordered_pixels=192,ordered_split_rejections=3,validation_errors=0)
+    require(r["scope"]=="synthetic_vulkan_raster_matrix" and all(r.get(k)==v for k,v in expected.items()),
+            "incomplete hardware receipt")
+    require([(c["space"],c["register"]) for c in r["coordinates"]]==[(3,0),(1,7),(0,19)],"coordinate mismatch")
+    render_logs=list((hardware/"render").glob("s*-t*/*render.log"))
+    require(len(render_logs)==9,"hardware rendering logs incomplete")
+    for p in render_logs:
+        ids=re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)",p.read_text())
+        require(len(ids)==1 and ids[0][:2]==("10de","28e1") and ids[0][2]!="CPU","incorrect rendering adapter: "+str(p))
+    binaries=[hardware/"target/release/native-host",hardware/"target/release/wormhole-vulkan",
+              hardware/"guest/d3d12_xs.dll"]
+    expected_paths={str(p) for p in binaries}
+    hashes={}
+    for line in (hardware/"binaries.sha256").read_text().splitlines():
+        m=re.fullmatch(r"([0-9a-f]{64}) [ *](.+)",line)
+        require(m is not None and m[2] in expected_paths and m[2] not in hashes,"unexpected binary hash manifest entry")
+        hashes[m[2]]=m[1]
+    require(set(hashes)==expected_paths,"incomplete binary hashes")
+    for name,sha in hashes.items():verified(Path(name),sha)
+    require(os.access(binaries[0],os.X_OK),"native host is not executable")
+    evidence=[hardware/"identity.txt",hardware/"qualification.log",hardware/"binaries.sha256",hardware/"render/receipt.json",*render_logs,*binaries]
+    return binaries[0],binaries[2],{str(p):digest(p) for p in evidence}
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    for key in ("hardware","checkout","prior","prior-observer","out"):
+        parser.add_argument("--"+key,type=Path,required=True)
+    parser.add_argument("--authorize-initialization",action="store_true")
+    parser.add_argument("--timeout",type=int,default=120)
+    a=parser.parse_args()
+    require(a.authorize_initialization,"explicit bounded initialization authorization required")
+    require(10<=a.timeout<=300,"invalid timeout")
+    hw,checkout,prior,observer=(p.resolve(strict=True) for p in (a.hardware,a.checkout,a.prior,a.prior_observer))
+    out=a.out.resolve()
+    require(not out.exists(),"output already exists")
+    require(out.parent.is_dir() and shutil.disk_usage(out.parent).free>=8*1024**3,"less than 8 GiB available")
+    require(all(out!=p and p not in out.parents and out not in p.parents for p in (hw,checkout,prior,observer)),
+            "output overlaps inputs")
+    previous=prior/"native-color-integration-receipt.json"
+    previous_data=load(verified(previous,PRIOR_RECEIPT))
+    require(previous_data["scope"]=="local_native_color_retail_regression" and previous_data["production_authorized"] is False,
+            "previous receipt scope mismatch")
+    cfg0=load(prior/"title/private-config.json")
+    source=observer.read_text()
+    require(str(previous) in source and PRIOR_RECEIPT in source,"wrong preceding title observer")
+    for k in KEYS: require(Path(cfg0[k]).is_absolute() and Path(cfg0[k]).exists(),"missing prior input: "+k)
+    host,provider,evidence=hardware_inputs(hw,checkout)
+    # This first invocation validates all previous runtime, package and
+    # provider controls before the new observer is generated.
+    argv=[sys.executable,"-E","-B",str(observer)]
+    for key in KEYS: argv+=["--"+key,cfg0[key]]
+    subprocess.run(argv+["--check-inputs"],check=True)
+    out.mkdir(mode=0o700)
+    receipt=out/"general-engine-integration.json"
+    receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
+        revision=REV,device=DEVICE,production_authorized=False,
+        prior_provider_sha256=previous_data["provider_sha256"],
+        prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
+        native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
+    receipt_sha=digest(receipt)
+    anchor="    return cfg,records,hashes,bundle,compiler"
+    require(source.count(anchor)==1,"observer admission anchor not unique")
+    addition=f'''
+    general_receipt=load(verified(Path({str(receipt)!r}),{receipt_sha!r}))
+    require(general_receipt["scope"]=="local_general_engine_hardware_to_title"
+        and general_receipt["revision"]=={REV!r}
+        and general_receipt["production_authorized"] is False
+        and general_receipt["prior_provider_sha256"]==hashes["d3d12_xs.dll"],
+        "general engine integration identity mismatch")
+    for name,sha in general_receipt["sha256"].items():
+        verified(Path(name),sha)
+    candidate=verified(Path({str(provider)!r}),general_receipt["provider_sha256"])
+    indices=[i for i,row in enumerate(records) if row["name"].casefold()=="d3d12_xs.dll"]
+    require(len(indices)==1 and records[indices[0]]["kind"]=="provider",
+            "general engine provider inventory mismatch")
+    st=candidate.stat()
+    records[indices[0]]=dict(name="d3d12_xs.dll",kind="provider",
+        source=str(candidate),device=st.st_dev,inode=st.st_ino,
+        size=st.st_size,mtime_ns=st.st_mtime_ns)
+    hashes["d3d12_xs.dll"]=general_receipt["provider_sha256"]
+'''
+    script=source.replace(anchor,addition+"\n"+anchor,1)
+    script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
+    target=observer.with_name("observe_v07_general_engine_"+out.name.replace(".","_")+".py")
+    compile(script,str(target),"exec")
+    with target.open("x") as f: f.write(script)
+    argv[3]=str(target)
+    argv+=["--timeout",str(a.timeout)]
+    subprocess.run(argv+["--check-inputs"],check=True)
+    print("V07 GENERAL ENGINE TITLE PREFLIGHT PASS receipt="+receipt_sha,flush=True)
+    print("TITLE_OBSERVER="+str(target),flush=True)
+    require(shutil.disk_usage(out).free>=8*1024**3,"insufficient disk headroom for title")
+    title=out/"title"
+    with (out/"launch.log").open("w") as log:
+        proc=subprocess.run(argv+["--out",str(title),"--authorize-initialization"],stdout=log,stderr=subprocess.STDOUT)
+    print("TITLE_OBSERVATION_EXIT="+str(proc.returncode),flush=True)
+    print("TITLE_RECEIPTS="+str(title),flush=True)
+    if (title/"initialization.json").is_file():print((title/"initialization.json").read_text())
+    else:print("\n".join((out/"launch.log").read_text(errors="replace").splitlines()[-25:]))
+    return proc.returncode
+
+if __name__=="__main__":
+    sys.exit(main())
