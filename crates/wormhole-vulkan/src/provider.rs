@@ -567,6 +567,10 @@ pub fn retail_dynamic_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],stat
     let Ok(state)=crate::graphics_state::DrawState::decode(state)else{return INVALID;};
     status(||buffer_call(id,|s|s.retail_draw_dynamic(&request,(depth_image!=0).then_some((depth_image,reference)),&extra,Some(state))))
 }
+pub fn retail_graphics_table_plan(id:u64,pipeline:u64,out:&mut [u32;513])->i32{
+    status(||{let rows=buffer_call(id,|s|s.graphics_table_plan(pipeline))?;
+        out.fill(0);out[0]=rows.len() as u32;for (i,row) in rows.iter().enumerate(){out[1+4*i..5+4*i].copy_from_slice(row);}Ok(())})
+}
 pub fn retail_table_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],state:&[u8],table:&[u8],data:&[u8])->i32{
     if extra.len()%8!=0||extra.len()>56||reference>255||(depth_image==0&&reference!=0)||table.len()%40!=0||table.len()>5120{return INVALID;}
     let extra:Vec<_>=extra.chunks_exact(8).map(|p|u64::from_le_bytes(p.try_into().unwrap())).collect();
