@@ -653,8 +653,11 @@ pub(crate) struct Store{
     blas:BTreeMap<u64,crate::raytrace::NativeBlas>,
     presenter:Option<crate::presentation::Presenter>,present_loaders:Option<crate::presentation::Loaders>,family:u32,
     device:Device,instance:Instance,physical:vk::PhysicalDevice,cache:Option<vk::PipelineCache>,pipeline_timings:bool,graphics:bool,bda:bool,translated:bool,cube_array:bool,maintenance5:bool,props:vk::PhysicalDeviceMemoryProperties,max_image_dimension:u32,cpu_device:bool,color_mask:u8,
-    retail_raster:Option<(crate::programs::Package,crate::gpu::RetailRaster)>,
-    retail_handles:BTreeMap<u64,crate::gpu::RetailRasterKey>,
+    // Each translated shader pair owns its pipelines and descriptor pool.
+    // Index zero is not special; handles identify both the pair and state.
+    retail_library:Option<crate::programs::Library>,
+    retail_rasters:Vec<(crate::programs::Package,crate::gpu::RetailRaster)>,
+    retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
@@ -742,7 +745,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_raster:None,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:Vec::new(),retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     fn allocation_slots(&self)->usize{
         self.live.len()+self.images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
@@ -2208,20 +2211,39 @@ impl Store{
         if self.graphics_handles.len()+self.retail_handles.len()>=128{return Err(Error::Limit);}
         let parts=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         let matches=|p:&crate::programs::Package| p.root.as_slice()==parts[0] && p.vs_code.as_slice()==parts[1] && p.ps_code.as_slice()==parts[2];
-        if self.retail_raster.is_none(){
-            let path=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO").ok_or(Error::Invalid)?;
-            let package=crate::programs::load_retail(std::path::Path::new(&path)).map_err(|e|{eprintln!("V07 RETAIL_PACKAGE_ERROR {e}");Error::Invalid})?;
+        let family=if let Some(index)=self.retail_rasters.iter().position(|(p,_)|matches(p)){
+            index
+        }else{
+            // A library is a translation cache, not a bypass for shader
+            // validation. Never select by length or approximate identity.
+            let package=if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+                let dir=std::path::Path::new(&dir);
+                if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
+                if self.retail_library.is_none(){
+                    self.retail_library=Some(crate::programs::Library::load(dir)
+                        .map_err(|why|{eprintln!("V07 RETAIL_LIBRARY_ERROR {why}");Error::Invalid})?);
+                }
+                self.retail_library.as_ref().ok_or(Error::Backend)?
+                    .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone()).ok_or(Error::Invalid)?
+            }else{
+                let path=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO").ok_or(Error::Invalid)?;
+                crate::programs::load_retail(std::path::Path::new(&path)).map_err(|why|{
+                    eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?
+            };
             if !matches(&package){return Err(Error::Invalid);}
+            if self.retail_rasters.len()>=128{return Err(Error::Limit);}
             let raster=crate::gpu::RetailRaster::new(&self.instance,self.physical,&self.device,self.cache,&package.root,&package.vs,&package.ps)
-                .map_err(|e|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {e}");Error::Backend})?;
-            self.retail_raster=Some((package,raster));
-        }
-        let (package,raster)=self.retail_raster.as_ref().ok_or(Error::Backend)?;
+                .map_err(|why|{eprintln!("V07 RETAIL_RUNTIME_PIPELINE_ERROR {why}");Error::Backend})?;
+            let index=self.retail_rasters.len();
+            self.retail_rasters.push((package,raster));
+            println!("V07 RETAIL_RASTER_FAMILY_CREATED family={index}");
+            index
+        };
         let key=crate::gpu::RetailRasterKey{color,depth_stencil};
-        if !matches(package)||!raster.contains_key(key){return Err(Error::Invalid);}
+        if !self.retail_rasters[family].1.contains_key(key){return Err(Error::Invalid);}
         let id=self.next;self.next=id.checked_add(1).ok_or(Error::Limit)?;
-        self.retail_handles.insert(id,key);
-        println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id}");
+        self.retail_handles.insert(id,(family,key));
+        println!("V07 RETAIL_RUNTIME_PSO color={color} dsv={depth_stencil} id={id} family={family}");
         Ok(id)
     }
     pub(crate) fn graphics_destroy(&mut self,id:u64)->Result<()>{
@@ -2356,7 +2378,7 @@ impl Store{
                 6=>{
                     // [6, image, retail PSO, root buffer, byte offset, first<<32|count]
                     if !self.bda || !img.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT){return Err(Error::Invalid);}
-                    let key=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
+                    let (family,key)=*self.retail_handles.get(&a).ok_or(Error::Invalid)?;
                     if key.depth_stencil!=0||key.formats().map_err(|_|Error::Invalid)?.0!=img.format{return Err(Error::Invalid);}
                     let count=e as u32;let first=(e>>32) as u32;
                     if count==0||count>1048576||first.checked_add(count).is_none(){return Err(Error::Invalid);}
@@ -2372,7 +2394,7 @@ impl Store{
                     };
                     let range=size.checked_sub(c).filter(|n|*n>0).ok_or(Error::Invalid)?;
                     let (buf,offset)=self.transfer_range(b,c,range)?;
-                    let (_,raster)=self.retail_raster.as_ref().ok_or(Error::Invalid)?;
+                    let (_,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
                     let (pipeline,layout,set)=raster.draw_snapshot(key,buf,offset,range,physical_size)
                         .map_err(|e|{eprintln!("V07 RETAIL_DRAW_DESCRIPTOR_REJECT {e}");Error::Invalid})?;
                     let old=img.initialized||initialized.whole.contains(&id);
@@ -2498,8 +2520,9 @@ impl Store{
     }
     fn prepare_retail_draw_batch(&mut self)->Result<()> {
         self.drain()?;
-        let (_,raster)=self.retail_raster.as_ref().ok_or(Error::Invalid)?;
-        raster.reset_draw_pool().map_err(|_|Error::Backend)
+        if self.retail_rasters.is_empty(){return Err(Error::Invalid);}
+        for (_,raster) in &self.retail_rasters{raster.reset_draw_pool().map_err(|_|Error::Backend)?;}
+        Ok(())
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
         let draws=items.iter().filter(|r|r[0]==6).count();
@@ -3172,7 +3195,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.retail_handles.clear();self.retail_raster.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values(){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
