@@ -1056,10 +1056,10 @@ static int microtile_query_control(Factory create){
     CHECK(info.SizeInBytes==3686400&&info.Alignment==256);
     for(unsigned i=0;i<8;i++){
         D3D12_RESOURCE_DESC invalid=rd;
-        switch(i){case 0:invalid.Width=0;break;case 1:invalid.Format=DXGI_FORMAT_R32_FLOAT;break;
-            case 2:invalid.Layout=(D3D12_TEXTURE_LAYOUT)257;break;case 3:invalid.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u;break;
-            case 4:invalid.Alignment=4096;break;case 5:invalid.DepthOrArraySize=2;break;
-            case 6:invalid.MipLevels=2;break;default:invalid.SampleDesc.Quality=1;break;}
+        switch(i){case 0:invalid.Width=0;break;case 1:invalid.Format=DXGI_FORMAT_R32_TYPELESS;break;
+            case 2:invalid.Layout=(D3D12_TEXTURE_LAYOUT)259;break;case 3:invalid.Flags=(D3D12_RESOURCE_FLAGS)0x00300005u;break;
+            case 4:invalid.Alignment=4096;break;case 5:invalid.DepthOrArraySize=0;break;
+            case 6:invalid.MipLevels=16;break;default:invalid.SampleDesc.Quality=1;break;}
         D3D12_RESOURCE_ALLOCATION_INFO bad={0};
         CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX&&bad.Alignment==0);
     }
@@ -1084,12 +1084,47 @@ static int microtile_query_control(Factory create){
     puts("V07 MICROTILE CONTROL PASS size=3686400 alignment=256 info2=2 invalid=8 creation_rejected=2");
     return 0;
 }
+/* General guest backing allocation metadata. All cases contain multiple
+ * layers and mips, so they cannot fall through to the old single-tile path. */
+static int general_xg_control(Factory create){
+    uint32_t params[18]={[0]=0x20004,[2]=0x100000,[9]=1,[10]=1,[15]=0x20};
+    void *dev=NULL;CHECK(create(NULL,params,&device11,&dev)==S_OK&&dev);
+    const UINT layouts[]={256,257,258,261};
+    const DXGI_FORMAT formats[]={DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16G16B16A16_FLOAT,
+        DXGI_FORMAT_R32_UINT,DXGI_FORMAT_R8G8B8A8_UNORM};
+    const UINT texels[]={1,8,4,4};
+    unsigned cases=0;
+    for(unsigned l=0;l<4;l++)for(unsigned f=0;f<4;f++)for(unsigned shape=0;shape<2;shape++){
+        UINT w=shape?33:17,h=shape?19:31;
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=w,.Height=h,
+            .DepthOrArraySize=3,.MipLevels=3,.Format=formats[f],.SampleDesc={1,0},
+            .Layout=(D3D12_TEXTURE_LAYOUT)layouts[l],.Flags=(D3D12_RESOURCE_FLAGS)0x00300000u};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
+        CHECK(query(&info,dev,1,1,&rd)==&info);
+        uint64_t minimum=0;
+        for(unsigned m=0;m<3;m++)minimum+=(uint64_t)(w>>m)*(h>>m)*3*texels[f];
+        UINT align=layouts[l]==261?4096:256;
+        CHECK(info.SizeInBytes>=minimum&&info.SizeInBytes!=UINT64_MAX&&info.Alignment==align&&info.SizeInBytes%align==0);
+        D3D12_RESOURCE_DESC invalid=rd;invalid.Flags=(D3D12_RESOURCE_FLAGS)0x80300000u;
+        D3D12_RESOURCE_ALLOCATION_INFO bad={0};
+        CHECK(query(&bad,dev,1,1,&invalid)==&bad&&bad.SizeInBytes==UINT64_MAX);
+        void *image=NULL;
+        D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&image)==E_NOTIMPL&&!image);
+        cases++;
+    }
+    CHECK(!METHOD(dev,2,Release)(dev));
+    printf("V07 GENERAL_XG CONTROL PASS cases=%u layouts=4 formats=4 shapes=2 invalid=32 creation_rejected=32\n",cases);
+    return 0;
+}
 int main(void){
     HMODULE dll=LoadLibraryW(L"d3d12_xs.dll");CHECK(dll);
     Factory create=(Factory)(Slot)GetProcAddress(dll,"D3D12XboxCreateDevice");
     ConfigureVm configure=(ConfigureVm)(Slot)GetProcAddress(dll,"D3D12ConfigureVirtualMemoryX");
     uint32_t vm[8]={0,1};
     CHECK(create&&configure&&configure(vm)==(HRESULT)0x10000000);
+    if(getenv("WORMHOLE_TEST_GENERAL_XG"))return general_xg_control(create);
     if(getenv("WORMHOLE_TEST_MICROTILE"))return microtile_query_control(create);
     if(getenv("WORMHOLE_TEST_ADDRESSED_COLOR"))return addressed_color_control(create);
     if(getenv("WORMHOLE_TEST_NATIVE_COLOR_SRV"))return native_color_srv_control(create);
