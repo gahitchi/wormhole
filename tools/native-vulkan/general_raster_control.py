@@ -391,6 +391,47 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(22,struct.pack("<Q",tex))
                 call(15,struct.pack("<Q",staging))
                 print("P1 DYNAMIC_SAMPLER PASS draws=3 pixels=192 negatives=4",flush=True)
+                # Four actual samples per pixel. Resolve through the existing
+                # native image operation, never use a single-sample substitute.
+                ms=handle(74,struct.pack("<5IQ",8,8,28,9,4,0))
+                def profile_create(samples=4,mask=0xffffffff,alpha=0,cull=1,ccw=1):
+                    profile=struct.pack("<9I",samples,mask,alpha,3,cull,ccw,0,0,0)
+                    return profile+struct.pack("<I",1)+state+bytes(56)+struct.pack("<I",len(named))+named+shaders
+                call(112,profile_create(samples=3),expected=-1)
+                call(112,profile_create(cull=9),expected=-1)
+                call(112,profile_create(samples=1,alpha=1),expected=-1)
+                all_samples=handle(112,profile_create(alpha=1))
+                no_samples=handle(112,profile_create(mask=0))
+                front=handle(112,profile_create(cull=2))
+                back=handle(112,profile_create(cull=3))
+                def msdraw(p,target=ms,expected=0):
+                    body=struct.pack("<QQ3Ii4I3Q",target,p,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                    call(109,bytes(16)+struct.pack("<6f4i",0.,0.,8.,8.,0.,1.,0,0,8,8)+body,expected)
+                def clear_ms():
+                    call(21,struct.pack("<6Q",1,ms,0,0,one,one))
+                def resolve_ms():
+                    call(21,struct.pack("<6Q",7,image,ms,0,0,0))
+                    call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                    return call(12,struct.pack("<QQI",readback,0,256))
+                blue_pixels=bytes(blue)*64
+                expected_ms=(bytes(red)*4+bytes(green)*4)*8
+                clear_ms()
+                msdraw(all_samples,target=image,expected=-1)
+                msdraw(pipeline,expected=-1)
+                msdraw(no_samples)
+                if resolve_ms()!=blue_pixels:
+                    raise RuntimeError("zero sample mask modified image")
+                msdraw(all_samples)
+                if resolve_ms()!=expected_ms:
+                    raise RuntimeError("4x multisample resolve mismatch")
+                clear_ms();msdraw(front);front_pixels=resolve_ms()
+                clear_ms();msdraw(back);back_pixels=resolve_ms()
+                if sorted([front_pixels,back_pixels])!=sorted([blue_pixels,expected_ms]):
+                    raise RuntimeError("front/back culling mismatch")
+                for ident in (all_samples,no_samples,front,back):
+                    call(24,struct.pack("<Q",ident))
+                call(22,struct.pack("<Q",ms))
+                print("P1 RASTER_MSAA PASS draws=4 pixels=256 negatives=5 samples=4",flush=True)
                 if sparse_input:
                     # Only the second 64 KiB page is resident. Fetches
                     # from unbound pages must fail without modifying color.
@@ -802,6 +843,7 @@ void main() {{ color={ty}({value}); }}
                   dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
                   graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
                   dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,
+                  raster_msaa_draws=4,raster_msaa_pixels=256,raster_msaa_negatives=5,
                   sparse_input_draws=int(args.sparse_input),sparse_input_pixels=64*int(args.sparse_input),sparse_input_negatives=3*int(args.sparse_input),
                   instanced_draws=3,instanced_pixels=192,instanced_negatives=5,
                   validation_errors=sum(r["validation_errors"] for r in receipts))
