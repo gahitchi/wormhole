@@ -2090,25 +2090,30 @@ fn retail_srv_range(offset:u64,range:u64,size:u64,alignment:u64,limit:u64)->Resu
         offset.checked_add(range).is_none_or(|end|end>size){return Err("invalid retail root SRV range".into());}
     Ok(())
 }
-fn retail_root(root:&[u8])->Result<()> {
+fn retail_root(root:&[u8])->Result<(u32,u32)> {
     use crate::rootsig::Binding;
     let s=crate::containers::root_signature(root)?;
     // Admit the actual executable binding contract independently of the
     // DXBC envelope size, version and stage visibility encoding.
     if s.flags!=0 || !s.static_samplers.is_empty() || s.parameters.len()!=1 ||
-        !matches!(s.parameters[0].visibility,0|1) ||
-        s.parameters[0].binding!=(Binding::Address{kind:3,register:0,space:3,flags:0}){
+        !matches!(s.parameters[0].visibility,0|1){
         return Err("unsupported retail raster root".into());
     }
+    let Binding::Address{kind:3,register,space,flags:0}=s.parameters[0].binding else{
+        return Err("unsupported retail raster root descriptor".into());
+    };
+    // Translator convention: SRV normalized binding is the register,
+    // descriptor set is the register space. Match both against reflection.
+    if space>=32||register>=1024{return Err("retail descriptor coordinate limit".into());}
     use crate::rootsig::{RegisterClass,BindingLocation};
-    if s.resolve_register(RegisterClass::Srv,3,0,1)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
+    if s.resolve_register(RegisterClass::Srv,space,register,1)?!=Some(BindingLocation::Address{parameter:0,flags:0}){
         return Err("retail vertex register resolution failed".into());
     }
-    Ok(())
+    Ok((space,register))
 }
 // Check the small reflected resource contract before creating driver objects.
 // The pinned local inputs must also pass spirv-val; this is not a full validator.
-fn retail_module(words:&[u32],model:u32)->Result<()> {
+fn retail_module(words:&[u32],model:u32,coordinate:Option<(u32,u32)>)->Result<()> {
     if words.len()<5 || words[0]!=0x07230203{return Err("invalid retail SPIR-V".into());}
     let mut entries=0;let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();let mut storage=BTreeSet::new();
     let mut i=5;
@@ -2136,7 +2141,8 @@ fn retail_module(words:&[u32],model:u32)->Result<()> {
     }
     if entries!=1{return Err("retail entry count".into());}
     if model==0{
-        if storage.len()!=1 || sets.len()!=1 || bindings.len()!=1 || storage.iter().any(|id|sets.get(id)!=Some(&3)||bindings.get(id)!=Some(&0)){
+        let (space,register)=coordinate.ok_or("missing vertex descriptor coordinate")?;
+        if storage.len()!=1 || sets.len()!=1 || bindings.len()!=1 || storage.iter().any(|id|sets.get(id)!=Some(&space)||bindings.get(id)!=Some(&register)){
             return Err("retail vertex root SRV mismatch".into());
         }
     }else if !storage.is_empty() || !sets.is_empty() || !bindings.is_empty(){return Err("unexpected fragment descriptors".into());}
@@ -2147,6 +2153,7 @@ fn retail_module(words:&[u32],model:u32)->Result<()> {
 // emits a fixture-only draw. All six variants share a compatible layout.
 pub(crate) struct RetailRaster{
     device:Device,layout:vk::PipelineLayout,empty:vk::DescriptorSetLayout,srv:vk::DescriptorSetLayout,
+    set_index:u32,register:u32,
     pipelines:BTreeMap<RetailRasterKey,vk::Pipeline>,alignment:u64,max_range:u64,draw_pool:vk::DescriptorPool,
 }
 impl RetailRaster{
@@ -2155,10 +2162,11 @@ impl RetailRaster{
         Self::new_with_keys(instance,physical,d,cache,root,vs,ps,&keys)
     }
     pub(crate) fn new_with_keys(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,root:&[u8],vs:&[u32],ps:&[u32],keys:&[RetailRasterKey])->Result<Self>{
-        retail_root(root)?;retail_module(vs,0)?;retail_module(ps,4)?;
+        let (set_index,register)=retail_root(root)?;
+        retail_module(vs,0,Some((set_index,register)))?;retail_module(ps,4,None)?;
         crate::stage_interface::link_root_srv_raster(vs,ps)?;
         let props=unsafe{instance.get_physical_device_properties(physical)};
-        if props.limits.max_bound_descriptor_sets<4 || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
+        if props.limits.max_bound_descriptor_sets<=set_index || props.limits.max_per_stage_descriptor_storage_buffers<1{return Err("retail descriptor limits".into());}
         let mut f13=vk::PhysicalDeviceVulkan13Features::default();
         unsafe{instance.get_physical_device_features2(physical,&mut vk::PhysicalDeviceFeatures2::default().push_next(&mut f13));}
         if f13.shader_demote_to_helper_invocation!=vk::TRUE{return Err("retail demote feature unsupported".into());}
@@ -2167,10 +2175,11 @@ impl RetailRaster{
         let mut r=Resources::new(d,memory,HeapLimits::new(vec![]),PlacementMode::Default);
         if let Some(cache)=cache{r.cache=cache;}
         let empty=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default(),None)?};r.set_layouts.push(empty);
-        let binding=[vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+        let binding=[vk::DescriptorSetLayoutBinding::default().binding(register).descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
             .descriptor_count(1).stage_flags(vk::ShaderStageFlags::VERTEX)];
         let srv=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding),None)?};r.set_layouts.push(srv);
-        let layout=r.layout(&[empty,empty,empty,srv],&[])?;
+        let mut layouts=vec![empty;set_index as usize];layouts.push(srv);
+        let layout=r.layout(&layouts,&[])?;
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
@@ -2184,7 +2193,7 @@ impl RetailRaster{
         let draw_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(256).pool_sizes(&sizes),None)?};
         // Transfer the long-lived Vulkan objects out of the temporary scope.
         r.pipelines.clear();r.layouts.clear();r.set_layouts.clear();
-        Ok(Self{device:d.clone(),layout,empty,srv,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
+        Ok(Self{device:d.clone(),layout,empty,srv,set_index,register,pipelines,alignment:props.limits.min_storage_buffer_offset_alignment,
             max_range:u64::from(props.limits.max_storage_buffer_range),draw_pool})
     }
     fn create_variant(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:vk::PipelineCache,layout:vk::PipelineLayout,stages:&[vk::PipelineShaderStageCreateInfo<'_>],key:RetailRasterKey)->Result<vk::Pipeline>{
@@ -2227,17 +2236,17 @@ impl RetailRaster{
     pub(crate) fn reset_draw_pool(&self)->Result<()> {
         unsafe{self.device.reset_descriptor_pool(self.draw_pool,vk::DescriptorPoolResetFlags::empty())?;}Ok(())
     }
-    pub(crate) fn draw_snapshot(&self,key:RetailRasterKey,buffer:vk::Buffer,offset:u64,range:u64,size:u64)->Result<(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet)> {
+    pub(crate) fn draw_snapshot(&self,key:RetailRasterKey,buffer:vk::Buffer,offset:u64,range:u64,size:u64)->Result<(vk::Pipeline,vk::PipelineLayout,vk::DescriptorSet,u32)> {
         retail_srv_range(offset,range,size,self.alignment,self.max_range)?;
         let pipeline=*self.pipelines.get(&key).ok_or("unknown retail raster key")?;
         let layouts=[self.srv];
         let set=unsafe{self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.draw_pool).set_layouts(&layouts))?}[0];
         let data=[vk::DescriptorBufferInfo::default().buffer(buffer).offset(offset).range(range)];
-        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(self.register).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
         unsafe{self.device.update_descriptor_sets(&writes,&[]);}
-        Ok((pipeline,self.layout,set))
+        Ok((pipeline,self.layout,set,self.set_index))
     }
-    pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,count:u32,first:u32,initialized:bool){
+    pub(crate) fn record_draw(d:&Device,cb:vk::CommandBuffer,view:vk::ImageView,width:u32,height:u32,pipeline:vk::Pipeline,layout:vk::PipelineLayout,set:vk::DescriptorSet,set_index:u32,count:u32,first:u32,initialized:bool){
         let rect=vk::Rect2D{offset:vk::Offset2D{x:0,y:0},extent:vk::Extent2D{width,height}};
         // DXC used no invert-y switch. Negative viewport converts D3D clip Y.
         let vp=[vk::Viewport{x:0.,y:height as f32,width:width as f32,height:-(height as f32),min_depth:0.,max_depth:1.}];
@@ -2247,7 +2256,7 @@ impl RetailRaster{
             d.cmd_begin_rendering(cb,&vk::RenderingInfo::default().render_area(rect).layer_count(1).color_attachments(&attachments));
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,pipeline);
             d.cmd_set_viewport(cb,0,&vp);d.cmd_set_scissor(cb,0,&[rect]);
-            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,3,&[set],&[]);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,set_index,&[set],&[]);
             d.cmd_draw(cb,count,1,first,0);d.cmd_end_rendering(cb);
         }
     }
@@ -2261,7 +2270,7 @@ impl RetailRaster{
         let layouts=[self.srv];
         let set=unsafe{self.device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&layouts))?}[0];
         let data=[vk::DescriptorBufferInfo::default().buffer(buffer.handle).offset(offset).range(range)];
-        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(self.register).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&data)];
         unsafe{self.device.update_descriptor_sets(&writes,&[]);}
         Ok(set)
     }
@@ -2293,11 +2302,11 @@ pub(crate) fn qualify_retail_raster(instance:&Instance,physical:vk::PhysicalDevi
         d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default())?;
         for p in raster.pipelines.values(){
             d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::GRAPHICS,*p);
-            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,raster.layout,3,&[set],&[]);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,raster.layout,raster.set_index,&[set],&[]);
         }
         d.end_command_buffer(cb)?;
     }
-    println!("V07 RETAIL_DESCRIPTOR_RECORD_PASS set=3 binding=0 variants={} draw=0",raster.pipelines.len());
+    println!("V07 RETAIL_DESCRIPTOR_RECORD_PASS set={} binding={} variants={} draw=0",raster.set_index,raster.register,raster.pipelines.len());
     Ok(())
 }
 /// Synthetic, byte-exact rendering control. Never run this oracle against
@@ -2337,7 +2346,7 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
         let fragment=if family_index==0{ps}else{ps2};
         raster.ensure_variant(instance,physical,None,vs,fragment,key)?;
         raster.reset_draw_pool()?;
-        let (pipeline,layout,set)=raster.draw_snapshot(key,root_buffer.handle,0,64,64)?;
+        let (pipeline,layout,set,set_index)=raster.draw_snapshot(key,root_buffer.handle,0,64,64)?;
         let words:[f32;16]=[-1.,-1.,z,1.,3.,-1.,z,1.,-1.,3.,z,1.,1.,0.,0.,1.];
         unsafe{
             let ptr=d.map_memory(root_buffer.memory,0,64,vk::MemoryMapFlags::empty())?;
@@ -2362,7 +2371,7 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
             d.cmd_end_rendering(cb);
         }
         global_barrier(d,cb);
-        RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,3,0,true);
+        RetailRaster::record_draw(d,cb,view,width,height,pipeline,layout,set,set_index,3,0,true);
         let to_copy=[vk::ImageMemoryBarrier2::default().src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
             .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE).dst_stage_mask(vk::PipelineStageFlags2::COPY)
             .dst_access_mask(vk::AccessFlags2::TRANSFER_READ).old_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
@@ -2391,6 +2400,7 @@ pub(crate) fn qualify_general_raster(instance:&Instance,physical:vk::PhysicalDev
         }
         println!("V07 GENERAL_RASTER_DRAW PASS case={index} family={family_index} mask={} clip={} blend={} pixels=64",key.mask,key.depth_clip,key.blend.is_some());
     }
+    println!("V07 GENERAL_RASTER_BINDINGS set={} binding={}",families[0].set_index,families[0].register);
     println!("V07 GENERAL_RASTER CONTROL PASS families=2 draws=7 pixels=448");
     Ok(())
 }
