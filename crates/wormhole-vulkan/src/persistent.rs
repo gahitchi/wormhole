@@ -5780,7 +5780,7 @@ mod native_graphics_heap_controls{
     #[test]
     #[ignore="requires Vulkan 1.3, validation and glslc"]
     fn graphics_heap_native_vulkan(){
-        let mut context=crate::host::Context::session(32).unwrap();
+        let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
             crate::gpu::qualify_graphics_heap_native(&s.instance,s.physical,&s.device,s.family,s.queue)
                 .map_err(|why|{eprintln!("graphics heap native control: {why}");super::Error::Backend})
@@ -5796,7 +5796,7 @@ mod aperture_pointer_tests{
     #[ignore="requires Vulkan, buffer device address and a configured GPU arena"]
     fn graphics_physical_table_vulkan(){
         use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
-        let mut context=crate::host::Context::session(32).unwrap();
+        let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
             let buffer=s.committed_create(256)?;
             let image=s.image_create_with_usage(4,4,28,0,None)?;
