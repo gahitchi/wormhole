@@ -2750,16 +2750,21 @@ impl Store{
     // Typeless depth resources use the matching native depth attachment format.
     // This does not authorize typeless reinterpretation or plane sampling.
     fn depth_format(dxgi:u32)->Option<(vk::Format,u64)>{
-        match dxgi{19|20=>Some((vk::Format::D32_SFLOAT_S8_UINT,8)),
-            39|40=>Some((vk::Format::D32_SFLOAT,4)),
-            44|45=>Some((vk::Format::D24_UNORM_S8_UINT,4)),
-            53|55=>Some((vk::Format::D16_UNORM,2)),_=>None}
+        use crate::frontend_depth::DepthFamily::*;
+        let family=crate::frontend_depth::DepthFamily::from_dxgi(dxgi)?;
+        let format=match family{D32S8=>vk::Format::D32_SFLOAT_S8_UINT,D32=>vk::Format::D32_SFLOAT,
+            D24S8=>vk::Format::D24_UNORM_S8_UINT,D16=>vk::Format::D16_UNORM};
+        Some((format,family.attachment_bytes()))
     }
     fn depth_aspects(format:vk::Format)->vk::ImageAspectFlags{
         match format{vk::Format::D32_SFLOAT_S8_UINT|vk::Format::D24_UNORM_S8_UINT=>vk::ImageAspectFlags::DEPTH|vk::ImageAspectFlags::STENCIL,
             vk::Format::D32_SFLOAT|vk::Format::D16_UNORM=>vk::ImageAspectFlags::DEPTH,_=>vk::ImageAspectFlags::COLOR}
     }
     fn image_spec_dim(&self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,metadata_only:bool,samples:u32)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        self.image_spec_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,metadata_only,samples,false)
+    }
+    fn image_spec_dim_with_depth_transfer(&self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,metadata_only:bool,samples:u32,depth_transfer:bool)->Result<(vk::ImageCreateInfo<'static>,u64)>{
+        if depth_transfer&&(dimension!=Plane||samples!=1||!matches!(flags,Some(2)|Some(10))){return Err(Error::Invalid);}
         let volume=dimension==Volume;
         let line=dimension.is_line();
         let mips=dimension.mips();
@@ -2778,6 +2783,10 @@ impl Store{
             let mut usage=vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
             let mut features=vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT;
             if flags==Some(2){usage|=vk::ImageUsageFlags::SAMPLED;features|=vk::FormatFeatureFlags::SAMPLED_IMAGE;}
+            if depth_transfer{
+                usage|=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
+                features|=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
+            }
             let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)};
             if !props.optimal_tiling_features.contains(features){return Err(Error::Invalid);}
             let limits=unsafe{self.instance.get_physical_device_image_format_properties(self.physical,format,vk::ImageType::TYPE_2D,vk::ImageTiling::OPTIMAL,usage,vk::ImageCreateFlags::empty())}?;
@@ -3112,8 +3121,11 @@ impl Store{
         self.image_create_dim(width,height,1,Plane,dxgi,flags,place,small,1,0)
     }
     fn image_create_dim(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64)->Result<u64>{
+        self.image_create_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,place,small,samples,msaa_alignment,false)
+    }
+    fn image_create_dim_with_depth_transfer(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64,depth_transfer:bool)->Result<u64>{
         let volume=dimension==Volume;
-        let (info,texel)=self.image_spec_dim(width,height,depth,dimension,dxgi,flags,false,samples)?;
+        let (info,texel)=self.image_spec_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,false,samples,depth_transfer)?;
         let packed_storage=dxgi==86&&info.format==vk::Format::R16_UINT;
         let format=if packed_storage{vk::Format::A1R5G5B5_UNORM_PACK16}else{info.format};
         let logical=(0..dimension.mips()).map(|m|u64::from((width>>m).max(1))*u64::from(if dimension.is_mip_plane(){(height>>m).max(1)}else{height})*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
@@ -4031,6 +4043,51 @@ impl Store{
             transition(vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
         })?;
         self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;
+        Ok(())
+    }
+    /// Internal native full-aspect transfer. No guest flag admission. The
+    /// caller owns the buffer representation and must serialize shader writes
+    /// with these transfers. Never interpret its bytes as an Xbox XG layout.
+    #[allow(dead_code)]
+    fn depth_plane_transfer(&mut self,id:u64,dxgi:u32,buffer:u64,upload:bool)->Result<()>{
+        use crate::frontend_depth::{DepthFamily,TransferLayout};
+        self.drain()?;
+        let family=DepthFamily::from_dxgi(dxgi).ok_or(Error::Invalid)?;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        let (format,_)=Self::depth_format(dxgi).ok_or(Error::Invalid)?;
+        if img.format!=format||img.dimension!=Plane||img.depth!=1||img.samples!=1||
+            !img.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST)||
+            (!upload&&!img.initialized){return Err(Error::Invalid);}
+        let plan=TransferLayout::new(family,img.width,img.height).ok_or(Error::Invalid)?;
+        let (image,width,height,old)=(img.handle,img.width,img.height,img.initialized);
+        let aspects=Self::depth_aspects(format);
+        let (buf,offset)=self.transfer_range(buffer,0,plan.total)?;
+        if offset%4!=0{return Err(Error::Invalid);}
+        let region=|p:crate::frontend_depth::Plane,aspect|{
+            vk::BufferImageCopy::default().buffer_offset(offset+p.offset)
+                .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(aspect).layer_count(1))
+                .image_extent(vk::Extent3D{width,height,depth:1})
+        };
+        let mut regions=vec![region(plan.depth,vk::ImageAspectFlags::DEPTH)];
+        if let Some(stencil)=plan.stencil{regions.push(region(stencil,vk::ImageAspectFlags::STENCIL));}
+        let layout=if upload{vk::ImageLayout::TRANSFER_DST_OPTIMAL}else{vk::ImageLayout::TRANSFER_SRC_OPTIMAL};
+        self.submit(|d,cb|{
+            let transition=|from,to|{
+                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range().aspect_mask(aspects))
+                    .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(if from==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::ALL_COMMANDS})
+                    .src_access_mask(if from==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+            };
+            transition(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},layout);
+            unsafe{
+                if upload{d.cmd_copy_buffer_to_image(cb,buf,image,layout,&regions);}
+                else{d.cmd_copy_image_to_buffer(cb,image,layout,buf,&regions);}
+            }
+            transition(layout,vk::ImageLayout::GENERAL);
+        })?;
+        if upload{self.images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
         Ok(())
     }
     // Retired families remain reusable until pressure, but cannot accumulate
@@ -6901,5 +6958,64 @@ void main(){
         assert!(checked_aperture_offset(65536,0,1024,0,0,262144,4).is_err());
         assert!(checked_aperture_offset(65536,0,1024,0,4,262144,3).is_err());
         assert!(checked_aperture_offset(u64::from(u32::MAX)-3,0,8,0,8,u64::MAX,4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod depth_plane_transfer_controls{
+    use super::*;
+    use crate::frontend_depth::{DepthFamily,TransferLayout};
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn depth_plane_roundtrip_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let (width,height)=(17,9);
+            let mut cases=0;
+            for dxgi in [19,39,44,53]{
+                let family=DepthFamily::from_dxgi(dxgi).unwrap();
+                let plan=TransferLayout::new(family,width,height).unwrap();
+                let image=s.image_create_dim_with_depth_transfer(width,height,1,Plane,dxgi,Some(2),None,false,1,0,true)?;
+                let backing=s.create(plan.total)?;
+                let too_short=s.create(4)?;
+                assert!(s.depth_plane_transfer(image,dxgi,backing,false).is_err());
+                assert!(s.depth_plane_transfer(image,dxgi,too_short,true).is_err());
+                s.destroy(too_short)?;
+                let stencil=if family.has_stencil(){0x5a}else{0};
+                s.retail_depth_clear(image,1.0,stencil)?;
+                s.write(backing,0,&vec![0xa5;plan.total as usize])?;
+                s.depth_plane_transfer(image,dxgi,backing,false)?;
+                let first=s.read(backing,0,plan.total as usize)?;
+                for pixel in first[..plan.depth.bytes as usize].chunks_exact(family.depth_bytes() as usize){
+                    match family{
+                        DepthFamily::D16=>assert_eq!(pixel,&[255,255]),
+                        DepthFamily::D24S8=>assert_eq!(u32::from_le_bytes(pixel.try_into().unwrap())&0xffffff,0xffffff),
+                        _=>assert_eq!(pixel,&1.0f32.to_le_bytes()),
+                    }
+                }
+                if let Some(q)=plan.stencil{assert!(first[q.offset as usize..(q.offset+q.bytes) as usize].iter().all(|&b|b==0x5a));}
+                let mut next=vec![0xa5;plan.total as usize];
+                next[..plan.depth.bytes as usize].fill(0);
+                if let Some(q)=plan.stencil{next[q.offset as usize..(q.offset+q.bytes) as usize].fill(0xc3);}
+                s.write(backing,0,&next)?;
+                s.depth_plane_transfer(image,dxgi,backing,true)?;
+                s.write(backing,0,&vec![0xa5;plan.total as usize])?;
+                s.depth_plane_transfer(image,dxgi,backing,false)?;
+                let got=s.read(backing,0,plan.total as usize)?;
+                for pixel in got[..plan.depth.bytes as usize].chunks_exact(family.depth_bytes() as usize){
+                    if family==DepthFamily::D24S8{assert_eq!(u32::from_le_bytes(pixel.try_into().unwrap())&0xffffff,0);}
+                    else{assert!(pixel.iter().all(|&b|b==0));}
+                }
+                if let Some(q)=plan.stencil{
+                    assert!(got[q.offset as usize..(q.offset+q.bytes) as usize].iter().all(|&b|b==0xc3));
+                    assert!(got[(q.offset+q.bytes) as usize..].iter().all(|&b|b==0xa5));
+                }
+                s.destroy(backing)?;s.image_destroy(image)?;cases+=1;
+            }
+            assert_eq!(cases,4);
+            println!("V07 DEPTH_PLANE_ROUNDTRIP PASS families=4 directions=2 pixels=612");
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
     }
 }

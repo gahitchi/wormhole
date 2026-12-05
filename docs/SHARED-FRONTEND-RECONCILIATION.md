@@ -114,3 +114,22 @@ authorized inputs and explicit initialization permission. First ordered
 descriptor observation, actual executable draw/readback, presentation and
 interactive gameplay are separate gates; a diagnostic stop is not a pass.
 Upstream reference source remains unavailable and no source import is made.
+
+## Native depth/storage transfer foundation
+
+The integrated physical run reported all candidate hardware controls passing,
+11,153 diagnostic PSOs and a stop before an executable draw. The remaining
+allocation request has depth format 19 and flags 0x80300006. Combined depth
+and stencil formats lack storage-image support in the supplied device dump.
+Do not treat the raw flags as an ordinary attachment or fabricate success.
+
+The native backend now shares the four depth families with a checked
+per-aspect buffer layout and implements ordered two-way aspect transfers
+for explicitly transfer-enabled internal single-sample depth images. Native
+image creation verifies physical transfer features and retains real memory
+accounting. Existing guest admission, allocation and image usage are unchanged.
+The software GPU test covers all four families, two directions, padding,
+uninitialized reads, short buffers and exact depth/stencil data. The internal
+buffer representation is not the Xbox XG layout. Shader-side view/plane
+semantics, GPU storage writes, ownership tracking and raw flag meaning
+remain unqualified; no new title allocation is admitted.

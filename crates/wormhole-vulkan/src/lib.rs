@@ -30,6 +30,7 @@ pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
 pub mod frontend_resource;
+pub mod frontend_depth;
 pub mod retail_descriptor;
 pub mod retail_vk_descriptor;
 pub mod commands;
