@@ -82,6 +82,11 @@ def stage_info(module):
 def semantic_map(original, module):
     info=stage_info(module)
     require(info["model"]==0 and not info["missing_locations"],"vertex input reflection")
+    # No semantic identity is needed if the translated entry has no user
+    # input locations. WHPSO2 explicitly records that zero-location fact;
+    # the native package loader independently reflects the exact module.
+    if not info["inputs"]:
+        return struct.pack("<I",0)
     names=signature(original)
     rows=[]
     for var,loc in sorted(info["inputs"].items(),key=lambda x:x[1]):

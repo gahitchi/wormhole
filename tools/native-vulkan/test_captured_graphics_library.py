@@ -2,7 +2,8 @@
 import struct
 import unittest
 from unittest.mock import patch
-from prepare_captured_graphics_library import choose,pack
+from prepare_captured_graphics_library import choose,pack,combined_graphics_records,sha
+from replay_title_pipelines import MAGIC
 from captured_graphics_abi import unpack_package,stage_info,pack_semantic,semantic_map
 
 class LibraryTests(unittest.TestCase):
@@ -30,6 +31,27 @@ class LibraryTests(unittest.TestCase):
             m=semantic_map(b"x",struct.pack("<"+"I"*len(w),*w))
             self.assertEqual(struct.unpack_from("<4I",m),(1,4,2,8))
             self.assertEqual(m[16:24],b"POSITION")
+    def test_guest_profiles_are_replayed_and_deduplicated(self):
+        pair=("r","v","p")
+        def rec(body,mask=50):
+            return (sha(MAGIC+struct.pack("<3I",mask,112,len(body))+body),mask,112,body)
+        host=rec(b"ordinary")
+        guest=[(sha(b"ordinary"),b"ordinary",pair),(sha(b"guest-only"),b"guest-only",pair)]
+        merged,added=combined_graphics_records([(host,pair)],guest)
+        self.assertEqual((len(merged),added),(2,1))
+        self.assertEqual(merged[1],(rec(b"guest-only"),pair))
+        with self.assertRaises(RuntimeError):
+            combined_graphics_records([(host,pair),(rec(b"other",18),pair)],guest)
+        with self.assertRaises(RuntimeError):
+            combined_graphics_records([(host,pair)],[("invalid",b"guest-only",pair)])
+    def test_explicit_zero_input_map(self):
+        w=[0x07230203,0x00010300,0,8,0,(5<<16)|15,0,1,0x6e69616d,0]
+        with patch("captured_graphics_abi.signature",side_effect=RuntimeError("no named signature")):
+            self.assertEqual(semantic_map(b"x",struct.pack("<"+"I"*len(w),*w)),b"\x00"*4)
+        w[5]=(6<<16)|15
+        w.extend([3,(4<<16)|59,2,3,1])
+        with self.assertRaises(RuntimeError):
+            semantic_map(b"x",struct.pack("<"+"I"*len(w),*w))
     def test_push_constants_classification(self):
         # Structural parser fixture, not executable SPIR-V.
         w=[0x07230203,0x00010300,0,8,0,(5<<16)|15,0,1,0x6e69616d,0,(4<<16)|59,2,3,9]

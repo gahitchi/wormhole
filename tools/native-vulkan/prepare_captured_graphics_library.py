@@ -13,7 +13,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
-from replay_title_pipelines import load, replay, require, shader_parts
+from replay_title_pipelines import MAGIC, load, replay, require, shader_parts
 from qualify_title_shader_corpus import chunks, explicit_wave
 from captured_graphics_abi import unpack_package,stage_info,semantic_map,pack_semantic
 
@@ -61,6 +61,37 @@ def manifest_candidates(path, needed):
         if subprocess.run(["spirv-val","--target-env","vulkan1.3",str(module)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
             continue
         yield key,dict(row,module=str(module))
+
+def combined_graphics_records(records, guest_records):
+    """Replay complete normalized guest-only profiles through the actual RPC.
+    A guest capture has no session mask. Use the independently captured
+    graphics session mask only if unique; never manufacture a feature mask.
+    Deduplicate by the exact WHPC wire, not by shader identity.
+    """
+    seen=set()
+    merged=[]
+    for rec,ids in records:
+        if rec[0] not in seen:
+            merged.append((rec,ids))
+            seen.add(rec[0])
+    if not guest_records:
+        return merged,0
+    masks={rec[1] for rec,_ in records if rec[2]==112}
+    if not masks:
+        masks={rec[1] for rec,_ in records}
+    require(len(masks)==1,"guest profile replay requires one observed graphics session mask")
+    mask=next(iter(masks))
+    require(mask&2 and not mask&~63,"guest profile replay graphics session mask")
+    added=0
+    for digest,body,ids in guest_records:
+        require(digest==sha(body),"guest profile identity mismatch")
+        rec_id=sha(MAGIC+struct.pack("<3I",mask,112,len(body))+body)
+        if rec_id in seen:
+            continue
+        merged.append(((rec_id,mask,112,body),ids))
+        seen.add(rec_id)
+        added+=1
+    return merged,added
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -122,6 +153,8 @@ def main():
             originals["vs",ids[1]]=originals_pair[1];originals["ps",ids[2]]=originals_pair[2]
             guest_records.append((sha(body),body,ids))
     require(records and len(pairs)<=512,"graphics pair bounds")
+    replay_records,guest_only_requests=combined_graphics_records(records,guest_records)
+    require(len(replay_records)<=4608,"combined graphics request bounds")
     tr=a.translations.resolve(strict=True)
     reuse=json.loads(bounded(tr/"reuse.json",4*LIMIT))
     manifests=set()
@@ -199,7 +232,8 @@ def main():
             variants_existing[ids].setdefault(sha(data),data)
     # Reuse the production RPC creation path on the exact captured requests.
     # No shader substitution, title process, draws, presentation or guessed
-    # input semantics. WHPSO1 has no named vertex-input map.
+    # input semantics. WHPSO1 has no named vertex-input map. Complete guest
+    # profiles are replayed with the independently observed session mask.
     for k in list(os.environ):
         if k.startswith("WORMHOLE_NATIVE_") or k in ("WORMHOLE_REQUIRE_DEVICE_ID","WORMHOLE_REQUIRE_CPU_DEVICE","VK_DRIVER_FILES","VK_ICD_FILENAMES","VK_INSTANCE_LAYERS"):
             os.environ.pop(k,None)
@@ -225,7 +259,7 @@ def main():
     # Choose the retained exact package by actual creation receipts, not by
     # candidate age or hash ordering. Preserve previously successful states.
     groups=defaultdict(list)
-    for rec,ids in records:
+    for rec,ids in replay_records:
         if rec[0] in seen:continue
         seen.add(rec[0]);groups[ids].append(rec)
     for ids,requests in groups.items():
@@ -292,7 +326,7 @@ def main():
     for row in results:print(json.dumps(row,separators=(",",":")),flush=True)
     summary=dict(scope="private_exact_graphics_candidate_library",captured_graphics_requests=len(records),unique_pairs=len(pairs),unique_stages=len(originals),
         stage_selection=dict(Counter(reason for _,reason in selection.values())),packages=len(packages),
-        outcomes=dict(Counter(r["outcome"] for r in results)),guest_complete_profiles=len(guest_records),
+        outcomes=dict(Counter(r["outcome"] for r in results)),guest_complete_profiles=len(guest_records),guest_only_replayed_requests=guest_only_requests,
         existing_packages_scanned=scanned,split_profiles=dict(Counter(r["outcome"] for r in split_rows)),
         split_arguments=dict(Counter(str(r["structural_pass"]) for r in argument_rows)),
         host_sha256=a.host_sha256,device=a.require_device,
