@@ -51,3 +51,58 @@ mod tests{
         assert_eq!(TransferLayout::new(DepthFamily::D32S8,2560,1440).unwrap().total,18432000);
     }
 }
+
+/// Authority for a complete, single-sample depth/stencil representation.
+/// Partial aspect writes must first preserve the other aspect. Operations
+/// using this state complete synchronously; it is not a timeline semaphore.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Authority { Empty, Attachment, Storage, Both, Poisoned }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Representation { Attachment, Storage }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Transfer { None, ToAttachment, ToStorage }
+impl Authority {
+    pub fn prepare(self,target:Representation)->Option<Transfer>{
+        use Authority::*;
+        match (self,target){
+            (Empty|Poisoned,_)=>Option::None,
+            (Attachment,Representation::Storage)=>Some(Transfer::ToStorage),
+            (Storage,Representation::Attachment)=>Some(Transfer::ToAttachment),
+            _=>Some(Transfer::None),
+        }
+    }
+    /// Call only after a successful complete transfer or full write.
+    pub fn transferred(self,transfer:Transfer)->Option<Self>{
+        match (self,transfer){
+            (Self::Attachment,Transfer::ToStorage)|(Self::Storage,Transfer::ToAttachment)=>Some(Self::Both),
+            (Self::Attachment|Self::Storage|Self::Both,Transfer::None)=>Some(self),
+            _=>None,
+        }
+    }
+    pub fn written(self,target:Representation)->Option<Self>{
+        if self==Self::Poisoned{return None;}
+        Some(match target{Representation::Attachment=>Self::Attachment,Representation::Storage=>Self::Storage})
+    }
+}
+#[cfg(test)]
+mod authority_tests {
+    use super::*;
+    #[test]fn complete_transfer_and_write_transitions(){
+        use Authority::*;use Representation as R;
+        for bad in [Empty,Poisoned]{
+            assert_eq!(bad.prepare(R::Attachment),None);
+            assert_eq!(bad.prepare(R::Storage),None);
+            assert_eq!(bad.transferred(Transfer::None),None);
+        }
+        assert_eq!(Poisoned.written(R::Storage),None);
+        let a=Empty.written(R::Attachment).unwrap();
+        assert_eq!(a.prepare(R::Storage),Some(Transfer::ToStorage));
+        assert_eq!(a.transferred(Transfer::ToAttachment),None);
+        let both=a.transferred(Transfer::ToStorage).unwrap();
+        assert_eq!(both.prepare(R::Storage),Some(Transfer::None));
+        assert_eq!(both.prepare(R::Attachment),Some(Transfer::None));
+        let b=both.written(R::Storage).unwrap();
+        assert_eq!(b.prepare(R::Attachment),Some(Transfer::ToAttachment));
+        assert_eq!(b.transferred(Transfer::ToAttachment),Some(Both));
+    }
+}

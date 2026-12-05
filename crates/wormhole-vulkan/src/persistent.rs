@@ -7019,3 +7019,144 @@ mod depth_plane_transfer_controls{
         context.close().unwrap();
     }
 }
+
+// Owns both native allocations under the exclusive Store borrow. No native
+// handle escapes this boundary; a failure after an attempted write poisons
+// the pair rather than publishing a potentially stale representation.
+// Guest resource and shader descriptor integration are separate work.
+#[allow(dead_code)]
+struct DepthStorage<'a>{
+    store:&'a mut Store,
+    image:Option<u64>,
+    backing:Option<u64>,
+    format:u32,
+    layout:crate::frontend_depth::TransferLayout,
+    authority:crate::frontend_depth::Authority,
+    transfers:u64,
+}
+#[allow(dead_code)]
+impl<'a> DepthStorage<'a>{
+    fn create(store:&'a mut Store,width:u32,height:u32,format:u32)->Result<Self>{
+        use crate::frontend_depth::{Authority,DepthFamily,TransferLayout};
+        let family=DepthFamily::from_dxgi(format).ok_or(Error::Invalid)?;
+        let layout=TransferLayout::new(family,width,height).ok_or(Error::Invalid)?;
+        let image=store.image_create_dim_with_depth_transfer(width,height,1,Plane,format,Some(2),None,false,1,0,true)?;
+        let backing=match store.create(layout.total){
+            Ok(id)=>id,
+            Err(e)=>{store.image_destroy(image)?;return Err(e);}
+        };
+        Ok(Self{store,image:Some(image),backing:Some(backing),format,layout,
+            authority:Authority::Empty,transfers:0})
+    }
+    fn synchronize(&mut self,target:crate::frontend_depth::Representation)->Result<()>{
+        use crate::frontend_depth::{Authority,Transfer};
+        let transfer=self.authority.prepare(target).ok_or(Error::Invalid)?;
+        if transfer==Transfer::None{return Ok(());}
+        let next=self.authority.transferred(transfer).ok_or(Error::Invalid)?;
+        let count=self.transfers.checked_add(1).ok_or(Error::Limit)?;
+        let image=self.image.ok_or(Error::Invalid)?;
+        let backing=self.backing.ok_or(Error::Invalid)?;
+        self.authority=Authority::Poisoned;
+        self.store.depth_plane_transfer(image,self.format,backing,transfer==Transfer::ToAttachment)?;
+        self.authority=next;self.transfers=count;Ok(())
+    }
+    fn clear(&mut self,depth:f32,stencil:u32)->Result<()>{
+        use crate::frontend_depth::{Authority,Representation};
+        let next=self.authority.written(Representation::Attachment).ok_or(Error::Invalid)?;
+        let image=self.image.ok_or(Error::Invalid)?;
+        self.authority=Authority::Poisoned;
+        self.store.retail_depth_clear(image,depth,stencil)?;
+        self.authority=next;Ok(())
+    }
+    /// Full zero is a valid depth/stencil value for all supported families.
+    /// GPU transfer write, not proof of guest shader storage semantics.
+    fn zero_storage_gpu(&mut self)->Result<()>{
+        use crate::frontend_depth::{Authority,Representation};
+        let next=self.authority.written(Representation::Storage).ok_or(Error::Invalid)?;
+        let backing=self.backing.ok_or(Error::Invalid)?;
+        self.authority=Authority::Poisoned;
+        self.store.fill(backing,0,self.layout.total,0)?;
+        self.authority=next;Ok(())
+    }
+    fn read_storage(&mut self)->Result<Vec<u8>>{
+        self.synchronize(crate::frontend_depth::Representation::Storage)?;
+        self.store.read(self.backing.ok_or(Error::Invalid)?,0,self.layout.total as usize)
+    }
+    fn close(mut self)->Result<()>{
+        self.store.drain()?;
+        if let Some(id)=self.image{self.store.image_destroy(id)?;self.image=None;}
+        if let Some(id)=self.backing{self.store.destroy(id)?;self.backing=None;}
+        Ok(())
+    }
+}
+impl Drop for DepthStorage<'_>{
+    fn drop(&mut self){
+        // Failure-safe fallback: never destroy while GPU work is pending.
+        // Store retains any unreleased allocation until its own teardown.
+        if self.store.drain().is_err(){return;}
+        if let Some(id)=self.image.take(){let _=self.store.image_destroy(id);}
+        if let Some(id)=self.backing.take(){let _=self.store.destroy(id);}
+    }
+}
+
+#[cfg(test)]
+mod depth_storage_coherence_controls{
+    use super::*;
+    use crate::frontend_depth::{Authority,Representation,DepthFamily};
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn depth_storage_coherence_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let mut cases=0;
+            for format in [19,39,44,53]{
+                let family=DepthFamily::from_dxgi(format).unwrap();
+                let mut pair=DepthStorage::create(s,17,9,format)?;
+                assert!(pair.read_storage().is_err());
+                assert_eq!(pair.authority,Authority::Empty);
+                pair.clear(1.0,if family.has_stencil(){0x5a}else{0})?;
+                let initial=pair.read_storage()?;
+                assert_eq!(pair.authority,Authority::Both);
+                assert_eq!(pair.read_storage()?,initial);
+                assert_eq!(pair.transfers,1);
+                pair.zero_storage_gpu()?;
+                assert_eq!(pair.authority,Authority::Storage);
+                assert!(pair.read_storage()?.iter().all(|&b|b==0));
+                pair.synchronize(Representation::Attachment)?;
+                pair.synchronize(Representation::Attachment)?;
+                assert_eq!(pair.transfers,2);
+                // Independent buffer receives attachment data after import.
+                // Do not mistake a cached storage read for an actual readback.
+                let check=pair.store.create(pair.layout.total)?;
+                pair.store.write(check,0,&vec![0xa5;pair.layout.total as usize])?;
+                pair.store.depth_plane_transfer(pair.image.unwrap(),format,check,false)?;
+                let pixels=pair.store.read(check,0,pair.layout.total as usize)?;
+                for pixel in pixels[..pair.layout.depth.bytes as usize].chunks_exact(family.depth_bytes() as usize){
+                    if family==DepthFamily::D24S8{assert_eq!(u32::from_le_bytes(pixel.try_into().unwrap())&0xffffff,0);}
+                    else{assert!(pixel.iter().all(|&b|b==0));}
+                }
+                if let Some(p)=pair.layout.stencil{assert!(pixels[p.offset as usize..(p.offset+p.bytes) as usize].iter().all(|&b|b==0));}
+                pair.store.destroy(check)?;
+                pair.clear(1.0,if family.has_stencil(){0x5a}else{0})?;
+                let again=pair.read_storage()?;
+                // Compare exact pixel payloads, excluding D24 unused bits
+                // and alignment padding that have no defined pixel value.
+                if family==DepthFamily::D24S8{
+                    for (a,b) in initial[..pair.layout.depth.bytes as usize].chunks_exact(4)
+                        .zip(again[..pair.layout.depth.bytes as usize].chunks_exact(4)){
+                        assert_eq!(a[..3],b[..3]);
+                    }
+                }else{assert_eq!(initial[..pair.layout.depth.bytes as usize],again[..pair.layout.depth.bytes as usize]);}
+                if let Some(p)=pair.layout.stencil{assert_eq!(initial[p.offset as usize..(p.offset+p.bytes) as usize],again[p.offset as usize..(p.offset+p.bytes) as usize]);}
+                assert_eq!(pair.transfers,3);
+                pair.close()?;
+                s.audit_memory_accounting()?;
+                cases+=1;
+            }
+            assert_eq!(cases,4);
+            println!("V07 DEPTH_STORAGE_COHERENCE PASS families=4 transfers=12 gpu_zero=4 cached_reads=4");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+}

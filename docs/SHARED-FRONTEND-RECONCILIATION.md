@@ -133,3 +133,16 @@ uninitialized reads, short buffers and exact depth/stencil data. The internal
 buffer representation is not the Xbox XG layout. Shader-side view/plane
 semantics, GPU storage writes, ownership tracking and raw flag meaning
 remain unqualified; no new title allocation is admitted.
+
+## Synchronous depth/storage ownership
+
+An internal owning pair now reserves attachment and buffer backing through the
+existing native allocators, rolls back a failed second allocation, tracks
+which representation is authoritative, skips redundant copies, and marks
+failed attempted writes/transfers poisoned. The exclusive Store borrow keeps
+handles internal; close drains and retires both allocations. The new GPU
+control checks attachment clear, GPU buffer zero, actual independent
+attachment readback, repeat clear and three coherence transfers per family.
+This deliberately does not admit raw flags, guest resource creation, shader
+UAV access or asynchronous ownership. It is an executable native control,
+not a claim of retail draw or gameplay qualification.

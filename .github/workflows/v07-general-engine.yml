@@ -107,6 +107,9 @@ jobs:
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib depth_plane_roundtrip_vulkan -- --ignored --nocapture | tee /tmp/wh-depth-plane.log
           grep -Fx 'V07 DEPTH_PLANE_ROUNDTRIP PASS families=4 directions=2 pixels=612' /tmp/wh-depth-plane.log
           ! grep -F 'Vulkan validation ERROR' /tmp/wh-depth-plane.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib depth_storage_coherence_vulkan -- --ignored --nocapture | tee /tmp/wh-depth-storage.log
+          grep -Fx 'V07 DEPTH_STORAGE_COHERENCE PASS families=4 transfers=12 gpu_zero=4 cached_reads=4' /tmp/wh-depth-storage.log
+          ! grep -F 'Vulkan validation ERROR' /tmp/wh-depth-storage.log
           grep -E '^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=[0-9]+ unsupported=[0-9]+ pixels=[0-9]+ exact_r32=1$' /tmp/wh-integer-attachment.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_microtile_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-microtile.log
           grep -Fx "V07 MICROTILE_TRANSFER_CONTROL PASS width=1280 height=720 bytes=3686400" /tmp/wh-microtile.log
