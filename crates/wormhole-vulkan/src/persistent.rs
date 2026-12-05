@@ -3656,7 +3656,7 @@ impl Store{
         // Validate guest state before creating a native family; invalid
         // layouts are nonfatal input errors, not driver/session failures.
         let props=unsafe{self.instance.get_physical_device_properties(self.physical)};
-        crate::vertex_input::Layout::new(&spec.bindings,&spec.attributes,&props.limits,|format|
+        crate::vertex_input::Layout::from_spec(&spec,&props.limits,|format|
             unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))
             .map_err(|_|Error::Invalid)?;
         let mut request=Vec::new();

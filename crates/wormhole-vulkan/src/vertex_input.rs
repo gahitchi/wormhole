@@ -183,7 +183,7 @@ fn semantic_name(field:&[u8],len:usize)->Result<String>{
     Ok(name)
 }
 #[derive(Clone,Debug,Default,Eq,PartialEq)]
-pub(crate) struct SemanticMap(pub(crate) BTreeMap<(String,u32),u32>);
+pub(crate) struct SemanticMap(pub(crate) BTreeMap<(String,u32),u32>, bool);
 impl SemanticMap{
     /// WHPSO2 trusted translator metadata. Header count, then 76-byte
     /// records: translated location, semantic index, name length, name[64].
@@ -200,7 +200,7 @@ impl SemanticMap{
                 return Err("duplicate vertex semantic or location".into());
             }
         }
-        Ok(Self(map))
+        Ok(Self(map,true))
     }
     pub(crate) fn retained_bytes(&self)->usize{
         // Conservative bound including tree nodes and String allocations.
@@ -238,10 +238,12 @@ impl NamedSpec{
         Ok(Self{topology,bindings,attributes})
     }
     pub(crate) fn resolve(&self,map:&SemanticMap)->Result<Spec>{
-        // An empty map is not compiler evidence. WHPSO1 must not silently
-        // discard all guest input elements. Nonempty WHPSO2 maps are
-        // independently checked against the exact translated VS on load.
-        if map.0.is_empty()||self.attributes.len()<map.0.len(){return Err("named input count differs from translated shader".into());}
+        // A missing map (WHPSO1) is not evidence that the shader has no
+        // vertex inputs. An explicit empty WHPSO2 map is different: its
+        // locations are independently checked against the translated VS.
+        // Preserve the topology and declared slots even when all attributes
+        // have been eliminated by a validated translation.
+        if (map.0.is_empty()&&!map.1)||self.attributes.len()<map.0.len(){return Err("named input count differs from translated shader".into());}
         let mut attributes=Vec::with_capacity(map.0.len());
         let mut locations=std::collections::BTreeSet::new();
         let mut previous_end=BTreeMap::<u32,u32>::new();
@@ -350,7 +352,7 @@ mod tests{
         assert!(Layout::new(&too_small.bindings,&too_small.attributes,&limits(),|_|true).is_err());
     }
     #[test]fn named_layout_resolves_identity_not_order(){
-        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),7),(("TEXCOORD".to_string(),12),2)]));
+        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),7),(("TEXCOORD".to_string(),12),2)]),true);
         let named=NamedSpec{topology:4,bindings:vec![Binding{slot:0,stride:16,per_instance:false}],
             attributes:vec![NamedAttribute{name:"POSITION".into(),index:0,slot:0,offset:0,dxgi:16},
                 NamedAttribute{name:"TEXCOORD".into(),index:12,slot:0,offset:u32::MAX,dxgi:16}]};
@@ -367,7 +369,7 @@ mod tests{
         wire[79]=1;assert!(SemanticMap::decode(&wire).is_err());
     }
     #[test]fn named_layout_retains_append_and_unused_slots(){
-        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),2)]));
+        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),2)]),true);
         let named=NamedSpec{topology:4,bindings:vec![Binding{slot:0,stride:16,per_instance:false},Binding{slot:7,stride:4,per_instance:true}],
             attributes:vec![NamedAttribute{name:"UNUSED".into(),index:0,slot:0,offset:0,dxgi:16},
                 NamedAttribute{name:"POSITION".into(),index:0,slot:0,offset:u32::MAX,dxgi:16},
@@ -382,8 +384,25 @@ mod tests{
         assert_eq!(layout.ranges(&views,draw).unwrap(),BTreeMap::from([(0,(0,32))]));
         assert!(layout.ranges(&views[..1],draw).is_err());
         assert!(layout.ranges(&[views[0],views[0]],draw).is_err());
+        // Draw-time specialization must retain unused guest slots while
+        // only constructing Vulkan descriptions for reflected locations.
+        let specialized=spec.specialize(&encode(&[5,2,0,24,7,8])).unwrap();
+        assert_eq!(specialized.topology,5);
+        assert!(Layout::new(&specialized.bindings,&specialized.attributes,&limits(),|_|true).is_err());
+        let lowered=Layout::from_spec(&specialized,&limits(),|_|true).unwrap();
+        assert_eq!(lowered.bindings.len(),1);
+        assert_eq!(lowered.attributes.len(),1);
+        // Missing metadata is rejected, even though a corroborated
+        // explicit zero-location map is legal.
         assert!(named.resolve(&SemanticMap::default()).is_err());
-        let absent=SemanticMap(BTreeMap::from([(("MISSING".to_string(),0),2)]));
+        let empty=SemanticMap::decode(&0u32.to_le_bytes()).unwrap();
+        let zero=named.resolve(&empty).unwrap();
+        assert_eq!(zero.bindings,named.bindings);
+        assert!(zero.attributes.is_empty());
+        let zero_layout=Layout::from_spec(&zero,&limits(),|_|true).unwrap();
+        assert!(zero_layout.bindings.is_empty()&&zero_layout.attributes.is_empty());
+        assert!(zero_layout.ranges(&views,draw).unwrap().is_empty());
+        let absent=SemanticMap(BTreeMap::from([(("MISSING".to_string(),0),2)]),true);
         assert!(named.resolve(&absent).is_err());
     }
     #[test]fn index_bounds_checked(){
