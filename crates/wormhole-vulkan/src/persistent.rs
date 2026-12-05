@@ -6829,7 +6829,7 @@ void main(){
             println!("V07 GRAPHICS_STORE_ATTACHMENTS PASS draws=3 pixels=32 colors=2 samples=4 depth=1 stencil=1 negatives=4");
             s.release_graphics_physical_table(st)?;s.release_graphics_physical_table(table)?;
             assert_eq!(s.logical,before);
-            drop(raster);
+            s.prepared_graphics_variants.clear();
             s.image_destroy(source)?;s.image_destroy(target)?;s.destroy(readback)?;
             s.audit_memory_accounting()?;
             println!("V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1");
