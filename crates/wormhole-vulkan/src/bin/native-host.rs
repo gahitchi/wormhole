@@ -840,7 +840,13 @@ fn run()->std::result::Result<(),Box<dyn std::error::Error>>{
             return wormhole_vulkan::host::graphics_pair_preflight(Path::new(root),Path::new(vs),Path::new(ps),Path::new(vspv),Path::new(pspv));
         }
     }
-    if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR | --graphics-pair-preflight ROOT VS PS VS_SPV PS_SPV".into());}
+    if let [flag,request,vs,ps,semantic]=args.as_slice(){
+        if flag=="--graphics-pair-pipeline"{
+            return wormhole_vulkan::host::graphics_pair_pipeline_preflight(Path::new(request),Path::new(vs),Path::new(ps),
+                if semantic=="-"{None}else{Some(Path::new(semantic))});
+        }
+    }
+    if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR | --graphics-pair-preflight ROOT VS PS VS_SPV PS_SPV | --graphics-pair-pipeline PROFILE_REQUEST VS_SPV PS_SPV SEMANTIC_MAP_OR_DASH".into());}
     let path=Path::new(&args[1]);let dir=path.to_str().ok_or("shader directory must be UTF-8")?;
     if !path.is_absolute()||!path.is_dir(){return Err("invalid shader directory".into());}
     let mut token=[0;32];File::open("/dev/urandom")?.read_exact(&mut token)?;
