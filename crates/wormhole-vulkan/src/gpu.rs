@@ -2268,7 +2268,7 @@ impl RetailRaster{
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
-                if matches!(binding.kind,DescriptorKind::WriteBuffer|DescriptorKind::StorageImage)&&!matches!(binding.source,BindingLocation::Table{flags:0,..}){
+                if matches!(binding.kind,DescriptorKind::WriteBuffer|DescriptorKind::StorageImage)&&!matches!(binding.source,BindingLocation::Table{flags:0|1,..}){
                     return Err("graphics writable resource requires explicit UAV table".into());
                 }
                 match binding.source{
@@ -2278,7 +2278,7 @@ impl RetailRaster{
                             samplers.insert(index,crate::retail_compute::NativeSampler::graphics(d,words,&limits)?);
                         }
                     },
-                    BindingLocation::Table{flags:0,..}=>{},
+                    BindingLocation::Table{flags:0|1,..}=>{},
                     BindingLocation::Address{flags:0,..}=>{},
                     _=>return Err("unsupported graphics descriptor source or flags".into()),
                 }
