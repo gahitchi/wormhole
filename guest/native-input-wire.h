@@ -101,8 +101,10 @@ static inline size_t wh_ia_spec(const WhInputLayout *layout,uint32_t topology,
 }
 /* Resource IDs must be resolved from retained guest references. Packet
  * validation here is independent of the host's physical resource checks. */
-static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty){
-    if(!d||!out||!d->image||!d->pipeline||!d->count||!d->instances||
+/* Observation-only records can be structurally validated without a
+ * pipeline ID. Only the executable serializer below may emit draw bytes. */
+static inline int wh_ia_draw_valid(const WhInputDraw *d,int allow_empty,int executable){
+    if(!d||!d->image||(executable?!d->pipeline:d->pipeline!=0)||!d->count||!d->instances||
        (uint64_t)d->count*d->instances>1048576||d->first>UINT32_MAX-(d->count-1)||d->first_instance>UINT32_MAX-(d->instances-1)||
        (!allow_empty&&!d->view_count)||d->view_count>32||d->root_count>32)return 0;
     const WhInputIndex *idx=&d->index;
@@ -124,6 +126,11 @@ static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t
         if(r->parameter>=32||!r->resource||(roots&(UINT32_C(1)<<r->parameter)))return 0;
         roots|=UINT32_C(1)<<r->parameter;
     }
+    return 1;
+}
+static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty){
+    if(!out||!wh_ia_draw_valid(d,allow_empty,1))return 0;
+    const WhInputIndex *idx=&d->index;
     size_t bytes=72u+32u*d->view_count+24u*d->root_count;if(cap<bytes)return 0;
     memset(out,0,bytes);wh_ia_u64(out,d->image);wh_ia_u64(out+8,d->pipeline);
     wh_ia_u32(out+16,d->count);wh_ia_u32(out+20,d->instances);wh_ia_u32(out+24,d->first);wh_ia_u32(out+28,(uint32_t)d->base_vertex);

@@ -72,7 +72,13 @@ struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t bas
 #define WH_DESCRIPTOR_TOTAL 262144u
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
 typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint32_t layout[32]; uint8_t bytes[]; } Root;
-typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count,samples; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4]; } Pipeline;
+typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count,samples; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4];
+    /* Private observation PSOs own the exact original pair but have no
+       host executable pipeline ID. They may never enter the draw RPC. */
+    uint8_t *raw_pair; size_t raw_vs_bytes,raw_ps_bytes;
+} Pipeline;
+static volatile LONG64 raw_pair_bytes;
+#define WH_RAW_PAIR_BUDGET (32u*1024u*1024u)
 typedef struct { Resource *views[32]; uint64_t offsets[32];
     /* Root constants are distinct from the fixture's four DWORDs. Values
        are copied with ImageOp.graphics and reset with the root identity. */
@@ -480,7 +486,12 @@ static ULONG WINAPI release(Obj *o){
     case QUERYHEAP:{NativeQueryHeap *h=(NativeQueryHeap *)o;uint8_t b[8];wh_put64(b,h->id);if(wh_rpc_call(&parent->rpc,66,b,8,NULL,0))fatal("query heap destruction failed");break;}
     case COMMANDSIGNATURE:{NativeCommandSignature *sig=(NativeCommandSignature *)o;if(sig->root)release(sig->root);break;}
     case ROOT:break;
-    case PIPELINE:{Pipeline *p=(Pipeline *)o;uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");free(p->input);free(p->table_plan);release(&p->root->obj);break;}
+    case PIPELINE:{Pipeline *p=(Pipeline *)o;
+        if(p->raw_pair){
+            if(p->id||p->compute)fatal("invalid raw observation pipeline identity");
+            free(p->raw_pair);InterlockedAdd64(&raw_pair_bytes,-(LONG64)(p->raw_vs_bytes+p->raw_ps_bytes));
+        }else{uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");}
+        free(p->input);free(p->table_plan);release(&p->root->obj);break;}
     case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);free(l->dispatches);release(&l->allocator->obj);break;}
     default:break;
     }
@@ -2140,8 +2151,32 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     }
     if(capture_only){
         if(!profile)fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE unavailable normalized_profile=0\n");
-        free(o->input);free(o);free(packet);
-        return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
+        const char *observe=getenv("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE");
+        if(!profile||!observe||strcmp(observe,"1")){
+            free(o->input);free(o);free(packet);
+            return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
+        }
+        /* Host independently checks the exact pair and raw table plan.
+           This object is a diagnostic recording object, NOT an executable
+           PSO. Its only draw boundary will stop without rendering. */
+        uint8_t plan_wire[WH_GRAPHICS_RECORD_PLAN_BYTES];WhGraphicsRecordPlan raw_plan;
+        hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RAW_PLAN_RPC,b+header-12,12+r->len+v+f,
+            plan_wire,sizeof(plan_wire)));
+        if(SUCCEEDED(hr)&&(!wh_graphics_record_plan_decode(plan_wire,sizeof(plan_wire),&raw_plan)||raw_plan.parameter!=0))hr=E_INVALIDARG;
+        if(FAILED(hr)){free(o->input);free(o);free(packet);return hr;}
+        LONG64 charge=(LONG64)(v+f);
+        if(InterlockedAdd64(&raw_pair_bytes,charge)>WH_RAW_PAIR_BUDGET){
+            InterlockedAdd64(&raw_pair_bytes,-charge);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
+        }
+        o->raw_pair=malloc(v+f);
+        if(!o->raw_pair){InterlockedAdd64(&raw_pair_bytes,-charge);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;}
+        memcpy(o->raw_pair,b+header+r->len,v+f);o->raw_vs_bytes=v;o->raw_ps_bytes=f;free(packet);
+        init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;
+        o->depth_active=active_depth;o->retail_raster=1;o->samples=p->SampleDesc.Count;
+        o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];
+        addref(&r->obj);*out=o;
+        fprintf(stderr,"V07 RAW_OBSERVATION_PSO records=%u executable=0\n",raw_plan.count);
+        return S_OK;
     }
     hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));free(packet);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
@@ -3763,6 +3798,16 @@ static HRESULT capture_graphics_table_rows(Pipeline *p,InputSnapshot *s,int exec
     return S_OK;
 }
 static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
+    if(p->raw_pair){
+        Heap *h=l->bound_heaps[0];
+        if(!h||!h->free_arena||!l->graphics_tables[0]||
+            h->desc.Type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)return E_INVALIDARG;
+        memcpy(s->table_handles,l->graphics_tables,sizeof(s->table_handles));
+        for(UINT i=0;i<2;i++)if(l->bound_heaps[i]){
+            s->table_heaps[i]=l->bound_heaps[i];addref(&s->table_heaps[i]->obj);
+        }
+        return S_OK;
+    }
     if(!p->table_count)return S_OK;
     if(p->table_count>128)return E_NOTIMPL;
     s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
@@ -3806,7 +3851,8 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
     Pipeline *p=l->pipeline;Resource *target=l->target;
     D3D12_VIEWPORT v=l->viewport;RECT r=l->scissor;
     if(!input_enabled(l->obj.parent)||!p||!p->retail_raster||!target||!root_equal(p->root,l->root)||
-       !wh_retail_raster_candidate(l->root)||!barrier_image_owned(target)||
+       (p->raw_pair?wh_raster_root_recording_profile(l->root,NULL,NULL,NULL,NULL,1)<0:!wh_retail_raster_candidate(l->root))||
+       !barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=p->samples||p->format!=target->desc.Format||p->extra_count!=l->extra_count||
        (p->depth_active?!native_depth_owned(l->depth_target)||retail_depth_format(l->depth_target->desc.Format)!=p->depth_format:l->depth_target!=NULL)||
        (l->topology!=4&&(l->topology!=5||!p->input))||(!p->input&&indexed)||
@@ -3848,8 +3894,11 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
     }
     HRESULT capture=capture_graphics_tables(l,p,s);
     if(FAILED(capture)){input_snapshot_release(s);l->error=capture;return;}
-    uint8_t wire[WH_INPUT_DRAW_MAX];if(!wh_ia_draw_profile(d,wire,sizeof(wire),1))goto invalid;
-    if(p->input){
+    uint8_t wire[WH_INPUT_DRAW_MAX];
+    if(p->raw_pair){
+        if(p->id||d->root_count||!wh_ia_draw_valid(d,1,0))goto invalid;
+    }else if(!wh_ia_draw_profile(d,wire,sizeof(wire),1))goto invalid;
+    if(p->input&&!p->raw_pair){
         wh_put32(specialization+12,d->view_count);
         l->error=status(wh_rpc_call(&s->device->rpc,103,specialization,16+8*d->view_count,reply,8));
         if(FAILED(l->error)){input_snapshot_release(s);return;}
@@ -4240,7 +4289,11 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             }
         }
         if(op->words[0]==WH_DEPTH_CLEAR_OP&&!native_depth_owned(op->image))fatal("depth clear ownership changed");
-        if(op->words[0]==12||op->words[0]==WH_INPUT_IMAGE_OP){
+        if(op->words[0]==WH_INPUT_IMAGE_OP&&op->pipeline&&op->pipeline->raw_pair){
+            if(op->input->draw.root_count||op->input->variant||op->pipeline->id||
+               wh_raster_root_recording_profile(op->pipeline->root,NULL,NULL,NULL,NULL,1)<0)
+                fatal("invalid raw observation snapshot");
+        }else if(op->words[0]==12||op->words[0]==WH_INPUT_IMAGE_OP){
             unsigned kinds[32],visibility[32];
             unsigned count=op->pipeline?wh_retail_raster_roots(op->pipeline->root,kinds,visibility):0,bound=0;
             if(!op->pipeline||!wh_retail_raster_candidate(op->pipeline->root))fatal("invalid multi-root draw signature");
@@ -4525,6 +4578,25 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
     if(dwords)printf("V07 EXTERNAL_DWORD_DEPENDENCIES PASS writes=%u\n",dwords);
 }
+/* Called only at the ordered input boundary after prior work has
+   retired. Retain the recorded heaps, not the list's current bindings.
+   No shader is dispatched and no draw completion is reported. */
+static void execute_raw_graphics_observation(ImageOp *op){
+    Pipeline *p=op->pipeline;InputSnapshot *s=op->input;Device *d=s->device;
+    WhGuestGraphicsCapture resources={0},samplers={0};
+    HRESULT resource_hr=wh_guest_graphics_capture_impl(d,p->root,s->table_heaps[0],
+        s->table_handles[0],p->raw_pair,p->raw_vs_bytes,p->raw_pair+p->raw_vs_bytes,p->raw_ps_bytes,
+        &resources,s->table_handles,1);
+    HRESULT sampler_hr=wh_guest_graphics_sampler_capture(d,s->table_heaps[1],&samplers);
+    int resource_ok=SUCCEEDED(resource_hr),sampler_ok=SUCCEEDED(sampler_hr);
+    if(resource_ok&&FAILED(wh_guest_graphics_retire(&resources)))fatal("raw resource observation retirement failed");
+    if(sampler_ok&&FAILED(wh_guest_graphics_retire(&samplers)))fatal("raw sampler observation retirement failed");
+    fprintf(stderr,"V07 RAW_OBSERVATION_DRAW resources=%u resource_hr=%08lx samplers=%u sampler_hr=%08lx initialized=%u executed=0\n",
+        (unsigned)resource_ok,(unsigned long)(uint32_t)resource_hr,
+        (unsigned)sampler_ok,(unsigned long)(uint32_t)sampler_hr,
+        (unsigned)__builtin_popcountll(op->graphics.initialized));
+    fatal("raw graphics observation stopped before unqualified draw");
+}
 static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
@@ -4719,6 +4791,8 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                     uint8_t clear_wire[16];wh_put64(clear_wire,image_op->image->id);wh_put32(clear_wire+8,(UINT)image_op->words[2]);wh_put32(clear_wire+12,(UINT)image_op->words[3]);
                     if(wh_rpc_call(&d->rpc,105,clear_wire,16,NULL,0))fatal("native depth clear failed");
                 }else{
+                    if(image_op->pipeline&&image_op->pipeline->raw_pair)
+                        execute_raw_graphics_observation(image_op);
                     uint8_t draw_wire[116+5120+WH_INPUT_DRAW_MAX]={0};size_t prefix=60+8*input->extra_count+40*input->table_count;
                     if(input->depth){wh_put64(draw_wire,input->depth->id);wh_put32(draw_wire+8,input->stencil_ref);}
                     wh_put32(draw_wire+12,input->extra_count);

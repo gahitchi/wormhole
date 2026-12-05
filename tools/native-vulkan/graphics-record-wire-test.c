@@ -24,6 +24,14 @@ static void test_ranges(void){
 }
 int main(void){
     test_ranges();
+    WhInputDraw observation={.image=1,.count=3,.instances=1};
+    uint8_t draw_wire[WH_INPUT_DRAW_MAX]={0};
+    assert(wh_ia_draw_valid(&observation,1,0));
+    assert(!wh_ia_draw_profile(&observation,draw_wire,sizeof(draw_wire),1));
+    observation.pipeline=9;assert(!wh_ia_draw_valid(&observation,1,0));
+    assert(wh_ia_draw_profile(&observation,draw_wire,sizeof(draw_wire),1)==72);
+    observation.pipeline=0;observation.count=0;assert(!wh_ia_draw_valid(&observation,1,0));
+    puts("V07 GUEST_RAW_OBSERVATION_WIRE PASS no_pipeline=1 no_draw_wire=1");
     uint8_t sampler_heap[64]={0},sampler_wire[48]={0};
     wh_ia_u32(sampler_heap,146);wh_ia_u32(sampler_heap+32,147);
     assert(wh_graphics_sampler_wire(sampler_heap,sizeof(sampler_heap),sampler_wire,sizeof(sampler_wire))==48);

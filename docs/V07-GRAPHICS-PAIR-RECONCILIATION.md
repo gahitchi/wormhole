@@ -102,3 +102,18 @@ cannot enter the existing argument snapshot/draw path. This is a safe
 relocation candidate, not evidence of live descriptor population; the
 actual title execution path still must invoke the capture and establish
 pointer/index semantics. Existing strict logical RPCs are unchanged.
+
+## Ordered first-draw observation
+
+An explicitly opt-in raw observation PSO is now returned only after the
+host accepts the exact original pair's physical capture plan. It retains
+shader bytes under a process-wide 32 MiB budget and has no executable host
+pipeline ID. The input recorder retains bound heaps and handles, constants
+and resources; the ordered executor flushes preceding commands before
+capturing the exact raw table and sampler heap. Both observations are
+retired, their result codes logged without raw pointers or shader values,
+and the process deliberately stops before the unqualified draw. Ordinary
+PSOs and executable draw serialization are unchanged; diagnostic objects
+with no pipeline ID cannot be serialized as executable draws. This mode
+requires the existing recording gates plus RAW_OBSERVE=1. It is a bounded
+first-use diagnostic, not game rendering or production PSO admission.
