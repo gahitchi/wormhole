@@ -6,6 +6,8 @@
 #define WH_GRAPHICS_RECORD_RELEASE_RPC 117u
 #define WH_GRAPHICS_RECORD_PLAN_RPC 118u
 #define WH_GRAPHICS_RECORD_PLAN_BYTES 264u
+#define WH_GRAPHICS_RECORD_CBV 0x100u
+#define WH_GRAPHICS_RECORD_FLAGS 0x101u
 #define WH_GRAPHICS_RECORD_MAX (32u+3u*1024u*1024u+12u+32u*40u+4096u*32u)
 typedef struct{uint32_t parameter,descriptor,words[8];} WhGraphicsRecord;
 typedef struct{uint64_t guest_base,resource,resource_offset,bytes;} WhGraphicsGuestBuffer;
@@ -29,7 +31,7 @@ static inline int wh_graphics_record_plan_decode(const uint8_t *wire,size_t n,Wh
     for(uint32_t i=0;i<32;i++){
         uint32_t slot=wh_gr_u32(wire+8+8*i),flags=wh_gr_u32(wire+12+8*i);
         if(i>=p.count){if(slot||flags)return 0;continue;}
-        if((flags&~1u)||(i&&slot<=p.descriptor[i-1]))return 0;
+        if((flags&~WH_GRAPHICS_RECORD_FLAGS)||(i&&slot<=p.descriptor[i-1]))return 0;
         p.descriptor[i]=slot;p.flags[i]=flags;
     }
     *out=p;return 1;
@@ -42,7 +44,7 @@ static inline size_t wh_graphics_record_collect(const WhGraphicsRecordPlan *p,
     if(!p||!heap||!out||p->parameter>=32||!p->count||p->count>32||p->count>capacity||
        heap_bytes%32||first>=heap_bytes/32)return 0;
     for(uint32_t i=0;i<p->count;i++)
-        if(p->descriptor[i]>=heap_bytes/32-first||(p->flags[i]&~1u)||
+        if(p->descriptor[i]>=heap_bytes/32-first||(p->flags[i]&~WH_GRAPHICS_RECORD_FLAGS)||
            (i&&p->descriptor[i]<=p->descriptor[i-1]))return 0;
     for(uint32_t i=0;i<p->count;i++){
         out[i].parameter=p->parameter;out[i].descriptor=p->descriptor[i];
@@ -50,6 +52,58 @@ static inline size_t wh_graphics_record_collect(const WhGraphicsRecordPlan *p,
         for(unsigned j=0;j<8;j++)out[i].words[j]=wh_gr_u32(record+4*j);
     }
     return p->count;
+}
+/* Mirrors the host's reviewed PhysicalCbv decoder. Only class-marked
+ * records may enter this path; image identities are never interpreted as VAs. */
+static inline int wh_graphics_record_cbv(const WhGraphicsRecord *r,uint64_t *address,uint64_t *bytes){
+    if(!r||!address||!bytes)return 0;
+    const uint32_t *w=r->words;
+    uint64_t a=(uint64_t)w[0]|((uint64_t)(w[1]&0xffffu)<<32);
+    if(w[1]>>16!=16||w[3]!=(0xfacu|(77u<<12)|(1u<<24)|(1u<<28))||
+        w[4]||w[5]||w[6]||w[7]||!a||(a&3)||!w[2]||w[2]>4096)return 0;
+    uint64_t n=(uint64_t)w[2]*16;
+    if(n>(UINT64_C(1)<<48)-a)return 0;
+    *address=a;*bytes=n;return 1;
+}
+typedef struct {size_t count;WhGraphicsGuestBuffer ranges[32];void *owners[32];} WhGraphicsRecordRanges;
+typedef void *(*WhGraphicsRangeRetain)(void *,uint64_t,uint64_t,WhGraphicsGuestBuffer *);
+typedef void (*WhGraphicsRangeRelease)(void *,void *);
+static inline void wh_graphics_record_ranges_release(WhGraphicsRecordRanges *r,void *ctx,WhGraphicsRangeRelease release){
+    while(r->count){size_t i=--r->count;release(ctx,r->owners[i]);r->owners[i]=NULL;memset(&r->ranges[i],0,sizeof(r->ranges[i]));}
+}
+/* Retain only the allocations referenced by the exact CBV intervals.
+ * A callback returns one retained allocation and its authoritative range.
+ * Deduplicate identical owners, reject overlaps, unwind on every failure. */
+static inline int wh_graphics_record_ranges(const WhGraphicsRecordPlan *p,const WhGraphicsRecord *records,
+    void *ctx,WhGraphicsRangeRetain retain,WhGraphicsRangeRelease release,WhGraphicsRecordRanges *out){
+    if(!p||!records||!retain||!release||!out||out->count||!p->count||p->count>32||p->parameter>=32)return 0;
+    WhGraphicsRecordRanges pending={0};
+    for(size_t i=0;i<p->count;i++){
+        if(records[i].parameter!=p->parameter||records[i].descriptor!=p->descriptor[i]||
+            (p->flags[i]&~WH_GRAPHICS_RECORD_FLAGS)||(i&&p->descriptor[i]<=p->descriptor[i-1]))goto fail;
+        if(!(p->flags[i]&WH_GRAPHICS_RECORD_CBV))continue;
+        uint64_t address,bytes;
+        if(!wh_graphics_record_cbv(&records[i],&address,&bytes))goto fail;
+        WhGraphicsGuestBuffer b={0};void *owner=retain(ctx,address,bytes,&b);
+        if(!owner)goto fail;
+        int valid=b.guest_base&&!(b.guest_base&3)&&b.resource&&b.bytes&&
+            b.guest_base<(UINT64_C(1)<<48)&&b.bytes<=(UINT64_C(1)<<48)-b.guest_base&&
+            b.resource_offset<=UINT64_MAX-b.bytes&&address>=b.guest_base&&
+            address-b.guest_base<=b.bytes&&bytes<=b.bytes-(address-b.guest_base);
+        int duplicate=0;
+        if(valid)for(size_t j=0;j<pending.count;j++){
+            const WhGraphicsGuestBuffer *q=&pending.ranges[j];
+            if(pending.owners[j]==owner){
+                duplicate=1;
+                if(q->guest_base!=b.guest_base||q->resource!=b.resource||q->resource_offset!=b.resource_offset||q->bytes!=b.bytes)valid=0;
+            }else if(b.guest_base<q->guest_base+q->bytes&&q->guest_base<b.guest_base+b.bytes)valid=0;
+        }
+        if(!valid||duplicate){release(ctx,owner);if(!valid)goto fail;continue;}
+        pending.ranges[pending.count]=b;pending.owners[pending.count++]=owner;
+    }
+    *out=pending;return 1;
+fail:
+    wh_graphics_record_ranges_release(&pending,ctx,release);return 0;
 }
 /* Inputs must be retained immutable copies from the provider's execution
  * snapshot. No caller-supplied physical table offsets are serialized.

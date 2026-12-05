@@ -233,14 +233,16 @@ fn graphics_record_mode(get:impl Fn(&str)->Option<String>)->bool{
 }
 // The guest queries exact logical coordinates before reading any heap.
  // The response contains no native addresses and does not authorize a draw.
-fn graphics_record_plan_words(slots:&[crate::containers::GraphicsLogicalSlot])->std::result::Result<[u32;66],i32>{
-    if slots.is_empty()||slots.len()>32{return Err(INVALID);}
+fn graphics_record_plan_words(slots:&[crate::containers::GraphicsLogicalSlot],resources:&[crate::containers::GraphicsPhysicalResource])->std::result::Result<[u32;66],i32>{
+    if slots.is_empty()||slots.len()>32||resources.len()!=slots.len(){return Err(INVALID);}
     let parameter=slots[0].parameter;
     if parameter>=32{return Err(INVALID);}
     let mut rows=BTreeMap::new();
     for slot in slots{
-        if slot.parameter!=parameter||slot.flags&!1!=0||
-            rows.insert(slot.descriptor,slot.flags).is_some(){return Err(INVALID);}
+        let mut matches=resources.iter().filter(|r|r.byte_offset==slot.byte_offset);
+        let class=match matches.next().map(|r|r.class){Some(0)=>0,Some(2)=>0x100,_=>return Err(INVALID)};
+        if matches.next().is_some()||slot.parameter!=parameter||slot.flags&!1!=0||
+            rows.insert(slot.descriptor,slot.flags|class).is_some(){return Err(INVALID);}
     }
     let mut out=[0u32;66];out[0]=parameter as u32;out[1]=rows.len() as u32;
     for (i,(descriptor,flags)) in rows.into_iter().enumerate(){out[2+2*i]=descriptor;out[3+2*i]=flags;}
@@ -255,7 +257,8 @@ pub fn graphics_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
         let sig=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
         let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&sig).map_err(|_|INVALID)?;
         let slots=pair.logical_slots(&sig).map_err(|_|INVALID)?;
-        let plan=graphics_record_plan_words(&slots)?;
+        let physical=pair.shared_resources().map_err(|_|INVALID)?;
+        let plan=graphics_record_plan_words(&slots,&physical.resources)?;
         metadata_call(id,|_|Ok(()))?;
         *out=plan;Ok(())
     })
@@ -287,14 +290,19 @@ mod graphics_record_wire_tests{
         use crate::containers::GraphicsLogicalSlot;
         let a=GraphicsLogicalSlot{byte_offset:32,parameter:2,descriptor:9,flags:1};
         let b=GraphicsLogicalSlot{byte_offset:64,parameter:2,descriptor:3,flags:0};
-        let p=graphics_record_plan_words(&[a,b]).unwrap();
-        assert_eq!(&p[..6],&[2,2,3,0,9,1]);assert!(p[6..].iter().all(|v|*v==0));
-        assert!(graphics_record_plan_words(&[]).is_err());
-        assert!(graphics_record_plan_words(&[a,a]).is_err());
-        assert!(graphics_record_plan_words(&[a,GraphicsLogicalSlot{parameter:3,..b}]).is_err());
-        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{flags:2,..b}]).is_err());
-        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{parameter:32,..b}]).is_err());
-        assert!(graphics_record_plan_words(&[a;33]).is_err());
+        use crate::containers::GraphicsPhysicalResource;
+        let x=GraphicsPhysicalResource{class:2,space:1,register:1,byte_offset:32};
+        let y=GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:64};
+        let p=graphics_record_plan_words(&[a,b],&[x,y]).unwrap();
+        assert_eq!(&p[..6],&[2,2,3,0,9,0x101]);assert!(p[6..].iter().all(|v|*v==0));
+        assert!(graphics_record_plan_words(&[],&[]).is_err());
+        assert!(graphics_record_plan_words(&[a,a],&[x,y]).is_err());
+        assert!(graphics_record_plan_words(&[a,GraphicsLogicalSlot{parameter:3,..b}],&[x,y]).is_err());
+        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{flags:2,..b}],&[y]).is_err());
+        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{parameter:32,..b}],&[y]).is_err());
+        assert!(graphics_record_plan_words(&[a;33],&[x;33]).is_err());
+        assert!(graphics_record_plan_words(&[a,b],&[x,x]).is_err());
+        assert!(graphics_record_plan_words(&[a],&[GraphicsPhysicalResource{class:9,..x}]).is_err());
     }
     #[test]fn graphics_record_wire(){
         let mut b=b"WHGRS1\0\0".to_vec();

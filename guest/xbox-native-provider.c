@@ -17,6 +17,7 @@
 #include "depth-attachment-policy.h"
 #include "native-resource-policy.h"
 #include "native-input-wire.h"
+#include "graphics-record-wire.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -3546,6 +3547,72 @@ void WINAPI WhNativeClearDepth(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,D3D12_
 static int input_buffer(const Resource *r){
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
         !r->reserved&&!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed;
+}
+/* Private preparation bridge. The command execution caller must hold
+ * the heap/root references and serialize native VA index mutation under
+ * the provider's existing contract. This is not a draw admission API. */
+typedef struct {Device *device;uint64_t table;WhGraphicsRecordRanges ranges;} WhGuestGraphicsCapture;
+static void *retain_graphics_record_range(void *ctx,uint64_t address,uint64_t bytes,WhGraphicsGuestBuffer *out){
+    Device *d=ctx;uint64_t offset;int ambiguous;
+    Resource *r=retain_gpu_buffer(d,address,bytes,&offset,&ambiguous);
+    if(!r)return NULL;
+    if(!input_buffer(r)||r->mapped||!resource_resident(r)||!r->va||address-r->va!=offset||
+       !range(r,offset,bytes)){
+        release(&r->obj);return NULL;
+    }
+    *out=(WhGraphicsGuestBuffer){r->va,r->id,0,r->desc.Width};return r;
+}
+static void release_graphics_record_range(void *ctx,void *owner){(void)ctx;release(&((Resource *)owner)->obj);}
+HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handle,
+    const uint8_t *vs,size_t nv,const uint8_t *ps,size_t np,WhGuestGraphicsCapture *out){
+    const char *enabled=getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
+    if(!enabled||strcmp(enabled,"1")||!d||!d->input_assembly||!out||out->table||out->device||out->ranges.count)return E_NOTIMPL;
+    if(!child(root?&root->obj:NULL,d,ROOT)||!child(heap?&heap->obj:NULL,d,HEAP)||
+       !heap->free_arena||heap->desc.Type!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV||
+       heap->desc.Flags!=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE||handle<heap->base||
+       (handle-heap->base)%WH_DESCRIPTOR_STRIDE||!vs||!ps||!nv||!np||
+       root->len>1048576||nv>1048576||np>1048576)return E_INVALIDARG;
+    size_t pair_bytes=12+root->len+nv+np;
+    uint8_t *pair=malloc(pair_bytes);if(!pair)return E_OUTOFMEMORY;
+    uint8_t reply[WH_GRAPHICS_RECORD_PLAN_BYTES];WhGraphicsRecordPlan plan;
+    if(!wh_graphics_record_plan_request(root->bytes,root->len,vs,nv,ps,np,pair,pair_bytes)){free(pair);return E_INVALIDARG;}
+    HRESULT hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RECORD_PLAN_RPC,pair,pair_bytes,reply,sizeof(reply)));free(pair);
+    if(FAILED(hr))return hr;
+    if(!wh_graphics_record_plan_decode(reply,sizeof(reply),&plan))return E_FAIL;
+    unsigned kinds[32],types[32];
+    int params=wh_raster_root_recording_profile(root,kinds,NULL,NULL,types,1);
+    if(params<0||plan.parameter>=(unsigned)params||kinds[plan.parameter]!=0||
+       types[plan.parameter]!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)return E_INVALIDARG;
+    WhGraphicsRecord records[32];
+    uint64_t first=(handle-heap->base)/WH_DESCRIPTOR_STRIDE;
+    if(first>=heap->desc.NumDescriptors)return E_INVALIDARG;
+    AcquireSRWLockShared(&d->heap_lock);
+    size_t count=wh_graphics_record_collect(&plan,(const uint8_t *)(uintptr_t)heap->base,
+        (size_t)heap->desc.NumDescriptors*WH_DESCRIPTOR_STRIDE,(size_t)first,records,32);
+    ReleaseSRWLockShared(&d->heap_lock);
+    if(!count)return E_INVALIDARG;
+    WhGuestGraphicsCapture pending={0};
+    if(!wh_graphics_record_ranges(&plan,records,d,retain_graphics_record_range,release_graphics_record_range,&pending.ranges))return E_INVALIDARG;
+    size_t capacity=32+pair_bytes+40*count+32*pending.ranges.count;
+    uint8_t *wire=malloc(capacity);
+    if(!wire)hr=E_OUTOFMEMORY;
+    else{
+        size_t n=wh_graphics_record_wire(plan.parameter,root->bytes,root->len,vs,nv,ps,np,records,count,
+            pending.ranges.ranges,pending.ranges.count,wire,capacity);
+        uint8_t id[8]={0};hr=n?status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RECORD_CAPTURE_RPC,wire,n,id,sizeof(id))):E_INVALIDARG;
+        free(wire);
+        if(SUCCEEDED(hr)){pending.table=wh_get64(id);if(!pending.table)hr=E_FAIL;}
+    }
+    if(FAILED(hr)){wh_graphics_record_ranges_release(&pending.ranges,d,release_graphics_record_range);return hr;}
+    addref(&d->obj);pending.device=d;*out=pending;return S_OK;
+}
+HRESULT wh_guest_graphics_retire(WhGuestGraphicsCapture *capture){
+    if(!capture||!capture->device||!capture->table)return E_INVALIDARG;
+    Device *d=capture->device;uint8_t wire[8];wh_put64(wire,capture->table);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RECORD_RELEASE_RPC,wire,sizeof(wire),NULL,0));
+    if(FAILED(hr))return hr; /* Preserve ownership on failed retirement. */
+    wh_graphics_record_ranges_release(&capture->ranges,d,release_graphics_record_range);
+    memset(capture,0,sizeof(*capture));release(&d->obj);return S_OK;
 }
 static int input_resolve(List *l,uint64_t address,UINT bytes,UINT stride,InputBinding *out){
     if(!address||!bytes)return 0;

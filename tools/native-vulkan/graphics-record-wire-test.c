@@ -2,7 +2,28 @@
 #include "../../guest/graphics-record-wire.h"
 #include <assert.h>
 #include <stdio.h>
+typedef struct{unsigned refs,retains,releases;int fail;} Control;
+static void *retain(void *ctx,uint64_t address,uint64_t bytes,WhGraphicsGuestBuffer *b){
+    Control *c=ctx;if(c->fail||address<0x1000||address>0x1100||bytes>0x1100-address)return NULL;
+    c->refs++;c->retains++;*b=(WhGraphicsGuestBuffer){0x1000,9,0,256};return c;
+}
+static void drop(void *ctx,void *owner){Control *c=ctx;assert(owner==c&&c->refs);c->refs--;c->releases++;}
+static void test_ranges(void){
+    WhGraphicsRecordPlan p={.parameter=2,.count=3,.descriptor={3,4,9},.flags={0,0x100,0x101}};
+    uint32_t format=0xfacu|(77u<<12)|(1u<<24)|(1u<<28);
+    WhGraphicsRecord r[3]={{2,3,{0}},{2,4,{0x1000,16u<<16,4,format}},{2,9,{0x1040,16u<<16,4,format}}};
+    Control c={0};WhGraphicsRecordRanges out={0};
+    assert(wh_graphics_record_ranges(&p,r,&c,retain,drop,&out));
+    assert(out.count==1&&c.refs==1&&c.retains==2&&c.releases==1);
+    wh_graphics_record_ranges_release(&out,&c,drop);assert(!out.count&&!c.refs);
+    r[2].words[0]=0x1100;assert(!wh_graphics_record_ranges(&p,r,&c,retain,drop,&out));assert(!out.count&&!c.refs);
+    r[2].words[0]=0x1040;r[2].words[3]=0;assert(!wh_graphics_record_ranges(&p,r,&c,retain,drop,&out));assert(!out.count&&!c.refs);
+    r[2].words[3]=format;c.fail=1;assert(!wh_graphics_record_ranges(&p,r,&c,retain,drop,&out));assert(!out.count&&!c.refs);
+    assert(c.retains==c.releases);
+    puts("V07 GUEST_GRAPHICS_RECORD_RANGES PASS dedup=1 rollback=1 malformed=1 missing=1");
+}
 int main(void){
+    test_ranges();
     const uint8_t root[]={'r'},vs[]={'v'},ps[]={'s'};
     WhGraphicsRecord records[2]={{2,7,{11,1,2,3,4,5,6,7}},{2,8,{19,1,2,3,4,5,6,7}}};
     WhGraphicsGuestBuffer buffer={0x1000,9,16,128};
@@ -29,10 +50,10 @@ int main(void){
     assert(!memcmp(request,expected+32,15));
     assert(!wh_graphics_record_plan_request(root,1,vs,1,ps,1,request,14));
     wh_ia_u32(plan_wire,2);wh_ia_u32(plan_wire+4,2);
-    wh_ia_u32(plan_wire+8,3);wh_ia_u32(plan_wire+16,9);wh_ia_u32(plan_wire+20,1);
+    wh_ia_u32(plan_wire+8,3);wh_ia_u32(plan_wire+16,9);wh_ia_u32(plan_wire+20,0x101);
     WhGraphicsRecordPlan plan;
     assert(wh_graphics_record_plan_decode(plan_wire,sizeof(plan_wire),&plan));
-    assert(plan.parameter==2&&plan.count==2&&plan.descriptor[1]==9&&plan.flags[1]==1);
+    assert(plan.parameter==2&&plan.count==2&&plan.descriptor[1]==9&&plan.flags[1]==0x101);
     wh_ia_u32(heap+32*5,0x12345678);wh_ia_u32(heap+32*11+28,0xabcdef01);
     WhGraphicsRecord collected[2];
     assert(wh_graphics_record_collect(&plan,heap,sizeof(heap),2,collected,2)==2);
