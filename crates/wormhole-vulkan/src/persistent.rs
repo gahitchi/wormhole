@@ -3790,7 +3790,10 @@ impl Store{
         self.drain()?;
         let (family,key)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
         let (_,candidate)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
-        if candidate.input_layout.is_none()&&(!request.vertices.is_empty()||request.index.is_some()||(depth.is_none()&&extra.is_empty()&&dynamic.is_none())){return Err(Error::Invalid);}
+        // A vertex shader can generate its inputs from VertexIndex without
+        // fetching any attributes. Indexed draws still bind and validate
+        // their actual index resource. Keep the legacy non-profile gate.
+        if candidate.input_layout.is_none()&&(!request.vertices.is_empty()||(depth.is_none()&&extra.is_empty()&&dynamic.is_none())){return Err(Error::Invalid);}
         if candidate.depth_state.is_some()!=depth.is_some()||candidate.extra_colors.len()!=extra.len(){return Err(Error::Invalid);}
         // Resolve selected indices before borrowing the pipeline or image:
         // staging can submit and retire a transfer on this same Store.

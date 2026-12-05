@@ -185,6 +185,7 @@ jobs:
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_managed_residency_vulkan -- --ignored --nocapture | tee /tmp/wh-core-managed.log
           grep -Fx "CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536" /tmp/wh-core-managed.log
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan --guest-input-layout /tmp/wh-build/named-input.bin | tee /tmp/wh-general-raster.log
+          grep -Fx "P1 ZERO_ATTRIBUTE_INDEXED PASS draws=1 pixels=64 negatives=2" /tmp/wh-general-raster.log
           grep -Fx "V07 VOLATILE_GRAPHICS_TABLE_RPC PASS draws=2 pixels=128 missing_rejected=1" /tmp/wh-general-raster.log
           grep -Fx "V07 GRAPHICS_ROOT_CONSTANT_RPC PASS draws=2 pixels=128 negatives=4" /tmp/wh-general-raster.log
           grep -Fx "V07 GRAPHICS_ROOT_UAV_RPC PASS draws=1 pixels=64 storage_words=64 negatives=4" /tmp/wh-general-raster.log

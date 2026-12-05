@@ -3884,7 +3884,7 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
        !barrier_image_owned(target)||
        target->desc.SampleDesc.Count!=p->samples||p->format!=target->desc.Format||p->extra_count!=l->extra_count||
        (p->depth_active?!native_depth_owned(l->depth_target)||retail_depth_format(l->depth_target->desc.Format)!=p->depth_format:l->depth_target!=NULL)||
-       (l->topology!=4&&(l->topology!=5||!p->input))||(!p->input&&indexed)||
+       (l->topology!=4&&(l->topology!=5||!p->input))||
        !l->has_viewport||!l->has_scissor||(!indexed&&base)||
        !isfinite(v.TopLeftX)||!isfinite(v.TopLeftY)||!isfinite(v.Width)||!isfinite(v.Height)||v.Width<=0||v.Height<=0||
        !isfinite(v.MinDepth)||!isfinite(v.MaxDepth)||v.MinDepth<0||v.MaxDepth>1||v.MinDepth>v.MaxDepth||r.left>r.right||r.top>r.bottom||

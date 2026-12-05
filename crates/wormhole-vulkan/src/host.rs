@@ -1297,6 +1297,34 @@ fn qualify_descriptor_free_wire(root:&Path,vs:&Path,ps:&Path,instanced:bool)->Re
             if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[255,0,0,255]){
                 return Err(Error::Backend);
             }
+            // Real normalized indexed rendering with no vertex attributes.
+            // Prefix indices are skipped; a negative base maps 1,2,3 to
+            // 0,1,2. Check both bounds rejection and actual image output.
+            use crate::vertex_input::{DrawRequest,IndexView};
+            let indices=store.create(8)?;
+            store.write(indices,0,&[99,0,1,0,2,0,3,0])?;
+            let mut indexed=DrawRequest{image,pipeline,count:3,instances:1,first:1,
+                base_vertex:-1,first_instance:0,index:Some(IndexView{resource:indices,offset:0,bytes:8,dxgi:57}),
+                vertices:vec![],roots:vec![]};
+            let state=crate::graphics_state::DrawState{viewport:[0.,0.,8.,8.,0.,1.],scissor:[0,0,8,8]};
+            store.image_batch(&[clear])?;
+            indexed.index.as_mut().ok_or(Error::Invalid)?.bytes=6;
+            if store.retail_draw_tables(&indexed,None,&[],Some(state),&[]).is_ok(){return Err(Error::Backend);}
+            indexed.index.as_mut().ok_or(Error::Invalid)?.bytes=8;
+            indexed.base_vertex=-2;
+            if store.retail_draw_tables(&indexed,None,&[],Some(state),&[]).is_ok(){return Err(Error::Backend);}
+            store.image_batch(&[read])?;
+            if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[0,0,255,255]){
+                return Err(Error::Backend);
+            }
+            indexed.base_vertex=-1;
+            store.retail_draw_tables(&indexed,None,&[],Some(state),&[])?;
+            store.image_batch(&[read])?;
+            if store.read(buf,0,256)?.chunks_exact(4).any(|p|p!=[255,0,0,255]){
+                return Err(Error::Backend);
+            }
+            store.destroy(indices)?;
+            println!("P1 ZERO_ATTRIBUTE_INDEXED PASS draws=1 pixels=64 negatives=2");
         }
         store.graphics_destroy(pipeline)?;store.image_destroy(image)?;store.destroy(buf)?;
         Ok(())
