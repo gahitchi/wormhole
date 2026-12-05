@@ -6526,13 +6526,14 @@ void main(){
             // An independently linked vertex-input pipeline uses real
             // indexed arena geometry, including signed base-vertex handling.
             let indexed_vs=compile("vertex",r#"#version 450
-layout(location=0) in vec2 position;
+layout(location=0) in vec4 position;
 layout(push_constant,std430) uniform Push {uint words[32];} pc;
 layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
 layout(location=0) flat out float alpha;
 void main(){
-    gl_Position=vec4(position,0.0,1.0);
-    alpha=float(pc.words[7]+tail.words.x)/255.0;
+    // R32G32_FLOAT supplies z=0 and w=1 through fixed-function fetch.
+    gl_Position=position;
+    alpha=(position.z==0.0 && position.w==1.0)?float(pc.words[7]+tail.words.x)/255.0:0.0;
 }
 "#);
             let indexed_vs=crate::shader_reflection::lower_split_vertex_arguments(&indexed_vs).unwrap();

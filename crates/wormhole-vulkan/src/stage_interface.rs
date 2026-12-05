@@ -167,7 +167,13 @@ fn raster_output_classes(vs:&[u32],ps:&[u32],layout:Option<&crate::vertex_input:
         for (&(location,component),input) in &v.inputs{
             let f=layout.types.get(&location).ok_or("missing vertex input location")?;
             let scalar=match f.numeric{Numeric::Float=>Scalar::Float,Numeric::Signed=>Scalar::Signed,Numeric::Unsigned=>Scalar::Unsigned};
-            if component!=0||input.shape.aggregate()||input.shape.scalar!=scalar||input.shape.lanes!=f.lanes{
+            // All admitted scalar/vector inputs are 32-bit and occupy one
+            // location. Vulkan vertex fetch supplies missing components
+            // (0,0,0,1 as applicable) and discards unused extra components.
+            // Keep the actual format extent in Layout; never widen reads.
+            // This does not relax numeric class, semantic identity, or
+            // VS-to-PS linkage, which still requires exact matching.
+            if component!=0||input.shape.aggregate()||input.shape.scalar!=scalar{
                 return Err("vertex input numeric class or shape mismatch".into());
             }
         }
@@ -296,6 +302,29 @@ mod tests{
         let mut bad=aggregate_stage(0,3,0,1,&[2],None);
         let mut at=5;while at<bad.len(){let n=(bad[at]>>16) as usize;if bad[at]&65535==28{bad[at+2]=bad[at+1];}at+=n;}
         assert!(reflect(&bad,0).is_err());
+    }
+    #[test]fn vertex_fetch_component_completion(){
+        use crate::vertex_input::{Layout,Binding,Attribute};
+        let limits=ash::vk::PhysicalDeviceLimits{max_vertex_input_attributes:32,max_vertex_input_bindings:32,
+            max_vertex_input_binding_stride:2048,max_vertex_input_attribute_offset:2047,..Default::default()};
+        let ps=stage(4,4,0,false,false);
+        for (dxgi,stride) in [(41,4),(16,8),(6,12),(2,16)]{
+            let layout=Layout::new(&[Binding{slot:0,stride,per_instance:false}],
+                &[Attribute{location:0,slot:0,offset:0,dxgi}],&limits,|_|true).unwrap();
+            for lanes in 2..=4{
+                let mut vs=aggregate_stage(0,1,0,1,&[],None);
+                // Replace the vec2 input width, keeping the input class.
+                let mut at=5;while at<vs.len(){let n=(vs[at]>>16) as usize;if vs[at]&65535==23{vs[at+3]=lanes;}at+=n;}
+                // PS with no user inputs/outputs: isolate vertex-fetch linking.
+                let fragment=[0x07230203,0x00010300,0,32,0,(5<<16)|15,4,1,u32::from_le_bytes(*b"main"),0];
+                assert!(raster_output_classes(&vs,&fragment,Some(&layout),false).is_ok());
+            }
+        }
+        let uint=Layout::new(&[Binding{slot:0,stride:8,per_instance:false}],
+            &[Attribute{location:0,slot:0,offset:0,dxgi:17}],&limits,|_|true).unwrap();
+        let fragment=[0x07230203,0x00010300,0,32,0,(5<<16)|15,4,1,u32::from_le_bytes(*b"main"),0];
+        assert!(raster_output_classes(&aggregate_stage(0,1,0,1,&[],None),&fragment,Some(&uint),false).is_err());
+        assert!(link_raster_program(&stage(0,2,0,false,false),&ps).is_err());
     }
     #[test]fn raster_attachment_numeric_matrix(){
         let vs=stage(0,4,0,false,false);
