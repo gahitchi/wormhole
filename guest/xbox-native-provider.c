@@ -2119,9 +2119,17 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     if(mrt||profile){wh_put32(b+104,(UINT)spec_bytes);memcpy(b+108,extra_wire,extra_bytes);if(spec_bytes)memcpy(b+108+extra_bytes,spec,spec_bytes);}
     wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
-    if(capture_only){
-        if(profile&&wh_raster_capture_blob(captured,"profile-request.bin",packet,n+36))
+    /* Preserve complete normalized requests for both ordinary and
+       capture-only PSOs, before any host creation attempt. Shader-only
+       captures from earlier rejection paths are deliberately not upgraded
+       into a fictitious complete profile. */
+    if(captured[0]&&profile){
+        if(wh_raster_capture_blob(captured,"profile-request.bin",packet,n+36))
             fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE complete bytes=%llu\n",(unsigned long long)(n+36));
+        else fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE failed\n");
+    }
+    if(capture_only){
+        if(!profile)fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE unavailable normalized_profile=0\n");
         free(o->input);free(o);free(packet);
         return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     }
