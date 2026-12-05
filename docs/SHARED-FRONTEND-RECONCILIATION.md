@@ -172,3 +172,19 @@ non-reserving queries, stale ID rejection and retirement. These are native
 requirements for two allocations, not an Xbox heap-footprint answer. Raw
 0x80300006 meaning and guest descriptor lowering are still unresolved. No
 new guest RPC or game allocation is admitted.
+
+## Versioned native depth/storage protocol
+
+The persistent pair is now connected to the native provider and authenticated
+host protocol through opcode 122, version 1. It is explicitly disabled
+unless WORMHOLE_NATIVE_DEPTH_STORAGE_CONTROL=1. The normalized wire supports
+requirements, committed pair creation, clear, zero, synchronization, bounded
+readback and retirement. It accepts no console flags and returns separate
+physical requirements rather than a guest heap footprint. A standalone client
+checks disabled mode, malformed versions and sizes, invalid formats, pair
+independence, stale IDs, and a real 2560x1440 format-19 native requirements
+query; it may require a particular discrete GPU. No game inputs are used.
+Guest COM allocation and descriptor lowering are still deliberately unchanged.
+The control gate is not a security isolation boundary between trusted RPC
+operations; it is not intended for mixed ordinary and pair access to guessed
+internal handles. No retail resource or gameplay admission is claimed.

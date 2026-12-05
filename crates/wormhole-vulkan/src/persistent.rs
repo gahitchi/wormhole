@@ -7076,7 +7076,16 @@ impl Store{
         }
         Ok(DepthStorageRequirements{attachment_bytes,attachment_alignment,backing_bytes:b.size,backing_alignment:b.alignment,plane_bytes:plan.total})
     }
-    fn depth_storage_create(&mut self,width:u32,height:u32,format:u32)->Result<u64>{
+    pub(crate) fn depth_storage_wire_requirements(&self,width:u32,height:u32,format:u32)->Result<[u64;5]>{
+        let r=self.depth_storage_requirements(width,height,format)?;
+        Ok([r.attachment_bytes,r.attachment_alignment,r.backing_bytes,r.backing_alignment,r.plane_bytes])
+    }
+    pub(crate) fn depth_storage_control_read(&mut self,id:u64,bytes:usize)->Result<Vec<u8>>{
+        let r=self.depth_storage_pairs.get(&id).ok_or(Error::Invalid)?;
+        if bytes==0||bytes>1024*1024||r.layout.total!=bytes as u64{return Err(Error::Invalid);}
+        self.depth_storage_read(id)
+    }
+    pub(crate) fn depth_storage_create(&mut self,width:u32,height:u32,format:u32)->Result<u64>{
         if self.depth_storage_pairs.len()>=1024{return Err(Error::Limit);}
         let requirements=self.depth_storage_requirements(width,height,format)?;
         // Both actual allocations still go through their normal budget gates.
@@ -7099,19 +7108,19 @@ impl Store{
         self.depth_storage_pairs.insert(id,record);
         result
     }
-    fn depth_storage_clear(&mut self,id:u64,depth:f32,stencil:u32)->Result<()>{
+    pub(crate) fn depth_storage_clear(&mut self,id:u64,depth:f32,stencil:u32)->Result<()>{
         self.with_depth_storage(id,|pair|pair.clear(depth,stencil))
     }
     fn depth_storage_read(&mut self,id:u64)->Result<Vec<u8>>{
         self.with_depth_storage(id,|pair|pair.read_storage())
     }
-    fn depth_storage_zero(&mut self,id:u64)->Result<()>{
+    pub(crate) fn depth_storage_zero(&mut self,id:u64)->Result<()>{
         self.with_depth_storage(id,|pair|pair.zero_storage_gpu())
     }
-    fn depth_storage_prepare_attachment(&mut self,id:u64)->Result<()>{
+    pub(crate) fn depth_storage_prepare_attachment(&mut self,id:u64)->Result<()>{
         self.with_depth_storage(id,|pair|pair.synchronize(crate::frontend_depth::Representation::Attachment))
     }
-    fn depth_storage_destroy(&mut self,id:u64)->Result<()>{
+    pub(crate) fn depth_storage_destroy(&mut self,id:u64)->Result<()>{
         self.drain()?;
         let r=self.depth_storage_pairs.remove(&id).ok_or(Error::Invalid)?;
         DepthStorage{store:self,image:Some(r.image),backing:Some(r.backing),format:r.format,

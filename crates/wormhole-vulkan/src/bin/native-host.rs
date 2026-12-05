@@ -37,6 +37,36 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
     }
     let id=s.id.ok_or(INVALID)?;
     match op{
+        // Private, explicitly enabled, normalized native depth/storage
+        // protocol. Version 1 does NOT accept raw Xbox resource flags.
+        122 if std::env::var("WORMHOLE_NATIVE_DEPTH_STORAGE_CONTROL").as_deref()==Ok("1")=>{
+            if b.len()<8||u32_at(b,0)!=1{return Err(INVALID);}
+            let command=u32_at(b,4);let b=&b[8..];
+            match command{
+                1 if b.len()==12=>{
+                    let mut out=[0u64;5];
+                    let code=p::depth_storage_requirements(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),&mut out);
+                    result(code,out.into_iter().flat_map(u64::to_le_bytes).collect())
+                },
+                2 if b.len()==12=>{
+                    let mut out=0;
+                    let code=p::depth_storage_create(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
+                3 if b.len()==16=>result(p::depth_storage_clear(id,u64_at(b,0),f32::from_bits(u32_at(b,8)),u32_at(b,12)),vec![]),
+                4 if b.len()==8=>result(p::depth_storage_zero(id,u64_at(b,0)),vec![]),
+                5 if b.len()==8=>result(p::depth_storage_prepare_attachment(id,u64_at(b,0)),vec![]),
+                6 if b.len()==12=>{
+                    let n=u32_at(b,8) as usize;
+                    if n==0||n>1024*1024{return Err(INVALID);}
+                    let mut out=zeroed(n)?;
+                    let code=p::depth_storage_read(id,u64_at(b,0),&mut out);
+                    result(code,out)
+                },
+                7 if b.len()==8=>result(p::depth_storage_destroy(id,u64_at(b,0)),vec![]),
+                _=>Err(INVALID)
+            }
+        },
         2 if b.is_empty()=>{s.id=None;result(p::wh_native_close_v2(id),vec![])},
         3 if (16..=4+wormhole_vulkan::commands::MAX_INPUT).contains(&b.len())=>{
             let n=u32_at(b,0) as usize;if n==0||n>MAX{return Err(INVALID);}

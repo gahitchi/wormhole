@@ -484,6 +484,29 @@ pub unsafe extern "C" fn wh_native_image_create_usage_v2(id:u64,width:u32,height
     status(||{let image=buffer_call(id,|s|s.image_create_with_usage(width,height,dxgi,flags,None))?;unsafe{out.write_unaligned(image)};Ok(())})
 }
 
+// Versioned private depth-storage control. No PE export or Xbox flag mapping.
+pub fn depth_storage_requirements(id:u64,width:u32,height:u32,format:u32,out:&mut [u64;5])->i32{
+    status(||{*out=metadata_call(id,|s|s.depth_storage_wire_requirements(width,height,format))?;Ok(())})
+}
+pub fn depth_storage_create(id:u64,width:u32,height:u32,format:u32,out:&mut u64)->i32{
+    status(||{*out=buffer_call(id,|s|s.depth_storage_create(width,height,format))?;Ok(())})
+}
+pub fn depth_storage_clear(id:u64,pair:u64,depth:f32,stencil:u32)->i32{
+    status(||buffer_call(id,|s|s.depth_storage_clear(pair,depth,stencil)))
+}
+pub fn depth_storage_zero(id:u64,pair:u64)->i32{
+    status(||buffer_call(id,|s|s.depth_storage_zero(pair)))
+}
+pub fn depth_storage_prepare_attachment(id:u64,pair:u64)->i32{
+    status(||buffer_call(id,|s|s.depth_storage_prepare_attachment(pair)))
+}
+pub fn depth_storage_read(id:u64,pair:u64,out:&mut [u8])->i32{
+    status(||{let bytes=buffer_call(id,|s|s.depth_storage_control_read(pair,out.len()))?;
+        out.copy_from_slice(&bytes);Ok(())})
+}
+pub fn depth_storage_destroy(id:u64,pair:u64)->i32{
+    status(||buffer_call(id,|s|s.depth_storage_destroy(pair)))
+}
 // Typed native MSAA resource operations. No new public PE export.
 pub fn retail_msaa_requirements(id:u64,width:u32,height:u32,format:u32,flags:u32,samples:u32,alignment:u64,out:&mut [u64;2])->i32{
     status(||{let (size,align)=metadata_call(id,|s|s.msaa_image_requirements(width,height,format,flags,samples,alignment))?;*out=[size,align];Ok(())})
