@@ -116,7 +116,8 @@ jobs:
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib depth_storage_registry_vulkan -- --ignored --nocapture | tee /tmp/wh-depth-registry.log
           grep -Fx 'V07 DEPTH_STORAGE_REGISTRY PASS pairs=2 independent=1 stale_rejected=1 query_no_reservation=1 accounting=1' /tmp/wh-depth-registry.log
           ! grep -F 'Vulkan validation ERROR' /tmp/wh-depth-registry.log
-          python3 tools/native-vulkan/qualify_depth_storage_rpc.py --host crates/wormhole-vulkan/target/release/native-host | tee /tmp/wh-depth-rpc.log
+          python3 tools/native-vulkan/qualify_depth_storage_rpc.py --host crates/wormhole-vulkan/target/release/native-host --full-size | tee /tmp/wh-depth-rpc.log
+          grep -Fx 'V07 DEPTH_STORAGE_FULL_SIZE PASS width=2560 height=1440 pixels=3686400 sampled_bytes=512 budget_mib=128' /tmp/wh-depth-rpc.log
           grep -Fx 'V07 DEPTH_STORAGE_RPC PASS version=1 pairs=2 gate=1 independent=1 stale=1 native_query=1' /tmp/wh-depth-rpc.log
           grep -E '^V07 INTEGER_ATTACHMENT_MATRIX PASS supported=[0-9]+ unsupported=[0-9]+ pixels=[0-9]+ exact_r32=1$' /tmp/wh-integer-attachment.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_microtile_transfer_vulkan -- --ignored --nocapture | tee /tmp/wh-microtile.log

@@ -7085,6 +7085,16 @@ impl Store{
         if bytes==0||bytes>1024*1024||r.layout.total!=bytes as u64{return Err(Error::Invalid);}
         self.depth_storage_read(id)
     }
+    pub(crate) fn depth_storage_control_read_range(&mut self,id:u64,offset:u64,bytes:usize)->Result<Vec<u8>>{
+        let r=self.depth_storage_pairs.get(&id).ok_or(Error::Invalid)?;
+        if bytes==0||bytes>1024*1024||offset.checked_add(bytes as u64).is_none_or(|end|end>r.layout.total){
+            return Err(Error::Invalid);
+        }
+        self.with_depth_storage(id,|pair|{
+            pair.synchronize(crate::frontend_depth::Representation::Storage)?;
+            pair.store.read(pair.backing.ok_or(Error::Invalid)?,offset,bytes)
+        })
+    }
     pub(crate) fn depth_storage_create(&mut self,width:u32,height:u32,format:u32)->Result<u64>{
         if self.depth_storage_pairs.len()>=1024{return Err(Error::Limit);}
         let requirements=self.depth_storage_requirements(width,height,format)?;

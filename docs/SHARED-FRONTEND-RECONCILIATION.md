@@ -188,3 +188,15 @@ Guest COM allocation and descriptor lowering are still deliberately unchanged.
 The control gate is not a security isolation boundary between trusted RPC
 operations; it is not intended for mixed ordinary and pair access to guessed
 internal handles. No retail resource or gameplay admission is claimed.
+
+## Full-size native depth/storage control
+
+The existing opt-in normalized protocol adds bounded range readback (command
+8), validating the complete interval before synchronization or publication.
+The qualification client can now create the actual 2560x1440 native pair
+under an explicit 128 MiB budget, clear both aspects, sample their first and
+last values, zero storage on GPU, import into the attachment, and retire.
+Overflow, out-of-range, oversize, uninitialized and stale requests are
+rejected. This checks physical allocation and transfer at the observed size;
+readback samples are not an exhaustive pixel comparison. No raw console flag
+mapping, guest allocation return value, or retail draw is authorized.

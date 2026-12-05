@@ -64,6 +64,13 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                     result(code,out)
                 },
                 7 if b.len()==8=>result(p::depth_storage_destroy(id,u64_at(b,0)),vec![]),
+                8 if b.len()==20=>{
+                    let n=u32_at(b,16) as usize;
+                    if n==0||n>1024*1024{return Err(INVALID);}
+                    let mut out=zeroed(n)?;
+                    let code=p::depth_storage_read_range(id,u64_at(b,0),u64_at(b,8),&mut out);
+                    result(code,out)
+                },
                 _=>Err(INVALID)
             }
         },

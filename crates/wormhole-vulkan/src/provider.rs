@@ -504,6 +504,10 @@ pub fn depth_storage_read(id:u64,pair:u64,out:&mut [u8])->i32{
     status(||{let bytes=buffer_call(id,|s|s.depth_storage_control_read(pair,out.len()))?;
         out.copy_from_slice(&bytes);Ok(())})
 }
+pub fn depth_storage_read_range(id:u64,pair:u64,offset:u64,out:&mut [u8])->i32{
+    status(||{let bytes=buffer_call(id,|s|s.depth_storage_control_read_range(pair,offset,out.len()))?;
+        out.copy_from_slice(&bytes);Ok(())})
+}
 pub fn depth_storage_destroy(id:u64,pair:u64)->i32{
     status(||buffer_call(id,|s|s.depth_storage_destroy(pair)))
 }
