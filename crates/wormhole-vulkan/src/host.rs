@@ -477,7 +477,12 @@ impl Context {
     println!("V07 CUBE_ARRAY_FEATURE enabled={cube_array}");
     let independent_blend=retail_raster&&unsafe{instance.get_physical_device_features(physical)}.independent_blend==vk::TRUE;
     let available_core=unsafe{instance.get_physical_device_features(physical)};
-    let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(needs_translated).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
+    // Native graphics physical-table shaders also use 64-bit addresses.
+    // The graphics+BDA profile must enable this feature when advertised,
+    // independently of the translated-compute requirement bit.
+    let shader_int64=needs_translated||(needs_graphics_translation&&needs_bda&&available_core.shader_int64==vk::TRUE);
+    println!("V07 SHADER_INT64 enabled={shader_int64}");
+    let core=vk::PhysicalDeviceFeatures::default().image_cube_array(cube_array).shader_int64(shader_int64).depth_clamp(retail_raster).robust_buffer_access(retail_raster)
         .independent_blend(independent_blend)
         .shader_storage_image_extended_formats(retail_raster&&available_core.shader_storage_image_extended_formats==vk::TRUE)
         .fragment_stores_and_atomics(retail_raster&&available_core.fragment_stores_and_atomics==vk::TRUE)
