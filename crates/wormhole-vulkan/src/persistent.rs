@@ -170,8 +170,20 @@ impl GraphicsTableOrigin{
         Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
     }
 }
+/// Raw physical tables can only satisfy an exact original-pair plan,
+/// never a logical root descriptor or a different shader pair.
+struct RawGraphicsTableOrigin{
+    identity:[u8;32],signature:crate::rootsig::Signature,stages:u32,
+}
+impl RawGraphicsTableOrigin{
+    fn matches(&self,identity:[u8;32],signature:&crate::rootsig::Signature,parameter:usize,stage:u32)->bool{
+        parameter==0&&matches!(stage,1|5)&&self.stages&(1<<stage)!=0&&
+            self.identity==identity&&self.signature==*signature
+    }
+}
 struct GraphicsPhysicalTable{
     origin:Option<GraphicsTableOrigin>,
+    raw_origin:Option<RawGraphicsTableOrigin>,
     // Exact relocated native resource records; never guest pointers.
     // Sampler tables need no CPU-side word snapshot.
     data:Vec<u8>,
@@ -1467,18 +1479,23 @@ impl Store{
     /// live resource resolution. The result deliberately has NO logical
     /// root origin, so snapshot_graphics_arguments cannot bind it.
     /// It is releasable by the normal retirement RPC.
-    pub(crate) fn capture_graphics_raw_pair_records(&mut self,sig:&crate::rootsig::Signature,
-        parameter:usize,pair:&crate::containers::GraphicsPairBindings,
-        records:&BTreeMap<(usize,u32),crate::descriptor::Key>,buffers:&[GraphicsGuestBuffer])
+    pub(crate) fn capture_graphics_raw_pair_records(&mut self,original:[&[u8];3],
+        parameter:usize,records:&BTreeMap<(usize,u32),crate::descriptor::Key>,buffers:&[GraphicsGuestBuffer])
         ->Result<(u64,u32)>{
         if parameter!=0{return Err(Error::Invalid);}
+        let sig=crate::containers::root_signature(original[0]).map_err(|_|Error::Invalid)?;
+        let pair=crate::containers::GraphicsPairBindings::parse(original[1],original[2],&sig).map_err(|_|Error::Invalid)?;
         let plan=pair.shared_resources().map_err(|_|Error::Invalid)?;
-        let locations=pair.raw_capture_slots(sig).map_err(|_|Error::Invalid)?;
+        let locations=pair.raw_capture_slots(&sig).map_err(|_|Error::Invalid)?;
         let sources=self.graphics_record_sources(&plan,&locations,records,buffers)?;
         let rows=locations.iter().map(|slot|sources.get(&(slot.parameter,slot.descriptor))
             .copied().map(|source|GraphicsPhysicalRow{byte_offset:slot.byte_offset,source})
             .ok_or(Error::Invalid)).collect::<Result<Vec<_>>>()?;
-        self.capture_graphics_physical_table(&plan,&rows)
+        let (id,offset)=self.capture_graphics_physical_table(&plan,&rows)?;
+        let table=self.graphics_physical_tables.get_mut(&id).ok_or(Error::Backend)?;
+        table.raw_origin=Some(RawGraphicsTableOrigin{identity:crate::programs::graphics_pair_identity(original),
+            signature:sig,stages:pair.raw_table_stages()});
+        Ok((id,offset))
     }
     /// Materialize a root-backed physical table from resolved logical
     /// descriptor coordinates. Sources must be captured under the caller's
@@ -1604,7 +1621,7 @@ impl Store{
             if let Err(e)=self.copy(staging,0,id,0,extent as u64){
                 drop(pointer);self.placed_destroy(id)?;return Err(e);
             }
-            Ok((id,GraphicsPhysicalTable{origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,image_keys,sampler_keys,sampler_table}))
+            Ok((id,GraphicsPhysicalTable{origin:None,raw_origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,image_keys,sampler_keys,sampler_table}))
         })();
         let cleanup=self.destroy(staging);
         match (result,cleanup){
@@ -1634,7 +1651,13 @@ impl Store{
     pub(crate) fn snapshot_graphics_arguments(&self,signature:&crate::rootsig::Signature,
         plan:&crate::rootsig::GraphicsArgumentPlan,resources:&BTreeMap<(u32,usize),u64>,
         samplers:&BTreeMap<u32,u64>,constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
+        self.snapshot_graphics_arguments_impl(signature,plan,resources,samplers,constants,None)
+    }
+    fn snapshot_graphics_arguments_impl(&self,signature:&crate::rootsig::Signature,
+        plan:&crate::rootsig::GraphicsArgumentPlan,resources:&BTreeMap<(u32,usize),u64>,
+        samplers:&BTreeMap<u32,u64>,constants:&BTreeMap<(usize,u32),u32>,raw_identity:Option<[u8;32]>)->Result<GraphicsArgumentSnapshot>{
         use crate::rootsig::GraphicsWordSource::*;
+        if plan.raw_physical()!=raw_identity.is_some(){return Err(Error::Invalid);}
         let base=self.arena.as_ref().map(|a|a.backing.address).filter(|v|*v!=0).ok_or(Error::Invalid)?;
         let mut pins=BTreeMap::new();
         let mut lookup=|id:u64,root:Option<(usize,u32)>,word:Option<(u32,u32)>|{
@@ -1642,14 +1665,21 @@ impl Store{
             if table.pointer.base!=base{return None;}
             let value=match root{
                 Some((parameter,stage))=>{
-                    let origin=table.origin.as_ref()?;
-                    if table.sampler_table||!origin.matches(signature,parameter,stage){return None;}
-                    if let Some((descriptor,word))=word{
-                        origin.word(signature,parameter,stage,descriptor,word,&table.data)?
-                    }else{table.pointer.offset}
+                    if table.sampler_table{return None;}
+                    if let Some(identity)=raw_identity{
+                        let origin=table.raw_origin.as_ref()?;
+                        if table.origin.is_some()||word.is_some()||!origin.matches(identity,signature,parameter,stage){return None;}
+                        table.pointer.offset
+                    }else{
+                        let origin=table.origin.as_ref()?;
+                        if table.raw_origin.is_some()||!origin.matches(signature,parameter,stage){return None;}
+                        if let Some((descriptor,word))=word{
+                            origin.word(signature,parameter,stage,descriptor,word,&table.data)?
+                        }else{table.pointer.offset}
+                    }
                 },
                 None=>{
-                    if !table.sampler_table||table.origin.is_some()||word.is_some(){return None;}
+                    if !table.sampler_table||table.origin.is_some()||table.raw_origin.is_some()||word.is_some(){return None;}
                     table.pointer.offset
                 },
             };
@@ -1678,7 +1708,7 @@ impl Store{
     pub(crate) fn snapshot_prepared_graphics_arguments(&self,prepared:&crate::programs::PreparedGraphicsArguments<'_>,
         resources:&BTreeMap<(u32,usize),u64>,samplers:&BTreeMap<u32,u64>,
         constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
-        self.snapshot_graphics_arguments(prepared.signature(),prepared.plan(),resources,samplers,constants)
+        self.snapshot_graphics_arguments_impl(prepared.signature(),prepared.plan(),resources,samplers,constants,prepared.raw_identity())
     }
     /// Resolve registered native views to the exact sampled bank used by
     /// the compiler. This subset deliberately excludes incoherent addressed
@@ -6945,6 +6975,17 @@ void main(){
             Ok(())
         }).unwrap();
         context.close().unwrap();
+    }
+    #[test]fn raw_graphics_origin_rejects_foreign_pair_stage_and_root(){
+        let sig=crate::rootsig::Signature{version:2,flags:0x800,static_samplers:vec![],parameters:vec![]};
+        let identity=crate::programs::graphics_pair_identity([b"root",b"vertex",b"fragment"]);
+        let origin=RawGraphicsTableOrigin{identity,signature:sig.clone(),stages:32};
+        assert!(origin.matches(identity,&sig,0,5));
+        assert!(!origin.matches(identity,&sig,0,1));
+        assert!(!origin.matches(identity,&sig,1,5));
+        assert!(!origin.matches(crate::programs::graphics_pair_identity([b"root",b"vertex",b"other"]),&sig,0,5));
+        let mut other=sig.clone();other.flags^=1;
+        assert!(!origin.matches(identity,&other,0,5));
     }
     #[test]fn graphics_table_origin_checks(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};

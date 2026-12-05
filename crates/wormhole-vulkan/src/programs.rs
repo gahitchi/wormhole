@@ -22,12 +22,14 @@ pub(crate) struct PreparedGraphicsArguments<'a>{
     package:&'a Package,
     signature:crate::rootsig::Signature,
     plan:crate::rootsig::GraphicsArgumentPlan,
+    raw_identity:Option<[u8;32]>,
     vs:Vec<u32>,ps:Vec<u32>,
 }
 impl<'a> PreparedGraphicsArguments<'a>{
     pub(crate) fn package(&self)->&'a Package{self.package}
     pub(crate) fn signature(&self)->&crate::rootsig::Signature{&self.signature}
     pub(crate) fn plan(&self)->&crate::rootsig::GraphicsArgumentPlan{&self.plan}
+    pub(crate) fn raw_identity(&self)->Option<[u8;32]>{self.raw_identity}
     /// Always lower the same immutable modules whose argument coverage
     /// was checked. The native pipeline constructor independently validates
     /// the transformed modules before driver use.
@@ -48,13 +50,17 @@ impl Package{
     /// checks alone are not authorization to create a retail pipeline.
     pub(crate) fn prepare_graphics_arguments(&self,original:[&[u8];3],mapping:&[u8])
         ->Result<PreparedGraphicsArguments<'_>,String>{
-        self.prepare_graphics_arguments_impl(original,Some(mapping))
+        self.prepare_graphics_arguments_impl(original,Some(mapping),false)
     }
     pub(crate) fn prepare_graphics_arguments_from_metadata(&self,original:[&[u8];3])
         ->Result<PreparedGraphicsArguments<'_>,String>{
-        self.prepare_graphics_arguments_impl(original,None)
+        self.prepare_graphics_arguments_impl(original,None,false)
     }
-    fn prepare_graphics_arguments_impl(&self,original:[&[u8];3],mapping:Option<&[u8]>)
+    pub(crate) fn prepare_graphics_arguments_from_raw_metadata(&self,original:[&[u8];3])
+        ->Result<PreparedGraphicsArguments<'_>,String>{
+        self.prepare_graphics_arguments_impl(original,None,true)
+    }
+    fn prepare_graphics_arguments_impl(&self,original:[&[u8];3],mapping:Option<&[u8]>,raw:bool)
         ->Result<PreparedGraphicsArguments<'_>,String>{
         if self.root!=original[0]||self.vs_code!=original[1]||self.ps_code!=original[2]{
             return Err("graphics argument package identity mismatch".into());
@@ -73,11 +79,22 @@ impl Package{
             let v=crate::shader_reflection::graphics_argument_reads(&vs,0)?;
             let p=crate::shader_reflection::graphics_argument_reads(&ps,4)?;
             if v.conservative||p.conservative{return Err("metadata argument candidate requires exact read masks".into());}
-            crate::rootsig::GraphicsArgumentPlan::from_pair_metadata(&signature,&pair,v.mask,p.mask)?
+            if raw{crate::rootsig::GraphicsArgumentPlan::from_raw_pair_metadata(&signature,&pair,v.mask,p.mask)?}
+            else{crate::rootsig::GraphicsArgumentPlan::from_pair_metadata(&signature,&pair,v.mask,p.mask)?}
         };
-        plan.validate_pair_sources(&signature,&pair)?;
-        Ok(PreparedGraphicsArguments{package:self,signature,plan,vs,ps})
+        if !raw{plan.validate_pair_sources(&signature,&pair)?;}
+        Ok(PreparedGraphicsArguments{package:self,signature,plan,raw_identity:raw.then(||graphics_pair_identity(original)),vs,ps})
     }
+}
+/// Digest the exact length-delimited original root, VS and PS, not
+/// caller-provided hashes or a shader name. Both capture and preparation
+/// independently compute this provenance token from their actual bytes.
+pub(crate) fn graphics_pair_identity(original:[&[u8];3])->[u8;32]{
+    use sha2::{Digest,Sha256};
+    let mut hash=Sha256::new();
+    hash.update(b"WH-RAW-GRAPHICS-PAIR-v1");
+    for part in original{hash.update((part.len() as u64).to_le_bytes());hash.update(part);}
+    hash.finalize().into()
 }
 /// Apply only an independently bounded local-memory dead initialization
 /// proof to validated input. The exact reduced modules are retained for
@@ -286,6 +303,13 @@ impl Library{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn raw_graphics_identity_is_length_delimited(){
+        let a=graphics_pair_identity([b"ab",b"c",b"d"]);
+        assert_eq!(a,graphics_pair_identity([b"ab",b"c",b"d"]));
+        assert_ne!(a,graphics_pair_identity([b"a",b"bc",b"d"]));
+        assert_ne!(a,graphics_pair_identity([b"ab",b"d",b"c"]));
+        assert_ne!(a,graphics_pair_identity([b"ab",b"c",b"e"]));
+    }
     #[test]fn graphics_identity_exact_all_three_parts(){
         let make=|root:u8,vs:u8,ps:u8|Package{root:vec![root],vs_code:vec![vs],ps_code:vec![ps],vs:vec![],ps:vec![],semantics:Default::default()};
         let mut lib=Library::new();

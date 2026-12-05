@@ -470,7 +470,7 @@ pub(crate) struct GraphicsStagePayloads{
 /// No original root flag, heap capability, pointer translation or shader
 /// semantic correctness is inferred from this structural plan.
 pub(crate) struct GraphicsArgumentPlan{
-    signature:Signature,mappings:Vec<GraphicsWordMapping>,
+    signature:Signature,mappings:Vec<GraphicsWordMapping>,raw_physical:bool,
 }
 impl GraphicsArgumentPlan{
     /// Decode a versioned, bounded argument-source record. Read masks must
@@ -560,7 +560,7 @@ impl GraphicsArgumentPlan{
             }
         }
         if covered!=[vertex_reads,fragment_reads]{return Err("unmapped graphics argument read".into());}
-        Ok(Self{signature:signature.clone(),mappings:mappings.to_vec()})
+        Ok(Self{signature:signature.clone(),mappings:mappings.to_vec(),raw_physical:false})
     }
     /// Independently derive coverage from the exact pre-split translated
     /// modules. The mapping remains a host-reviewed semantic description,
@@ -578,8 +578,27 @@ impl GraphicsArgumentPlan{
     /// This is structural qualification, not permission to issue a draw.
     pub(crate) fn from_pair_metadata(signature:&Signature,pair:&crate::containers::GraphicsPairBindings,
         vertex_reads:u64,fragment_reads:u64)->Result<Self,String>{
-        let requirements=pair.source_requirements(signature)?;
-        pair.logical_slots(signature)?;
+        Self::metadata_plan(signature,pair,vertex_reads,fragment_reads,false)
+    }
+    /// The Xbox physical heap ABI is a separate coordinate space. Its
+    /// table base is the recorded root parameter zero; physical offsets
+    /// come from the original pair, not from invented logical registers.
+    /// This plan remains preparation-only until live pointer/index bounds
+    /// and original SGPR semantics have been qualified.
+    pub(crate) fn from_raw_pair_metadata(signature:&Signature,pair:&crate::containers::GraphicsPairBindings,
+        vertex_reads:u64,fragment_reads:u64)->Result<Self,String>{
+        Self::metadata_plan(signature,pair,vertex_reads,fragment_reads,true)
+    }
+    pub(crate) fn raw_physical(&self)->bool{self.raw_physical}
+    fn metadata_plan(signature:&Signature,pair:&crate::containers::GraphicsPairBindings,
+        vertex_reads:u64,fragment_reads:u64,raw:bool)->Result<Self,String>{
+        let requirements=if raw{
+            pair.raw_capture_slots(signature)?;
+            Vec::new()
+        }else{
+            pair.logical_slots(signature)?;
+            pair.source_requirements(signature)?
+        };
         let mut mappings=Vec::new();
         for (stage,reads) in [(1,vertex_reads),(5,fragment_reads)]{
             if reads>>36!=0{return Err("graphics metadata read extent".into());}
@@ -588,7 +607,8 @@ impl GraphicsArgumentPlan{
             for destination in 0..36{
                 if reads&(1u64<<destination)==0{continue;}
                 let source=match destination{
-                    8 if tables.len()==1=>GraphicsWordSource::PhysicalTablePointer{parameter:*tables.iter().next().unwrap()},
+                    8 if raw&&pair.raw_table_stages()&(1<<stage)!=0=>GraphicsWordSource::PhysicalTablePointer{parameter:0},
+                    8 if !raw&&tables.len()==1=>GraphicsWordSource::PhysicalTablePointer{parameter:*tables.iter().next().unwrap()},
                     9|10 if pair.stage_inline(stage).is_some_and(|(_,n)|destination-9<n)=>{
                         let (parameter,_)=pair.stage_inline(stage).unwrap();
                         GraphicsWordSource::Constant{parameter,word:destination-9}
@@ -600,8 +620,8 @@ impl GraphicsArgumentPlan{
                 mappings.push(GraphicsWordMapping{destination,stages:1<<stage,source});
             }
         }
-        let plan=Self::new(signature,vertex_reads,fragment_reads,&mappings)?;
-        plan.validate_pair_sources(signature,pair)?;
+        let mut plan=Self::new(signature,vertex_reads,fragment_reads,&mappings)?;
+        if raw{plan.raw_physical=true;}else{plan.validate_pair_sources(signature,pair)?;}
         Ok(plan)
     }
     /// Cross-check each declared source against consumed original-stage
@@ -609,7 +629,7 @@ impl GraphicsArgumentPlan{
     /// This does not establish destination SGPR semantics or sampler indices.
     pub(crate) fn validate_pair_sources(&self,signature:&Signature,
         pair:&crate::containers::GraphicsPairBindings)->Result<(),String>{
-        if self.signature!=*signature{return Err("graphics argument signature mismatch".into());}
+        if self.signature!=*signature||self.raw_physical{return Err("graphics argument signature or coordinate space mismatch".into());}
         let required=pair.source_requirements(signature)?;
         // The current physical materializer only supports fully resolved
         // table sources. Unmapped original resources must not disappear.

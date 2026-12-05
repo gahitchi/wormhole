@@ -292,9 +292,7 @@ pub fn graphics_raw_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
             std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").ok().as_deref()!=Some("1"){return Err(UNSUPPORTED);}
         let r=graphics_record_request(data)?;
         let parts=crate::programs::request(r.pair).map_err(|_|INVALID)?;
-        let signature=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
-        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature).map_err(|_|INVALID)?;
-        let (table,_)=buffer_call(id,|s|s.capture_graphics_raw_pair_records(&signature,r.parameter,&pair,&r.records,&r.buffers))?;
+        let (table,_)=buffer_call(id,|s|s.capture_graphics_raw_pair_records(parts,r.parameter,&r.records,&r.buffers))?;
         *out=table;
         println!("V07 GRAPHICS_RAW_CAPTURE PASS records={} logical_origin=0 runtime_admitted=0",r.records.len());
         Ok(())

@@ -511,6 +511,9 @@ impl GraphicsPairBindings{
         }
         Ok(result)
     }
+    pub(crate) fn raw_table_stages(&self)->u32{
+        (if self.vertex.resources.is_empty(){0}else{2})|(if self.fragment.resources.is_empty(){0}else{32})
+    }
     pub(crate) fn sampler_word(&self)->Option<u32>{self.sampler_word}
     pub(crate) fn stage_inline(&self,stage:u32)->Option<(usize,u32)>{
         match stage{1=>self.vertex.inline,5=>self.fragment.inline,_=>None}
@@ -632,6 +635,21 @@ mod tests{
         let raw=pair.raw_capture_slots(&wrong).unwrap();
         assert_eq!(raw[1].descriptor,1);
         assert!(pair.logical_slots(&wrong).is_err());
+        assert!(GraphicsArgumentPlan::from_pair_metadata(&wrong,&pair,vmask,pmask).is_err());
+        let raw_plan=GraphicsArgumentPlan::from_raw_pair_metadata(&wrong,&pair,vmask,pmask).unwrap();
+        assert!(raw_plan.raw_physical());
+        assert!(raw_plan.validate_pair_sources(&wrong,&pair).is_err());
+        let words=raw_plan.snapshot_stages(&wrong,|_,source|Some(match source{
+            GraphicsWordSource::PhysicalTablePointer{parameter:0}=>0x2000,
+            GraphicsWordSource::Constant{parameter:1,word:0}=>17,
+            GraphicsWordSource::DirectSamplerPointer=>0x3000,
+            GraphicsWordSource::ArenaBaseWord{word}=>word+0x100,
+            _=>panic!("unexpected raw source"),
+        })).unwrap();
+        assert_eq!(words.vertex.push[8],0x2000);
+        assert_eq!(words.fragment.push[9],17);
+        assert_eq!(words.fragment.push[11],0x3000);
+        assert!(GraphicsArgumentPlan::from_raw_pair_metadata(&wrong,&pair,vmask|1,pmask).is_err());
         let mut static_root=sig.clone();
         let Binding::Table(r)=&mut static_root.parameters[0].binding else{unreachable!()};
         r[0].flags=0;

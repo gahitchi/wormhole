@@ -895,7 +895,8 @@ pub fn graphics_argument_preflight(package:&Path,mapping:&Path)->Result<()>{
     let package=crate::programs::load_retail(package)?;
     let mut bytes=Vec::new();
     let auto=mapping==Path::new("-");
-    if !auto{
+    let raw=mapping==Path::new("--raw-metadata");
+    if !auto&&!raw{
         std::fs::File::open(mapping)?.take(16+24*72+1).read_to_end(&mut bytes)?;
         if bytes.len()>16+24*72{return Err("graphics argument map extent".into());}
     }
@@ -904,13 +905,15 @@ pub fn graphics_argument_preflight(package:&Path,mapping:&Path)->Result<()>{
     println!("V07 GRAPHICS_ARGUMENT_READS vertex={:#011x} fragment={:#011x} conservative_v={} conservative_p={}",
         v.mask,p.mask,u32::from(v.conservative),u32::from(p.conservative));
     let original=[package.root.as_slice(),package.vs_code.as_slice(),package.ps_code.as_slice()];
-    let prepared=if auto{package.prepare_graphics_arguments_from_metadata(original)?}
+    let prepared=if raw{package.prepare_graphics_arguments_from_raw_metadata(original)?}
+        else if auto{package.prepare_graphics_arguments_from_metadata(original)?}
         else{package.prepare_graphics_arguments(original,&bytes)?};
     let _=prepared.package();
     let lowered=prepared.bindless_modules()?;
     crate::programs::validate_runtime_graphics_spirv(&lowered.vs)?;
     crate::programs::validate_runtime_graphics_spirv(&lowered.ps)?;
-    println!("V07 GRAPHICS_ARGUMENT_LOWERED PASS metadata_candidate={} banks={}",u32::from(auto),lowered.banks.len());
+    println!("V07 GRAPHICS_ARGUMENT_LOWERED PASS metadata_candidate={} banks={}",u32::from(auto||raw),lowered.banks.len());
+    if raw{println!("V07 RAW_GRAPHICS_ARGUMENT_PLAN PASS exact_pair=1 coordinate_space=physical runtime_admitted=0");}
     println!("V07 GRAPHICS_ARGUMENT_PREFLIGHT PASS structural_only=1 semantic_verified=0 runtime_admitted=0");
     Ok(())
 }
