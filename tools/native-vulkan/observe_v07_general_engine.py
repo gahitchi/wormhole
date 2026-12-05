@@ -68,7 +68,7 @@ def replace_host(source, replacement):
     raw = source.encode("utf-8")
     return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
-def capture_environment(source, raw_first_draw=False):
+def capture_environment(source, raw_first_draw=False, graphics_library=None):
     """Wrap the actual supervisor environment argument, not its producer.
     Historical observers build that environment in several different ways."""
     tree=ast.parse(source)
@@ -89,7 +89,8 @@ def capture_environment(source, raw_first_draw=False):
                  'WORMHOLE_NATIVE_INPUT_ASSEMBLY="1",'
                  'WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING="1",'
                  f'WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE="{int(raw_first_draw)}",'
-                 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
+                 + (f'WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY={str(graphics_library)!r},' if graphics_library is not None else "")
+                 + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).resolve().parent/"private-pipeline-captures",'
                  f'Path({execution}).resolve().parent/"private-guest-pipeline-captures")')
     offsets=[0]
@@ -271,6 +272,7 @@ def main():
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--capture-pipelines",action="store_true",help="retain exact title PSO requests privately for local replay")
+    parser.add_argument("--graphics-library",type=Path,help="private ordinary PSO library from exact captured pipeline replay")
     parser.add_argument("--raw-first-draw",action="store_true",
         help="observe first original bindless draw, retire captures and stop without rendering")
     a=parser.parse_args()
@@ -279,6 +281,21 @@ def main():
         "raw first draw requires fresh matching candidate hardware controls and private capture")
     require(a.qualify_only or a.authorize_initialization,"explicit qualification mode required")
     require(not a.capture_pipelines or a.authorize_initialization,"pipeline capture requires an authorized title observation")
+    require(a.graphics_library is None or (a.capture_pipelines and a.authorize_initialization),
+            "graphics library requires authorized captured observation")
+    if a.graphics_library is not None:
+        a.graphics_library=a.graphics_library.resolve(strict=True)
+        library_receipt=load(a.graphics_library/"receipt.json")
+        require(library_receipt.get("scope")=="private_exact_graphics_candidate_library" and
+            library_receipt.get("device")==DEVICE and library_receipt.get("retail_draw_admitted") is False,
+            "graphics library receipt scope")
+        wanted={p["selected_ordinary_package"] for p in library_receipt["pairs"] if "selected_ordinary_package" in p}
+        entries=list((a.graphics_library/"pso-library").glob("*.whpso"))
+        require(0<len(entries)<=128 and {p.stem for p in entries}==wanted,"graphics library inventory")
+        for p in entries:verified(p,p.stem)
+        require(all(any(r.get("package_sha256")==sha and r.get("outcome")=="pipeline_created" and
+            r.get("physical_identity_verified") is True and r.get("validation_errors")==0 for r in library_receipt["results"]) for sha in wanted),
+            "graphics library missing physical creation evidence")
     require(10<=a.timeout<=300,"invalid timeout")
     hw,checkout,prior,observer=(p.resolve(strict=True) for p in (a.hardware,a.checkout,a.prior,a.prior_observer))
     out=a.out.resolve()
@@ -408,7 +425,7 @@ def main():
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
     if a.capture_pipelines:
-        script=capture_environment(script,a.raw_first_draw)
+        script=capture_environment(script,a.raw_first_draw,a.graphics_library)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]

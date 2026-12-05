@@ -114,8 +114,9 @@ def main():
             originals_pair=tuple(b for _,b in parts)
             # Corroborate the profile's embedded stage data with the
             # independently captured exact constructor blobs.
-            require(all(bounded(d/name)==b for name,b in zip(("root.dxbc","vs.dxbc","ps.dxbc"),originals_pair)),
-                    "guest profile identity mismatch")
+            if not all((d/name).is_file() and not (d/name).is_symlink() and bounded(d/name)==b
+                       for name,b in zip(("root.dxbc","vs.dxbc","ps.dxbc"),originals_pair)):
+                continue
             ids=tuple(sha(x) for x in originals_pair)
             pairs[ids]=originals_pair
             originals["vs",ids[1]]=originals_pair[1];originals["ps",ids[2]]=originals_pair[2]
@@ -161,7 +162,7 @@ def main():
                 f=Path(directory)/name
                 if f.is_symlink() or not f.is_file() or not 28<=f.stat().st_size<=6*LIMIT:continue
                 with f.open("rb") as stream:
-                    if stream.read(8) not in (b"WHPSO1\\0\\0",b"WHPSO2\\0\\0"):continue
+                    if stream.read(8) not in (b"WHPSO1\0\0",b"WHPSO2\0\0"):continue
                 scanned+=1;require(scanned<=512,"existing package scan limit")
                 try:
                     data=bounded(f,6*LIMIT);parts=unpack_package(data);ids=tuple(sha(x) for x in parts[:3])
@@ -298,7 +299,8 @@ def main():
         retail_draw_admitted=False,gameplay_verified=False)
     (out/"receipt.json").write_text(json.dumps(dict(summary, pairs=list(status.values()),results=results,split_results=split_rows,argument_results=argument_rows),indent=2)+"\n")
     print(json.dumps(summary,indent=2),flush=True)
-    return 0 if results and all(r["outcome"]=="pipeline_created" for r in results) else 1
+    return 0 if results and all(r["outcome"]=="pipeline_created" for r in results) and all(
+        r["outcome"]=="split_pipeline_created" for r in split_rows) and all(r["structural_pass"] for r in argument_rows) else 1
 
 if __name__=="__main__":
     raise SystemExit(main())
