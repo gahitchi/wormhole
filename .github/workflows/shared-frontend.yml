@@ -19,6 +19,7 @@ jobs:
           python3 -m unittest discover -s tools/native-vulkan -p test_reconcile_backend_exports.py
           python3 -m unittest discover -s tools/native-vulkan -p test_peer_evidence.py
           python3 -m unittest discover -s tools/native-vulkan -p test_reference_depth_allocation.py
+          python3 -m unittest discover -s tools/native-vulkan -p test_captured_graphics_library.py
           python3 -O -m unittest discover -s tools/native-vulkan -p test_peer_evidence.py
           python3 -m unittest discover -s tests/gdk-service-reference -p test_wine_reference_diagnostics.py
       - name: Compile independent resource contract and existing adapter together
