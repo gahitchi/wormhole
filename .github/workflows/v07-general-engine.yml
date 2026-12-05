@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - v07/general-engine
+      - v07/launch-input-specialization
       - v07/general-engine-g07-runtime
       - v07/core-consolidation
       - v07/general-engine-stage-aggregates

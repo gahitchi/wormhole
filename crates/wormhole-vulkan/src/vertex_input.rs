@@ -386,6 +386,7 @@ mod tests{
         assert!(layout.ranges(&[views[0],views[0]],draw).is_err());
         // Draw-time specialization must retain unused guest slots while
         // only constructing Vulkan descriptions for reflected locations.
+        let encode=|words:&[u32]|words.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
         let specialized=spec.specialize(&encode(&[5,2,0,24,7,8])).unwrap();
         assert_eq!(specialized.topology,5);
         assert!(Layout::new(&specialized.bindings,&specialized.attributes,&limits(),|_|true).is_err());

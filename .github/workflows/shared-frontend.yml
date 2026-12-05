@@ -1,7 +1,7 @@
 name: Shared frontend reconciliation
 on:
   push:
-    branches: ['integration/shared-frontend-v07']
+    branches: ['integration/shared-frontend-v07', 'v07/launch-input-specialization']
   workflow_dispatch:
 permissions:
   contents: read
