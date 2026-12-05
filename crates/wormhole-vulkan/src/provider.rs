@@ -185,6 +185,99 @@ fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::resu
         Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
     }
 }
+// Private snapshot transport. The authenticated provider is responsible
+// for retaining live guest registrations and synchronizing descriptor
+// reads at queue execution. The packet supplies no executable SPIR-V,
+// physical offsets, argument word values, or native GPU addresses.
+const GRAPHICS_RECORD_HEADER:usize=32;
+const GRAPHICS_RECORD_MAX:usize=GRAPHICS_RECORD_HEADER+3*1024*1024+12+32*40+4096*32;
+struct GraphicsRecordRequest<'a>{
+    pair:&'a [u8],parameter:usize,
+    records:BTreeMap<(usize,u32),crate::descriptor::Key>,
+    buffers:Vec<crate::persistent::GraphicsGuestBuffer>,
+}
+fn graphics_record_request(data:&[u8])->std::result::Result<GraphicsRecordRequest<'_>,i32>{
+    if !(GRAPHICS_RECORD_HEADER..=GRAPHICS_RECORD_MAX).contains(&data.len())||
+        &data[..8]!=b"WHGRS1\0\0"{return Err(INVALID);}
+    let u32_at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+    let u64_at=|i:usize|u64::from_le_bytes(data[i..i+8].try_into().unwrap());
+    let parameter=u32_at(8) as usize;let pair_len=u32_at(12) as usize;
+    let count=u32_at(16) as usize;let ranges=u32_at(20) as usize;
+    if parameter>=32||!(15..=3*1024*1024+12).contains(&pair_len)||
+        !(1..=32).contains(&count)||ranges>4096||u32_at(24)!=0||u32_at(28)!=0{
+        return Err(INVALID);
+    }
+    let start=GRAPHICS_RECORD_HEADER+pair_len;
+    let end=start+40*count;
+    if data.len()!=end+32*ranges{return Err(INVALID);}
+    let pair=&data[GRAPHICS_RECORD_HEADER..start];
+    let mut records=BTreeMap::new();
+    for i in 0..count{
+        let at=start+i*40;let p=u32_at(at) as usize;let d=u32_at(at+4);
+        if p!=parameter||records.insert((p,d),std::array::from_fn(|j|u32_at(at+8+4*j))).is_some(){
+            return Err(INVALID);
+        }
+    }
+    let mut buffers=Vec::new();buffers.try_reserve_exact(ranges).map_err(|_|SIZE)?;
+    for i in 0..ranges{
+        let at=end+i*32;
+        buffers.push(crate::persistent::GraphicsGuestBuffer{guest_base:u64_at(at),resource:u64_at(at+8),
+            resource_offset:u64_at(at+16),bytes:u64_at(at+24)});
+    }
+    Ok(GraphicsRecordRequest{pair,parameter,records,buffers})
+}
+fn graphics_record_mode(get:impl Fn(&str)->Option<String>)->bool{
+    get("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING").as_deref()==Some("1")&&
+        get("WORMHOLE_NATIVE_INPUT_ASSEMBLY").as_deref()==Some("1")&&
+        get("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR").as_deref().is_some_and(|p|Path::new(p).is_absolute())
+}
+/// Capture one shared physical resource table. This is a private
+/// preparation operation only; successful capture never admits a draw.
+pub fn graphics_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
+        let r=graphics_record_request(data)?;
+        let parts=crate::programs::request(r.pair).map_err(|_|INVALID)?;
+        let signature=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
+        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature).map_err(|_|INVALID)?;
+        let (table,_)=buffer_call(id,|s|s.capture_graphics_pair_records(&signature,r.parameter,&pair,&r.records,&r.buffers,true))?;
+        *out=table;
+        Ok(())
+    })
+}
+pub fn graphics_record_release(id:u64,table:u64)->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
+        buffer_call(id,|s|s.release_graphics_physical_table(table))
+    })
+}
+#[cfg(test)]
+mod graphics_record_wire_tests{
+    use super::*;
+    #[test]fn graphics_record_wire(){
+        let mut b=b"WHGRS1\0\0".to_vec();
+        for v in [2u32,15,2,1,0,0,1,1,1]{b.extend(v.to_le_bytes());}
+        b.extend(b"rvs");
+        for (d,first) in [(7u32,11u32),(8,19)]{
+            for v in [2,d,first,1,2,3,4,5,6,7]{b.extend(v.to_le_bytes());}
+        }
+        for v in [0x1000u64,9,16,128]{b.extend(v.to_le_bytes());}
+        let r=graphics_record_request(&b).unwrap();
+        assert_eq!(r.parameter,2);assert_eq!(&r.pair[12..],b"rvs");
+        assert_eq!(r.records[&(2,7)],[11,1,2,3,4,5,6,7]);
+        assert_eq!(r.records[&(2,8)][0],19);
+        assert_eq!(r.buffers,[crate::persistent::GraphicsGuestBuffer{guest_base:0x1000,resource:9,resource_offset:16,bytes:128}]);
+        for len in 0..b.len(){assert!(graphics_record_request(&b[..len]).is_err());}
+        for (offset,value) in [(8,32u32),(12,14),(16,0),(16,33),(20,4097),(24,1),(28,1),(47,3),(91,7)]{
+            let mut bad=b.clone();bad[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+            assert!(graphics_record_request(&bad).is_err(),"offset={offset}");
+        }
+        let mut bad=b.clone();bad.push(0);assert!(graphics_record_request(&bad).is_err());
+        assert!(!graphics_record_mode(|_|None));
+        assert!(graphics_record_mode(|k|Some(if k.ends_with("DIR"){"/private/capture"}else{"1"}.into())));
+        assert!(!graphics_record_mode(|k|Some(if k.ends_with("DIR"){"relative"}else{"1"}.into())));
+    }
+}
 // Only root-layout reflection and independent image requirements are
 // admitted here. All resource access and destruction retain buffer_call.
 fn metadata_call<T>(id:u64,f:impl FnOnce(&crate::persistent::Store)->std::result::Result<T,crate::persistent::Error>)->std::result::Result<T,i32>{

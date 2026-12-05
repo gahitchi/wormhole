@@ -282,6 +282,13 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=[0;2];let code=p::retail_image_masks(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
+        // Private bindless descriptor snapshot lifecycle. The provider
+        // validates the envelope, original pair, root and live sources.
+        116=>{
+            let mut out=0;let code=p::graphics_record_capture(id,b,&mut out);
+            result(code,out.to_le_bytes().to_vec())
+        },
+        117 if b.len()==8=>result(p::graphics_record_release(id,u64_at(b,0)),vec![]),
         115 if b.len()==8=>{
             let mut out=[0;5];let code=p::retail_dispatch_profile(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())

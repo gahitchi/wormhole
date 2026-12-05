@@ -62,6 +62,9 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-input-wire-test.c -o /tmp/wh-build/input-wire
           /tmp/wh-build/input-wire /tmp/wh-build/named-input.bin | tee /tmp/wh-input-wire.log
           grep -Fx 'P1 GUEST_INPUT_WIRE PASS layout_bytes=288 draw_bytes=136 negatives=10' /tmp/wh-input-wire.log
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/graphics-record-wire-test.c -o /tmp/wh-build/graphics-record-wire
+          /tmp/wh-build/graphics-record-wire | tee /tmp/wh-graphics-record-wire.log
+          grep -Fx "V07 GUEST_GRAPHICS_RECORD_WIRE PASS bytes=159 negatives=3" /tmp/wh-graphics-record-wire.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
@@ -132,6 +135,7 @@ jobs:
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_physical_table_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1" /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 PHYSICAL_CBV_RELOCATION PASS stride=16 records=4 bounds=1 pins=1" /tmp/wh-graphics-physical-table.log
+          grep -Fx "V07 GRAPHICS_RECORD_SOURCE PASS raw_records=2 guest_ranges=1 negatives=8 offset=16" /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_ARGUMENT_SNAPSHOT PASS physical_tables=2 sampler_stride=16 native_tail=1 retained=1" /tmp/wh-graphics-physical-table.log
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_store_heap_draw_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1" /tmp/wh-graphics-store-heap.log
