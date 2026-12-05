@@ -97,7 +97,33 @@ def self_test():
     source="def launch():\n    old.sup.run_peer(host, guest, bundle, execution, env, wine, server)\n"
     assert 'WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE="1"' in capture_environment(source,True)
     assert 'WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE="0"' in capture_environment(source)
-    print("V07 RAW_FIRST_DRAW_RECEIPT PASS complete=1 duplicate_reject=1 failed_capture=1 opt_in=1")
+    # Execute the generated wrapper against a historical environment
+    # without IA (the observed feature mask 18: graphics+compute).
+    # Verify the actual supervisor receives the complete prerequisites.
+    from types import SimpleNamespace
+    for raw in (False,True):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            received=[]
+            def run_peer(*args):
+                received.append(args[4])
+            env={"WORMHOLE_NATIVE_GRAPHICS":"1","WORMHOLE_NATIVE_COMPUTE":"1",
+                 "WORMHOLE_NATIVE_INPUT_ASSEMBLY":"0"}
+            ns=dict(old=SimpleNamespace(sup=SimpleNamespace(run_peer=run_peer)),
+                host=None,guest=None,bundle=None,execution=root/"execution",env=env,
+                wine=None,server=None,Path=Path)
+            exec(compile(capture_environment(source,raw),"<control>","exec"),ns)
+            ns["launch"]()
+            assert len(received)==1
+            actual=received[0]
+            assert actual["WORMHOLE_NATIVE_GRAPHICS"]=="1"
+            assert actual["WORMHOLE_NATIVE_INPUT_ASSEMBLY"]=="1"
+            assert actual["WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING"]=="1"
+            assert actual["WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE"]==str(int(raw))
+            assert Path(actual["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]).is_dir()
+            assert Path(actual["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]).is_absolute()
+            assert env["WORMHOLE_NATIVE_INPUT_ASSEMBLY"]=="0"
+    print("V07 RAW_FIRST_DRAW_RECEIPT PASS complete=1 duplicate_reject=1 failed_capture=1 opt_in=1 feature_mask=50")
 
 if __name__=="__main__":
     self_test()

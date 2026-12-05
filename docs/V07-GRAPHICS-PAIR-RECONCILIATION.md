@@ -130,3 +130,18 @@ HRESULTs, counts, physical adapter and validation status. Duplicate or
 inconsistent markers cannot pass capture qualification. The expected stop
 is not a successful executable draw, and the launcher retains its original
 nonzero title exit rather than converting it to gameplay success.
+
+## Physical qualification and feature-mask retry
+
+The a991e09 physical prepared graphics, integer/depth/opaque attachment,
+mip and microtile controls all passed on RTX 4050. The title terminated
+before device creation: first RPC feature mask 18 omitted input assembly.
+The observer now explicitly enables graphics and input assembly in the
+actual supervisor environment, together with absolute private capture
+paths. A regression executes the generated environment wrapper against
+the old configuration and confirms the required flags (mask 50 when
+compute is enabled). The resume utility accepts a fresh sibling retry
+output only for the observed raw-first-draw feature-mask failure, verifies
+the exact previous integration receipt and binary/log hashes, repeats
+admission checks, and retains all old evidence without rebuilding. This
+fix does not admit production execution or assert a successful title draw.
