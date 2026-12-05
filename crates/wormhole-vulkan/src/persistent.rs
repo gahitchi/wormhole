@@ -1629,6 +1629,14 @@ impl Store{
         }
         Ok(GraphicsArgumentSnapshot{payloads,arena_base:base,image_keys,sampler_keys,_tables:pins.into_values().collect()})
     }
+    /// Consume the exact-pair preparation result, rather than a plan whose
+    /// coverage was supplied by a caller. The private preparation path
+    /// still does not grant retail draw admission.
+    pub(crate) fn snapshot_prepared_graphics_arguments(&self,prepared:&crate::programs::PreparedGraphicsArguments<'_>,
+        resources:&BTreeMap<(u32,usize),u64>,samplers:&BTreeMap<u32,u64>,
+        constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
+        self.snapshot_graphics_arguments(prepared.signature(),prepared.plan(),resources,samplers,constants)
+    }
     /// Resolve registered native views to the exact sampled bank used by
     /// the compiler. This subset deliberately excludes incoherent addressed
     /// images, depth views and unknown typed formats.

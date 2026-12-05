@@ -468,6 +468,9 @@ impl GraphicsPairBindings{
         };
         Ok(GraphicsPhysicalBindings{resources:resources.into_values().collect(),inline})
     }
+    pub(crate) fn stage_inline(&self,stage:u32)->Option<(usize,u32)>{
+        match stage{1=>self.vertex.inline,5=>self.fragment.inline,_=>None}
+    }
     /// Keep all stage-specific requirements, including unresolved registers.
     pub(crate) fn source_requirements(&self,sig:&crate::rootsig::Signature)->Result<Vec<GraphicsSourceRequirement>,String>{
         self.shared_resources()?;
@@ -540,6 +543,20 @@ mod tests{
         assert_eq!(pair.logical_slots(&sig).unwrap(),[
             GraphicsLogicalSlot{byte_offset:0,parameter:0,descriptor:0,flags:1},
             GraphicsLogicalSlot{byte_offset:32,parameter:0,descriptor:1,flags:1}]);
+        use crate::rootsig::{GraphicsArgumentPlan,GraphicsWordMapping,GraphicsWordSource};
+        let mappings=[
+            GraphicsWordMapping{destination:3,stages:2,source:GraphicsWordSource::TableWord{parameter:0,descriptor:1,word:2}},
+            GraphicsWordMapping{destination:3,stages:32,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}},
+            GraphicsWordMapping{destination:7,stages:32,source:GraphicsWordSource::Constant{parameter:1,word:1}},
+        ];
+        let plan=GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&mappings).unwrap();
+        assert!(plan.validate_pair_sources(&sig,&pair).is_ok());
+        let mut bad=mappings;bad[0].source=GraphicsWordSource::TableWord{parameter:0,descriptor:0,word:2};
+        assert!(GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&bad).unwrap().validate_pair_sources(&sig,&pair).is_err());
+        let mut bad=mappings;bad[0].source=GraphicsWordSource::Constant{parameter:1,word:0};
+        assert!(GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&bad).unwrap().validate_pair_sources(&sig,&pair).is_err());
+        let mut bad=mappings;bad[1].source=GraphicsWordSource::DirectSamplerPointer;
+        assert!(GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&bad).unwrap().validate_pair_sources(&sig,&pair).is_err());
         let mut wrong=sig.clone();
         let Binding::Table(r)=&mut wrong.parameters[0].binding else{unreachable!()};
         r[1].register=3;

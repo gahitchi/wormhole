@@ -15,6 +15,39 @@ impl Package{
             4*(self.vs.capacity()+self.ps.capacity())+self.semantics.retained_bytes()
     }
 }
+/// Preparation-only product binding a structurally corroborated plan to
+/// the exact immutable original/translated pair. The borrow prevents module
+/// replacement while the plan is in use. No retail draw authorization.
+pub(crate) struct PreparedGraphicsArguments<'a>{
+    package:&'a Package,
+    signature:crate::rootsig::Signature,
+    plan:crate::rootsig::GraphicsArgumentPlan,
+}
+impl<'a> PreparedGraphicsArguments<'a>{
+    pub(crate) fn package(&self)->&'a Package{self.package}
+    pub(crate) fn signature(&self)->&crate::rootsig::Signature{&self.signature}
+    pub(crate) fn plan(&self)->&crate::rootsig::GraphicsArgumentPlan{&self.plan}
+}
+impl Package{
+    /// Mapping must be supplied by independently reviewed host-side
+    /// qualification, never by the guest. The caller must still establish
+    /// original SGPR semantics and pointer provenance; successful structural
+    /// checks alone are not authorization to create a retail pipeline.
+    pub(crate) fn prepare_graphics_arguments(&self,original:[&[u8];3],mapping:&[u8])
+        ->Result<PreparedGraphicsArguments<'_>,String>{
+        if self.root!=original[0]||self.vs_code!=original[1]||self.ps_code!=original[2]{
+            return Err("graphics argument package identity mismatch".into());
+        }
+        let signature=containers::root_signature(&self.root)?;
+        let pair=containers::GraphicsPairBindings::parse(&self.vs_code,&self.ps_code,&signature)?;
+        validate_runtime_graphics_spirv(&self.vs)?;
+        validate_runtime_graphics_spirv(&self.ps)?;
+        crate::stage_interface::link_raster_program(&self.vs,&self.ps)?;
+        let plan=crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&self.vs,&self.ps,mapping)?;
+        plan.validate_pair_sources(&signature,&pair)?;
+        Ok(PreparedGraphicsArguments{package:self,signature,plan})
+    }
+}
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     let header=N.checked_mul(4).ok_or("header overflow")?;
     if data.len()<header{return Err("truncated lengths".into());}

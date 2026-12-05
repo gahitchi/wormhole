@@ -440,6 +440,20 @@ mod tests{
         op(&mut w,66,&[14,22,15,3,5]);op(&mut w,61,&[1,23,22]);
         let base=w.clone();op(&mut w,56,&[]);
         assert_eq!(graphics_argument_reads(&w,4).unwrap(),GraphicsArgumentReads{mask:(1<<7)|(1u64<<35),conservative:false});
+        // A mapping cannot choose its own read mask. Stage-independent
+        // binary reflection drives the existing argument packer.
+        let mut vs=w.clone();
+        let mut at=5;while vs[at]&65535!=15{at+=(vs[at]>>16) as usize;}vs[at+1]=0;
+        use crate::rootsig::{Binding,Parameter,Signature,GraphicsArgumentPlan};
+        let sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:2}}]};
+        let mut wire=b"WHGABI1\\0".to_vec();
+        for n in [2u32,0,7,34,1,0,0,0,35,34,1,0,1,0]{wire.extend(n.to_le_bytes());}
+        let plan=GraphicsArgumentPlan::decode_reflected(&sig,&vs,&w,&wire).unwrap();
+        let payload=plan.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap();
+        assert_eq!(payload.vertex.push[7],1);assert_eq!(payload.fragment.tail[3],5);
+        let mut missing=wire[..40].to_vec();missing[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert!(GraphicsArgumentPlan::decode_reflected(&sig,&vs,&w,&missing).is_err());
         let mut dynamic=base.clone();op(&mut dynamic,65,&[9,24,10,3,50]);op(&mut dynamic,56,&[]);
         assert_eq!(graphics_argument_reads(&dynamic,4).unwrap(),GraphicsArgumentReads{mask:0xffffffff|(1u64<<35),conservative:true});
         let mut escape=base;op(&mut escape,57,&[80,24,91,15]);op(&mut escape,56,&[]);

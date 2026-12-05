@@ -842,6 +842,48 @@ impl GraphicsArgumentPlan{
         if covered!=[vertex_reads,fragment_reads]{return Err("unmapped graphics argument read".into());}
         Ok(Self{signature:signature.clone(),mappings:mappings.to_vec()})
     }
+    /// Independently derive coverage from the exact pre-split translated
+    /// modules. The mapping remains a host-reviewed semantic description,
+    /// not a source of read masks. Conservative reads must also be covered.
+    pub(crate) fn decode_reflected(signature:&Signature,vs:&[u32],ps:&[u32],data:&[u8])->Result<Self,String>{
+        let v=crate::shader_reflection::graphics_argument_reads(vs,0)?;
+        let p=crate::shader_reflection::graphics_argument_reads(ps,4)?;
+        Self::decode(signature,v.mask,p.mask,data)
+    }
+    /// Cross-check each declared source against consumed original-stage
+    /// metadata, not merely a root range that happens to contain it.
+    /// This does not establish destination SGPR semantics or sampler indices.
+    pub(crate) fn validate_pair_sources(&self,signature:&Signature,
+        pair:&crate::containers::GraphicsPairBindings)->Result<(),String>{
+        if self.signature!=*signature{return Err("graphics argument signature mismatch".into());}
+        let required=pair.source_requirements(signature)?;
+        // The current physical materializer only supports fully resolved
+        // table sources. Unmapped original resources must not disappear.
+        pair.logical_slots(signature)?;
+        for m in &self.mappings{
+            for stage in [1,5]{
+                if m.stages&(1<<stage)==0{continue;}
+                let valid=match m.source{
+                    GraphicsWordSource::Constant{parameter,word}=>
+                        pair.stage_inline(stage).is_some_and(|(p,n)|p==parameter&&word<n),
+                    GraphicsWordSource::PhysicalTablePointer{parameter}=>
+                        required.iter().any(|r|r.stage==stage&&matches!(r.location,
+                            Some(BindingLocation::Table{parameter:p,..}) if p==parameter)),
+                    GraphicsWordSource::TableWord{parameter,descriptor,word}=>
+                        required.iter().any(|r|r.stage==stage&&matches!(r.location,
+                            Some(BindingLocation::Table{parameter:p,descriptor:d,..}) if p==parameter&&d==descriptor)&&
+                            word<if r.resource.class==2{4}else{8}),
+                    GraphicsWordSource::ArenaBaseWord{..}=>true,
+                    // Original sampler/other runtime word semantics require
+                    // independent evidence. Root permission alone is insufficient.
+                    GraphicsWordSource::DirectSamplerPointer|GraphicsWordSource::AddressWord{..}|
+                    GraphicsWordSource::RuntimeWord{..}=>false,
+                };
+                if !valid{return Err(format!("unverified graphics argument source stage={stage} destination={}",m.destination));}
+            }
+        }
+        Ok(())
+    }
     /// Stage-specific snapshots preserve distinct register values even if
     /// the compiler uses identical destination coordinates in both stages.
     /// The caller must bind the corresponding distinct shader ABI layouts.
