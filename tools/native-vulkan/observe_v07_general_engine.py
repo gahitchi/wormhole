@@ -68,7 +68,7 @@ def replace_host(source, replacement):
     raw = source.encode("utf-8")
     return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
-def capture_environment(source):
+def capture_environment(source, raw_first_draw=False):
     """Wrap the actual supervisor environment argument, not its producer.
     Historical observers build that environment in several different ways."""
     tree=ast.parse(source)
@@ -86,6 +86,7 @@ def capture_environment(source):
                  'wh_guest.mkdir(mode=0o700,exist_ok=False),'
                  'dict(wh_env,WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR=str(wh_dir),'
                  'WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING="1",'
+                 f'WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE="{int(raw_first_draw)}",'
                  'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).parent/"private-pipeline-captures",'
                  f'Path({execution}).parent/"private-guest-pipeline-captures")')
@@ -268,7 +269,12 @@ def main():
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--capture-pipelines",action="store_true",help="retain exact title PSO requests privately for local replay")
+    parser.add_argument("--raw-first-draw",action="store_true",
+        help="observe first original bindless draw, retire captures and stop without rendering")
     a=parser.parse_args()
+    require(not a.raw_first_draw or (a.capture_pipelines and a.authorize_initialization and
+        a.core_hardware and a.integer_candidate and a.depth_candidate_revision),
+        "raw first draw requires fresh matching candidate hardware controls and private capture")
     require(a.qualify_only or a.authorize_initialization,"explicit qualification mode required")
     require(not a.capture_pipelines or a.authorize_initialization,"pipeline capture requires an authorized title observation")
     require(10<=a.timeout<=300,"invalid timeout")
@@ -335,6 +341,18 @@ def main():
         host=target/"release/native-host"
         require(os.access(host,os.X_OK),"candidate host missing")
         evidence[str(host)]=digest(host);evidence[str(control)]=digest(control)
+        if a.raw_first_draw:
+            from raw_graphics_observation import validate_native_graphics_control
+            raster_control=out/"candidate-prepared-graphics.log"
+            raster_env=dict(env,WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="128",
+                WORMHOLE_NATIVE_GPU_ARENA_MIB="16")
+            with raster_control.open("x") as log:
+                subprocess.run(cargo+["test",*manifest,"--lib","graphics_store_heap_draw_vulkan",
+                    "--","--ignored","--nocapture","--test-threads=1"],cwd=guest_checkout,
+                    env=raster_env,stdout=log,stderr=subprocess.STDOUT,check=True)
+            validate_native_graphics_control(raster_control.read_text(errors="replace"))
+            evidence[str(raster_control)]=digest(raster_control)
+            print("V07 PREPARED_GRAPHICS PHYSICAL CONTROL PASS",flush=True)
         print(match[0],flush=True)
         print("CORE CANDIDATE_HOST sha256="+evidence[str(host)],flush=True)
     if a.core_hardware:
@@ -356,7 +374,7 @@ def main():
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
         revision=revision,host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
-        prior_provider_sha256=previous_data["provider_sha256"],
+        raw_first_draw=a.raw_first_draw,prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
     receipt_sha=digest(receipt)
@@ -388,7 +406,7 @@ def main():
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
     if a.capture_pipelines:
-        script=capture_environment(script)
+        script=capture_environment(script,a.raw_first_draw)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]
@@ -430,6 +448,14 @@ def main():
                 host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),
                 integration_receipt_sha256=receipt_sha,exit=proc.returncode,
                 gameplay_verified=False,production_authorized=False,markers=counts)
+    if a.raw_first_draw:
+        from raw_graphics_observation import summarize
+        raw=summarize(title/"execution")
+        raw.update(revision=guest_revision,host_sha256=evidence[str(host)],
+            provider_sha256=evidence[str(provider)],integration_receipt_sha256=receipt_sha)
+        (out/"raw-first-draw.json").write_text(json.dumps(raw,indent=2)+"\n")
+        result["raw_first_draw"]=raw
+        print("RAW_FIRST_DRAW_RECEIPT="+str(out/"raw-first-draw.json"),flush=True)
     (out/"general-engine-observation.json").write_text(json.dumps(result,indent=2)+"\n")
     print(json.dumps(result,indent=2),flush=True)
     return proc.returncode

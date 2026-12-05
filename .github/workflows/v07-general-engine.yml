@@ -48,6 +48,7 @@ jobs:
           python3 -m py_compile tools/native-vulkan/replay_title_pipelines.py tools/native-vulkan/qualify_title_shader_corpus.py tools/native-vulkan/observe_v07.py tools/native-vulkan/observe_v07_general_engine.py
           python3 -m py_compile tools/native-vulkan/observe_v07_general_engine.py tools/native-vulkan/core_hardware_receipt.py
           python3 tools/native-vulkan/core_hardware_receipt_test.py
+          python3 tools/native-vulkan/raw_graphics_observation.py
           python3 tools/native-vulkan/qualify_title_shader_corpus.py --self-test
           python3 tools/native-vulkan/reconcile_title_compute.py --self-test
       - name: Native host

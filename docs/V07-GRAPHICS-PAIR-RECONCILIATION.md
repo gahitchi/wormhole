@@ -117,3 +117,16 @@ PSOs and executable draw serialization are unchanged; diagnostic objects
 with no pipeline ID cannot be serialized as executable draws. This mode
 requires the existing recording gates plus RAW_OBSERVE=1. It is a bounded
 first-use diagnostic, not game rendering or production PSO admission.
+
+## Physical first-use qualification runner
+
+The general engine observer now has `--raw-first-draw`, which requires
+explicit initialization authorization, private capture and a fresh matching
+host/guest candidate. It additionally runs the prepared heap draw, indexed
+input, attachment and pipeline cache controls on the physical RTX 4050.
+The observer forwards the raw gate explicitly and produces a sanitized
+`raw-first-draw.json` with exact binary/log identities, resource and sampler
+HRESULTs, counts, physical adapter and validation status. Duplicate or
+inconsistent markers cannot pass capture qualification. The expected stop
+is not a successful executable draw, and the launcher retains its original
+nonzero title exit rather than converting it to gameplay success.
