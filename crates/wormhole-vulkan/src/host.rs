@@ -910,6 +910,13 @@ pub fn graphics_pair_preflight(root:&Path,vs:&Path,ps:&Path,vspv:&Path,pspv:&Pat
     crate::programs::validate_runtime_graphics_spirv(&lower_p)?;
     crate::stage_interface::link_raster_program(&lower_v,&lower_p)?;
     println!("V07 GRAPHICS_PAIR_MODULES PASS banks={} transformed=2 linked=1",banks.len());
+    // Exercise the same argument reduction on actual translated inputs
+    // even when logical root matching later rejects the pair.
+    for (model,words) in [(0,&original_v),(4,&original_p)]{
+        let reduced=crate::programs::reduce_graphics_argument_initialization(words,model)?;
+        let reads=crate::shader_reflection::graphics_argument_reads(&reduced,model)?;
+        println!("V07 GRAPHICS_PAIR_ARGUMENTS stage={model} reads={:#x} conservative={}",reads.mask,u32::from(reads.conservative));
+    }
     let pair=crate::containers::GraphicsPairBindings::parse(&v,&p,&signature)?;
     let shared=pair.shared_resources()?;
     println!("V07 GRAPHICS_PAIR_PHYSICAL PASS slots={}",shared.resources.len());

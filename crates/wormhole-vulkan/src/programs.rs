@@ -22,6 +22,7 @@ pub(crate) struct PreparedGraphicsArguments<'a>{
     package:&'a Package,
     signature:crate::rootsig::Signature,
     plan:crate::rootsig::GraphicsArgumentPlan,
+    vs:Vec<u32>,ps:Vec<u32>,
 }
 impl<'a> PreparedGraphicsArguments<'a>{
     pub(crate) fn package(&self)->&'a Package{self.package}
@@ -31,8 +32,8 @@ impl<'a> PreparedGraphicsArguments<'a>{
     /// was checked. The native pipeline constructor independently validates
     /// the transformed modules before driver use.
     pub(crate) fn bindless_modules(&self)->Result<PreparedBindlessModules,String>{
-        let vs=crate::shader_reflection::lower_split_vertex_arguments(&self.package.vs)?;
-        let (ps,banks)=crate::shader_reflection::lower_graphics_sampled_banks(&self.package.ps,4)?;
+        let vs=crate::shader_reflection::lower_split_vertex_arguments(&self.vs)?;
+        let (ps,banks)=crate::shader_reflection::lower_graphics_sampled_banks(&self.ps,4)?;
         crate::stage_interface::link_raster_program(&vs,&ps)?;
         Ok(PreparedBindlessModules{vs,ps,banks})
     }
@@ -55,10 +56,26 @@ impl Package{
         validate_runtime_graphics_spirv(&self.vs)?;
         validate_runtime_graphics_spirv(&self.ps)?;
         crate::stage_interface::link_raster_program(&self.vs,&self.ps)?;
-        let plan=crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&self.vs,&self.ps,mapping)?;
+        let vs=reduce_graphics_argument_initialization(&self.vs,0)?;
+        let ps=reduce_graphics_argument_initialization(&self.ps,4)?;
+        let plan=crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&vs,&ps,mapping)?;
         plan.validate_pair_sources(&signature,&pair)?;
-        Ok(PreparedGraphicsArguments{package:self,signature,plan})
+        Ok(PreparedGraphicsArguments{package:self,signature,plan,vs,ps})
     }
+}
+/// Apply only an independently bounded local-memory dead initialization
+/// proof to validated input. The exact reduced modules are retained for
+/// both argument coverage and native lowering; never reduce just the mask.
+pub(crate) fn reduce_graphics_argument_initialization(words:&[u32],model:u32)->Result<Vec<u32>,String>{
+    let before=crate::shader_reflection::graphics_argument_reads(words,model)?;
+    let (reduced,removed)=crate::argument_liveness::remove_dead_initialization(words)?;
+    if removed!=0{
+        validate_runtime_graphics_spirv(&reduced)?;
+        let after=crate::shader_reflection::graphics_argument_reads(&reduced,model)?;
+        if after.mask&!before.mask!=0{return Err("argument reduction introduced reads".into());}
+        println!("V07 GRAPHICS_ARGUMENT_REDUCTION stage={model} removed={removed} before={:#x} after={:#x}",before.mask,after.mask);
+    }
+    Ok(reduced)
 }
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{
     let header=N.checked_mul(4).ok_or("header overflow")?;

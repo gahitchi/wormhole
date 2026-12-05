@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Narrow dead initialization reduction for validated logical SPIR-V.
+//! A direct push load and its sole local store can be removed only when
+//! the cell has no overlapping read, or is overwritten in the same basic
+//! block before a possible observation. Dynamic indexing, escaped pointers,
+//! memory access operands and unsupported aliases preserve the original.
+use std::collections::{BTreeMap,BTreeSet};
+use crate::Result;
+
+#[derive(Clone,Debug)]
+struct Cell{root:u32,storage:u32,path:Vec<u32>}
+impl Cell{
+    fn overlaps(&self,other:&Self)->bool{
+        self.root==other.root&&(self.path.starts_with(&other.path)||other.path.starts_with(&self.path))
+    }
+    fn covers(&self,other:&Self)->bool{
+        self.root==other.root&&other.path.starts_with(&self.path)
+    }
+}
+#[derive(Clone,Copy)]
+struct Inst{at:usize,n:usize,op:u32,block:u32}
+#[derive(Clone)]
+struct Access{index:usize,cell:Cell,write:bool}
+pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>{
+    // The calling package path independently validates before and after.
+    // These limits also keep this analysis bounded on malformed input.
+    if words.len()<5||words.len()>262144||words[0]!=0x07230203||
+        words[3]==0||words[3]>1048576{return Err("argument liveness header".into());}
+    let mut insts=Vec::new();let mut at=5;let mut block=0;
+    let mut ints=BTreeSet::new();let mut constants=BTreeMap::new();
+    while at<words.len(){
+        let n=(words[at]>>16) as usize;let op=words[at]&65535;
+        if n==0||n>words.len()-at{return Err("argument liveness extent".into());}
+        let a=&words[at..at+n];
+        if op==248&&n==2{block=a[1];}
+        if op==54||op==56{block=0;}
+        insts.push(Inst{at,n,op,block});
+        match op{
+            21 if n==4&&a[2]==32=>{ints.insert(a[1]);},
+            43 if n==4&&ints.contains(&a[1])=>{constants.insert(a[2],a[3]);},
+            46 if n==3&&ints.contains(&a[1])=>{constants.insert(a[2],0);},
+            _=>{},
+        }
+        at+=n;
+    }
+    let mut cells=BTreeMap::<u32,Cell>::new();
+    let mut escaped=BTreeSet::new();
+    let mut access=BTreeMap::<u32,Vec<Access>>::new();
+    let mut push_loads=BTreeMap::<u32,usize>::new();
+    let mut stores=Vec::<(usize,u32,Cell)>::new();
+    for (i,inst) in insts.iter().enumerate(){
+        let a=&words[inst.at..inst.at+inst.n];
+        match inst.op{
+            59 if inst.n>=4&&matches!(a[3],6|7|9)=>{
+                cells.insert(a[2],Cell{root:a[2],storage:a[3],path:Vec::new()});
+                for v in &a[4..]{if let Some(c)=cells.get(v){escaped.insert(c.root);}}
+            },
+            65|66 if inst.n>=5&&cells.contains_key(&a[3])=>{
+                let mut c=cells[&a[3]].clone();
+                if c.path.len()+inst.n-4>16{escaped.insert(c.root);continue;}
+                let mut exact=true;
+                for v in &a[4..]{
+                    if let Some(k)=constants.get(v){c.path.push(*k);}else{exact=false;break;}
+                }
+                if exact{cells.insert(a[2],c);}else{escaped.insert(c.root);}
+            },
+            61 if inst.n>=4&&cells.contains_key(&a[3])=>{
+                let c=cells[&a[3]].clone();
+                if inst.n!=4{escaped.insert(c.root);}
+                if c.storage==9&&inst.n==4{push_loads.insert(a[2],i);}
+                if matches!(c.storage,6|7){
+                    access.entry(c.root).or_default().push(Access{index:i,cell:c,write:false});
+                }
+            },
+            62 if inst.n>=3&&cells.contains_key(&a[1])=>{
+                let c=cells[&a[1]].clone();
+                if inst.n!=3{escaped.insert(c.root);}
+                if let Some(value)=cells.get(&a[2]){escaped.insert(value.root);}
+                if matches!(c.storage,6|7){
+                    access.entry(c.root).or_default().push(Access{index:i,cell:c.clone(),write:true});
+                    if inst.n==3&&inst.block!=0{
+                        stores.push((i,a[2],c));
+                    }
+                }
+            },
+            // Names and entry-point interface declarations are not pointer
+            // escapes. Decorations other than these are conservatively
+            // considered possible alias/volatile declarations.
+            5|6|15=>{},
+            _=>{
+                for v in &a[1..]{if let Some(c)=cells.get(v){escaped.insert(c.root);}}
+            },
+        }
+    }
+    // Count all operand occurrences (including literal collisions and debug
+    // references). Such false positives only prevent a reduction.
+    let mut uses=BTreeMap::<u32,usize>::new();
+    for inst in &insts{
+        for v in &words[inst.at+1..inst.at+inst.n]{
+            if push_loads.contains_key(v){*uses.entry(*v).or_default()+=1;}
+        }
+    }
+    let calls:BTreeSet<_>=insts.iter().enumerate().filter_map(|(i,x)|(x.op==57).then_some(i)).collect();
+    let mut remove=BTreeSet::new();let mut examined=0;
+    for (index,value,cell) in stores{
+        let Some(&load)=push_loads.get(&value)else{continue;};
+        if examined>=128{break;}examined+=1;
+        if uses.get(&value)!=Some(&2)||load>=index||escaped.contains(&cell.root){continue;}
+        let accesses=&access[&cell.root];
+        // No read anywhere includes reads by other functions/loops. If
+        // there are reads, require a covering same-block overwrite before
+        // any overlapping read or call. No inter-block proof is assumed.
+        let never_read=!accesses.iter().any(|a|!a.write&&a.cell.overlaps(&cell));
+        let overwritten=if never_read{false}else{
+            let mut proof=false;
+            for a in accesses.iter().filter(|a|a.index>index&&a.cell.overlaps(&cell)){
+                if insts[a.index].block!=insts[index].block||
+                    calls.range(index+1..a.index).next().is_some(){break;}
+                if !a.write{break;}
+                if a.cell.covers(&cell){proof=true;break;}
+            }
+            proof
+        };
+        if never_read||overwritten{
+            remove.insert(index);remove.insert(load);
+        }
+    }
+    let mut out=words[..5].to_vec();
+    for (i,inst) in insts.iter().enumerate(){
+        if !remove.contains(&i){out.extend_from_slice(&words[inst.at..inst.at+inst.n]);}
+    }
+    Ok((out,remove.len()/2))
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn op(w:&mut Vec<u32>,code:u32,a:&[u32]){w.push(((a.len() as u32+1)<<16)|code);w.extend_from_slice(a);}
+    // Structural fixtures also mirror translator array indexing. The
+    // independently validated package path is the execution boundary.
+    fn base()->Vec<u32>{
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[4,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,21,&[1,32,0]);op(&mut w,43,&[1,2,32]);op(&mut w,43,&[1,3,0]);
+        op(&mut w,43,&[1,4,7]);op(&mut w,43,&[1,5,8]);
+        op(&mut w,28,&[6,1,2]);op(&mut w,71,&[6,6,4]);op(&mut w,30,&[7,6]);
+        op(&mut w,71,&[7,2]);op(&mut w,72,&[7,0,35,0]);
+        op(&mut w,32,&[8,9,7]);op(&mut w,32,&[9,9,1]);op(&mut w,59,&[8,10,9]);
+        op(&mut w,32,&[11,7,6]);op(&mut w,32,&[12,7,1]);
+        op(&mut w,54,&[80,90,0,81]);op(&mut w,248,&[91]);op(&mut w,59,&[11,13,7]);
+        op(&mut w,65,&[9,20,10,3,4]);op(&mut w,61,&[1,21,20]);
+        op(&mut w,65,&[12,22,13,4]);op(&mut w,62,&[22,21]);
+        op(&mut w,65,&[9,23,10,3,5]);op(&mut w,61,&[1,24,23]);
+        op(&mut w,65,&[12,25,13,5]);op(&mut w,62,&[25,24]);
+        w
+    }
+    fn finish(mut w:Vec<u32>)->Vec<u32>{op(&mut w,253,&[]);op(&mut w,56,&[]);w}
+    fn check(w:Vec<u32>,removed:usize,mask:u64){
+        let w=finish(w);let (r,n)=remove_dead_initialization(&w).unwrap();
+        assert_eq!(n,removed);
+        assert_eq!(crate::shader_reflection::graphics_argument_reads(&r,4).unwrap().mask,mask);
+    }
+    #[test]fn removes_only_unobserved_cells(){
+        let mut w=base();op(&mut w,61,&[1,26,25]);check(w,1,1<<8);
+        let mut w=base();op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
+        let mut w=base();op(&mut w,62,&[22,3]);op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,1,1<<8);
+    }
+    #[test]fn conservatively_preserves_dynamic_and_escaping_memory(){
+        let mut w=base();op(&mut w,65,&[12,26,13,50]);op(&mut w,61,&[1,27,26]);check(w,0,(1<<7)|(1<<8));
+        let mut w=base();op(&mut w,57,&[80,26,92,13]);check(w,0,(1<<7)|(1<<8));
+        let mut w=base();op(&mut w,61,&[1,26,22,1]);check(w,0,(1<<7)|(1<<8));
+        let mut w=base();op(&mut w,249,&[92]);op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);
+        op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
+    }
+}
