@@ -134,6 +134,13 @@ pub(crate) enum GraphicsPhysicalSource{
     /// the specified live native allocation and offset. Preserve its format.
     ConstantBuffer{resource:u64,offset:u64,record:crate::descriptor::Key},
 }
+/// A guest buffer registration captured from the trusted provider's live
+/// VA index. This is a private execution input, not a shader-controlled
+/// address. The provider must retain the registration through capture.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsGuestBuffer{
+    pub guest_base:u64,pub resource:u64,pub resource_offset:u64,pub bytes:u64,
+}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) struct GraphicsPhysicalRow{
     pub byte_offset:u32,pub source:GraphicsPhysicalSource,
@@ -1359,6 +1366,76 @@ impl Store{
             return Err(Error::Invalid);
         }
         Ok(ArenaPointer{base:arena.backing.address,offset:relocated,bytes:size,_pin:std::sync::Arc::clone(&p.pin)})
+    }
+    /// Convert a snapshot of exact descriptor records and live guest VA
+    /// registrations into typed native sources. Validate the entire input
+    /// before allocating or uploading a physical table. The caller still
+    /// supplies independently corroborated logical slots and owns the
+    /// provider-side synchronization/provenance of the VA registrations.
+    fn graphics_record_sources(&self,plan:&crate::containers::GraphicsPhysicalBindings,
+        locations:&[crate::containers::GraphicsLogicalSlot],
+        records:&BTreeMap<(usize,u32),crate::descriptor::Key>,
+        buffers:&[GraphicsGuestBuffer])->Result<BTreeMap<(usize,u32),GraphicsPhysicalSource>>{
+        if locations.len()!=records.len()||locations.len()!=plan.resources.len()||
+            locations.is_empty()||locations.len()>32||buffers.len()>4096{return Err(Error::Invalid);}
+        let mut ranges=BTreeMap::new();
+        for b in buffers{
+            let end=b.guest_base.checked_add(b.bytes).ok_or(Error::Invalid)?;
+            if b.guest_base==0||b.guest_base%4!=0||end>1u64<<48||
+                b.bytes==0||ranges.insert(b.guest_base,(end,*b)).is_some(){return Err(Error::Invalid);}
+            // Verify live placement and the registered extent, including
+            // any offset of a guest range into a native resource.
+            self.resolve_arena_pointer(b.resource,b.resource_offset,b.bytes,4)?;
+        }
+        let mut last_end=0;
+        for (&start,&(end,_)) in &ranges{
+            if start<last_end{return Err(Error::Invalid);}
+            last_end=end;
+        }
+        let mut sources=BTreeMap::new();
+        for slot in locations{
+            let coordinate=(slot.parameter,slot.descriptor);
+            let record=*records.get(&coordinate).ok_or(Error::Invalid)?;
+            let r=plan.resources.iter().find(|r|r.byte_offset==slot.byte_offset).ok_or(Error::Invalid)?;
+            let source=match r.class{
+                0=>{
+                    self.resolve_descriptor_view(&record,1).ok_or(Error::Invalid)?;
+                    GraphicsPhysicalSource::Sampled(record)
+                },
+                2=>{
+                    let cbv=crate::descriptor::PhysicalCbv::decode(record).map_err(|_|Error::Invalid)?;
+                    let (&start,&(end,b))=ranges.range(..=cbv.guest_address).next_back().ok_or(Error::Invalid)?;
+                    if cbv.guest_address.checked_add(cbv.bytes).is_none_or(|n|n>end){return Err(Error::Invalid);}
+                    let offset=b.resource_offset.checked_add(cbv.guest_address-start).ok_or(Error::Invalid)?;
+                    self.resolve_arena_pointer(b.resource,offset,cbv.bytes,4)?;
+                    GraphicsPhysicalSource::ConstantBuffer{resource:b.resource,offset,record}
+                },
+                _=>return Err(Error::Invalid),
+            };
+            if sources.insert(coordinate,source).is_some(){return Err(Error::Invalid);}
+        }
+        Ok(sources)
+    }
+    /// Root table capture from raw heap records, rather than a caller's
+    /// predecoded per-slot CBV offset. No guessed addresses are admitted.
+    pub(crate) fn capture_graphics_root_records(&mut self,sig:&crate::rootsig::Signature,
+        stage:u32,parameter:usize,plan:&crate::containers::GraphicsPhysicalBindings,
+        records:&BTreeMap<(usize,u32),crate::descriptor::Key>,buffers:&[GraphicsGuestBuffer],
+        execution_snapshot:bool)->Result<(u64,u32)>{
+        let locations=plan.logical_slots(sig,stage).map_err(|_|Error::Invalid)?;
+        let sources=self.graphics_record_sources(plan,&locations,records,buffers)?;
+        self.capture_graphics_root_table(sig,stage,parameter,plan,&sources,execution_snapshot)
+    }
+    /// Shared pair version checks both stage declarations and uses the
+    /// same typed resolver. No guest pointers enter the native table.
+    pub(crate) fn capture_graphics_pair_records(&mut self,sig:&crate::rootsig::Signature,
+        parameter:usize,pair:&crate::containers::GraphicsPairBindings,
+        records:&BTreeMap<(usize,u32),crate::descriptor::Key>,buffers:&[GraphicsGuestBuffer],
+        execution_snapshot:bool)->Result<(u64,u32)>{
+        let plan=pair.shared_resources().map_err(|_|Error::Invalid)?;
+        let locations=pair.logical_slots(sig).map_err(|_|Error::Invalid)?;
+        let sources=self.graphics_record_sources(&plan,&locations,records,buffers)?;
+        self.capture_graphics_pair_table(sig,parameter,pair,&sources,execution_snapshot)
     }
     /// Materialize a root-backed physical table from resolved logical
     /// descriptor coordinates. Sources must be captured under the caller's
@@ -6412,12 +6489,31 @@ mod aperture_pointer_tests{
             assert!(s.release_graphics_physical_table(id).is_err());
             assert_eq!(s.logical,before);
             let original=[0x1234_5678,(16<<16)|0x1234,4,0x1104dfac,0,0,0,0];
-            let cbv=GraphicsPhysicalSource::ConstantBuffer{resource:buffer,offset:16,record:original};
+            let guest_address=crate::descriptor::PhysicalCbv::decode(original).unwrap().guest_address;
+            let guest=GraphicsGuestBuffer{guest_base:guest_address-12,resource:buffer,resource_offset:4,bytes:252};
+            let records=BTreeMap::from([((0,7),key),((0,8),original)]);
             let mut bad=original;bad[2]=17;
             assert!(s.capture_graphics_root_table(&root,5,0,&plan,
                 &BTreeMap::from([((0,7),a.source),((0,8),GraphicsPhysicalSource::ConstantBuffer{resource:buffer,offset:16,record:bad})]),true).is_err());
             assert_eq!(s.logical,before);
-            let (cid,_)=s.capture_graphics_root_table(&root,5,0,&plan,&BTreeMap::from([((0,7),a.source),((0,8),cbv)]),true)?;
+            // All malformed registrations and source records fail before
+            // creating a table or retaining an allocation.
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,&[],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,&[guest],false).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,&[guest,guest],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,&[guest,
+                GraphicsGuestBuffer{guest_base:guest.guest_base+4,..guest}],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,
+                &[GraphicsGuestBuffer{bytes:64,..guest}],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,&records,
+                &[GraphicsGuestBuffer{resource_offset:8,..guest}],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,
+                &BTreeMap::from([((0,7),bad_key),((0,8),original)]),&[guest],true).is_err());
+            assert!(s.capture_graphics_root_records(&root,5,0,&plan,
+                &BTreeMap::from([((0,7),key),((0,8),bad)]),&[guest],true).is_err());
+            assert_eq!(s.logical,before);
+            assert!(s.graphics_physical_tables.is_empty());
+            let (cid,_)=s.capture_graphics_root_records(&root,5,0,&plan,&records,&[guest],true)?;
             s.copy(cid,0,readback,0,96)?;
             let relocated=crate::descriptor::PhysicalCbv::decode(original).unwrap().relocate(s.arena_offset(buffer,16,64)?).unwrap();
             assert_eq!(&s.read(readback,0,96)?[64..],&relocated);
@@ -6425,6 +6521,7 @@ mod aperture_pointer_tests{
             s.release_graphics_physical_table(cid)?;
             assert_eq!(s.logical,before);
             println!("V07 PHYSICAL_CBV_RELOCATION PASS stride=16 records=4 bounds=1 pins=1");
+            println!("V07 GRAPHICS_RECORD_SOURCE PASS raw_records=2 guest_ranges=1 negatives=8 offset=16");
             s.placed_destroy(buffer)?;s.image_destroy(image)?;s.destroy(readback)?;
             s.audit_memory_accounting()?;
             println!("V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1");
