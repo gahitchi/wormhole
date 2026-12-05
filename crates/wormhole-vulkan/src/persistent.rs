@@ -3584,6 +3584,19 @@ impl Store{
                 }
             };
             if !matches(&package){return Err(Error::Invalid);}
+            // Raw translator argument payloads require the existing split
+            // bindless layout, not the ordinary root-buffer pipeline layout.
+            // This is a guest PSO contract rejection, not a fatal transport
+            // or device failure. Never hand a push-constant shader to an
+            // incompatible Vulkan layout or report a dummy executable PSO.
+            for (words,model) in [(&package.vs,0),(&package.ps,4)]{
+                let inventory=crate::shader_reflection::reflect_graphics(words,model)
+                    .map_err(|why|{eprintln!("V07 RETAIL_SHADER_INTERFACE_REJECT {why}");Error::Invalid})?;
+                if inventory.push_constants{
+                    eprintln!("V07 RETAIL_GRAPHICS_REJECT reason=split_argument_abi_required");
+                    return Err(Error::Invalid);
+                }
+            }
             let input=normalize(&package)?;
             let bytes=package.retained_bytes();
             self.reserve_raster_family(bytes)?;
