@@ -66,6 +66,7 @@ jobs:
       - name: Guest provider and fixture compilation
         run: |
           mkdir -p /tmp/wh-build
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wl,--no-insert-timestamp crates/wormhole-vulkan/fixtures/xbox-depth-allocation-reference.c -static-libgcc -luuid -o /tmp/wh-build/depth-allocation-reference.exe
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-input-wire-test.c -o /tmp/wh-build/input-wire
           /tmp/wh-build/input-wire /tmp/wh-build/named-input.bin | tee /tmp/wh-input-wire.log
           grep -Fx 'P1 GUEST_INPUT_WIRE PASS layout_bytes=288 draw_bytes=136 negatives=10' /tmp/wh-input-wire.log

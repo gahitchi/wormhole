@@ -30,3 +30,7 @@ Imported files retain their original license notices and source branch identity.
 3. Requalify the exact integrated binary and then perform a bounded title observation. First executable retail draw and successful presentation are separate gates.
 
 Upstream TuxBox access was previously restricted; no new upstream content acquired, no circumvention and no claim that its full source was reaudited. Existing source-audit records and authorized local interfaces are the available reference. The full 113-tip inventory is complete; line-by-line semantic reconciliation of every divergent file and external source is not. Gameplay remains unverified.
+
+## Existing reference allocation fixture reuse
+
+Adapt the independent slot-25 allocation fixture from 52c651e0d2cc64998900ebfdcc9c0f33c60bde59; keep its hidden-out ABI and guard checks. The new read-only reference consumer uses the already reviewed retail factory profile, tests the exact rejected request before the broader flag matrix, records actual returned extents or explicit rejection, and never creates a resource. The local runner requires an explicitly selected and hash-pinned authorized provider, uses a disposable UMU/Proton prefix and retains partial observations. No upstream source is downloaded. The comparison cannot establish arbitrary flag semantics, storage descriptor correctness or game execution. A successful metadata row is evidence for subsequent resource reconciliation, not permission to blindly return the size from the native allocation path.
