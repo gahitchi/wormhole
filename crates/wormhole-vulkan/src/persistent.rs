@@ -139,6 +139,14 @@ struct GraphicsPhysicalTable{
     pointer:ArenaPointer,
     _buffers:Vec<ArenaPointer>,
     _images:Vec<std::sync::Arc<RegisteredView>>,
+    _samplers:Vec<crate::retail_compute::NativeSampler>,
+    sampler_table:bool,
+}
+/// Immutable payload plus placement holds. Releasing a materialized table
+/// while a recorded argument snapshot holds it is forbidden.
+pub(crate) struct GraphicsArgumentSnapshot{
+    pub payloads:crate::rootsig::GraphicsStagePayloads,
+    _tables:Vec<std::sync::Arc<()>>,
 }
 fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:&[GraphicsPhysicalRow])->Result<usize>{
     if plan.resources.is_empty()||plan.resources.len()>32||plan.resources.len()!=rows.len(){return Err(Error::Invalid);}
@@ -1330,9 +1338,28 @@ impl Store{
             let at=row.byte_offset as usize;
             data[at..at+32].copy_from_slice(&record);
         }
-        // Reuse committed placement and transfer accounting. This initial
-        // materializer is synchronous and reserves one aligned placement
-        // per table; later batching can use a smaller dedicated ring.
+        self.upload_graphics_table(data,buffers,images,Vec::new(),false)
+    }
+    /// The compiler's direct sampler loads use 16-byte S# records; do not
+    /// copy the guest provider's padded descriptor slots as an opaque heap.
+    /// The caller must corroborate ordinary sampling and the full index range.
+    pub(crate) fn capture_graphics_sampler_table(&mut self,rows:&[([u32;4],bool)])->Result<(u64,u32)>{
+        if !self.graphics||!self.bda||self.arena_capacity.is_none()||rows.is_empty()||rows.len()>4096{return Err(Error::Invalid);}
+        if self.graphics_physical_tables.len()>=128{return Err(Error::Limit);}
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let mut data=Vec::with_capacity(rows.len()*16);let mut samplers=Vec::new();
+        for &(key,integer) in rows{
+            samplers.push(crate::retail_compute::NativeSampler::from_physical_graphics(&self.device,key,integer,&limits)
+                .map_err(|_|Error::Invalid)?);
+            for w in key{data.extend(w.to_le_bytes());}
+        }
+        self.upload_graphics_table(data,Vec::new(),Vec::new(),samplers,true)
+    }
+    fn upload_graphics_table(&mut self,data:Vec<u8>,buffers:Vec<ArenaPointer>,
+        images:Vec<std::sync::Arc<RegisteredView>>,samplers:Vec<crate::retail_compute::NativeSampler>,
+        sampler_table:bool)->Result<(u64,u32)>{
+        // Reuse committed placement and transfer accounting.
+        let extent=data.len();
         let staging=self.create(extent as u64)?;
         let result=(||->Result<(u64,GraphicsPhysicalTable)>{
             self.write(staging,0,&data)?;
@@ -1343,7 +1370,7 @@ impl Store{
             if let Err(e)=self.copy(staging,0,id,0,extent as u64){
                 drop(pointer);self.placed_destroy(id)?;return Err(e);
             }
-            Ok((id,GraphicsPhysicalTable{pointer,_buffers:buffers,_images:images}))
+            Ok((id,GraphicsPhysicalTable{pointer,_buffers:buffers,_images:images,_samplers:samplers,sampler_table}))
         })();
         let cleanup=self.destroy(staging);
         match (result,cleanup){
@@ -1361,8 +1388,35 @@ impl Store{
     pub(crate) fn release_graphics_physical_table(&mut self,id:u64)->Result<()>{
         if !self.graphics_physical_tables.contains_key(&id){return Err(Error::Invalid);}
         self.drain()?;
+        let table=self.graphics_physical_tables.get(&id).ok_or(Error::Backend)?;
+        if std::sync::Arc::strong_count(&table.pointer._pin)!=2{return Err(Error::Invalid);}
         let table=self.graphics_physical_tables.remove(&id).ok_or(Error::Backend)?;
         drop(table);self.placed_destroy(id)
+    }
+    /// Assemble only explicitly mapped stage arguments, from actual retained
+    /// table placements and the current native arena address. Unknown runtime
+    /// scalars and unproved address/descriptor-word sources cannot enter this
+    /// path. This is not a retail admission gate or a guessed SGPR layout.
+    pub(crate) fn snapshot_graphics_arguments(&self,signature:&crate::rootsig::Signature,
+        plan:&crate::rootsig::GraphicsArgumentPlan,resources:&BTreeMap<(u32,usize),u64>,
+        samplers:&BTreeMap<u32,u64>,constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
+        use crate::rootsig::GraphicsWordSource::*;
+        let base=self.arena.as_ref().map(|a|a.backing.address).filter(|v|*v!=0).ok_or(Error::Invalid)?;
+        let mut pins=BTreeMap::new();
+        let mut lookup=|id:u64,sampler:bool|{
+            let table=self.graphics_physical_tables.get(&id)?;
+            if table.sampler_table!=sampler||table.pointer.base!=base{return None;}
+            pins.entry(id).or_insert_with(||std::sync::Arc::clone(&table.pointer._pin));
+            Some(table.pointer.offset)
+        };
+        let payloads=plan.snapshot_stages(signature,|stage,source|match source{
+            PhysicalTablePointer{parameter}=>lookup(*resources.get(&(stage,parameter))?,false),
+            DirectSamplerPointer=>lookup(*samplers.get(&stage)?,true),
+            ArenaBaseWord{word}=>Some((base>>(word*32)) as u32),
+            Constant{parameter,word}=>constants.get(&(parameter,word)).copied(),
+            _=>None,
+        }).map_err(|_|Error::Invalid)?;
+        Ok(GraphicsArgumentSnapshot{payloads,_tables:pins.into_values().collect()})
     }
     fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
         Ok(u64::from(self.resolve_arena_pointer(id,offset,size,1)?.offset))
@@ -5826,6 +5880,42 @@ mod aperture_pointer_tests{
             assert_eq!(&result[32..64],&[0;32]);
             assert_eq!(&result[64..],&raw);
             s.audit_memory_accounting()?;
+            use crate::rootsig::{Binding,Parameter,Range,Signature,GraphicsArgumentPlan,GraphicsWordMapping,GraphicsWordSource};
+            let signature=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+                Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:0,count:1,register:2,space:1,flags:1,offset:u32::MAX}])},
+                Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:2}}]};
+            let point=[146,0,(1<<26)|(1<<29),0];let repeat=[0,0,(1<<26)|(1<<29),0];
+            assert!(s.capture_graphics_sampler_table(&[([0;4],false)]).is_err());
+            let (sid,so)=s.capture_graphics_sampler_table(&[(point,false),(repeat,false)])?;
+            s.copy(sid,0,readback,0,32)?;
+            let expected:Vec<_>=point.into_iter().chain(repeat).flat_map(u32::to_le_bytes).collect();
+            assert_eq!(s.read(readback,0,32)?,expected);
+            // Synthetic mapping: coordinates are a control, not inferred
+            // original retail SGPR assignments.
+            let map=[
+                GraphicsWordMapping{destination:3,stages:34,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}},
+                GraphicsWordMapping{destination:5,stages:32,source:GraphicsWordSource::DirectSamplerPointer},
+                GraphicsWordMapping{destination:7,stages:32,source:GraphicsWordSource::Constant{parameter:1,word:0}},
+                GraphicsWordMapping{destination:32,stages:34,source:GraphicsWordSource::ArenaBaseWord{word:0}},
+                GraphicsWordMapping{destination:33,stages:34,source:GraphicsWordSource::ArenaBaseWord{word:1}},
+            ];
+            let tails=(1u64<<32)|(1u64<<33);
+            let pack=GraphicsArgumentPlan::new(&signature,tails|(1<<3),tails|(1<<3)|(1<<5)|(1<<7),&map).unwrap();
+            let resources=BTreeMap::from([((1,0),id),((5,0),id)]);
+            let sampler_heaps=BTreeMap::from([(5,sid)]);
+            assert!(s.snapshot_graphics_arguments(&signature,&pack,&resources,&sampler_heaps,&BTreeMap::new()).is_err());
+            assert!(s.snapshot_graphics_arguments(&signature,&pack,&resources,&BTreeMap::from([(5,id)]),&BTreeMap::from([((1,0),9)])).is_err());
+            let snapshot=s.snapshot_graphics_arguments(&signature,&pack,&resources,&sampler_heaps,&BTreeMap::from([((1,0),9)]))?;
+            assert_eq!(snapshot.payloads.vertex.push[3],offset);
+            assert_eq!(snapshot.payloads.fragment.push[5],so);
+            assert_eq!(snapshot.payloads.fragment.push[7],9);
+            let base=s.arena.as_ref().unwrap().backing.address;
+            assert_eq!(snapshot.payloads.vertex.tail,[base as u32,(base>>32) as u32,0,0]);
+            assert!(s.release_graphics_physical_table(id).is_err());
+            assert!(s.release_graphics_physical_table(sid).is_err());
+            drop(snapshot);
+            s.release_graphics_physical_table(sid)?;
+            println!("V07 GRAPHICS_ARGUMENT_SNAPSHOT PASS physical_tables=2 sampler_stride=16 native_tail=1 retained=1");
             s.release_graphics_physical_table(id)?;
             assert!(s.release_graphics_physical_table(id).is_err());
             assert_eq!(s.logical,before);

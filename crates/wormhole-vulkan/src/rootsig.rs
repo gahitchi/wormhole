@@ -693,6 +693,12 @@ pub(crate) enum GraphicsWordSource{
     Constant{parameter:usize,word:u32},
     TableWord{parameter:usize,descriptor:u32,word:u32},
     AddressWord{parameter:usize,word:u32},
+    /// The relocated low-32-bit pointer to a retained physical table.
+    PhysicalTablePointer{parameter:usize},
+    /// Directly indexed sampler heap, packed at its shader-visible stride.
+    DirectSamplerPointer,
+    /// Native arena BDA, never a guest-supplied scalar.
+    ArenaBaseWord{word:u32},
     /// A separately verified runtime input, not a guest descriptor.
     RuntimeWord{slot:u32},
 }
@@ -740,7 +746,16 @@ impl GraphicsArgumentPlan{
                 if !signature.stage_allowed(stage){return Err("graphics root stage denied".into());}
                 let parameter=match m.source{
                     GraphicsWordSource::Constant{parameter,..}|GraphicsWordSource::TableWord{parameter,..}|
-                    GraphicsWordSource::AddressWord{parameter,..}=>parameter,
+                    GraphicsWordSource::AddressWord{parameter,..}|
+                    GraphicsWordSource::PhysicalTablePointer{parameter}=>parameter,
+                    GraphicsWordSource::DirectSamplerPointer=>{
+                        if signature.flags&0x800==0||m.destination>=32{return Err("direct sampler pointer contract".into());}
+                        return Ok(());
+                    },
+                    GraphicsWordSource::ArenaBaseWord{word}=>{
+                        if word>=2||m.destination!=32+word{return Err("native arena tail contract".into());}
+                        return Ok(());
+                    },
                     GraphicsWordSource::RuntimeWord{slot}=>{
                         if slot>=64{return Err("graphics runtime word index".into());}return Ok(());
                     },
@@ -750,6 +765,8 @@ impl GraphicsArgumentPlan{
                 match (m.source,&p.binding){
                     (GraphicsWordSource::Constant{word,..},Binding::Constants{words,..}) if word<*words=>{},
                     (GraphicsWordSource::AddressWord{word,..},Binding::Address{..}) if word<2=>{},
+                    (GraphicsWordSource::PhysicalTablePointer{..},Binding::Table(ranges))
+                        if m.destination<32&&!ranges.is_empty()&&ranges.iter().all(|r|r.kind!=3)=>{},
                     (GraphicsWordSource::TableWord{descriptor,word,..},Binding::Table(ranges))=>{
                         let spans=table_spans(ranges)?;
                         let mut matches=0;
