@@ -366,6 +366,32 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(21,struct.pack("<6Q",1,tex,one,one,0,one))
                 table_draw(rows)
                 colors(green,green)
+                # Mixed volatile/static root ranges must keep the same logical
+                # descriptor coordinates but carry volatility in RPC 111.
+                # This exercises native execution, not guest deferred capture.
+                volatile_root=bytearray(table_blobs[0])
+                assert struct.unpack_from("<I",volatile_root,44+15*4)[0]==0
+                struct.pack_into("<I",volatile_root,44+15*4,1)
+                vb=[bytes(volatile_root),*table_blobs[1:]]
+                volatile_shaders=struct.pack("<3I",*(len(b) for b in vb))+b"".join(vb)
+                vpipeline=handle(102,state+struct.pack("<I",len(named))+named+volatile_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",vpipeline)))
+                if plan[:9]!=(2,0,7,0x80000002,32,0,9,0,32) or any(plan[9:]):
+                    raise RuntimeError("volatile graphics table plan mismatch")
+                original_body=table_body
+                table_body=bytearray(table_body)
+                struct.pack_into("<Q",table_body,8,vpipeline)
+                table_body=bytes(table_body)
+                table_draw(rows)
+                colors(green,green)
+                # Same pipeline and descriptor coordinates, different resource.
+                call(21,struct.pack("<6Q",1,uninit,one,0,one,one))
+                table_draw([(0,7,uninit,0,0),rows[1]])
+                colors(blue,blue)
+                table_draw(rows[:1],expected=-1)
+                call(24,struct.pack("<Q",vpipeline))
+                table_body=original_body
+                print("V07 VOLATILE_GRAPHICS_TABLE_RPC PASS draws=2 pixels=128 missing_rejected=1",flush=True)
                 call(22,struct.pack("<Q",tex))
                 table_draw(rows,expected=-1)
                 call(24,struct.pack("<Q",tp))
