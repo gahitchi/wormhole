@@ -5792,6 +5792,50 @@ mod native_graphics_heap_controls{
 #[cfg(test)]
 mod aperture_pointer_tests{
     use super::*;
+    #[test]
+    #[ignore="requires Vulkan, buffer device address and a configured GPU arena"]
+    fn graphics_physical_table_vulkan(){
+        use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
+        let mut context=crate::host::Context::session(32).unwrap();
+        context.buffer_op(|s|{
+            let buffer=s.committed_create(256)?;
+            let image=s.image_create_with_usage(4,4,28,0,None)?;
+            let key=s.retail_native_view(image,1,28,5768,9,None,(0,1))?;
+            let readback=s.create(96)?;
+            let plan=GraphicsPhysicalBindings{resources:vec![
+                GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:0},
+                GraphicsPhysicalResource{class:2,space:1,register:4,byte_offset:64}],inline:None};
+            let a=GraphicsPhysicalRow{byte_offset:0,source:GraphicsPhysicalSource::Sampled(key)};
+            let b=GraphicsPhysicalRow{byte_offset:64,source:GraphicsPhysicalSource::RawBuffer{resource:buffer,offset:16,bytes:64}};
+            let raw=crate::descriptor::raw_buffer_vsharp(s.arena_offset(buffer,16,64)?,64).unwrap();
+            let before=s.logical;
+            assert!(s.capture_graphics_physical_table(&plan,&[a]).is_err());
+            let mut bad_key=key;bad_key[7]^=1;
+            assert!(s.capture_graphics_physical_table(&plan,&[GraphicsPhysicalRow{source:GraphicsPhysicalSource::Sampled(bad_key),..a},b]).is_err());
+            assert_eq!(s.logical,before);
+            let (id,offset)=s.capture_graphics_physical_table(&plan,&[b,a])?;
+            assert_eq!(offset%32,0);assert_ne!(offset,0);
+            assert_eq!(s.graphics_physical_tables.len(),1);
+            assert!(s.placed_destroy(buffer).is_err());
+            assert!(s.placed_destroy(id).is_err());
+            assert!(s.image_destroy(image).is_err());
+            s.copy(id,0,readback,0,96)?;
+            let result=s.read(readback,0,96)?;
+            let key_bytes:Vec<_>=key.iter().flat_map(|v|v.to_le_bytes()).collect();
+            assert_eq!(&result[..32],key_bytes.as_slice());
+            assert_eq!(&result[32..64],&[0;32]);
+            assert_eq!(&result[64..],&raw);
+            s.audit_memory_accounting()?;
+            s.release_graphics_physical_table(id)?;
+            assert!(s.release_graphics_physical_table(id).is_err());
+            assert_eq!(s.logical,before);
+            s.placed_destroy(buffer)?;s.image_destroy(image)?;s.destroy(readback)?;
+            s.audit_memory_accounting()?;
+            println!("V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
     #[test]fn physical_graphics_table_layout_checks(){
         use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
         let plan=GraphicsPhysicalBindings{resources:vec![
