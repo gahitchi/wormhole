@@ -312,35 +312,81 @@ pub(crate) struct GraphicsPhysicalBindings{
 pub(crate) struct GraphicsLogicalSlot{
     pub byte_offset:u32,pub parameter:usize,pub descriptor:u32,pub flags:u32,
 }
+/// A physical requirement is distinct from its logical source. An absent
+/// declaration is retained as evidence, never assigned a guessed root slot.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsSourceRequirement{
+    pub stage:u32,
+    pub resource:GraphicsPhysicalResource,
+    pub location:Option<crate::rootsig::BindingLocation>,
+}
+impl GraphicsSourceRequirement{
+    fn table_slot(self)->Result<GraphicsLogicalSlot,String>{
+        use crate::rootsig::BindingLocation;
+        let r=self.resource;
+        match self.location{
+            Some(BindingLocation::Table{parameter,descriptor,flags}) if flags&!1==0=>
+                Ok(GraphicsLogicalSlot{byte_offset:r.byte_offset,parameter,descriptor,flags}),
+            Some(BindingLocation::Table{flags,..})=>
+                Err(format!("unsupported graphics table flags: stage={} class={} space={} reg={} flags={flags:#x}",self.stage,r.class,r.space,r.register)),
+            Some(other)=>
+                Err(format!("non-table graphics source: stage={} class={} space={} reg={} location={other:?}",self.stage,r.class,r.space,r.register)),
+            None=>
+                Err(format!("physical graphics register not declared in root: stage={} class={} space={} reg={}",self.stage,r.class,r.space,r.register)),
+        }
+    }
+}
+/// Project the complete classified requirements onto the currently executable
+/// root-table ABI. All missing/non-table sources are reported together; none
+/// can disappear behind an earlier failure. Cross-stage aliases are rejected.
+fn graphics_table_slots(requirements:&[GraphicsSourceRequirement])->Result<Vec<GraphicsLogicalSlot>,String>{
+    let mut by_offset=std::collections::BTreeMap::new();
+    let mut by_logical=std::collections::BTreeMap::new();
+    let mut failures=Vec::new();
+    for req in requirements{
+        match req.table_slot(){
+            Ok(slot)=>{
+                if let Some(old)=by_offset.insert(slot.byte_offset,slot){
+                    if old!=slot{return Err("conflicting graphics stage logical slot".into());}
+                }
+                if let Some(old)=by_logical.insert((slot.parameter,slot.descriptor),slot.byte_offset){
+                    if old!=slot.byte_offset{return Err("aliased graphics logical slot".into());}
+                }
+            },
+            Err(why)=>failures.push(why),
+        }
+    }
+    if !failures.is_empty(){return Err(failures.join("; "));}
+    Ok(by_offset.into_values().collect())
+}
 impl GraphicsPhysicalBindings{
-    /// Join physical resource records to the original logical root signature.
-    /// No register remapping, slot-zero fallback, or order-based guessing.
-    /// Volatile descriptors require an execution-time snapshot; a caller
-    /// capturing at command recording may not use those entries.
-    pub(crate) fn logical_slots(&self,sig:&crate::rootsig::Signature,stage:u32)
-        ->Result<Vec<GraphicsLogicalSlot>,String>{
-        use crate::rootsig::{BindingLocation,RegisterClass};
+    /// Classify physical resource records against the decoded root, preserving
+    /// absent and non-table declarations instead of conflating them.
+    pub(crate) fn source_requirements(&self,sig:&crate::rootsig::Signature,stage:u32)
+        ->Result<Vec<GraphicsSourceRequirement>,String>{
+        use crate::rootsig::RegisterClass;
         crate::rootsig::retained_root_cost(sig)?;
         if !matches!(stage,1|5)||!sig.stage_allowed(stage)||self.resources.is_empty(){
             return Err("invalid graphics table stage".into());
         }
-        let mut result=Vec::new();
+        let mut result=Vec::with_capacity(self.resources.len());
         let mut physical=std::collections::BTreeSet::new();
-        let mut logical=std::collections::BTreeSet::new();
         for r in &self.resources{
             let class=match r.class{0=>RegisterClass::Srv,2=>RegisterClass::Cbv,_=>return Err("unknown graphics resource class".into())};
             if r.byte_offset%32!=0||r.byte_offset>=1024||!physical.insert(r.byte_offset){
                 return Err("invalid physical graphics slot".into());
             }
-            let Some(BindingLocation::Table{parameter,descriptor,flags})=sig.resolve_register(class,r.space,r.register,stage)?
-                else{return Err(format!("physical graphics register not declared in root: stage={stage} class={} space={} reg={}",r.class,r.space,r.register));};
-            if flags&!1!=0||!logical.insert((parameter,descriptor)){
-                return Err("unsupported or aliased logical graphics slot".into());
-            }
-            result.push(GraphicsLogicalSlot{byte_offset:r.byte_offset,parameter,descriptor,flags});
+            let location=sig.resolve_register(class,r.space,r.register,stage)?;
+            result.push(GraphicsSourceRequirement{stage,resource:*r,location});
         }
-        result.sort_unstable_by_key(|r|r.byte_offset);
+        result.sort_unstable_by_key(|r|r.resource.byte_offset);
         Ok(result)
+    }
+    /// Preserve the original table-only execution contract. Volatile
+    /// descriptors still require an execution-time snapshot.
+    pub(crate) fn logical_slots(&self,sig:&crate::rootsig::Signature,stage:u32)
+        ->Result<Vec<GraphicsLogicalSlot>,String>{
+        graphics_table_slots(&self.source_requirements(sig,stage)?)
     }
     pub(crate) fn parse(shader:&[u8],signature:&crate::rootsig::Signature,stage:u32)->Result<Self,String>{
         let (kind,slot)=match stage{1=>(1,4),5=>(0,5),_=>return Err("unsupported physical graphics stage".into())};
@@ -422,21 +468,17 @@ impl GraphicsPairBindings{
         };
         Ok(GraphicsPhysicalBindings{resources:resources.into_values().collect(),inline})
     }
+    /// Keep all stage-specific requirements, including unresolved registers.
+    pub(crate) fn source_requirements(&self,sig:&crate::rootsig::Signature)->Result<Vec<GraphicsSourceRequirement>,String>{
+        self.shared_resources()?;
+        let mut result=self.vertex.source_requirements(sig,1)?;
+        result.extend(self.fragment.source_requirements(sig,5)?);
+        Ok(result)
+    }
     /// Both stages must independently resolve visibility and register
     /// identity; matching physical records alone do not prove root mapping.
     pub(crate) fn logical_slots(&self,sig:&crate::rootsig::Signature)->Result<Vec<GraphicsLogicalSlot>,String>{
-        self.shared_resources()?;
-        let mut by_offset=std::collections::BTreeMap::new();
-        let mut by_logical=std::collections::BTreeMap::new();
-        for slot in self.vertex.logical_slots(sig,1)?.into_iter().chain(self.fragment.logical_slots(sig,5)?){
-            if let Some(old)=by_offset.insert(slot.byte_offset,slot){
-                if old!=slot{return Err("conflicting graphics stage logical slot".into());}
-            }
-            if let Some(old)=by_logical.insert((slot.parameter,slot.descriptor),slot.byte_offset){
-                if old!=slot.byte_offset{return Err("aliased graphics pair logical slot".into());}
-            }
-        }
-        Ok(by_offset.into_values().collect())
+        graphics_table_slots(&self.source_requirements(sig)?)
     }
 }
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
@@ -507,6 +549,37 @@ mod tests{
         let mut pair=pair;
         pair.fragment.resources[0].byte_offset=32;
         assert!(pair.shared_resources().is_err());
+    }
+    #[test]fn graphics_complete_source_reconciliation(){
+        use crate::rootsig::{Binding,BindingLocation,Parameter,Range,Signature};
+        let sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![
+                Range{kind:0,count:2,register:10,space:2,flags:1,offset:4}])},
+            Parameter{visibility:1,binding:Binding::Address{kind:2,register:17,space:2,flags:0}},
+            Parameter{visibility:5,binding:Binding::Constants{register:21,space:2,words:4}},
+        ]};
+        let row=|class,register,byte_offset|GraphicsPhysicalResource{class,space:2,register,byte_offset};
+        let pair=GraphicsPairBindings{
+            vertex:GraphicsPhysicalBindings{resources:vec![row(0,10,0),row(2,17,32),row(2,99,64)],inline:None},
+            fragment:GraphicsPhysicalBindings{resources:vec![row(0,10,0),row(0,11,96),row(2,21,128),row(0,98,160)],inline:None},
+        };
+        let req=pair.source_requirements(&sig).unwrap();
+        assert_eq!(req.len(),7);
+        assert_eq!(req.iter().filter(|r|r.location.is_none()).count(),2);
+        assert_eq!(req[1].location,Some(BindingLocation::Address{parameter:1,flags:0}));
+        assert_eq!(req[5].location,Some(BindingLocation::Constants{parameter:2,words:4}));
+        let err=pair.logical_slots(&sig).unwrap_err();
+        for needle in ["reg=17","reg=99","reg=21","reg=98"]{assert!(err.contains(needle),"{err}");}
+        assert_eq!(err.matches("not declared in root").count(),2);
+        assert_eq!(err.matches("non-table graphics source").count(),2);
+        // Same numeric register in another class or space is not evidence.
+        let mut wrong=sig.clone();
+        let Binding::Table(ranges)=&mut wrong.parameters[0].binding else{unreachable!()};
+        ranges[0].space=3;
+        assert!(pair.source_requirements(&wrong).unwrap()[0].location.is_none());
+        let mut allowed=sig.clone();
+        allowed.parameters[1].visibility=5;
+        assert!(pair.source_requirements(&allowed).unwrap()[1].location.is_none());
     }
     #[test]fn graphics_logical_slot_reconciliation(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};
