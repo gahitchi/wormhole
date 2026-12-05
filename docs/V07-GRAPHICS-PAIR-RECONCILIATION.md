@@ -145,3 +145,28 @@ output only for the observed raw-first-draw feature-mask failure, verifies
 the exact previous integration receipt and binary/log hashes, repeats
 admission checks, and retains all old evidence without rebuilding. This
 fix does not admit production execution or assert a successful title draw.
+
+## Evidence budget is not pipeline eligibility
+
+The first corrected title launch selected the physical RTX 4050, created
+122 diagnostic PSOs and captured 73 unique host requests. Slot 86 reported
+128 successes and 5931 failures among recorded calls. Source inspection
+found that the guest's 128-request raster file-capture limit also disabled
+its raw observation route once exhausted. The raw route now uses an
+explicit observation flag and eligible root classification, independent of
+file capture success; the host exact physical plan and draw-stop gate are
+unchanged. A 16,384-request regression checks independence from the
+128-file limit and rejects ordinary and ineligible roots. Raw plan and
+retained-pair budget failures are explicitly logged. The ordinary host
+path now also identifies exact package misses with no JIT configured.
+The title still requires an execution test; no claim is made that every
+recorded rejection shares this cause or that diagnostic PSOs render.
+
+The raw observation storage now interns exact immutable VS/PS bytes under
+the existing 32 MiB process-wide budget. Stage split and full byte equality
+are part of identity; hashes are only lookup accelerators. Every PSO still
+requires its own host root/pair plan check and retains its own root and
+raster state. References are retired under a dedicated lock. The portable
+control exercises 6,001 shared references, changed bytes, distinct stage
+splits, budget rejection and complete retirement. No executable pipeline
+or root state is shared by this pool.

@@ -3550,7 +3550,12 @@ impl Store{
                 None=>{
                     let p=crate::programs::compile_runtime_graphics(data)
                         .map_err(|why|{eprintln!("G07 GRAPHICS_JIT_REJECT {why}");Error::Invalid})?
-                        .ok_or(Error::Invalid)?;
+                        .ok_or_else(||{
+                            if std::env::var_os("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS").is_some(){
+                                eprintln!("V07 RETAIL_GRAPHICS_REJECT reason=exact_package_miss_no_jit color={color} dsv={depth_stencil}");
+                            }
+                            Error::Invalid
+                        })?;
                     (p,true)
                 }
             };

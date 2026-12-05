@@ -13,6 +13,11 @@
 #define WH_GRAPHICS_RECORD_CBV 0x100u
 #define WH_GRAPHICS_RECORD_FLAGS 0x101u
 #define WH_GRAPHICS_RECORD_MAX (32u+3u*1024u*1024u+12u+32u*40u+4096u*32u)
+/* The evidence-file budget is not an admission criterion. In observation
+ * mode, the exact host plan is still required for every diagnostic PSO. */
+static inline int wh_graphics_capture_route(int ordinary,int eligible,int captured,int observe){
+    return !ordinary&&eligible&&(captured||observe);
+}
 typedef struct{uint32_t parameter,descriptor,words[8];} WhGraphicsRecord;
 typedef struct{uint64_t guest_base,resource,resource_offset,bytes;} WhGraphicsGuestBuffer;
 typedef struct{uint32_t parameter,count,descriptor[32],flags[32];} WhGraphicsRecordPlan;

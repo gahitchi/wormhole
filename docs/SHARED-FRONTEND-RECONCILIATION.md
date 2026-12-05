@@ -96,3 +96,21 @@ snapshot limits. Shared validation is not authorization to create a GPU
 pipeline or reinterpret a physical guest descriptor offset. Independent
 negative controls cover discontinuous arrays, address/image mismatches,
 inline constants and missing array origins.
+
+## Integration of latest first-draw work
+
+Merged the independent graphics candidate 7df7ba94ec347f31462986ec6c912276798ac8a5
+(includes 21e8a36 and 7df7ba9) after verifying disjoint changed paths from
+the common 477133f base. Preserve both parent histories. These changes
+decouple the evidence file budget from observation eligibility and deduplicate
+immutable diagnostic shader pairs under an unchanged bounded budget.
+This does not make an observation pipeline executable.
+
+Enable the existing V07 general-engine CI on the shared integration branch
+in addition to the standalone contracts CI. Both exact merged-revision
+results must be checked before physical requalification. The existing
+hardware observer requires the matching host and guest binaries, private
+authorized inputs and explicit initialization permission. First ordered
+descriptor observation, actual executable draw/readback, presentation and
+interactive gameplay are separate gates; a diagnostic stop is not a pass.
+Upstream reference source remains unavailable and no source import is made.

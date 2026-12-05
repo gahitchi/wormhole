@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "../../guest/graphics-record-wire.h"
+#include "../../guest/graphics-pair-pool.h"
 #include <assert.h>
 #include <stdio.h>
 typedef struct{unsigned refs,retains,releases;int fail;} Control;
@@ -24,6 +25,35 @@ static void test_ranges(void){
 }
 int main(void){
     test_ranges();
+    WhRawPairPool pool={0};
+    uint8_t original[]={1,2,3,4,5,6},changed[]={1,2,3,4,5,7};
+    const size_t budget=2*(sizeof(WhRawPair)+sizeof(original));
+    WhRawPair *one=wh_raw_pair_retain(&pool,original,3,original+3,3,budget);
+    assert(one&&pool.nodes==1&&one->refs==1);
+    for(unsigned i=0;i<6000;i++)
+        assert(wh_raw_pair_retain(&pool,original,3,original+3,3,budget)==one);
+    assert(one->refs==6001&&pool.nodes==1&&pool.bytes==sizeof(*one)+6);
+    WhRawPair *two=wh_raw_pair_retain(&pool,changed,3,changed+3,3,budget);
+    assert(two&&two!=one&&pool.nodes==2);
+    assert(!wh_raw_pair_retain(&pool,original,2,original+2,4,budget));
+    assert(pool.nodes==2&&one->refs==6001);
+    for(unsigned i=0;i<6001;i++)assert(wh_raw_pair_release(&pool,one));
+    assert(pool.nodes==1);
+    WhRawPair *split=wh_raw_pair_retain(&pool,original,2,original+2,4,budget);
+    assert(split&&split!=two&&split->vs==2&&split->ps==4);
+    assert(wh_raw_pair_release(&pool,two)&&wh_raw_pair_release(&pool,split));
+    assert(!pool.nodes&&!pool.bytes);
+    puts("V07 GUEST_RAW_PAIR_POOL PASS shared=6001 distinct=2 split=1 budget_reject=1 retired=1");
+    /* Exhaust evidence budget: qualified diagnostic routes must persist
+       but ordinary execution and unsupported root profiles stay separate. */
+    for(unsigned i=0;i<16384;i++){
+        int captured=i<128;
+        assert(wh_graphics_capture_route(0,1,captured,1));
+        assert(wh_graphics_capture_route(0,1,captured,0)==captured);
+        assert(!wh_graphics_capture_route(1,1,captured,1));
+        assert(!wh_graphics_capture_route(0,0,captured,1));
+    }
+    puts("V07 GUEST_RAW_OBSERVATION_ROUTE PASS requests=16384 capture_limit=128");
     WhInputDraw observation={.image=1,.count=3,.instances=1};
     uint8_t draw_wire[WH_INPUT_DRAW_MAX]={0};
     assert(wh_ia_draw_valid(&observation,1,0));
