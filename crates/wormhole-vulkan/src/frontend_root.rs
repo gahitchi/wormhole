@@ -333,3 +333,86 @@ mod finite_extent_tests {
         assert!(finite_descriptor_extent(&s,RegisterClass::Srv,2,12,5,8).is_err());
     }
 }
+
+/// Descriptor type and D3D register class are distinct from the physical
+/// Vulkan set/binding. The translator supplies both coordinates explicitly;
+/// the root signature resolves only the logical register to its source.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum DescriptorKind {
+    ConstantBuffer, ReadBuffer, WriteBuffer, SampledImage, StorageImage, Sampler,
+}
+impl DescriptorKind {
+    pub fn class(self)->RegisterClass {
+        match self {
+            Self::ConstantBuffer=>RegisterClass::Cbv,
+            Self::ReadBuffer|Self::SampledImage=>RegisterClass::Srv,
+            Self::WriteBuffer|Self::StorageImage=>RegisterClass::Uav,
+            Self::Sampler=>RegisterClass::Sampler,
+        }
+    }
+    fn accepts(self,source:BindingLocation)->bool {
+        match source {
+            BindingLocation::Table{..}=>true,
+            BindingLocation::Address{..}=>matches!(self,Self::ConstantBuffer|Self::ReadBuffer|Self::WriteBuffer),
+            BindingLocation::StaticSampler{..}=>self==Self::Sampler,
+            // Root constants require an explicit push-constant/inline ABI.
+            BindingLocation::Constants{..}=>false,
+        }
+    }
+}
+
+/// Resolve and validate one logical descriptor element. Array callers supply
+/// a fresh first_slot per declared array and visit elements in index order.
+/// The backend must still validate its own physical coordinates, lifetime,
+/// heap capacity and inline constant representation.
+pub fn logical_descriptor_source(signature:&Signature,kind:DescriptorKind,space:u32,
+    register:u32,stage:u32,count:u32,element:u32,constants:bool,
+    first_slot:&mut Option<(usize,u32,u32)>)->Result<BindingLocation,String>{
+    if count==0||element>=count{return Err("invalid logical descriptor element".into());}
+    if count>1&&((element==0)!=first_slot.is_none()){
+        return Err("descriptor array traversal order".into());
+    }
+        let source=signature.resolve_register(kind.class(),space,register,stage)?
+            .ok_or("missing or invisible root descriptor")?;
+        let inline=constants&&count==1&&kind==DescriptorKind::ConstantBuffer&&
+            matches!(source,BindingLocation::Constants{words:1..=64,..});
+        if !kind.accepts(source)&&!inline{return Err("root descriptor kind/source mismatch".into());}
+        if count>1{
+            let BindingLocation::Table{parameter,descriptor,flags}=source else{return Err("descriptor array requires table source".into());};
+            if let Some((p,d,f))=*first_slot{
+                if p!=parameter||f!=flags||d!=descriptor.checked_sub(element).ok_or("descriptor array slot underflow")?{return Err("descriptor array is not contiguous".into());}
+            }else{*first_slot=Some((parameter,descriptor,flags));}
+        }
+    Ok(source)
+}
+
+#[cfg(test)]
+mod logical_descriptor_tests {
+    use super::*;
+    fn signature()->Signature{
+        Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:5,binding:Binding::Table(vec![
+                Range{kind:0,count:2,register:10,space:2,flags:0,offset:8},
+                Range{kind:0,count:2,register:12,space:2,flags:0,offset:20}])},
+            Parameter{visibility:5,binding:Binding::Constants{register:1,space:0,words:4}},
+            Parameter{visibility:5,binding:Binding::Address{kind:3,register:0,space:0,flags:0}},
+        ]}
+    }
+    #[test]fn logical_array_rejects_noncontiguous_slots(){
+        let s=signature();let mut first=None;
+        for i in 0..2{
+            assert_eq!(logical_descriptor_source(&s,DescriptorKind::SampledImage,2,10+i,5,4,i,false,&mut first).unwrap(),
+                BindingLocation::Table{parameter:0,descriptor:8+i,flags:0});
+        }
+        assert!(logical_descriptor_source(&s,DescriptorKind::SampledImage,2,12,5,4,2,false,&mut first).is_err());
+        assert!(logical_descriptor_source(&s,DescriptorKind::SampledImage,2,11,5,2,1,false,&mut None).is_err());
+    }
+    #[test]fn descriptor_kind_and_inline_policy(){
+        let s=signature();
+        assert!(logical_descriptor_source(&s,DescriptorKind::SampledImage,0,0,5,1,0,false,&mut None).is_err());
+        assert!(logical_descriptor_source(&s,DescriptorKind::ReadBuffer,0,0,5,1,0,false,&mut None).is_ok());
+        assert!(logical_descriptor_source(&s,DescriptorKind::ConstantBuffer,0,1,5,1,0,false,&mut None).is_err());
+        assert!(logical_descriptor_source(&s,DescriptorKind::ConstantBuffer,0,1,5,1,0,true,&mut None).is_ok());
+        assert!(logical_descriptor_source(&s,DescriptorKind::ConstantBuffer,0,1,5,0,0,true,&mut None).is_err());
+    }
+}

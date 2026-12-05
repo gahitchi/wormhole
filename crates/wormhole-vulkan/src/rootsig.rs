@@ -6,32 +6,8 @@ pub use crate::frontend_root::{parse,table_spans,Range,Binding,Parameter,Signatu
 pub(crate) use crate::frontend_root::retained_root_cost;
 use crate::frontend_root::visible;
 
-/// Descriptor type and D3D register class are distinct from the physical
-/// Vulkan set/binding. The translator supplies both coordinates explicitly;
-/// the root signature resolves only the logical register to its source.
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum DescriptorKind {
-    ConstantBuffer, ReadBuffer, WriteBuffer, SampledImage, StorageImage, Sampler,
-}
-impl DescriptorKind {
-    fn class(self)->RegisterClass {
-        match self {
-            Self::ConstantBuffer=>RegisterClass::Cbv,
-            Self::ReadBuffer|Self::SampledImage=>RegisterClass::Srv,
-            Self::WriteBuffer|Self::StorageImage=>RegisterClass::Uav,
-            Self::Sampler=>RegisterClass::Sampler,
-        }
-    }
-    fn accepts(self,source:BindingLocation)->bool {
-        match source {
-            BindingLocation::Table{..}=>true,
-            BindingLocation::Address{..}=>matches!(self,Self::ConstantBuffer|Self::ReadBuffer|Self::WriteBuffer),
-            BindingLocation::StaticSampler{..}=>self==Self::Sampler,
-            // Root constants require an explicit push-constant/inline ABI.
-            BindingLocation::Constants{..}=>false,
-        }
-    }
-}
+pub use crate::frontend_root::DescriptorKind;
+use crate::frontend_root::logical_descriptor_source;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct DescriptorUse {
     pub stage:u32, pub kind:DescriptorKind,
@@ -96,17 +72,7 @@ fn descriptor_array_plan_impl(signature:&Signature,uses:&[(DescriptorUse,u32)],c
         if !logical.insert((u.stage,class,u.space,register)){
             return Err("duplicate logical descriptor use in stage".into());
         }
-        let source=signature.resolve_register(u.kind.class(),u.space,register,u.stage)?
-            .ok_or("missing or invisible root descriptor")?;
-        let inline=constants&&count==1&&u.kind==DescriptorKind::ConstantBuffer&&
-            matches!(source,BindingLocation::Constants{words:1..=64,..});
-        if !u.kind.accepts(source)&&!inline{return Err("root descriptor kind/source mismatch".into());}
-        if count>1{
-            let BindingLocation::Table{parameter,descriptor,flags}=source else{return Err("descriptor array requires table source".into());};
-            if let Some((p,d,f))=first_slot{
-                if p!=parameter||f!=flags||d!=descriptor.checked_sub(element).ok_or("descriptor array slot underflow")?{return Err("descriptor array is not contiguous".into());}
-            }else{first_slot=Some((parameter,descriptor,flags));}
-        }
+        let source=logical_descriptor_source(signature,u.kind,u.space,register,u.stage,count,element,constants,&mut first_slot)?;
         let bit=1u32<<u.stage;
         let binding=DescriptorBinding{set:u.set,binding:u.binding,kind:u.kind,array_element:element,
             space:u.space,register,source,stages:bit};

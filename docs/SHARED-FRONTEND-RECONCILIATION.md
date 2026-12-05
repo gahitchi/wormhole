@@ -85,3 +85,14 @@ continues to impose its existing 128-element snapshot limit. No physical
 SGPR mapping, heap capacity or new execution policy is inferred. Fixed a
 borrow-checking issue in the new shared root regression; no production
 runtime behavior is changed by that test correction.
+
+## Logical descriptor materialization boundary
+
+The shared frontend owns descriptor classes, source-kind compatibility,
+explicit inline constant policy and contiguous logical table-array
+validation. The native adapter calls this implementation for every element
+while retaining cross-stage physical coordinate alias checks and native
+snapshot limits. Shared validation is not authorization to create a GPU
+pipeline or reinterpret a physical guest descriptor offset. Independent
+negative controls cover discontinuous arrays, address/image mismatches,
+inline constants and missing array origins.
