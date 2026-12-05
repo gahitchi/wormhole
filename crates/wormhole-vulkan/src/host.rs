@@ -870,6 +870,24 @@ fn read_command_stream(path:&Path)->Result<Vec<u8>>{
     std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+/// Bounded exact-module qualification. This reports structural read-mask
+/// reduction only: no shader output, mapping inference or draw admission.
+pub fn graphics_argument_module(stage:&str,path:&Path)->Result<()>{
+    use std::io::{Cursor,Read};
+    let model=match stage{"vs"=>0,"ps"=>4,_=>return Err("unknown graphics argument stage".into())};
+    let mut bytes=Vec::new();
+    std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+    if bytes.is_empty()||bytes.len()>1024*1024||bytes.len()%4!=0{return Err("graphics argument module extent".into());}
+    let original=ash::util::read_spv(&mut Cursor::new(bytes))?;
+    crate::programs::validate_runtime_graphics_spirv(&original)?;
+    let before=crate::shader_reflection::graphics_argument_reads(&original,model)?;
+    let reduced=crate::programs::reduce_graphics_argument_initialization(&original,model)?;
+    let after=crate::shader_reflection::graphics_argument_reads(&reduced,model)?;
+    if after.mask&!before.mask!=0||reduced.len()>original.len(){return Err("invalid argument reduction".into());}
+    println!("V07 GRAPHICS_ARGUMENT_MODULE PASS before={:09x} after={:09x} words_before={} words_after={} conservative_before={} conservative_after={}",
+        before.mask,after.mask,original.len(),reduced.len(),u32::from(before.conservative),u32::from(after.conservative));
+    Ok(())
+}
 /// Private exact-package argument preflight. The mapping is host-owned
 /// reviewed input, not a guest RPC. No GPU work or execution admission.
 pub fn graphics_argument_preflight(package:&Path,mapping:&Path)->Result<()>{
