@@ -285,8 +285,51 @@ fn sampler_info(s:[u32;13],limits:&vk::PhysicalDeviceLimits)->Option<vk::Sampler
         .address_mode_u(address(s[1])?).address_mode_v(address(s[2])?).address_mode_w(address(s[3])?)
         .mip_lod_bias(bias).min_lod(lo).max_lod(hi).border_color(border))
 }
+/// Decode the ordinary, non-comparison subset of the exact four-DWORD
+/// GFX10 sampler record emitted by the guest provider. The record alone
+/// cannot distinguish every original comparison/reduction state. Caller
+/// must establish ordinary sampling semantics from the shader and source.
+fn physical_sampler_info(w:[u32;4],limits:&vk::PhysicalDeviceLimits,
+    integer_border:bool)->Option<vk::SamplerCreateInfo<'static>>{
+    // Reject reduction, anisotropy, comparison and unknown fields. The
+    // provider sets the fixed compatibility bit in word 2.
+    if w[0]&!0x1ff!=0||w[1]&!0x00ff_ffff!=0||
+        w[2]&!(0x3fff|(3<<20)|(3<<22)|(3<<26)|(1<<29))!=0||
+        w[2]&(1<<29)==0||w[3]&0x3fff_ffff!=0{return None;}
+    let address=|n|match n{
+        0=>Some(vk::SamplerAddressMode::REPEAT),
+        1=>Some(vk::SamplerAddressMode::MIRRORED_REPEAT),
+        2=>Some(vk::SamplerAddressMode::CLAMP_TO_EDGE),
+        6=>Some(vk::SamplerAddressMode::CLAMP_TO_BORDER),
+        _=>None,
+    };
+    let filter=|n|match n{0=>Some(vk::Filter::NEAREST),1=>Some(vk::Filter::LINEAR),_=>None};
+    let min=filter((w[2]>>22)&3)?;let mag=filter((w[2]>>20)&3)?;
+    let mip=match (w[2]>>26)&3{1=>vk::SamplerMipmapMode::NEAREST,2=>vk::SamplerMipmapMode::LINEAR,_=>return None};
+    if integer_border&&(min!=vk::Filter::NEAREST||mag!=vk::Filter::NEAREST||mip!=vk::SamplerMipmapMode::NEAREST){return None;}
+    let border=match (w[3]>>30,integer_border){
+        (0,false)=>vk::BorderColor::FLOAT_TRANSPARENT_BLACK,(1,false)=>vk::BorderColor::FLOAT_OPAQUE_BLACK,
+        (2,false)=>vk::BorderColor::FLOAT_OPAQUE_WHITE,(0,true)=>vk::BorderColor::INT_TRANSPARENT_BLACK,
+        (1,true)=>vk::BorderColor::INT_OPAQUE_BLACK,(2,true)=>vk::BorderColor::INT_OPAQUE_WHITE,_=>return None};
+    let lo=(w[1]&4095) as f32/256.0;let hi=((w[1]>>12)&4095) as f32/256.0;
+    let bias=(((w[2]&0x3fff)<<18) as i32>>18) as f32/256.0;
+    if lo>hi||hi>15.0||bias.abs()>limits.max_sampler_lod_bias{return None;}
+    Some(vk::SamplerCreateInfo::default().min_filter(min).mag_filter(mag).mipmap_mode(mip)
+        .address_mode_u(address(w[0]&7)?).address_mode_v(address((w[0]>>3)&7)?)
+        .address_mode_w(address((w[0]>>6)&7)?).min_lod(lo).max_lod(hi).mip_lod_bias(bias).border_color(border))
+}
 pub(crate) struct NativeSampler{device:Device,pub(crate) handle:vk::Sampler,pub(crate) linear:bool}
 impl NativeSampler{
+    /// Materialize a guest physical sampler only after the caller proves
+    /// the ordinary sampling profile and the associated image scalar class.
+    pub(crate) fn from_physical_graphics(device:&Device,key:[u32;4],integer:bool,
+        limits:&vk::PhysicalDeviceLimits)->Result<Self,Box<dyn std::error::Error>>{
+        let info=physical_sampler_info(key,limits,integer).ok_or("unsupported physical sampler state")?;
+        let linear=info.min_filter==vk::Filter::LINEAR||info.mag_filter==vk::Filter::LINEAR||
+            info.mipmap_mode==vk::SamplerMipmapMode::LINEAR;
+        let handle=unsafe{device.create_sampler(&info,None)?};
+        Ok(Self{device:device.clone(),handle,linear})
+    }
     /// Compact ordinary D3D sampler snapshot: filter/address bytes, bias,
     /// min/max LOD, and reserved zero. No guest handle or pointer is used.
     pub(crate) fn from_graphics_wire(device:&Device,packed:u64,lods:u64,reserved:u64,limits:&vk::PhysicalDeviceLimits)->Result<Self,Box<dyn std::error::Error>>{
@@ -513,6 +556,24 @@ mod tests{
         assert!(entries.iter().all(|e|e.plan.is_none()&&e.samplers.is_empty()));
         let mut wrong=rows;wrong[1]["shader_sha256"]=Value::Null;
         assert!(attach_plans(&mut entries,serde_json::to_string(&wrong).unwrap().as_bytes()).is_err());
+    }
+    #[test]fn physical_sampler_profile_preserves_quantized_fields(){
+        let l=vk::PhysicalDeviceLimits{max_sampler_lod_bias:2.0,..Default::default()};
+        let base=[1<<3|2<<6,128|(1024<<12),0x3f00|(1<<20)|(1<<22)|(2<<26)|(1<<29),0];
+        let info=physical_sampler_info(base,&l,false).unwrap();
+        assert_eq!(info.mip_lod_bias,-1.0);assert_eq!(info.min_lod,0.5);assert_eq!(info.max_lod,4.0);
+        assert_eq!(info.min_filter,vk::Filter::LINEAR);assert_eq!(info.mag_filter,vk::Filter::LINEAR);
+        assert_eq!(info.mipmap_mode,vk::SamplerMipmapMode::LINEAR);
+        assert_eq!(info.address_mode_u,vk::SamplerAddressMode::REPEAT);
+        assert_eq!(info.address_mode_v,vk::SamplerAddressMode::MIRRORED_REPEAT);
+        assert_eq!(info.address_mode_w,vk::SamplerAddressMode::CLAMP_TO_EDGE);
+        assert!(physical_sampler_info(base,&l,true).is_none());
+        let point=[6,0,1<<26|1<<29,2<<30];
+        assert_eq!(physical_sampler_info(point,&l,true).unwrap().border_color,vk::BorderColor::INT_OPAQUE_WHITE);
+        for (i,v) in [(0,1<<9),(0,1<<12),(0,1<<29),(0,3),(1,1<<24),(1,4095<<12),
+            (2,1<<26),(2,3<<20|1<<26|1<<29),(2,0x1000|1<<26|1<<29),(3,3<<30),(3,1)]{
+            let mut bad=base;bad[i]=v;assert!(physical_sampler_info(bad,&l,false).is_none(),"{i} {v:x}");
+        }
     }
     #[test]fn static_sampler_profile_preserves_fields(){
         let l=vk::PhysicalDeviceLimits{max_sampler_lod_bias:2.0,..Default::default()};
