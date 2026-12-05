@@ -143,14 +143,28 @@ struct GraphicsTableOrigin{
     signature:crate::rootsig::Signature,
     parameter:usize,
     stages:u32,
+    // Logical descriptor -> (physical byte offset, consuming stages, DWORD extent).
+    slots:BTreeMap<u32,(u32,u32,u32)>,
 }
 impl GraphicsTableOrigin{
     fn matches(&self,signature:&crate::rootsig::Signature,parameter:usize,stage:u32)->bool{
         matches!(stage,1|5)&&self.parameter==parameter&&self.stages&(1<<stage)!=0&&self.signature==*signature
     }
+    fn word(&self,signature:&crate::rootsig::Signature,parameter:usize,stage:u32,
+        descriptor:u32,word:u32,data:&[u8])->Option<u32>{
+        if !self.matches(signature,parameter,stage){return None;}
+        let &(offset,stages,words)=self.slots.get(&descriptor)?;
+        if stages&(1<<stage)==0||word>=words{return None;}
+        let at=(offset as usize).checked_add((word as usize).checked_mul(4)?)?;
+        let end=at.checked_add(4)?;
+        Some(u32::from_le_bytes(data.get(at..end)?.try_into().ok()?))
+    }
 }
 struct GraphicsPhysicalTable{
     origin:Option<GraphicsTableOrigin>,
+    // Exact relocated native resource records; never guest pointers.
+    // Sampler tables need no CPU-side word snapshot.
+    data:Vec<u8>,
     pointer:ArenaPointer,
     _buffers:Vec<ArenaPointer>,
     _images:Vec<std::sync::Arc<RegisteredView>>,
@@ -1334,7 +1348,8 @@ impl Store{
         let locations=plan.logical_slots(sig,stage).map_err(|why|{
             eprintln!("V07 GRAPHICS_ROOT_TABLE_REJECT {why}");Error::Invalid
         })?;
-        self.capture_graphics_resolved_table(sig,1<<stage,parameter,plan,&locations,slots,execution_snapshot)
+        let stages=locations.iter().map(|s|(s.byte_offset,1u32<<stage)).collect();
+        self.capture_graphics_resolved_table(sig,1<<stage,parameter,plan,&locations,&stages,slots,execution_snapshot)
     }
     /// Materialize one shared resource table only after both shader stages
     /// independently resolve the logical slots. The original pair parser
@@ -1346,23 +1361,33 @@ impl Store{
         let locations=pair.logical_slots(sig).map_err(|why|{
             eprintln!("V07 GRAPHICS_PAIR_TABLE_REJECT {why}");Error::Invalid
         })?;
-        self.capture_graphics_resolved_table(sig,34,parameter,&plan,&locations,slots,execution_snapshot)
+        let mut stages=BTreeMap::<u32,u32>::new();
+        for r in pair.source_requirements(sig).map_err(|_|Error::Invalid)?{
+            *stages.entry(r.resource.byte_offset).or_default()|=1u32<<r.stage;
+        }
+        self.capture_graphics_resolved_table(sig,34,parameter,&plan,&locations,&stages,slots,execution_snapshot)
     }
     fn capture_graphics_resolved_table(&mut self,sig:&crate::rootsig::Signature,stages:u32,parameter:usize,plan:&crate::containers::GraphicsPhysicalBindings,
-        locations:&[crate::containers::GraphicsLogicalSlot],slots:&BTreeMap<(usize,u32),GraphicsPhysicalSource>,
-        execution_snapshot:bool)->Result<(u64,u32)>{
-        if locations.len()!=slots.len(){return Err(Error::Invalid);}
+        locations:&[crate::containers::GraphicsLogicalSlot],slot_stages:&BTreeMap<u32,u32>,
+        slots:&BTreeMap<(usize,u32),GraphicsPhysicalSource>,execution_snapshot:bool)->Result<(u64,u32)>{
+        if locations.len()!=slots.len()||locations.len()!=slot_stages.len(){return Err(Error::Invalid);}
         let mut rows=Vec::with_capacity(locations.len());
+        let mut origin_slots=BTreeMap::new();
         for slot in locations{
             if slot.parameter!=parameter||(!execution_snapshot&&slot.flags&1!=0){
                 return Err(Error::Invalid);
             }
             let source=*slots.get(&(slot.parameter,slot.descriptor)).ok_or(Error::Invalid)?;
+            let consumed=*slot_stages.get(&slot.byte_offset).ok_or(Error::Invalid)?;
+            if consumed==0||consumed&!stages!=0{return Err(Error::Invalid);}
+            let resource=plan.resources.iter().find(|r|r.byte_offset==slot.byte_offset).ok_or(Error::Invalid)?;
+            let words=match resource.class{0=>8,2=>4,_=>return Err(Error::Invalid)};
+            if origin_slots.insert(slot.descriptor,(slot.byte_offset,consumed,words)).is_some(){return Err(Error::Invalid);}
             rows.push(GraphicsPhysicalRow{byte_offset:slot.byte_offset,source});
         }
         let (id,offset)=self.capture_graphics_physical_table(plan,&rows)?;
         let table=self.graphics_physical_tables.get_mut(&id).ok_or(Error::Backend)?;
-        table.origin=Some(GraphicsTableOrigin{signature:sig.clone(),parameter,stages});
+        table.origin=Some(GraphicsTableOrigin{signature:sig.clone(),parameter,stages,slots:origin_slots});
         Ok((id,offset))
     }
     /// Internal materializer for a stage-specific physical descriptor table.
@@ -1426,7 +1451,7 @@ impl Store{
             if let Err(e)=self.copy(staging,0,id,0,extent as u64){
                 drop(pointer);self.placed_destroy(id)?;return Err(e);
             }
-            Ok((id,GraphicsPhysicalTable{origin:None,pointer,_buffers:buffers,_images:images,_samplers:samplers,sampler_table}))
+            Ok((id,GraphicsPhysicalTable{origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,sampler_table}))
         })();
         let cleanup=self.destroy(staging);
         match (result,cleanup){
@@ -1450,32 +1475,38 @@ impl Store{
         drop(table);self.placed_destroy(id)
     }
     /// Assemble only explicitly mapped stage arguments, from actual retained
-    /// table placements and the current native arena address. Unknown runtime
-    /// scalars and unproved address/descriptor-word sources cannot enter this
-    /// path. This is not a retail admission gate or a guessed SGPR layout.
+    /// table placements, exact relocated descriptor words and native arena
+    /// address. Unknown runtime scalars and unproved address sources cannot
+    /// enter this path. This is not a retail admission gate or a guessed SGPR layout.
     pub(crate) fn snapshot_graphics_arguments(&self,signature:&crate::rootsig::Signature,
         plan:&crate::rootsig::GraphicsArgumentPlan,resources:&BTreeMap<(u32,usize),u64>,
         samplers:&BTreeMap<u32,u64>,constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
         use crate::rootsig::GraphicsWordSource::*;
         let base=self.arena.as_ref().map(|a|a.backing.address).filter(|v|*v!=0).ok_or(Error::Invalid)?;
         let mut pins=BTreeMap::new();
-        let mut lookup=|id:u64,root:Option<(usize,u32)>|{
+        let mut lookup=|id:u64,root:Option<(usize,u32)>,word:Option<(u32,u32)>|{
             let table=self.graphics_physical_tables.get(&id)?;
             if table.pointer.base!=base{return None;}
-            match root{
+            let value=match root{
                 Some((parameter,stage))=>{
-                    if table.sampler_table||!table.origin.as_ref()?.matches(signature,parameter,stage){return None;}
+                    let origin=table.origin.as_ref()?;
+                    if table.sampler_table||!origin.matches(signature,parameter,stage){return None;}
+                    if let Some((descriptor,word))=word{
+                        origin.word(signature,parameter,stage,descriptor,word,&table.data)?
+                    }else{table.pointer.offset}
                 },
                 None=>{
-                    if !table.sampler_table||table.origin.is_some(){return None;}
+                    if !table.sampler_table||table.origin.is_some()||word.is_some(){return None;}
+                    table.pointer.offset
                 },
-            }
+            };
             pins.entry(id).or_insert_with(||std::sync::Arc::clone(&table.pointer._pin));
-            Some(table.pointer.offset)
+            Some(value)
         };
         let payloads=plan.snapshot_stages(signature,|stage,source|match source{
-            PhysicalTablePointer{parameter}=>lookup(*resources.get(&(stage,parameter))?,Some((parameter,stage))),
-            DirectSamplerPointer=>lookup(*samplers.get(&stage)?,None),
+            PhysicalTablePointer{parameter}=>lookup(*resources.get(&(stage,parameter))?,Some((parameter,stage)),None),
+            TableWord{parameter,descriptor,word}=>lookup(*resources.get(&(stage,parameter))?,Some((parameter,stage)),Some((descriptor,word))),
+            DirectSamplerPointer=>lookup(*samplers.get(&stage)?,None,None),
             ArenaBaseWord{word}=>Some((base>>(word*32)) as u32),
             Constant{parameter,word}=>constants.get(&(parameter,word)).copied(),
             _=>None,
@@ -5967,16 +5998,19 @@ mod aperture_pointer_tests{
                 GraphicsWordMapping{destination:3,stages:32,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}},
                 GraphicsWordMapping{destination:5,stages:32,source:GraphicsWordSource::DirectSamplerPointer},
                 GraphicsWordMapping{destination:7,stages:32,source:GraphicsWordSource::Constant{parameter:1,word:0}},
+                GraphicsWordMapping{destination:8,stages:32,source:GraphicsWordSource::TableWord{parameter:0,descriptor:7,word:2}},
+                GraphicsWordMapping{destination:9,stages:32,source:GraphicsWordSource::TableWord{parameter:0,descriptor:8,word:3}},
                 GraphicsWordMapping{destination:32,stages:34,source:GraphicsWordSource::ArenaBaseWord{word:0}},
                 GraphicsWordMapping{destination:33,stages:34,source:GraphicsWordSource::ArenaBaseWord{word:1}},
             ];
             let tails=(1u64<<32)|(1u64<<33);
-            let pack=GraphicsArgumentPlan::new(&signature,tails,tails|(1<<3)|(1<<5)|(1<<7),&map).unwrap();
+            let fragment_reads=tails|(1<<3)|(1<<5)|(1<<7)|(1<<8)|(1<<9);
+            let pack=GraphicsArgumentPlan::new(&signature,tails,fragment_reads,&map).unwrap();
             let resources=BTreeMap::from([((5,0),id)]);
             let mut foreign=signature.clone();foreign.flags^=1;
-            let foreign_plan=GraphicsArgumentPlan::new(&foreign,tails,tails|(1<<3)|(1<<5)|(1<<7),&map).unwrap();
+            let foreign_plan=GraphicsArgumentPlan::new(&foreign,tails,fragment_reads,&map).unwrap();
             let mut wrong_stage=map;wrong_stage[0].stages=34;
-            let stage_plan=GraphicsArgumentPlan::new(&signature,tails|(1<<3),tails|(1<<3)|(1<<5)|(1<<7),&wrong_stage).unwrap();
+            let stage_plan=GraphicsArgumentPlan::new(&signature,tails|(1<<3),fragment_reads,&wrong_stage).unwrap();
             let sampler_heaps=BTreeMap::from([(5,sid)]);
             let constants=BTreeMap::from([((1,0),9)]);
             assert!(s.snapshot_graphics_arguments(&foreign,&foreign_plan,&resources,&sampler_heaps,&constants).is_err());
@@ -5988,6 +6022,8 @@ mod aperture_pointer_tests{
             assert_eq!(snapshot.payloads.fragment.push[3],offset);
             assert_eq!(snapshot.payloads.fragment.push[5],so);
             assert_eq!(snapshot.payloads.fragment.push[7],9);
+            assert_eq!(snapshot.payloads.fragment.push[8],key[2]);
+            assert_eq!(snapshot.payloads.fragment.push[9],u32::from_le_bytes(raw[12..16].try_into().unwrap()));
             let base=s.arena.as_ref().unwrap().backing.address;
             assert_eq!(snapshot.payloads.vertex.tail,[base as u32,(base>>32) as u32,0,0]);
             assert!(s.release_graphics_physical_table(id).is_err());
@@ -6010,9 +6046,15 @@ mod aperture_pointer_tests{
         let sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
             Parameter{visibility:0,binding:Binding::Table(vec![
                 Range{kind:0,count:1,register:12,space:2,flags:1,offset:0}])}]};
-        let o=GraphicsTableOrigin{signature:sig.clone(),parameter:0,stages:32};
+        let o=GraphicsTableOrigin{signature:sig.clone(),parameter:0,stages:34,slots:BTreeMap::from([(0,(32,32,8))])};
+        let mut data=[0u8;64];data[40..44].copy_from_slice(&0x1234_5678u32.to_le_bytes());
         assert!(o.matches(&sig,0,5));
-        assert!(!o.matches(&sig,0,1));
+        assert_eq!(o.word(&sig,0,5,0,2,&data),Some(0x1234_5678));
+        assert_eq!(o.word(&sig,0,1,0,2,&data),None);
+        assert_eq!(o.word(&sig,0,5,1,2,&data),None);
+        assert_eq!(o.word(&sig,0,5,0,8,&data),None);
+        assert_eq!(o.word(&sig,0,5,0,2,&data[..43]),None);
+        assert!(o.matches(&sig,0,1));
         assert!(!o.matches(&sig,1,5));
         assert!(!o.matches(&sig,0,64));
         let mut different=sig.clone();different.flags=1;
