@@ -1,0 +1,49 @@
+{
+  "scope": "user_reported_reference_depth_allocation_matrix_metadata_only",
+  "source_revision": "3a6494449ba6eba137e9ce6d501c793e75de2a1f",
+  "transcript_sha256": "fdf29cf527454af7a30f9ecdd9fe8f82adff176645a0971943f40135c8bcaffc",
+  "width": 2560,
+  "height": 1440,
+  "samples": 1,
+  "layout": 0,
+  "layers": 1,
+  "mips": 1,
+  "modifier_groups": [
+    "0x00300000",
+    "0x00800000",
+    "0x04000000",
+    "0x80000000"
+  ],
+  "low_flags": [
+    2,
+    6
+  ],
+  "results": [
+    {
+      "format": 19,
+      "accepted": 32,
+      "bytes": 31457280
+    },
+    {
+      "format": 39,
+      "accepted": 32,
+      "bytes": 15728640
+    },
+    {
+      "format": 44,
+      "accepted": 32,
+      "bytes": 15728640
+    },
+    {
+      "format": 53,
+      "accepted": 32,
+      "bytes": 7864320
+    }
+  ],
+  "alignment": 65536,
+  "guest_exit": 0,
+  "remaining_refs": 0,
+  "rows": 128,
+  "creation_semantics_verified": false,
+  "gameplay_verified": false
+}

@@ -15,16 +15,20 @@ int main(void){
 #endif
         assert(wh_depth_attachment_flags(f,n,bits)==(valid?low:UINT32_MAX));count++;
     }
-    const uint32_t flags[]={6,0x00300002u,0x00300006u,0x80000002u,0x80000006u,0x80300002u,0x80300006u};
     unsigned queries=0;
-    for(unsigned f=0;f<128;f++)for(unsigned n=0;n<9;n++)for(unsigned i=0;i<7;i++){
-        uint32_t bits=flags[i];
-        int valid=(f==19||f==39||f==44||f==53)&&n==1;
+    for(unsigned f=0;f<128;f++)for(unsigned n=0;n<9;n++)for(unsigned i=0;i<16;i++)for(unsigned low=2;low<=6;low+=4){
+        uint32_t bits=low|(i&1?0x00300000u:0)|(i&2?0x00800000u:0)|(i&4?0x04000000u:0)|(i&8?0x80000000u:0);
+        int valid=(f==19||f==39||f==44||f==53)&&n==1&&bits!=2;
         assert(wh_depth_reference_query_flags(f,n,bits)==valid);
         assert(!wh_depth_reference_query_flags(f,n,bits|0x40000000u));
-        if(valid){assert(wh_depth_attachment_flags(f,n,bits)==UINT32_MAX);queries++;}
+        assert(!wh_depth_reference_query_flags(f,n,(bits&~0x00300000u)|0x00100000u));
+        assert(!wh_depth_reference_query_flags(f,n,bits|8u));
+        if(valid){
+            if(bits!=0x00800002u)assert(wh_depth_attachment_flags(f,n,bits)==UINT32_MAX);
+            queries++;
+        }
     }
-    assert(queries==28);
+    assert(queries==124);
     printf("V07 DEPTH_REFERENCE_QUERY_POLICY PASS profiles=%u creation_unchanged=1\n",queries);
     printf("V07 DEPTH_ATTACHMENT_POLICY PASS cases=%u\n",count);
     return 0;

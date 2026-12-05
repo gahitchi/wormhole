@@ -24,10 +24,11 @@ static inline uint32_t wh_depth_attachment_flags(uint32_t format,uint32_t sample
  * The ordinary depth query supplies physical extent; no fixed size table. */
 static inline int wh_depth_reference_query_flags(uint32_t format,uint32_t samples,uint32_t flags){
     if(samples!=1||(format!=19&&format!=39&&format!=44&&format!=53))return 0;
-    switch(flags){
-    case 0x00000006u:case 0x00300002u:case 0x00300006u:
-    case 0x80000002u:case 0x80000006u:case 0x80300002u:case 0x80300006u:return 1;
-    default:return 0;
-    }
+    /* Full Cartesian reference matrix: four independent modifier groups,
+     * with 0x00300000 indivisible, and ordinary depth or depth+storage.
+     * Unknown bits and partial modifier groups are not admitted. */
+    const uint32_t mask=UINT32_C(0x84b00000);
+    const uint32_t usage=flags&~mask,group=flags&UINT32_C(0x00300000);
+    return flags!=2&&(usage==2||usage==6)&&(group==0||group==UINT32_C(0x00300000));
 }
 #endif

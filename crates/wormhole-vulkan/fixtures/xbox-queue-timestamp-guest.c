@@ -1651,17 +1651,16 @@ static int microtile_execution_control(Factory create){
     CHECK(depth_attachment_candidate_control(dev)==0);
     {
         const unsigned formats[]={19,39,44,53};
-        const unsigned flags[]={2,6,0x00300002u,0x00300006u,0x80000002u,0x80000006u,0x80300002u,0x80300006u};
         NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
         unsigned rows=0;
         for(unsigned f=0;f<4;f++){
-            D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=17,.Height=9,
+            D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=2560,.Height=1440,
                 .DepthOrArraySize=1,.MipLevels=1,.Format=(DXGI_FORMAT)formats[f],.SampleDesc={1,0},
                 .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
             D3D12_RESOURCE_ALLOCATION_INFO plain={0},info={0};
             CHECK(query(&plain,dev,1,1,&rd)==&plain&&plain.SizeInBytes!=UINT64_MAX&&plain.Alignment==65536);
-            for(unsigned k=0;k<8;k++){
-                rd.Flags=(D3D12_RESOURCE_FLAGS)flags[k];
+            for(unsigned k=0;k<16;k++)for(unsigned low=2;low<=6;low+=4){
+                rd.Flags=(D3D12_RESOURCE_FLAGS)(low|(k&1?0x00300000u:0)|(k&2?0x00800000u:0)|(k&4?0x04000000u:0)|(k&8?0x80000000u:0));
                 D3D12_RESOURCE_DESC saved=rd;
                 CHECK(query(&info,dev,1,1,&rd)==&info&&info.SizeInBytes==plain.SizeInBytes&&info.Alignment==plain.Alignment);
                 CHECK(!memcmp(&saved,&rd,sizeof(rd)));rows++;
@@ -1679,6 +1678,7 @@ static int microtile_execution_control(Factory create){
         CHECK(FAILED(METHOD(dev,27,CreateRes)(dev,&hp,0,&exact,D3D12_RESOURCE_STATE_DEPTH_WRITE,NULL,&IID_ID3D12Resource,&unsupported))&&!unsupported);
         exact.Flags=(D3D12_RESOURCE_FLAGS)0xc0300006u;
         CHECK(query(&info,dev,1,1,&exact)==&info&&info.SizeInBytes==UINT64_MAX);
+        CHECK(rows==128);
         printf("V07 GUEST REFERENCE_DEPTH_QUERY PASS rows=%u exact_size=%llu alignment=%llu creation_rejected=1 unknown_rejected=1\n",
             rows+1,(unsigned long long)plain.SizeInBytes,(unsigned long long)plain.Alignment);
     }
