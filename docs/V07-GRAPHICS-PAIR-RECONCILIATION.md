@@ -40,3 +40,15 @@ members rather than a single vector. The argument inventory handles both
 layouts, verifies all member offsets, and exercises the flat form in the
 native vertex GPU control. This closes a structural incompatibility with the
 pinned translator, without making claims about the semantic SGPR map.
+
+## Real corpus reduction result and next diagnostic
+
+Revision 452934a built locally. The private exact-module receipt reported
+31/31 validated, 0 narrowed and 0 removed argument reads. This is not a
+successful semantic reduction. The next offline qualification compares
+standard optimization, exhaustive inlining and supported scalar/SSA passes
+on exactly the same private corpus. It records local register storage,
+dynamic access paths and helper-call usage, without exporting any shader
+or admitting a candidate for execution. Candidate transformations are
+separately validated; neither a narrower mask nor validation proves the
+original root or SGPR semantic mapping.

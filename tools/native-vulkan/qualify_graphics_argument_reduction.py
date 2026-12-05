@@ -117,7 +117,7 @@ OpFunctionEnd
                         "binary reduction did not remove code")
     print("V07 ARGUMENT_REDUCTION_BINARY PASS branches=2 bypass=1 validated=2")
 
-def corpus(host, family, evidence_path, out):
+def corpus(host, family, evidence_path, out, optimizer=False):
     family = family.resolve(strict=True)
     evidence_bytes = bounded(evidence_path, 16 * 1024 * 1024)
     evidence = json.loads(evidence_bytes)
@@ -135,6 +135,9 @@ def corpus(host, family, evidence_path, out):
     manifest = json.loads(manifest_bytes)
     require(manifest.get("runtime_admitted") is False, "unexpected manifest admission state")
     records, seen = [], set()
+    if optimizer:
+        import graphics_argument_optimizer as opt
+        profiles, optimizer_version = opt.available_profiles()
     for row in manifest["modules"]:
         sha = row["module_sha256"]
         if sha not in expected or sha in seen:
@@ -154,6 +157,8 @@ def corpus(host, family, evidence_path, out):
                 local = Path(tmp) / "module.spv"
                 local.write_bytes(raw)
                 record.update(qualify(host, row["role"], local), validated=True)
+                if optimizer:
+                    record["optimizer"] = opt.analyze(host, row["role"], local, profiles, qualify)
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
             record.update(validated=False, failure=type(exc).__name__ + ": " + str(exc).splitlines()[0][:200])
         records.append(record)
@@ -167,6 +172,11 @@ def corpus(host, family, evidence_path, out):
                   removed_argument_reads=sum(r["before_words"] - r["after_words"] for r in good),
                   runtime_admitted=False, semantic_equivalence_verified=False,
                   gameplay_verified=False, records=records)
+    if optimizer:
+        report["scope"] = "private_exact_graphics_argument_optimizer_matrix"
+        report["optimizer_version"] = optimizer_version
+        report["profiles"] = profiles
+        report["profile_totals"] = opt.summarize(good, profiles)
     with out.open("x") as stream:
         json.dump(report, stream, indent=2)
         stream.write("\n")
@@ -183,12 +193,14 @@ def main():
     p.add_argument("--evidence", type=Path, default=lab / "graphics-arguments-20261205-004755.json")
     p.add_argument("--out", type=Path, default=Path.home() / "Downloads" / "wormhole-argument-reduction.json")
     p.add_argument("--self-test", action="store_true")
+    p.add_argument("--optimizer-matrix", action="store_true",
+                   help="test independent normalization profiles; never admit transformed modules")
     args = p.parse_args()
     host = args.host.resolve(strict=True)
     if args.self_test:
         self_test(host)
         return 0
-    return corpus(host, args.family, args.evidence, args.out)
+    return corpus(host, args.family, args.evidence, args.out, args.optimizer_matrix)
 
 if __name__ == "__main__":
     raise SystemExit(main())

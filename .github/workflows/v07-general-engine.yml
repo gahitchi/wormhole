@@ -55,6 +55,7 @@ jobs:
         run: cargo +1.85.1 build --locked --release --bin native-host
       - name: Graphics argument reduction validated binary control
         run: |
+          python3 tools/native-vulkan/graphics_argument_optimizer.py
           python3 tools/native-vulkan/qualify_graphics_argument_reduction.py --host crates/wormhole-vulkan/target/release/native-host --self-test | tee /tmp/wh-argument-reduction.log
           grep -Fx "V07 ARGUMENT_REDUCTION_BINARY PASS branches=2 bypass=1 validated=2" /tmp/wh-argument-reduction.log
       - name: Rust unit tests
