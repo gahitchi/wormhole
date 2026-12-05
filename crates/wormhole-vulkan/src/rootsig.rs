@@ -753,6 +753,33 @@ pub(crate) struct GraphicsArgumentPlan{
     signature:Signature,mappings:Vec<GraphicsWordMapping>,
 }
 impl GraphicsArgumentPlan{
+    /// Decode a versioned, bounded argument-source record. Read masks must
+    /// come from independent module qualification, NOT from the wire plan.
+    /// The caller must bind this data to the exact original/translated pair.
+    /// No guest address or scalar value is supplied by the mapping.
+    pub(crate) fn decode(signature:&Signature,vertex_reads:u64,fragment_reads:u64,data:&[u8])->Result<Self,String>{
+        if data.len()<16||&data[..8]!=b"WHGABI1\0"{return Err("invalid graphics argument envelope".into());}
+        let at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+        let count=at(8) as usize;
+        if count>72||at(12)!=0||data.len()!=16+24*count{return Err("graphics argument wire extent".into());}
+        let mut mappings=Vec::with_capacity(count);
+        for i in 0..count{
+            let p=16+24*i;
+            let [destination,stages,kind,a,b,c]=std::array::from_fn(|j|at(p+4*j));
+            let source=match kind{
+                1 if c==0=>GraphicsWordSource::Constant{parameter:a as usize,word:b},
+                2=>GraphicsWordSource::TableWord{parameter:a as usize,descriptor:b,word:c},
+                3 if c==0=>GraphicsWordSource::AddressWord{parameter:a as usize,word:b},
+                4 if b==0&&c==0=>GraphicsWordSource::PhysicalTablePointer{parameter:a as usize},
+                5 if a==0&&b==0&&c==0=>GraphicsWordSource::DirectSamplerPointer,
+                6 if b==0&&c==0=>GraphicsWordSource::ArenaBaseWord{word:a},
+                7 if b==0&&c==0=>GraphicsWordSource::RuntimeWord{slot:a},
+                _=>return Err("unknown graphics argument source or reserved field".into()),
+            };
+            mappings.push(GraphicsWordMapping{destination,stages,source});
+        }
+        Self::new(signature,vertex_reads,fragment_reads,&mappings)
+    }
     pub(crate) fn new(signature:&Signature,vertex_reads:u64,fragment_reads:u64,
         mappings:&[GraphicsWordMapping])->Result<Self,String>{
         retained_root_cost(signature)?;
@@ -870,6 +897,17 @@ mod graphics_argument_plan_tests{
         let mappings=[GraphicsWordMapping{destination:4,stages:34,source:c},
             GraphicsWordMapping{destination:35,stages:32,source:t}];
         let plan=GraphicsArgumentPlan::new(&sig,1<<4,(1<<4)|(1u64<<35),&mappings).unwrap();
+        let mut wire=b"WHGABI1\0".to_vec();
+        for w in [2u32,0,4,34,1,1,0,0,35,32,2,0,1,3]{wire.extend(w.to_le_bytes());}
+        let decoded=GraphicsArgumentPlan::decode(&sig,1<<4,(1<<4)|(1u64<<35),&wire).unwrap();
+        assert_eq!(decoded.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap(),
+            plan.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap());
+        for len in 0..wire.len(){assert!(GraphicsArgumentPlan::decode(&sig,1<<4,(1<<4)|(1u64<<35),&wire[..len]).is_err());}
+        for (offset,value) in [(12,1u32),(8,73),(24,99),(36,1),(16,36),(20,1),(28,99),(60,4)]{
+            let mut bad=wire.clone();bad[offset..offset+4].copy_from_slice(&value.to_le_bytes());
+            assert!(GraphicsArgumentPlan::decode(&sig,1<<4,(1<<4)|(1u64<<35),&bad).is_err());
+        }
+        assert!(GraphicsArgumentPlan::decode(&sig,0,(1<<4)|(1u64<<35),&wire).is_err());
         let mut value=9;
         let mut resolve=|source|Some(if source==c{value}else{7});
         let first=plan.snapshot(&sig,&mut resolve).unwrap();

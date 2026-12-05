@@ -1625,6 +1625,10 @@ impl Store{
             u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none()||
             first_instance.checked_add(instances-1).is_none(){return Err(Error::Invalid);}
         self.drain()?;
+        // Reserve before allocating transient GPU backing. Physical BDA
+        // access cannot be reduced to the known vertex ranges, so track
+        // an opaque dependency until timeline completion.
+        self.pending_access.reserve().map_err(|_|Error::Limit)?;
         let mut input_pins=Vec::new();
         let mut draw=Draw{first_vertex:first,vertices:count,first_instance,instances};
         let index=if let Some(v)=index_view{
@@ -1781,7 +1785,8 @@ impl Store{
             }
             for &(image,_,_) in &colors{transition(image,vk::ImageAspectFlags::COLOR,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);}
         });
-        if let Err(e)=queued{drop(batch);self.destroy(backing)?;return Err(e);}
+        let ticket=match queued{Ok(t)=>t,Err(e)=>{drop(batch);self.destroy(backing)?;return Err(e);}};
+        self.record_async_access(ticket,None);
         // Publish the ownership bundle before waiting. A failed wait cannot
         // drop descriptors, physical table pins or shader argument backing.
         self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,_inputs:input_pins,backing,colors:targets.to_vec(),depth:depth.map(|(id,_)|id),recorded});
@@ -4263,6 +4268,9 @@ impl Store{
         Ok(())
     }
     pub(crate) fn image_batch(&mut self,items:&[[u64;6]])->Result<()>{
+        // A failed prior bindless wait may leave image initialization
+        // pending. Retire that work before planning layout transitions.
+        if self.pending_graphics_heap.is_some(){self.drain()?;}
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
         self.prepare_managed(items.iter().filter(|r|matches!(r[0],2|4|8|9|13|14)).map(|r|r[2]))?;
         let draws=items.iter().filter(|r|matches!(r[0],6|12)).count();
@@ -5155,6 +5163,7 @@ impl Store{
         self.destroy(id)
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.backing==id){return Err(Error::Invalid);}
         if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);self.managed.remove(&id);return Ok(());}
@@ -6501,7 +6510,15 @@ void main(){
                 GraphicsWordMapping{destination:32,stages:32,source:GraphicsWordSource::ArenaBaseWord{word:0}},
                 GraphicsWordMapping{destination:33,stages:32,source:GraphicsWordSource::ArenaBaseWord{word:1}},
             ];
-            let abi=GraphicsArgumentPlan::new(&sig,(1<<7)|(1u64<<32),(1<<3)|(1<<5)|(1<<7)|(3u64<<32),&map).unwrap();
+            let vr=(1<<7)|(1u64<<32);let pr=(1<<3)|(1<<5)|(1<<7)|(3u64<<32);
+            let direct=GraphicsArgumentPlan::new(&sig,vr,pr,&map).unwrap();
+            let mut wire=b"WHGABI1\0".to_vec();
+            for w in [7u32,0,3,32,4,0,0,0,5,32,5,0,0,0,
+                7,2,1,1,0,0,7,32,1,1,1,0,32,2,1,1,2,0,
+                32,32,6,0,0,0,33,32,6,1,0,0]{wire.extend(w.to_le_bytes());}
+            let abi=GraphicsArgumentPlan::decode(&sig,vr,pr,&wire).unwrap();
+            assert_eq!(direct.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap(),
+                abi.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap());
             let resources=BTreeMap::from([((5,0),table)]);let samplers=BTreeMap::from([(5,st)]);
             let snapshot=|s:&Store,green|s.snapshot_graphics_arguments(&sig,&abi,&resources,&samplers,&BTreeMap::from([((1,0),127),((1,1),green),((1,2),128)]));
             let bank=SampledBank{binding:16,arrayed:false,scalar:1};
