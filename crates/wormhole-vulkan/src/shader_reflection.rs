@@ -447,7 +447,7 @@ mod tests{
         use crate::rootsig::{Binding,Parameter,Signature,GraphicsArgumentPlan};
         let sig=Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
             Parameter{visibility:0,binding:Binding::Constants{register:0,space:0,words:2}}]};
-        let mut wire=b"WHGABI1\\0".to_vec();
+        let mut wire=b"WHGABI1\0".to_vec();
         for n in [2u32,0,7,34,1,0,0,0,35,34,1,0,1,0]{wire.extend(n.to_le_bytes());}
         let plan=GraphicsArgumentPlan::decode_reflected(&sig,&vs,&w,&wire).unwrap();
         let payload=plan.snapshot_stages(&sig,|stage,_|Some(stage)).unwrap();
