@@ -212,6 +212,14 @@ pub(crate) fn load_retail(path:&Path)->Result<Package,String>{
     if data.len()>MAX_PACKAGE{return Err("retail package budget".into());}
     parse(&data)
 }
+/// The original explicit package remains authoritative for its exact three
+/// blobs, even when a wider candidate library is configured. No approximate
+/// match and no fallback on malformed baseline input.
+pub(crate) fn configured_retail_baseline(parts:[&[u8];3])->Result<Option<Package>,String>{
+    let Some(path)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO") else{return Ok(None);};
+    let package=load_retail(Path::new(&path))?;
+    Ok(if package.root==parts[0]&&package.vs_code==parts[1]&&package.ps_code==parts[2]{Some(package)}else{None})
+}
 pub(crate) struct Library{
     packages:Vec<Package>,
     index:HashMap<u64,Vec<usize>>,

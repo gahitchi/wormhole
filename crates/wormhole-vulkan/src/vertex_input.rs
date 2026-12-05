@@ -47,6 +47,17 @@ pub struct Layout{
 impl Layout{
     pub fn new(bindings:&[Binding],attributes:&[Attribute],limits:&vk::PhysicalDeviceLimits,
                supported:impl Fn(vk::Format)->bool)->Result<Self>{
+        Self::new_impl(bindings,attributes,limits,supported,false)
+    }
+    // A named D3D input layout can contain unused attributes and entire
+    // unused slots. Preserve the declared slot set for draw specialization
+    // but issue Vulkan fetches only for reflected, semantically mapped inputs.
+    pub(crate) fn from_spec(spec:&Spec,limits:&vk::PhysicalDeviceLimits,
+               supported:impl Fn(vk::Format)->bool)->Result<Self>{
+        Self::new_impl(&spec.bindings,&spec.attributes,limits,supported,true)
+    }
+    fn new_impl(bindings:&[Binding],attributes:&[Attribute],limits:&vk::PhysicalDeviceLimits,
+               supported:impl Fn(vk::Format)->bool,allow_unused:bool)->Result<Self>{
         if bindings.len()>32||attributes.len()>32||bindings.len()>limits.max_vertex_input_bindings as usize||
             attributes.len()>limits.max_vertex_input_attributes as usize{return Err("vertex input count limit".into());}
         let mut spans=BTreeMap::new();
@@ -67,9 +78,9 @@ impl Layout{
             *end=(*end).max(extent);*align=(*align).max(f.alignment);
             lowered.push(vk::VertexInputAttributeDescription{location:a.location,binding:a.slot,format:f.vk,offset:a.offset});
         }
-        if spans.values().any(|(_,end,_)|*end==0){return Err("unused vertex binding".into());}
+        if !allow_unused&&spans.values().any(|(_,end,_)|*end==0){return Err("unused vertex binding".into());}
         lowered.sort_by_key(|a|a.location);
-        let bindings=spans.values().map(|(b,_,_)|vk::VertexInputBindingDescription{binding:b.slot,stride:b.stride,
+        let bindings=spans.values().filter(|(_,end,_)|*end!=0).map(|(b,_,_)|vk::VertexInputBindingDescription{binding:b.slot,stride:b.stride,
             input_rate:if b.per_instance{vk::VertexInputRate::INSTANCE}else{vk::VertexInputRate::VERTEX}}).collect();
         Ok(Self{bindings,attributes:lowered,types,spans})
     }
@@ -81,9 +92,15 @@ impl Layout{
             views.len()!=self.spans.len(){return Err("invalid draw extent or view count".into());}
         let vertex_last=draw.first_vertex.checked_add(draw.vertices-1).ok_or("vertex index overflow")?;
         let instance_last=draw.first_instance.checked_add(draw.instances-1).ok_or("instance index overflow")?;
-        let mut result=BTreeMap::new();
+        let mut result=BTreeMap::new();let mut seen=std::collections::BTreeSet::new();
         for view in views{
             let (b,extent,align)=self.spans.get(&view.slot).ok_or("unknown vertex view slot")?;
+            if !seen.insert(view.slot)||view.offset.checked_add(view.bytes).is_none_or(|n|n>view.buffer_bytes){
+                return Err("duplicate or invalid vertex view".into());
+            }
+            // Unused slots still belong to the exact guest specialization
+            // and must be valid views, but have no physical fetch interval.
+            if *extent==0{continue;}
             let (first,last)=if b.per_instance{(draw.first_instance,instance_last)}else{(draw.first_vertex,vertex_last)};
             let begin=u64::from(first)*u64::from(b.stride);
             let end=u64::from(last).checked_mul(u64::from(b.stride)).and_then(|n|n.checked_add(u64::from(*extent))).ok_or("vertex fetch overflow")?;
@@ -221,21 +238,28 @@ impl NamedSpec{
         Ok(Self{topology,bindings,attributes})
     }
     pub(crate) fn resolve(&self,map:&SemanticMap)->Result<Spec>{
-        if self.attributes.len()!=map.0.len(){return Err("named input count differs from translated shader".into());}
-        let mut attributes=Vec::with_capacity(self.attributes.len());
+        // An empty map is not compiler evidence. WHPSO1 must not silently
+        // discard all guest input elements. Nonempty WHPSO2 maps are
+        // independently checked against the exact translated VS on load.
+        if map.0.is_empty()||self.attributes.len()<map.0.len(){return Err("named input count differs from translated shader".into());}
+        let mut attributes=Vec::with_capacity(map.0.len());
         let mut locations=std::collections::BTreeSet::new();
         let mut previous_end=BTreeMap::<u32,u32>::new();
         for a in &self.attributes{
-            let location=*map.0.get(&(a.name.clone(),a.index)).ok_or("semantic missing from translated shader")?;
-            if !locations.insert(location){return Err("duplicate translated location".into());}
             let f=format(a.dxgi).ok_or("unsupported named input format")?;
             let offset=if a.offset==u32::MAX{
                 let end=previous_end.get(&a.slot).copied().unwrap_or(0);
                 end.checked_add(f.alignment-1).ok_or("append offset overflow")? / f.alignment * f.alignment
             }else{a.offset};
             previous_end.insert(a.slot,offset.checked_add(f.bytes).ok_or("named element extent overflow")?);
-            attributes.push(Attribute{location,slot:a.slot,offset,dxgi:a.dxgi});
+            // APPEND offsets depend on all preceding declared elements,
+            // including inputs optimized out of the translated shader.
+            if let Some(&location)=map.0.get(&(a.name.clone(),a.index)){
+                if !locations.insert(location){return Err("duplicate translated location".into());}
+                attributes.push(Attribute{location,slot:a.slot,offset,dxgi:a.dxgi});
+            }
         }
+        if locations.len()!=map.0.len(){return Err("required semantic missing from guest layout".into());}
         attributes.sort_by_key(|a|a.location);
         Ok(Spec{topology:self.topology,bindings:self.bindings.clone(),attributes})
     }
@@ -341,6 +365,26 @@ mod tests{
         let mut duplicate=wire.clone();duplicate[..4].copy_from_slice(&2u32.to_le_bytes());duplicate.extend(&wire[4..]);
         assert!(SemanticMap::decode(&duplicate).is_err());
         wire[79]=1;assert!(SemanticMap::decode(&wire).is_err());
+    }
+    #[test]fn named_layout_retains_append_and_unused_slots(){
+        let map=SemanticMap(BTreeMap::from([(("POSITION".to_string(),0),2)]));
+        let named=NamedSpec{topology:4,bindings:vec![Binding{slot:0,stride:16,per_instance:false},Binding{slot:7,stride:4,per_instance:true}],
+            attributes:vec![NamedAttribute{name:"UNUSED".into(),index:0,slot:0,offset:0,dxgi:16},
+                NamedAttribute{name:"POSITION".into(),index:0,slot:0,offset:u32::MAX,dxgi:16},
+                NamedAttribute{name:"OTHER".into(),index:0,slot:7,offset:0,dxgi:42}]};
+        let spec=named.resolve(&map).unwrap();
+        assert_eq!(spec.bindings.len(),2);
+        assert_eq!(spec.attributes,[Attribute{location:2,slot:0,offset:8,dxgi:16}]);
+        let layout=Layout::from_spec(&spec,&limits(),|_|true).unwrap();
+        assert_eq!(layout.bindings.len(),1);
+        let views=[View{slot:0,offset:0,bytes:32,buffer_bytes:32},View{slot:7,offset:0,bytes:4,buffer_bytes:4}];
+        let draw=Draw{first_vertex:0,vertices:2,first_instance:0,instances:1};
+        assert_eq!(layout.ranges(&views,draw).unwrap(),BTreeMap::from([(0,(0,32))]));
+        assert!(layout.ranges(&views[..1],draw).is_err());
+        assert!(layout.ranges(&[views[0],views[0]],draw).is_err());
+        assert!(named.resolve(&SemanticMap::default()).is_err());
+        let absent=SemanticMap(BTreeMap::from([(("MISSING".to_string(),0),2)]));
+        assert!(named.resolve(&absent).is_err());
     }
     #[test]fn index_bounds_checked(){
         assert_eq!(index_bounds(&[2,0,9,0,4,0],57,-2).unwrap(),(0,7));

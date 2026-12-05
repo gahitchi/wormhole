@@ -1855,7 +1855,7 @@ impl Store{
         }else if views.is_empty(){BTreeMap::new()}else{return Err(Error::Invalid);};
         let mut buffers=Vec::with_capacity(vertices.len());
         for v in vertices{
-            let &(begin,end)=ranges.get(&v.slot).ok_or(Error::Invalid)?;
+            let Some(&(begin,end))=ranges.get(&v.slot) else{continue;};
             let pointer=self.resolve_arena_pointer(v.resource,begin,end-begin,1)?;
             let (buffer,offset)=self.transfer_range(v.resource,begin,end-begin)?;
             if offset!=u64::from(pointer.offset){return Err(Error::Invalid);}
@@ -3551,7 +3551,15 @@ impl Store{
             // Exact cache hits retain the old behavior. On an exact miss,
             // a configured host compiler can produce a new pair; its result
             // must pass the same root, interface and native driver gates.
-            let cached=if let Some(package)=existing{Some(package.clone())}else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+            // Preserve the explicitly configured qualified package when
+            // adding a broader candidate library. An exact identity match
+            // is preferred to an unqualified alternate translation.
+            let baseline=if existing.is_none(){
+                crate::programs::configured_retail_baseline(parts)
+                    .map_err(|why|{eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?
+            }else{None};
+            let cached=if let Some(package)=existing{Some(package.clone())}else if baseline.is_some(){baseline}
+            else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
                 let dir=std::path::Path::new(&dir);
                 if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
                 if self.retail_library.is_none(){
@@ -3560,10 +3568,6 @@ impl Store{
                 }
                 self.retail_library.as_ref().ok_or(Error::Backend)?
                     .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone())
-            }else if let Some(path)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO"){
-                let p=crate::programs::load_retail(std::path::Path::new(&path)).map_err(|why|{
-                    eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?;
-                matches(&p).then_some(p)
             }else{None};
             let (package,jit)=match cached{
                 Some(p)=>(p,false),
@@ -3824,7 +3828,7 @@ impl Store{
             else if views.is_empty(){BTreeMap::new()}else{return Err(Error::Invalid);};
         let mut accesses=Vec::new();
         for v in &request.vertices{
-            let (begin,end)=ranges[&v.slot];
+            let Some(&(begin,end))=ranges.get(&v.slot) else{continue;};
             if !self.physical_accesses(v.resource,begin,end-begin,false,&mut accesses)?{return Err(Error::Limit);}
             let (buffer,selected)=self.transfer_range(v.resource,begin,end-begin)?;
             let offset=selected.checked_sub(begin-v.offset).ok_or(Error::Invalid)?;

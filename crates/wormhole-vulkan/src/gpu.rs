@@ -2338,7 +2338,7 @@ impl RetailRaster{
     fn new_with_plan(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,
         vs:&[u32],ps:&[u32],keys:&[RetailRasterKey],plan:Vec<crate::rootsig::DescriptorBinding>,set_index:u32,register:u32,input_spec:Option<crate::vertex_input::Spec>,depth_state:Option<crate::graphics_state::DepthStencil>,extra_colors:Vec<RetailRasterKey>,profile:crate::graphics_state::RasterProfile)->Result<Self>{
         let props=unsafe{instance.get_physical_device_properties(physical)};
-        let input_layout=input_spec.as_ref().map(|spec|crate::vertex_input::Layout::new(&spec.bindings,&spec.attributes,&props.limits,|format|
+        let input_layout=input_spec.as_ref().map(|spec|crate::vertex_input::Layout::from_spec(spec,&props.limits,|format|
             unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))).transpose()?;
         let topology=input_spec.as_ref().map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
         for key in keys{Self::link_colors(vs,ps,*key,&extra_colors,input_layout.as_ref())?;}
@@ -2644,7 +2644,7 @@ impl BindlessRetailRaster{
             }
         }
         let props=unsafe{instance.get_physical_device_properties(physical)};
-        let input_layout=input.map(|s|crate::vertex_input::Layout::new(&s.bindings,&s.attributes,&props.limits,|format|
+        let input_layout=input.map(|s|crate::vertex_input::Layout::from_spec(s,&props.limits,|format|
             unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))).transpose()?;
         let topology=input.map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
         RetailRaster::link_colors(vs,ps,key,extra,input_layout.as_ref())?;
