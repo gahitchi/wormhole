@@ -200,3 +200,7 @@ Overflow, out-of-range, oversize, uninitialized and stale requests are
 rejected. This checks physical allocation and transfer at the observed size;
 readback samples are not an exhaustive pixel comparison. No raw console flag
 mapping, guest allocation return value, or retail draw is authorized.
+
+## Reuse-first integration pass
+
+See [REUSE-FIRST-RECONCILIATION.md](REUSE-FIRST-RECONCILIATION.md) for the branch inventory and selective import decisions. Preserve the full-size native RTX 4050 receipt separately from retail admission.

@@ -1,0 +1,46 @@
+{
+  "scope": "user_reported_physical_native_depth_storage_control",
+  "revision": "525ba069e1cb3604aa8cb7bb5bb6c33e226e08a5",
+  "transcript_sha256": "2c4c506b2167144a4dd728c946ad13a2fcad7a6b017d2854aba2338739e46e10",
+  "adapter": {
+    "vendor": "10de",
+    "device": "28e1",
+    "type": "DISCRETE_GPU",
+    "driver_version_raw": 2601861248,
+    "api_version_raw": 4211045,
+    "validation_layer": "1.4.363"
+  },
+  "ci": {
+    "general_engine": {
+      "run_id": 47540127243,
+      "conclusion": "success"
+    },
+    "shared_frontend": {
+      "run_id": 47540127298,
+      "conclusion": "success"
+    }
+  },
+  "native_requirements": {
+    "width": 2560,
+    "height": 1440,
+    "format": 19,
+    "attachment_bytes": 31457280,
+    "attachment_alignment": 65536,
+    "backing_bytes": 18432000,
+    "backing_alignment": 64,
+    "plane_bytes": 18432000
+  },
+  "controls": {
+    "full_size_pass": true,
+    "pixels": 3686400,
+    "sampled_bytes": 512,
+    "budget_mib": 128,
+    "disabled_session_requests": 3,
+    "enabled_session_requests": 41,
+    "rpc_pass": true
+  },
+  "guest_flag_semantics_verified": false,
+  "retail_resource_admitted": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}

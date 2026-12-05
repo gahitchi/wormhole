@@ -21,6 +21,40 @@ VERSION = "2610.0.9661"
 DLL_HASH = "7852dfd8dae0d74d82419a9740af7996725dd8cc2aee0d32ba7e145e8dcb0ac3"
 SDK_PATH = "native/261000/windows/bin/x64/xgameruntime.dll"
 
+def classify_diagnostics(lines):
+    """Distinguish Wine debug notifications from actual loader failures.
+
+    Counts are log mentions, not unique exception occurrences. Never treat
+    a generic debug print or an HRESULT in application text as loader failure.
+    """
+    diagnostics=[]
+    debug_print_mentions=0
+    patterns=(
+        ("missing_import",r"Library [A-Za-z0-9_.-]+\.dll .* not found"),
+        ("unimplemented_function",r"unimplemented function [A-Za-z0-9_.-]+(?:\.[A-Za-z0-9_@?]+)?"),
+    )
+    for line in lines:
+        if re.search(r"\b(?:0x)?4001000[6a]\b",line,re.I):
+            debug_print_mentions+=1
+        found=[]
+        for kind,pattern in patterns:
+            match=re.search(pattern,line,re.I)
+            if match:
+                found.append((kind,match.group(0)))
+        if re.search(r"\berr:module:",line,re.I):
+            match=re.search(r"(?:status|error|code)[ =:]+(?:0x)?[0-9a-fA-F]{8}\b",line,re.I)
+            if match:
+                found.append(("loader_error",match.group(0)))
+        if re.search(r"\b(?:trace|warn|err):seh:",line,re.I):
+            match=re.search(r"\b(?:exception code|code)[ =:]+(?:0x)?([0-9a-fA-F]{8})\b",line,re.I)
+            if match and match.group(1).lower() not in ("40010006","4001000a"):
+                found.append(("exception_trace","code=0x"+match.group(1).lower()))
+        for kind,detail in found:
+            record={"kind":kind,"detail":re.sub(r"[^A-Za-z0-9_.@? :()=-]","?",detail)[:240]}
+            if record not in diagnostics and len(diagnostics)<24:
+                diagnostics.append(record)
+    return diagnostics,debug_print_mentions
+
 def digest(path):
     if not path.is_file() or path.is_symlink() or not 0 < path.stat().st_size <= 128*1024**2:
         raise ValueError("invalid input extent")
@@ -118,23 +152,8 @@ def observe(out):
             # Preserve the specific first loader/exception boundary without
             # publishing arbitrary process output or full debug traces.
             result["initialization_returned"]="runtime_initialize" in result
-            diagnostic_patterns=(
-                ("missing_import",r"Library [A-Za-z0-9_.-]+\.dll .* not found"),
-                ("unimplemented_function",r"unimplemented function [A-Za-z0-9_.-]+(?:\.[A-Za-z0-9_@?]+)?"),
-                ("loader_error",r"(?:status|error|code)[ =:]+(?:0x)?[0-9a-fA-F]{8}\b"),
-                ("exception",r"(?:exception code|code=|code )0x[0-9a-fA-F]{8}\b"),
-            )
-            diagnostics=[]
-            for line in lines:
-                for kind,pattern_text in diagnostic_patterns:
-                    match=re.search(pattern_text,line,re.I)
-                    if match:
-                        # Keep only allowlisted technical characters and a
-                        # bounded diagnostic extent (independent app only).
-                        value=re.sub(r"[^A-Za-z0-9_.@? :()=-]","?",match.group(0))[:240]
-                        record={"kind":kind,"detail":value}
-                        if record not in diagnostics and len(diagnostics)<24:
-                            diagnostics.append(record)
+            diagnostics,debug_print_mentions = classify_diagnostics(lines)
+            result["debug_print_code_mentions"]=debug_print_mentions
             result["loader_diagnostics"]=diagnostics
             for field in ("user_max_available","user_signout_supported",
                           "network_initial_notification","network_unregister_completed",

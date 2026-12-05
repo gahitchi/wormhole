@@ -103,6 +103,10 @@ jobs:
             exit 1
           fi
           echo "Lavapipe ICD: $VK_DRIVER_FILES"
+          export WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV="$RUNNER_TEMP/retail-descriptor.spv"
+          glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/retail_descriptor.comp -o "$WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV"
+          cargo +1.85.1 test --locked --release --manifest-path crates/wormhole-vulkan/Cargo.toml --test retail_descriptor_vulkan -- --ignored --nocapture | tee /tmp/wh-retained-descriptor.log
+          grep -Fx 'V07_DESCRIPTOR_DISPATCH_READBACK=PASS pixels=16 classes=4' /tmp/wh-retained-descriptor.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib general_integer_attachment_vulkan -- --ignored --nocapture | tee /tmp/wh-integer-attachment.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib depth_plane_roundtrip_vulkan -- --ignored --nocapture | tee /tmp/wh-depth-plane.log
           grep -Fx 'V07 DEPTH_PLANE_ROUNDTRIP PASS families=4 directions=2 pixels=612' /tmp/wh-depth-plane.log
