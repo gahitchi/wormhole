@@ -36,6 +36,11 @@ pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>
         if op==54||op==56{block=0;}
         insts.push(Inst{at,n,op,block});
         match op{
+            // Group decorations and volatile/coherent member decorations
+            // can affect memory through declarations preceding variables.
+            // Retain the entire original module for these rare cases.
+            73..=75=>return Ok((words.to_vec(),0)),
+            72 if n>=4&&matches!(a[3],21|23)=>return Ok((words.to_vec(),0)),
             21 if n==4&&a[2]==32=>{ints.insert(a[1]);},
             43 if n==4&&ints.contains(&a[1])=>{constants.insert(a[2],a[3]);},
             46 if n==3&&ints.contains(&a[1])=>{constants.insert(a[2],0);},
@@ -92,6 +97,24 @@ pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>
             },
         }
     }
+    // Resolve all pointer uses AFTER collecting the full ID inventory.
+    // Decorations are normally before definitions; Phi backedges and
+    // other permitted forward references must also count as escapes.
+    for inst in &insts{
+        let a=&words[inst.at..inst.at+inst.n];
+        for (j,v) in a.iter().enumerate().skip(1){
+            let Some(c)=cells.get(v)else{continue;};
+            let ordinary=match inst.op{
+                5|6|15=>true, // debug names / entry-point interface
+                59=>j==2&&inst.n>=4&&a[2]==c.root,
+                65|66=>(j==2&&cells.contains_key(&a[3]))||j==3,
+                61=>j==3&&inst.n==4,
+                62=>j==1&&inst.n==3,
+                _=>false,
+            };
+            if !ordinary{escaped.insert(c.root);}
+        }
+    }
     // Count all operand occurrences (including literal collisions and debug
     // references). Such false positives only prevent a reduction.
     let mut uses=BTreeMap::<u32,usize>::new();
@@ -105,7 +128,9 @@ pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>
     for (index,value,cell) in stores{
         let Some(&load)=push_loads.get(&value)else{continue;};
         if examined>=128{break;}examined+=1;
-        if uses.get(&value)!=Some(&2)||load>=index||escaped.contains(&cell.root){continue;}
+        let source=&cells[&words[insts[load].at+3]];
+        if uses.get(&value)!=Some(&2)||load>=index||escaped.contains(&cell.root)||
+            escaped.contains(&source.root){continue;}
         let accesses=&access[&cell.root];
         // No read anywhere includes reads by other functions/loops. If
         // there are reads, require a covering same-block overwrite before
@@ -168,6 +193,17 @@ mod tests{
         let mut w=base();op(&mut w,65,&[12,26,13,50]);op(&mut w,61,&[1,27,26]);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,57,&[80,26,92,13]);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,61,&[1,26,22,1]);check(w,0,(1<<7)|(1<<8));
+        // Normal SPIR-V decorations precede pointer definitions.
+        let mut w=base();let mut d=Vec::new();op(&mut d,71,&[13,21]);
+        w.splice(5..5,d);check(w,0,(1<<7)|(1<<8));
+        let mut w=base();let mut d=Vec::new();op(&mut d,71,&[10,21]);
+        w.splice(5..5,d);check(w,0,(1<<7)|(1<<8));
+        // A forward pointer reference must block reduction just as a
+        // normal escaped pointer does, regardless of textual order.
+        let mut w=base();let mut i=5;
+        while w[i]&65535!=65{i+=(w[i]>>16) as usize;}
+        let mut phi=Vec::new();op(&mut phi,245,&[12,40,22,91]);
+        w.splice(i..i,phi);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,249,&[92]);op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);
         op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
     }
