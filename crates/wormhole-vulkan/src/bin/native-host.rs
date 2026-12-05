@@ -289,6 +289,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             result(code,out.to_le_bytes().to_vec())
         },
         117 if b.len()==8=>result(p::graphics_record_release(id,u64_at(b,0)),vec![]),
+        118=>{
+            let mut out=[0u32;66];let code=p::graphics_record_plan(id,b,&mut out);
+            result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
         115 if b.len()==8=>{
             let mut out=[0;5];let code=p::retail_dispatch_profile(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())

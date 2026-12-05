@@ -231,6 +231,35 @@ fn graphics_record_mode(get:impl Fn(&str)->Option<String>)->bool{
         get("WORMHOLE_NATIVE_INPUT_ASSEMBLY").as_deref()==Some("1")&&
         get("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR").as_deref().is_some_and(|p|Path::new(p).is_absolute())
 }
+// The guest queries exact logical coordinates before reading any heap.
+ // The response contains no native addresses and does not authorize a draw.
+fn graphics_record_plan_words(slots:&[crate::containers::GraphicsLogicalSlot])->std::result::Result<[u32;66],i32>{
+    if slots.is_empty()||slots.len()>32{return Err(INVALID);}
+    let parameter=slots[0].parameter;
+    if parameter>=32{return Err(INVALID);}
+    let mut rows=BTreeMap::new();
+    for slot in slots{
+        if slot.parameter!=parameter||slot.flags&!1!=0||
+            rows.insert(slot.descriptor,slot.flags).is_some(){return Err(INVALID);}
+    }
+    let mut out=[0u32;66];out[0]=parameter as u32;out[1]=rows.len() as u32;
+    for (i,(descriptor,flags)) in rows.into_iter().enumerate(){out[2+2*i]=descriptor;out[3+2*i]=flags;}
+    Ok(out)
+}
+pub fn graphics_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
+        if !(15..=3*1024*1024+12).contains(&data.len()){return Err(INVALID);}
+        let parts=crate::programs::request(data).map_err(|_|INVALID)?;
+        if parts.iter().any(|p|p.is_empty()||p.len()>1024*1024){return Err(INVALID);}
+        let sig=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
+        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&sig).map_err(|_|INVALID)?;
+        let slots=pair.logical_slots(&sig).map_err(|_|INVALID)?;
+        let plan=graphics_record_plan_words(&slots)?;
+        metadata_call(id,|_|Ok(()))?;
+        *out=plan;Ok(())
+    })
+}
 /// Capture one shared physical resource table. This is a private
 /// preparation operation only; successful capture never admits a draw.
 pub fn graphics_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
@@ -254,6 +283,19 @@ pub fn graphics_record_release(id:u64,table:u64)->i32{
 #[cfg(test)]
 mod graphics_record_wire_tests{
     use super::*;
+    #[test]fn graphics_record_plan_coordinates(){
+        use crate::containers::GraphicsLogicalSlot;
+        let a=GraphicsLogicalSlot{byte_offset:32,parameter:2,descriptor:9,flags:1};
+        let b=GraphicsLogicalSlot{byte_offset:64,parameter:2,descriptor:3,flags:0};
+        let p=graphics_record_plan_words(&[a,b]).unwrap();
+        assert_eq!(&p[..6],&[2,2,3,0,9,1]);assert!(p[6..].iter().all(|v|*v==0));
+        assert!(graphics_record_plan_words(&[]).is_err());
+        assert!(graphics_record_plan_words(&[a,a]).is_err());
+        assert!(graphics_record_plan_words(&[a,GraphicsLogicalSlot{parameter:3,..b}]).is_err());
+        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{flags:2,..b}]).is_err());
+        assert!(graphics_record_plan_words(&[GraphicsLogicalSlot{parameter:32,..b}]).is_err());
+        assert!(graphics_record_plan_words(&[a;33]).is_err());
+    }
     #[test]fn graphics_record_wire(){
         let mut b=b"WHGRS1\0\0".to_vec();
         for v in [2u32,15,2,1,0,0,1,1,1]{b.extend(v.to_le_bytes());}

@@ -65,6 +65,7 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/graphics-record-wire-test.c -o /tmp/wh-build/graphics-record-wire
           /tmp/wh-build/graphics-record-wire | tee /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_GRAPHICS_RECORD_WIRE PASS bytes=159 negatives=3" /tmp/wh-graphics-record-wire.log
+          grep -Fx "V07 GUEST_GRAPHICS_RECORD_PLAN PASS slots=2 bounds=1 immutable_reject=1" /tmp/wh-graphics-record-wire.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy

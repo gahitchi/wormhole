@@ -4,9 +4,53 @@
 #include "native-input-wire.h"
 #define WH_GRAPHICS_RECORD_CAPTURE_RPC 116u
 #define WH_GRAPHICS_RECORD_RELEASE_RPC 117u
+#define WH_GRAPHICS_RECORD_PLAN_RPC 118u
+#define WH_GRAPHICS_RECORD_PLAN_BYTES 264u
 #define WH_GRAPHICS_RECORD_MAX (32u+3u*1024u*1024u+12u+32u*40u+4096u*32u)
 typedef struct{uint32_t parameter,descriptor,words[8];} WhGraphicsRecord;
 typedef struct{uint64_t guest_base,resource,resource_offset,bytes;} WhGraphicsGuestBuffer;
+typedef struct{uint32_t parameter,count,descriptor[32],flags[32];} WhGraphicsRecordPlan;
+static inline uint32_t wh_gr_u32(const uint8_t *p){
+    return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+}
+/* Plan request uses the exact original pair envelope; no heap coordinates
+ * or offsets are supplied by the guest. */
+static inline size_t wh_graphics_record_plan_request(const uint8_t *root,size_t nr,
+    const uint8_t *vs,size_t nv,const uint8_t *ps,size_t np,uint8_t *out,size_t cap){
+    if(!root||!vs||!ps||!out||!nr||!nv||!np||nr>1024u*1024u||nv>1024u*1024u||np>1024u*1024u)return 0;
+    size_t n=12+nr+nv+np;if(n>cap)return 0;
+    wh_ia_u32(out,(uint32_t)nr);wh_ia_u32(out+4,(uint32_t)nv);wh_ia_u32(out+8,(uint32_t)np);
+    memcpy(out+12,root,nr);memcpy(out+12+nr,vs,nv);memcpy(out+12+nr+nv,ps,np);return n;
+}
+static inline int wh_graphics_record_plan_decode(const uint8_t *wire,size_t n,WhGraphicsRecordPlan *out){
+    if(!wire||!out||n!=WH_GRAPHICS_RECORD_PLAN_BYTES)return 0;
+    WhGraphicsRecordPlan p={0};p.parameter=wh_gr_u32(wire);p.count=wh_gr_u32(wire+4);
+    if(p.parameter>=32||!p.count||p.count>32)return 0;
+    for(uint32_t i=0;i<32;i++){
+        uint32_t slot=wh_gr_u32(wire+8+8*i),flags=wh_gr_u32(wire+12+8*i);
+        if(i>=p.count){if(slot||flags)return 0;continue;}
+        if((flags&~1u)||(i&&slot<=p.descriptor[i-1]))return 0;
+        p.descriptor[i]=slot;p.flags[i]=flags;
+    }
+    *out=p;return 1;
+}
+/* Caller holds a live heap reference and descriptor synchronization.
+ * first is the bound table's index into the 32-byte raw heap.
+ * Validate the entire plan before reading or publishing any records. */
+static inline size_t wh_graphics_record_collect(const WhGraphicsRecordPlan *p,
+    const uint8_t *heap,size_t heap_bytes,size_t first,WhGraphicsRecord *out,size_t capacity){
+    if(!p||!heap||!out||p->parameter>=32||!p->count||p->count>32||p->count>capacity||
+       heap_bytes%32||first>=heap_bytes/32)return 0;
+    for(uint32_t i=0;i<p->count;i++)
+        if(p->descriptor[i]>=heap_bytes/32-first||(p->flags[i]&~1u)||
+           (i&&p->descriptor[i]<=p->descriptor[i-1]))return 0;
+    for(uint32_t i=0;i<p->count;i++){
+        out[i].parameter=p->parameter;out[i].descriptor=p->descriptor[i];
+        const uint8_t *record=heap+32*(first+p->descriptor[i]);
+        for(unsigned j=0;j<8;j++)out[i].words[j]=wh_gr_u32(record+4*j);
+    }
+    return p->count;
+}
 /* Inputs must be retained immutable copies from the provider's execution
  * snapshot. No caller-supplied physical table offsets are serialized.
  * The native host independently reconciles the complete original pair. */
