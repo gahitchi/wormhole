@@ -6384,19 +6384,19 @@ void main(){
 "#);
         let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
-            let source=s.image_create(4,4,28)?;
-            let target=s.image_create(4,4,28)?;
-            let readback=s.create(64)?;
+            let source=s.image_create_with_usage(4,4,28,1,None).expect("sampled render source");
+            let target=s.image_create(4,4,28).expect("draw target");
+            let readback=s.create(64).expect("readback buffer");
             s.image_batch(&[[1,source,0x3f800000,0,0,0x3f800000]])?;
-            let key=s.retail_native_view(source,1,28,5768,9,None,(0,1))?;
+            let key=s.retail_native_view(source,1,28,5768,9,None,(0,1)).expect("sampled source view");
             let sampler=[146,0,(1<<26)|(1<<29),0];
             let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
                 Parameter{visibility:5,binding:Binding::Table(vec![Range{kind:0,count:1,register:2,space:1,flags:1,offset:7}])},
                 Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:3}}]};
             let physical=GraphicsPhysicalBindings{resources:vec![GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:0}],inline:None};
             let before=s.logical;
-            let (table,_)=s.capture_graphics_root_table(&sig,5,0,&physical,&BTreeMap::from([((0,7),GraphicsPhysicalSource::Sampled(key))]),true)?;
-            let (st,_)=s.capture_graphics_sampler_table(&[(sampler,false)])?;
+            let (table,_)=s.capture_graphics_root_table(&sig,5,0,&physical,&BTreeMap::from([((0,7),GraphicsPhysicalSource::Sampled(key))]),true).expect("root table snapshot");
+            let (st,_)=s.capture_graphics_sampler_table(&[(sampler,false)]).expect("sampler table snapshot");
             let map=[
                 GraphicsWordMapping{destination:3,stages:32,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}},
                 GraphicsWordMapping{destination:5,stages:32,source:GraphicsWordSource::DirectSamplerPointer},
@@ -6410,8 +6410,8 @@ void main(){
             let resources=BTreeMap::from([((5,0),table)]);let samplers=BTreeMap::from([(5,st)]);
             let snapshot=|s:&Store,green|s.snapshot_graphics_arguments(&sig,&abi,&resources,&samplers,&BTreeMap::from([((1,0),127),((1,1),green),((1,2),128)]));
             let bank=SampledBank{binding:16,arrayed:false,scalar:1};
-            let args=snapshot(s,64)?;
-            let plan=s.graphics_heap_plan(&args,&[bank])?;
+            let args=snapshot(s,64).expect("initial argument snapshot");
+            let plan=s.graphics_heap_plan(&args,&[bank]).expect("heap plan from retained resources");
             assert_eq!(plan.images.len(),1);assert_eq!(plan.samplers.len(),1);
             assert!(s.release_graphics_physical_table(table).is_err());
             let raster=Arc::new(crate::gpu::BindlessRetailRaster::new(&s.instance,s.physical,&s.device,s.cache,&vs,&ps,&plan,
@@ -6422,7 +6422,7 @@ void main(){
             assert_eq!(s.logical,baseline);
             for green in [64u32,192]{
                 let args=snapshot(s,green)?;
-                s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,3,1,0,0)?;
+                s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,3,1,0,0).expect("integrated native heap draw");
                 s.image_batch(&[[2,target,readback,0,16,0]])?;
                 assert_eq!(s.read(readback,0,64)?,[255,green as u8,32,255].repeat(16));
                 assert_eq!(s.logical,baseline);
