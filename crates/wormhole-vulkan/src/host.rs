@@ -839,6 +839,39 @@ fn read_command_stream(path:&Path)->Result<Vec<u8>>{
     std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+/// Real-input compiler ABI qualification; no GPU work or admission.
+pub fn graphics_pair_preflight(root:&Path,vs:&Path,ps:&Path,vspv:&Path,pspv:&Path)->Result<()>{
+    use std::io::{Cursor,Read};
+    let read=|path:&Path|->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(1024*1024+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>1024*1024{return Err("graphics preflight blob extent".into());}
+        Ok(bytes)
+    };
+    let root=read(root)?;let v=read(vs)?;let p=read(ps)?;
+    let signature=crate::containers::root_signature(&root)?;
+    let original_v=ash::util::read_spv(&mut Cursor::new(read(vspv)?))?;
+    let original_p=ash::util::read_spv(&mut Cursor::new(read(pspv)?))?;
+    // Check transformations independently of logical mapping, so a failed
+    // pair still provides evidence about compiler/runtime compatibility.
+    crate::programs::validate_runtime_graphics_spirv(&original_v)?;
+    crate::programs::validate_runtime_graphics_spirv(&original_p)?;
+    let lower_v=crate::shader_reflection::lower_split_vertex_arguments(&original_v)?;
+    let (lower_p,banks)=crate::shader_reflection::lower_graphics_sampled_banks(&original_p,4)?;
+    crate::programs::validate_runtime_graphics_spirv(&lower_v)?;
+    crate::programs::validate_runtime_graphics_spirv(&lower_p)?;
+    crate::stage_interface::link_raster_program(&lower_v,&lower_p)?;
+    println!("V07 GRAPHICS_PAIR_MODULES PASS banks={} transformed=2 linked=1",banks.len());
+    let pair=crate::containers::GraphicsPairBindings::parse(&v,&p,&signature)?;
+    let shared=pair.shared_resources()?;
+    println!("V07 GRAPHICS_PAIR_PHYSICAL PASS slots={}",shared.resources.len());
+    match pair.logical_slots(&signature){
+        Ok(slots)=>println!("V07 GRAPHICS_PAIR_LOGICAL PASS slots={} volatile={}",slots.len(),slots.iter().filter(|s|s.flags&1!=0).count()),
+        Err(why)=>{println!("V07 GRAPHICS_PAIR_LOGICAL REJECT {why}");return Err(why.into());}
+    }
+    println!("V07 GRAPHICS_PAIR_PREFLIGHT PASS runtime_admitted=0 gpu_execution=0");
+    Ok(())
+}
 fn qualify_retail_raster(root:&Path,vs:&Path,ps:&Path)->Result<()> {
     use std::io::{Cursor,Read};
     fn bounded(path:&Path)->Result<Vec<u8>>{

@@ -835,7 +835,12 @@ struct ArenaCleanup(std::path::PathBuf);
 impl Drop for ArenaCleanup{fn drop(&mut self){let _=std::fs::remove_file(&self.0);}}
 fn run()->std::result::Result<(),Box<dyn std::error::Error>>{
     let args:Vec<_>=std::env::args_os().skip(1).collect();
-    if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR".into());}
+    if let [flag,root,vs,ps,vspv,pspv]=args.as_slice(){
+        if flag=="--graphics-pair-preflight"{
+            return wormhole_vulkan::host::graphics_pair_preflight(Path::new(root),Path::new(vs),Path::new(ps),Path::new(vspv),Path::new(pspv));
+        }
+    }
+    if args.len()!=2{return Err("usage: native-host READY_FILE ABSOLUTE_SHADER_DIR | --graphics-pair-preflight ROOT VS PS VS_SPV PS_SPV".into());}
     let path=Path::new(&args[1]);let dir=path.to_str().ok_or("shader directory must be UTF-8")?;
     if !path.is_absolute()||!path.is_dir(){return Err("invalid shader directory".into());}
     let mut token=[0;32];File::open("/dev/urandom")?.read_exact(&mut token)?;

@@ -1882,7 +1882,7 @@ static HRESULT WINAPI create_root(Device *d,UINT node,const void *data,SIZE_T n,
 /* Opt-in private raster input capture. No execution authorization, no raw
  * shader contents in logs, and no effect on the existing HRESULT path. */
 static int wh_raster_capture_blob(const char *dir,const char *name,const void *ptr,SIZE_T n){
-    if(!ptr||!n||n>1048576)return 0;
+    if(!ptr||!n||n>3*1048576+4096)return 0;
     char path[2048];int count=snprintf(path,sizeof(path),"%s\\%s",dir,name);
     if(count<0||(size_t)count>=sizeof(path))return 0;
     uint8_t *bytes=malloc(n);if(!bytes)return 0;
@@ -1893,7 +1893,8 @@ static int wh_raster_capture_blob(const char *dir,const char *name,const void *p
     }
     free(bytes);return ok;
 }
-static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,const char *phase){
+static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_DESC *p,const char *phase,
+    char *captured,size_t capacity){
     char base[1024],dir[1200],state[1024];
     DWORD n=GetEnvironmentVariableA("WORMHOLE_NATIVE_RASTER_CAPTURE_DIR",base,sizeof(base));
     if(n<3||n>=sizeof(base)||base[1]!=':'||(base[2]!='\\'&&base[2]!='/'))return;
@@ -1905,7 +1906,10 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
     if(!wh_raster_capture_blob(dir,"root.dxbc",r->bytes,r->len)||!wh_raster_capture_blob(dir,"vs.dxbc",p->VS.pShaderBytecode,p->VS.BytecodeLength)||!wh_raster_capture_blob(dir,"ps.dxbc",p->PS.pShaderBytecode,p->PS.BytecodeLength))return;
     len=snprintf(state,sizeof(state),"{\"phase\":\"%s\",\"targets\":%u,\"rtv0\":%u,\"dsv\":%u,\"input_count\":%u,\"sample_count\":%u,\"sample_quality\":%u,\"sample_mask\":%u,\"topology\":%u,\"fill\":%u,\"cull\":%u,\"depth\":%u,\"stencil\":%u,\"blend\":%u,\"write_mask\":%u,\"root_metadata_only\":%u}\n",
         phase,(unsigned)p->NumRenderTargets,(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)p->InputLayout.NumElements,(unsigned)p->SampleDesc.Count,(unsigned)p->SampleDesc.Quality,(unsigned)p->SampleMask,(unsigned)p->PrimitiveTopologyType,(unsigned)p->RasterizerState.FillMode,(unsigned)p->RasterizerState.CullMode,(unsigned)!!p->DepthStencilState.DepthEnable,(unsigned)!!p->DepthStencilState.StencilEnable,(unsigned)!!p->BlendState.RenderTarget[0].BlendEnable,(unsigned)p->BlendState.RenderTarget[0].RenderTargetWriteMask,(unsigned)!!r->metadata_only);
-    if(len>0&&(size_t)len<sizeof(state)&&wh_raster_capture_blob(dir,"state.json",state,(SIZE_T)len))fprintf(stderr,"V07 PRIVATE_RASTER_CAPTURE complete seq=%ld\n",(long)seq);
+    if(len>0&&(size_t)len<sizeof(state)&&wh_raster_capture_blob(dir,"state.json",state,(SIZE_T)len)){
+        fprintf(stderr,"V07 PRIVATE_RASTER_CAPTURE complete seq=%ld\n",(long)seq);
+        if(captured&&strlen(dir)<capacity)memcpy(captured,dir,strlen(dir)+1);
+    }
 }
 /* Select by the implemented binding ABI, not a title hash. The Rust host
  * independently validates the complete root and exact translated program.
@@ -2014,8 +2018,15 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     HRESULT hr=check_output(iid,&IID_ID3D12PipelineState,out);if(FAILED(hr))return wh_xdxr_trace_hr(__func__,__LINE__,hr);
     if(!p||extensions||ext)return wh_xdxr_trace_hr(__func__,__LINE__,E_NOTIMPL);
     Root *r=(Root *)p->pRootSignature;
-    if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p,"graphics_constructor");
+    char captured[1200]={0};
+    if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p,"graphics_constructor",captured,sizeof(captured));
     int retail_raster=child(r?&r->obj:NULL,d,ROOT)&&wh_retail_raster_candidate(r);
+    /* Capture-only route: serialize the same normalized state as opcode
+       112, but never send it to the host or return a live pipeline. */
+    int capture_only=!retail_raster&&captured[0]&&child(r?&r->obj:NULL,d,ROOT)&&
+        getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING")&&
+        wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0;
+    if(capture_only)retail_raster=1;
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
     const D3D12_RENDER_TARGET_BLEND_DESC *blend=&p->BlendState.RenderTarget[0];
@@ -2103,6 +2114,12 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     if(mrt||profile){wh_put32(b+104,(UINT)spec_bytes);memcpy(b+108,extra_wire,extra_bytes);if(spec_bytes)memcpy(b+108+extra_bytes,spec,spec_bytes);}
     wh_put32(b+header-12,(uint32_t)r->len);wh_put32(b+header-8,(uint32_t)v);wh_put32(b+header-4,(uint32_t)f);
     memcpy(b+header,r->bytes,r->len);memcpy(b+header+r->len,p->VS.pShaderBytecode,v);memcpy(b+header+r->len+v,p->PS.pShaderBytecode,f);
+    if(capture_only){
+        if(profile&&wh_raster_capture_blob(captured,"profile-request.bin",packet,n+36))
+            fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE complete bytes=%llu\n",(unsigned long long)(n+36));
+        free(o->input);free(o);free(packet);
+        return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
+    }
     hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));free(packet);
     if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
     if(FAILED(hr)){free(o->input);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
