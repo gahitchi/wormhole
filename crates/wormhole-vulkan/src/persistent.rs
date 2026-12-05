@@ -130,6 +130,9 @@ struct ArenaPointer{base:u64,offset:u32,bytes:u64,_pin:std::sync::Arc<()>}
 pub(crate) enum GraphicsPhysicalSource{
     Sampled(crate::descriptor::Key),
     RawBuffer{resource:u64,offset:u64,bytes:u64},
+    /// The caller resolves the guest address from this exact CBV record to
+    /// the specified live native allocation and offset. Preserve its format.
+    ConstantBuffer{resource:u64,offset:u64,record:crate::descriptor::Key},
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) struct GraphicsPhysicalRow{
@@ -204,7 +207,7 @@ fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:
         let mut matches=rows.iter().filter(|v|v.byte_offset==r.byte_offset);
         let row=matches.next().ok_or(Error::Invalid)?;
         if matches.next().is_some()||!matches!((r.class,row.source),
-            (0,GraphicsPhysicalSource::Sampled(_))|(2,GraphicsPhysicalSource::RawBuffer{..})){
+            (0,GraphicsPhysicalSource::Sampled(_))|(2,GraphicsPhysicalSource::RawBuffer{..}|GraphicsPhysicalSource::ConstantBuffer{..})){
             return Err(Error::Invalid);
         }
         extent=extent.max(r.byte_offset as usize+32);
@@ -1431,6 +1434,12 @@ impl Store{
                 GraphicsPhysicalSource::RawBuffer{resource,offset,bytes}=>{
                     let pointer=self.resolve_arena_pointer(resource,offset,bytes,4)?;
                     let record=crate::descriptor::raw_buffer_vsharp(u64::from(pointer.offset),bytes).map_err(|_|Error::Invalid)?;
+                    buffers.push(pointer);record
+                },
+                GraphicsPhysicalSource::ConstantBuffer{resource,offset,record}=>{
+                    let cbv=crate::descriptor::PhysicalCbv::decode(record).map_err(|_|Error::Invalid)?;
+                    let pointer=self.resolve_arena_pointer(resource,offset,cbv.bytes,4)?;
+                    let record=cbv.relocate(u64::from(pointer.offset)).map_err(|_|Error::Invalid)?;
                     buffers.push(pointer);record
                 },
             };
@@ -6299,6 +6308,20 @@ mod aperture_pointer_tests{
             s.release_graphics_physical_table(id)?;
             assert!(s.release_graphics_physical_table(id).is_err());
             assert_eq!(s.logical,before);
+            let original=[0x1234_5678,(16<<16)|0x1234,4,0x1104dfac,0,0,0,0];
+            let cbv=GraphicsPhysicalSource::ConstantBuffer{resource:buffer,offset:16,record:original};
+            let mut bad=original;bad[2]=17;
+            assert!(s.capture_graphics_root_table(&root,5,0,&plan,
+                &BTreeMap::from([((0,7),a.source),((0,8),GraphicsPhysicalSource::ConstantBuffer{resource:buffer,offset:16,record:bad})]),true).is_err());
+            assert_eq!(s.logical,before);
+            let (cid,_)=s.capture_graphics_root_table(&root,5,0,&plan,&BTreeMap::from([((0,7),a.source),((0,8),cbv)]),true)?;
+            s.copy(cid,0,readback,0,96)?;
+            let relocated=crate::descriptor::PhysicalCbv::decode(original).unwrap().relocate(s.arena_offset(buffer,16,64)?).unwrap();
+            assert_eq!(&s.read(readback,0,96)?[64..],&relocated);
+            assert!(s.placed_destroy(buffer).is_err());
+            s.release_graphics_physical_table(cid)?;
+            assert_eq!(s.logical,before);
+            println!("V07 PHYSICAL_CBV_RELOCATION PASS stride=16 records=4 bounds=1 pins=1");
             s.placed_destroy(buffer)?;s.image_destroy(image)?;s.destroy(readback)?;
             s.audit_memory_accounting()?;
             println!("V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1");

@@ -131,6 +131,7 @@ jobs:
           grep -Fx "V07 GRAPHICS_BINDLESS_RETAIL_RECORDER PASS draws=2 pixels=32 normalized_pso=1" /tmp/wh-graphics-heap.log
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_physical_table_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1" /tmp/wh-graphics-physical-table.log
+          grep -Fx "V07 PHYSICAL_CBV_RELOCATION PASS stride=16 records=4 bounds=1 pins=1" /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_ARGUMENT_SNAPSHOT PASS physical_tables=2 sampler_stride=16 native_tail=1 retained=1" /tmp/wh-graphics-physical-table.log
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_store_heap_draw_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1" /tmp/wh-graphics-store-heap.log

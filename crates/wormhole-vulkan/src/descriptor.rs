@@ -25,6 +25,41 @@ pub fn raw_buffer_vsharp(offset:u64,bytes:u64)->Result<[u8;32]>{
     Ok(result)
 }
 
+/// Exact CBV record emitted by the reviewed guest provider's
+/// retail_cbv_record. This is not a generic GFX10 typed buffer decoder.
+/// Decode the full guest address and extent, then relocate only its base.
+/// Never pass the original guest address to a Vulkan physical load.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct PhysicalCbv{pub guest_address:u64,pub bytes:u64}
+impl PhysicalCbv{
+    const FORMAT:u32=0xfac|(77<<12)|(1<<24)|(1<<28);
+    pub(crate) fn decode(record:Key)->Result<Self>{
+        let address=u64::from(record[0])|(u64::from(record[1]&0xffff)<<32);
+        let rows=record[2];
+        if record[1]>>16!=16||record[3]!=Self::FORMAT||
+            record[4..].iter().any(|&v|v!=0)||address==0||address%4!=0||
+            !(1..=4096).contains(&rows){return Err("unsupported physical CBV record".into());}
+        let bytes=u64::from(rows)*16;
+        if address.checked_add(bytes).is_none_or(|end|end>1u64<<48){
+            return Err("physical CBV guest address extent".into());
+        }
+        Ok(Self{guest_address:address,bytes})
+    }
+    /// Preserve the descriptor's reviewed stride, record count, component
+    /// selectors and bounds mode. The caller has separately resolved and
+    /// retained the exact guest allocation for the entire decoded extent.
+    pub(crate) fn relocate(self,offset:u64)->Result<[u8;32]>{
+        if offset==0||offset%4!=0||self.bytes==0||self.bytes%16!=0||self.bytes>65536||
+            offset.checked_add(self.bytes).is_none_or(|end|end>u64::from(u32::MAX)){
+            return Err("invalid relocated physical CBV extent".into());
+        }
+        let words=[offset as u32,16<<16,(self.bytes/16) as u32,Self::FORMAT,0,0,0,0];
+        let mut result=[0u8;32];
+        for (i,w) in words.into_iter().enumerate(){result[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());}
+        Ok(result)
+    }
+}
+
 /// Single-mip RGBA8 texture identity for the reviewed 64 KiB
 /// no-metadata profile. The first word is an opaque resource token.
 /// Never interpret it as a physical or Vulkan device address.
@@ -267,6 +302,24 @@ mod tests{
         assert!(GraphicsHeapPlan::new(&[a,b,c],&entries,&samplers,GraphicsHeapLimits{per_bank:3,..limits}).is_err());
         assert!(GraphicsHeapPlan::new(&[a,b],&entries,&samplers,limits).is_err());
         assert!(GraphicsHeapPlan::new(&[a,b],&[(keys[0],a),(keys[0],b)],&samplers,limits).is_err());
+    }
+    #[test]fn physical_cbv_preserves_stride_and_relocates_only_address(){
+        let record=[0x1234_5678,(16<<16)|0x1234,256,0x1104dfac,0,0,0,0];
+        let cbv=PhysicalCbv::decode(record).unwrap();
+        assert_eq!(cbv.guest_address,0x1234_1234_5678);
+        assert_eq!(cbv.bytes,4096);
+        let bytes=cbv.relocate(0x0010_0100).unwrap();
+        let words:Vec<u32>=bytes.chunks_exact(4).map(|s|u32::from_le_bytes(s.try_into().unwrap())).collect();
+        assert_eq!(words,[0x0010_0100,16<<16,256,0x1104dfac,0,0,0,0]);
+        for (index,value) in [(0,1),(1,8<<16),(2,0),(2,4097),(3,0x30000fac),(7,1)]{
+            let mut bad=record;bad[index]=value;
+            assert!(PhysicalCbv::decode(bad).is_err());
+        }
+        let mut bad=record;bad[0]=0xffff_fffc;bad[1]=(16<<16)|0xffff;
+        assert!(PhysicalCbv::decode(bad).is_err());
+        assert!(cbv.relocate(0).is_err());
+        assert!(cbv.relocate(3).is_err());
+        assert!(cbv.relocate(0xffff_ff00).is_err());
     }
     #[test]fn raw_buffer_encoding(){
         let bytes=raw_buffer_vsharp(0x123400,256).unwrap();
