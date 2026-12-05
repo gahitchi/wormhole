@@ -264,6 +264,7 @@ mod independent_contract_tests {
         let Binding::Table(r)=&mut s.parameters[0].binding else{unreachable!()};
         r[1].offset=9;
         assert!(retained_root_cost(&s).is_err());
+        let Binding::Table(r)=&mut s.parameters[0].binding else{unreachable!()};
         r[0].count=u32::MAX;r[1].offset=u32::MAX;
         assert!(retained_root_cost(&s).is_err());
     }
@@ -277,5 +278,58 @@ mod independent_contract_tests {
         s.parameters.pop();
         assert_eq!(s.resolve_register(RegisterClass::Srv,0,1,5).unwrap(),
                    Some(BindingLocation::Address{parameter:0,flags:0}));
+    }
+}
+
+/// Resolve a finite logical table extent without guessing physical heap capacity.
+/// The backend supplies its own maximum supported snapshot size.
+pub fn finite_descriptor_extent(signature:&Signature,class:RegisterClass,space:u32,register:u32,stage:u32,max_count:u32)->Result<u32,String>{
+    if stage>7||!signature.stage_allowed(stage){return Err("runtime descriptor stage denied".into());}
+    let mut result=None;
+    for p in &signature.parameters{
+        if !visible(p.visibility,stage){continue;}
+        let Binding::Table(ranges)=&p.binding else{continue;};
+        for r in ranges{
+            if range_class(r.kind)!=Some(class)||r.space!=space||register<r.register{continue;}
+            let delta=register-r.register;
+            if r.count!=u32::MAX&&delta>=r.count{continue;}
+            if result.is_some(){return Err("ambiguous runtime descriptor range".into());}
+            if r.count==u32::MAX{return Err("unbounded root range requires actual heap capacity ABI".into());}
+            // A shader starting at the middle of a range sees the remainder.
+            result=Some(r.count-delta);
+        }
+    }
+    let count=result.ok_or("runtime descriptor has no finite root table range")?;
+    if count==0||count>max_count{return Err("runtime descriptor exceeds current snapshot budget".into());}
+    if !matches!(signature.resolve_register(class,space,register,stage)?,
+        Some(BindingLocation::Table{..})){return Err("runtime descriptor source is not a table".into());}
+    Ok(count)
+}
+
+#[cfg(test)]
+mod finite_extent_tests {
+    use super::*;
+    fn signature(count:u32)->Signature {
+        Signature{version:2,flags:0,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:5,binding:Binding::Table(vec![Range{
+                kind:0,count,register:10,space:2,flags:0,offset:8}])}]}
+    }
+    #[test] fn finite_extent_uses_logical_register_and_adapter_budget() {
+        let s=signature(8);
+        assert_eq!(finite_descriptor_extent(&s,RegisterClass::Srv,2,12,5,8).unwrap(),6);
+        assert_eq!(finite_descriptor_extent(&s,RegisterClass::Srv,2,17,5,1).unwrap(),1);
+        for (reg,stage,max) in [(12,5,5),(18,5,8),(12,1,8),(12,8,8),(12,5,0)] {
+            assert!(finite_descriptor_extent(&s,RegisterClass::Srv,2,reg,stage,max).is_err());
+        }
+        assert!(finite_descriptor_extent(&s,RegisterClass::Uav,2,12,5,8).is_err());
+        assert!(finite_descriptor_extent(&signature(u32::MAX),RegisterClass::Srv,2,12,5,8).is_err());
+    }
+    #[test] fn ambiguity_and_root_flags_reject() {
+        let mut s=signature(8);
+        s.parameters.push(s.parameters[0].clone());
+        assert!(finite_descriptor_extent(&s,RegisterClass::Srv,2,12,5,8).is_err());
+        s.parameters.pop();
+        s.flags=32;
+        assert!(finite_descriptor_extent(&s,RegisterClass::Srv,2,12,5,8).is_err());
     }
 }

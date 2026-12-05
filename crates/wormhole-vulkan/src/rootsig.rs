@@ -4,7 +4,7 @@
 //! are not implied by a valid decoded root signature.
 pub use crate::frontend_root::{parse,table_spans,Range,Binding,Parameter,Signature,TableSpan,RegisterClass,BindingLocation};
 pub(crate) use crate::frontend_root::retained_root_cost;
-use crate::frontend_root::{visible,range_class};
+use crate::frontend_root::visible;
 
 /// Descriptor type and D3D register class are distinct from the physical
 /// Vulkan set/binding. The translator supplies both coordinates explicitly;
@@ -56,26 +56,7 @@ pub fn descriptor_plan(signature:&Signature,uses:&[DescriptorUse])->Result<Vec<D
 /// only when its original root signature supplies a unique finite extent.
 /// An unbounded D3D range is NOT assigned a guessed capacity.
 pub fn runtime_descriptor_extent(signature:&Signature,u:DescriptorUse)->Result<u32,String>{
-    if u.stage>7||!signature.stage_allowed(u.stage){return Err("runtime descriptor stage denied".into());}
-    let mut result=None;
-    for p in &signature.parameters{
-        if !visible(p.visibility,u.stage){continue;}
-        let Binding::Table(ranges)=&p.binding else{continue;};
-        for r in ranges{
-            if range_class(r.kind)!=Some(u.kind.class())||r.space!=u.space||u.register<r.register{continue;}
-            let delta=u.register-r.register;
-            if r.count!=u32::MAX&&delta>=r.count{continue;}
-            if result.is_some(){return Err("ambiguous runtime descriptor range".into());}
-            if r.count==u32::MAX{return Err("unbounded root range requires actual heap capacity ABI".into());}
-            // A shader starting at the middle of a range sees the remainder.
-            result=Some(r.count-delta);
-        }
-    }
-    let count=result.ok_or("runtime descriptor has no finite root table range")?;
-    if count==0||count>128{return Err("runtime descriptor exceeds current snapshot budget".into());}
-    if !matches!(signature.resolve_register(u.kind.class(),u.space,u.register,u.stage)?,
-        Some(BindingLocation::Table{..})){return Err("runtime descriptor source is not a table".into());}
-    Ok(count)
+    crate::frontend_root::finite_descriptor_extent(signature,u.kind.class(),u.space,u.register,u.stage,128)
 }
 /// Expand finite reflected descriptor arrays into exact logical table slots.
 /// The physical coordinate remains unchanged; only the array element varies.

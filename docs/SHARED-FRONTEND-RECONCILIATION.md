@@ -76,3 +76,12 @@ No new flag combination, root type, shader or descriptor is admitted.
 The shared root module is compiled independently in CI; the native crate
 also runs its existing rootsig tests to check integration. Root metadata
 acceptance does not imply executable backend equivalence.
+
+## Finite logical descriptor ranges
+
+The shared frontend now resolves finite table extents, including register
+space, stage visibility, ambiguity and unbounded ranges. The native adapter
+continues to impose its existing 128-element snapshot limit. No physical
+SGPR mapping, heap capacity or new execution policy is inferred. Fixed a
+borrow-checking issue in the new shared root regression; no production
+runtime behavior is changed by that test correction.
