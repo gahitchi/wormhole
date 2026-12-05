@@ -18,6 +18,7 @@
 #include "native-resource-policy.h"
 #include "native-input-wire.h"
 #include "graphics-record-wire.h"
+#include "graphics-pair-pool.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -75,9 +76,10 @@ typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count,samples; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4];
     /* Private observation PSOs own the exact original pair but have no
        host executable pipeline ID. They may never enter the draw RPC. */
-    uint8_t *raw_pair; size_t raw_vs_bytes,raw_ps_bytes;
+    const uint8_t *raw_pair; size_t raw_vs_bytes,raw_ps_bytes; WhRawPair *raw_owner;
 } Pipeline;
-static volatile LONG64 raw_pair_bytes;
+static SRWLOCK raw_pair_lock=SRWLOCK_INIT;
+static WhRawPairPool raw_pair_pool;
 #define WH_RAW_PAIR_BUDGET (32u*1024u*1024u)
 typedef struct { Resource *views[32]; uint64_t offsets[32];
     /* Root constants are distinct from the fixture's four DWORDs. Values
@@ -489,7 +491,10 @@ static ULONG WINAPI release(Obj *o){
     case PIPELINE:{Pipeline *p=(Pipeline *)o;
         if(p->raw_pair){
             if(p->id||p->compute)fatal("invalid raw observation pipeline identity");
-            free(p->raw_pair);InterlockedAdd64(&raw_pair_bytes,-(LONG64)(p->raw_vs_bytes+p->raw_ps_bytes));
+            AcquireSRWLockExclusive(&raw_pair_lock);
+            int retired=wh_raw_pair_release(&raw_pair_pool,p->raw_owner);
+            ReleaseSRWLockExclusive(&raw_pair_lock);
+            if(!retired)fatal("invalid raw observation pair ownership");
         }else{uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");}
         free(p->input);free(p->table_plan);release(&p->root->obj);break;}
     case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);free(l->dispatches);release(&l->allocator->obj);break;}
@@ -2170,15 +2175,18 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=physical_plan hr=%08lx\n",(unsigned long)(uint32_t)hr);
             free(o->input);free(o);free(packet);return hr;
         }
-        LONG64 charge=(LONG64)(v+f);
-        if(InterlockedAdd64(&raw_pair_bytes,charge)>WH_RAW_PAIR_BUDGET){
-            InterlockedAdd64(&raw_pair_bytes,-charge);
-            fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=retained_pair_budget\n");
+        /* The host validated this exact root+pair before interning.
+           Share only immutable shader bytes, never root state or PSOs.
+           Hashes accelerate lookup; byte equality decides identity. */
+        const uint8_t *code=b+header+r->len;
+        AcquireSRWLockExclusive(&raw_pair_lock);
+        o->raw_owner=wh_raw_pair_retain(&raw_pair_pool,code,v,code+v,f,WH_RAW_PAIR_BUDGET);
+        ReleaseSRWLockExclusive(&raw_pair_lock);
+        if(!o->raw_owner){
+            fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=retained_pair_budget_or_allocation\n");
             free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
         }
-        o->raw_pair=malloc(v+f);
-        if(!o->raw_pair){InterlockedAdd64(&raw_pair_bytes,-charge);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;}
-        memcpy(o->raw_pair,b+header+r->len,v+f);o->raw_vs_bytes=v;o->raw_ps_bytes=f;free(packet);
+        o->raw_pair=o->raw_owner->bytes;o->raw_vs_bytes=v;o->raw_ps_bytes=f;free(packet);
         init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;
         o->depth_active=active_depth;o->retail_raster=1;o->samples=p->SampleDesc.Count;
         o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];
