@@ -72,7 +72,11 @@ struct Heap { Obj obj; Heap *next; D3D12_DESCRIPTOR_HEAP_DESC desc; uint64_t bas
 #define WH_DESCRIPTOR_GPU_TAG UINT64_C(0x1000000000000000)
 typedef struct { Obj obj; size_t len; int compute,inline_abi,metadata_only; uint32_t layout[32]; uint8_t bytes[]; } Root;
 typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT format,depth_format; int retail_raster,retail_compute,depth_active; UINT extra_count,samples; DXGI_FORMAT extra_formats[7]; WhInputLayout *input; UINT table_count; uint32_t (*table_plan)[4]; } Pipeline;
-typedef struct { Resource *views[32]; uint64_t offsets[32]; } GraphicsArgs;
+typedef struct { Resource *views[32]; uint64_t offsets[32];
+    /* Root constants are distinct from the fixture's four DWORDs. Values
+       are copied with ImageOp.graphics and reset with the root identity. */
+    uint32_t values[64]; uint64_t initialized;
+} GraphicsArgs;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT parameter,descriptor,kind,stages; uint64_t sampler; } GraphicsTableRow;
@@ -1906,7 +1910,10 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
 /* Select by the implemented binding ABI, not a title hash. The Rust host
  * independently validates the complete root and exact translated program.
  * This classifier authorizes routing only, never shader execution. */
-static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
+static int wh_raster_root_recording_profile(const Root *r,unsigned kinds[32],unsigned visibility_out[32],
+    unsigned extents[32],unsigned heap_types[32],int bindless){
+    if(bindless&&(!getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING")||!r||!r->metadata_only||
+        !r->obj.parent->input_assembly))return -1;
     if((!getenv("WORMHOLE_NATIVE_RETAIL_PSO")&&!getenv("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY")&&!getenv("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT"))||
         !r||r->len<36||r->len>1048576||memcmp(r->bytes,"DXBC",4))return -1;
     const uint8_t *b=r->bytes,*root=NULL;size_t n=r->len,bytes=0;
@@ -1931,23 +1938,30 @@ static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsign
     int tables=r->obj.parent->input_assembly;
     UINT samplers=wh_get32(root+12),sampler_at=wh_get32(root+16);
     if((version!=1&&version!=2)||params>32||(!tables&&samplers)||samplers>32||
-        (samplers&&(sampler_at<24||sampler_at%4||sampler_at>bytes||samplers>(bytes-sampler_at)/52))||(root_flags&~0x33fu)||
+        (samplers&&(sampler_at<24||sampler_at%4||sampler_at>bytes||samplers>(bytes-sampler_at)/52))||(root_flags&~(bindless?0xb3fu:0x33fu))||
         p<24||p%4||p>bytes||params>(bytes-p)/12)return -1;
-    UINT stride=version==2?12:8;
+    UINT stride=version==2?12:8,total=0;
     for(UINT i=0;i<params;i++){
         const uint8_t *header=root+p+12*i;
         UINT kind=wh_get32(header),visibility=wh_get32(header+4),at=wh_get32(header+8);
         if((visibility!=0&&visibility!=1&&visibility!=5)||at<24||at%4||at>bytes)return -1;
+        UINT extent=0,heap_type=UINT32_MAX;
         if(kind==0&&tables){
             if(bytes-at<8)return -1;
             UINT ranges=wh_get32(root+at),range_at=wh_get32(root+at+4),range_stride=version==2?24:20;
             if(!ranges||ranges>128||range_at<24||range_at%4||range_at>bytes||ranges>(bytes-range_at)/range_stride)return -1;
             int sampler_table=wh_get32(root+range_at)==3;
+            heap_type=sampler_table?D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER:D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             for(UINT j=0;j<ranges;j++){
                 const uint8_t *range=root+range_at+j*range_stride;UINT type=wh_get32(range);
                 if((type!=0&&type!=1&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
-                   (version==2&&wh_get32(range+16)))return -1;
+                   (version==2&&(wh_get32(range+16)&~(bindless?1u:0u))))return -1;
             }
+        }else if(kind==1&&bindless){
+            if(bytes-at<12||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32)return -1;
+            extent=wh_get32(root+at+8);
+            if(!extent||extent>64-total)return -1;
+            total+=extent;
         }else if((kind!=2&&kind!=3)||bytes-at<stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
             (version==2&&wh_get32(root+at+8)))return -1;
         UINT effective=visibility;
@@ -1958,8 +1972,15 @@ static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsign
         }else if((visibility==1&&(root_flags&2u))||(visibility==5&&(root_flags&0x20u)))return -1;
         if(kinds)kinds[i]=kind;
         if(visibility_out)visibility_out[i]=effective;
+        if(extents)extents[i]=extent;
+        if(heap_types)heap_types[i]=heap_type;
     }
     return (int)params;
+}
+/* The ordinary executable profile is unchanged. The extended profile is
+   recording-only; it must never be used to approve a PSO or draw. */
+static int wh_retail_raster_root_profile(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
+    return wh_raster_root_recording_profile(r,kinds,visibility_out,NULL,NULL,0);
 }
 static unsigned wh_retail_raster_roots(const Root *r,unsigned kinds[32],unsigned visibility_out[32]){
     int count=wh_retail_raster_root_profile(r,kinds,visibility_out);
@@ -2934,14 +2955,13 @@ static void WINAPI unimplemented_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_H
 }
 static void WINAPI bind_graphics_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_HANDLE handle){
     if(!graphics_recording(l))return;
-    unsigned kinds[32];unsigned count=wh_retail_raster_roots(l->root,kinds,NULL);
-    if(!input_enabled(l->obj.parent)||index>=count||kinds[index]!=0){l->error=E_INVALIDARG;return;}
-    int valid=0;
-    for(UINT i=0;i<2;i++){
-        Heap *h=l->bound_heaps[i];uint64_t base=h?gpu_handle(h):0;
-        if(base&&!h->free_arena&&handle.ptr>=base&&(handle.ptr-base)%WH_DESCRIPTOR_STRIDE==0&&
-           (handle.ptr-base)/WH_DESCRIPTOR_STRIDE<h->desc.NumDescriptors)valid=1;
-    }
+    unsigned kinds[32],types[32];
+    int count=wh_raster_root_recording_profile(l->root,kinds,NULL,NULL,types,0),raw=0;
+    if(count<0){count=wh_raster_root_recording_profile(l->root,kinds,NULL,NULL,types,1);raw=count>=0;}
+    if(!input_enabled(l->obj.parent)||count<0||index>=(UINT)count||kinds[index]!=0||types[index]>1){l->error=E_INVALIDARG;return;}
+    Heap *h=l->bound_heaps[types[index]];uint64_t base=h?gpu_handle(h):0;
+    int valid=base&&(raw||!h->free_arena)&&handle.ptr>=base&&(handle.ptr-base)%WH_DESCRIPTOR_STRIDE==0&&
+        (handle.ptr-base)/WH_DESCRIPTOR_STRIDE<h->desc.NumDescriptors;
     if(!valid){l->error=E_INVALIDARG;return;}
     l->graphics_tables[index]=handle.ptr;
 }
@@ -2952,7 +2972,8 @@ static void WINAPI bind_pipeline(List *l,Pipeline *p){
 }
 static void WINAPI bind_root(List *l,Root *r){
     if(!graphics_recording(l))return;
-    if(!child(r?&r->obj:NULL,l->obj.parent,ROOT)||((r->metadata_only||r->compute)&&!wh_retail_raster_candidate(r))){l->error=E_INVALIDARG;return;}
+    if(!child(r?&r->obj:NULL,l->obj.parent,ROOT)||((r->metadata_only||r->compute)&&!wh_retail_raster_candidate(r)&&
+        wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)<0)){l->error=E_INVALIDARG;return;}
     addref(&r->obj);if(l->root!=r){clear_graphics_args(&l->graphics);memset(l->graphics_tables,0,sizeof(l->graphics_tables));}
     if(l->root)release(&l->root->obj);l->root=r;l->mask=0;
 }
@@ -3401,9 +3422,23 @@ static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
 }
 static void WINAPI constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!graphics_recording(l))return;
+    if(l->root&&l->root->metadata_only){
+        unsigned kinds[32],extents[32];
+        int params=wh_raster_root_recording_profile(l->root,kinds,NULL,extents,NULL,1);
+        if(params<0||index>=(UINT)params||kinds[index]!=1||!data||!count||
+            offset>extents[index]||count>extents[index]-offset){l->error=E_INVALIDARG;return;}
+        unsigned start=0;
+        for(UINT i=0;i<index;i++)start+=extents[i];
+        uint32_t values[64];SIZE_T got=0;
+        if(!ReadProcessMemory(GetCurrentProcess(),data,values,count*4,&got)||got!=count*4){l->error=E_INVALIDARG;return;}
+        memcpy(l->graphics.values+start+offset,values,count*4);
+        for(UINT i=0;i<count;i++)l->graphics.initialized|=UINT64_C(1)<<(start+offset+i);
+        return;
+    }
     if(!l->root||wh_retail_raster_candidate(l->root)||index||!count||!data||offset>4||count>4-offset){l->error=E_INVALIDARG;return;}
     memcpy(l->constants+offset,data,count*4);l->mask|=((1u<<count)-1)<<offset;
 }
+static void WINAPI graphics_constant(List *l,UINT index,UINT value,UINT offset){constants(l,index,1,&value,offset);}
 static void WINAPI topology(List *l,UINT type){
     if(!graphics_recording(l))return;
     if(type!=4&&(!input_enabled(l->obj.parent)||type!=5)){l->error=E_NOTIMPL;return;}l->topology=type;
@@ -6122,7 +6157,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
     SLOT(dev_vt,26,custom_heap_properties);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
-    SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,bind_graphics_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
+    SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,bind_graphics_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,38,graphics_constant);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
     SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
     SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,74,wait64_at);SLOT(list_vt,146,barrier146);SLOT(list_vt,139,retail_pool_reset_139);
