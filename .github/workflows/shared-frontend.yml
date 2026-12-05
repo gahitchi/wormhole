@@ -32,4 +32,5 @@ jobs:
           "$RUNNER_TEMP/frontend-contract-tests"
       - name: Native crate integration and root regressions
         working-directory: crates/wormhole-vulkan
-        run: cargo +1.85.1 test --locked --release --lib rootsig::
+        run: |
+          cargo +1.85.1 test --locked --release --lib 'rootsig::'
