@@ -2577,15 +2577,15 @@ impl Drop for RetailRaster{
 pub(crate) struct BindlessRetailRaster{
     device:Device,pipeline:vk::Pipeline,
     pub(crate) layout:std::sync::Arc<crate::retail_vk_descriptor::GraphicsHeapLayout>,
-    simple_color:Option<vk::Format>,
+    pub(crate) color_formats:Vec<vk::Format>,
+    pub(crate) depth_format:vk::Format,
+    pub(crate) depth_state:Option<crate::graphics_state::DepthStencil>,
+    pub(crate) samples:u32,
     pub(crate) input_layout:Option<crate::vertex_input::Layout>,
 }
 impl BindlessRetailRaster{
-    /// The Store execution route currently accepts single-color,
-    /// single-sample pipelines, with explicit validated input geometry.
-    /// Depth and additional attachments require separate ownership wiring.
-    pub(crate) fn matches_simple_target(&self,device:&Device,format:vk::Format)->bool{
-        self.device.handle()==device.handle()&&self.simple_color==Some(format)
+    pub(crate) fn belongs_to_device(&self,device:&Device)->bool{
+        self.device.handle()==device.handle()
     }
     /// Modules must be independently translated, lowered and linked; every
     /// compiler descriptor coordinate is checked against the actual layout.
@@ -2655,12 +2655,12 @@ impl BindlessRetailRaster{
         let vs=r.shader(vs)?;let ps=r.shader(ps)?;
         let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
+        let (color,depth_format)=key.formats()?;
+        let mut color_formats=vec![color];
+        for k in extra{color_formats.push(k.formats()?.0);}
         let pipeline=RetailRaster::create_variant_with_input(instance,physical,d,r.cache,layout.pipeline_layout(),&stages,
             key,input_layout.as_ref(),topology,depth,extra,profile)?;
-        let simple_color=if depth.is_none()&&extra.is_empty()&&key.depth_stencil==0&&profile.samples()==1{
-            Some(key.formats()?.0)
-        }else{None};
-        Ok(Self{device:d.clone(),pipeline,layout,simple_color,input_layout})
+        Ok(Self{device:d.clone(),pipeline,layout,color_formats,depth_format,depth_state:depth,samples:profile.samples(),input_layout})
     }
     /// Safety: caller owns and transitions the attachments, validates input
     /// fetches and retains this pipeline and batch through the GPU ticket.

@@ -197,7 +197,7 @@ struct PendingGraphicsHeapDraw{
     _raster:std::sync::Arc<crate::gpu::BindlessRetailRaster>,
     _arguments:GraphicsArgumentSnapshot,
     _inputs:Vec<ArenaPointer>,
-    backing:u64,target:u64,recorded:bool,
+    backing:u64,colors:Vec<u64>,depth:Option<u64>,recorded:bool,
 }
 fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:&[GraphicsPhysicalRow])->Result<usize>{
     if plan.resources.is_empty()||plan.resources.len()>32||plan.resources.len()!=rows.len(){return Err(Error::Invalid);}
@@ -1607,6 +1607,17 @@ impl Store{
         fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
         sampler_fallback:[u32;4],vertices:&[crate::vertex_input::ResourceView],index_view:Option<crate::vertex_input::IndexView>,
         base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
+        self.bindless_graphics_draw_attachments(raster,&[target],None,args,banks,fallbacks,sampler_fallback,
+            vertices,index_view,base_vertex,count,instances,first,first_instance,dynamic)
+    }
+    /// General attachment execution for the split native graphics ABI.
+    /// The immutable PSO defines formats, sample count and active depth state;
+    /// the draw defines ordered attachment IDs, not inferred guest addresses.
+    pub(crate) fn bindless_graphics_draw_attachments(&mut self,raster:&std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+        targets:&[u64],depth:Option<(u64,u32)>,args:GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank],
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],vertices:&[crate::vertex_input::ResourceView],index_view:Option<crate::vertex_input::IndexView>,
+        base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
         use crate::retail_vk_descriptor::{GraphicsView,HeapResolved,HeapSource};
         use crate::vertex_input::{View,Draw,index_bounds};
         use std::sync::Arc;
@@ -1652,11 +1663,33 @@ impl Store{
         }
         let plan=self.graphics_heap_plan(&args,banks)?;
         if !raster.layout.split_compatible(&plan)||fallbacks.len()!=plan.banks.len(){return Err(Error::Invalid);}
-        let t=self.images.get(&target).ok_or(Error::Invalid)?;
-        if !raster.matches_simple_target(&self.device,t.format)||t.dimension!=Plane||t.depth!=1||t.samples!=1||
-            !t.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)||t.microtile||t.typed_backing.is_some()||
-            t.linear_backing.is_some(){return Err(Error::Invalid);}
-        let (image,view,width,height,initialized)=(t.handle,t.view,t.width,t.height,t.initialized);
+        if !raster.belongs_to_device(&self.device)||targets.is_empty()||targets.len()!=raster.color_formats.len()||
+            (raster.depth_format!=vk::Format::UNDEFINED)!=depth.is_some(){return Err(Error::Invalid);}
+        let first_target=self.images.get(&targets[0]).ok_or(Error::Invalid)?;
+        let (width,height)=(first_target.width,first_target.height);
+        let mut attachment_ids=BTreeSet::new();
+        let mut attachment_handles=BTreeSet::new();
+        let mut colors=Vec::with_capacity(targets.len());
+        for (&id,&format) in targets.iter().zip(&raster.color_formats){
+            let t=self.images.get(&id).ok_or(Error::Invalid)?;
+            if !attachment_ids.insert(id)||!attachment_handles.insert(t.handle.as_raw())||
+                t.format!=format||t.width!=width||t.height!=height||t.dimension!=Plane||t.depth!=1||
+                t.samples!=raster.samples||!t.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)||
+                t.microtile||t.typed_backing.is_some()||t.linear_backing.is_some(){return Err(Error::Invalid);}
+            colors.push((t.handle,t.view,t.initialized));
+        }
+        let depth_attachment=if let Some((id,reference))=depth{
+            let z=self.images.get(&id).ok_or(Error::Invalid)?;
+            if !attachment_ids.insert(id)||!attachment_handles.insert(z.handle.as_raw())||
+                z.format!=raster.depth_format||z.width!=width||z.height!=height||z.dimension!=Plane||z.depth!=1||
+                z.samples!=raster.samples||!z.initialized||reference>255||
+                !z.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)||
+                z.microtile||z.typed_backing.is_some()||z.linear_backing.is_some(){return Err(Error::Invalid);}
+            let aspects=Self::depth_aspects(z.format);
+            let stencil=raster.depth_state.is_some_and(|s|s.stencil_test);
+            Some((z.handle,z.view,aspects,stencil.then_some(reference)))
+        }else{None};
+        let color_views:Vec<_>=colors.iter().map(|&(_,view,old)|(view,old)).collect();
         let l=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
         let dynamic=dynamic.map(|s|s.lower(width,height,&l)).transpose().map_err(|_|Error::Invalid)?;
         let mut image_views=BTreeMap::new();
@@ -1672,7 +1705,7 @@ impl Store{
         }
         for key in keys{
             let source=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
-            if source.handle==image{return Err(Error::Invalid);}
+            if attachment_handles.contains(&source.handle.as_raw()){return Err(Error::Invalid);}
             let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,source.format)}.optimal_tiling_features;
             if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
                 (linear&&!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)){return Err(Error::Invalid);}
@@ -1727,22 +1760,31 @@ impl Store{
         let batch=match batch{Ok(b)=>b,Err(e)=>{self.destroy(backing)?;return Err(e);}};
         let mut recorded=false;
         let queued=self.enqueue(|d,cb|{
-            let transition=|from,to|{
-                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+            let transition=|image,aspects,from,to|{
+                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range().aspect_mask(aspects))
                     .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .src_stage_mask(if from==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::ALL_COMMANDS})
                     .src_access_mask(if from==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE})
                     .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
                 unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
             };
-            transition(if initialized{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            recorded=unsafe{raster.record(cb,&batch,&[(view,initialized)],width,height,&buffers,index,count,instances,first,first_instance,None,dynamic)}.is_ok();
-            transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+            for &(image,_,old) in &colors{
+                transition(image,vk::ImageAspectFlags::COLOR,if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            }
+            if let Some((z,_,aspects,_))=depth_attachment{
+                transition(z,aspects,vk::ImageLayout::GENERAL,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+            }
+            recorded=unsafe{raster.record(cb,&batch,&color_views,width,height,&buffers,index,count,instances,first,first_instance,
+                depth_attachment.map(|(_,v,aspects,reference)|(v,aspects.contains(vk::ImageAspectFlags::STENCIL),reference)),dynamic)}.is_ok();
+            if let Some((z,_,aspects,_))=depth_attachment{
+                transition(z,aspects,vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+            }
+            for &(image,_,_) in &colors{transition(image,vk::ImageAspectFlags::COLOR,vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);}
         });
         if let Err(e)=queued{drop(batch);self.destroy(backing)?;return Err(e);}
         // Publish the ownership bundle before waiting. A failed wait cannot
         // drop descriptors, physical table pins or shader argument backing.
-        self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,_inputs:input_pins,backing,target,recorded});
+        self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,_inputs:input_pins,backing,colors:targets.to_vec(),depth:depth.map(|(id,_)|id),recorded});
         self.drain()?;
         if !recorded{return Err(Error::Backend);}
         println!("V07 NATIVE_BINDLESS_DRAW_COMPLETED images={} samplers={}",plan.images.len(),plan.samplers.len());
@@ -2242,12 +2284,14 @@ impl Store{
         self.collect_retired_buffers()?;
         self.draw_samplers.clear();
         if let Some(draw)=self.pending_graphics_heap.take(){
-            let (backing,target,recorded)=(draw.backing,draw.target,draw.recorded);
+            let (backing,colors,recorded)=(draw.backing,draw.colors.clone(),draw.recorded);
             drop(draw);
             self.destroy(backing)?;
             if recorded{
-                let target=self.images.get_mut(&target).ok_or(Error::Backend)?;
-                target.initialized=true;target.retail_drawn=true;
+                for id in colors{
+                    let target=self.images.get_mut(&id).ok_or(Error::Backend)?;
+                    target.initialized=true;target.retail_drawn=true;
+                }
             }
         }
         Ok(())
@@ -4950,7 +4994,7 @@ impl Store{
     }
 
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
-        if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.target==id){return Err(Error::Invalid);}
+        if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.colors.contains(&id)||draw.depth==Some(id)){return Err(Error::Invalid);}
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         if img.retail_views.values().any(|view|std::sync::Arc::strong_count(view)>1){return Err(Error::Invalid);}
         if let Some((pool,offset,size))=img.placement{
@@ -6404,7 +6448,7 @@ void main(){
 }
 "#);
         let vs=crate::shader_reflection::lower_split_vertex_arguments(&vs).unwrap();
-        let ps=compile("fragment",r#"#version 450
+        let ps_source=r#"#version 450
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Words {uint words[];};
@@ -6431,7 +6475,8 @@ void main(){
     float red=(lookup(key)==1u&&lookup(skey)==1u)?textureLod(sampler2D(images[1],samplers[1]),vec2(0.5),0.0).r:0.0;
     color=vec4(red,float(pc.words[7])/255.0,32.0/255.0,alpha);
 }
-"#);
+"#;
+        let ps=compile("fragment",ps_source);
         let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
             let source=s.image_create_with_usage(4,4,28,1,None).expect("sampled render source");
@@ -6514,8 +6559,50 @@ void main(){
             s.bindless_graphics_draw_input(&indexed,target,args,&[bank],&fallback,sampler,&[vv],Some(iv),-1,3,1,0,0,None)?;
             s.image_batch(&[[2,target,readback,0,16,0]])?;
             assert_eq!(s.read(readback,0,64)?,[255,96,32,255].repeat(16));
-            s.placed_destroy(vb)?;s.placed_destroy(ib)?;drop(indexed);
             println!("V07 GRAPHICS_STORE_INDEXED PASS draws=1 pixels=16 arena_inputs=2 bounds_rejected=2");
+            // Combined MRT, 4x MSAA, depth and stencil test on the same
+            // indexed bindless path. No synthetic attachment contents are
+            // substituted during execution. Verify both resolved colors.
+            let mrt_source=ps_source.replace("layout(location=0) out vec4 color;","layout(location=0) out vec4 color;\nlayout(location=1) out vec4 auxiliary;")
+                .replace("color=vec4(red,float(pc.words[7])/255.0,32.0/255.0,alpha);",
+                    "color=vec4(red,float(pc.words[7])/255.0,32.0/255.0,alpha); auxiliary=color.bgra;");
+            let mrt_ps=compile("fragment",&mrt_source);
+            use crate::graphics_state::{DepthStencil,StencilFace,RasterProfile};
+            let face=StencilFace{fail:1,depth_fail:1,pass:1,compare:3};
+            let ds=DepthStencil{depth_test:true,depth_write:true,depth_compare:2,stencil_test:true,
+                front:face,back:face,read_mask:255,write_mask:255};
+            let key0=crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,20)};
+            let key1=crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)};
+            let profile=RasterProfile::decode([4,u32::MAX,0,3,1,1,0,0,0]).unwrap();
+            let mrt=Arc::new(crate::gpu::BindlessRetailRaster::new(&s.instance,s.physical,&s.device,s.cache,&indexed_vs,&mrt_ps,&plan,
+                key0,Some(&spec),Some(ds),&[key1],profile).map_err(|why|{eprintln!("bindless attachment pipeline: {why}");Error::Backend})?);
+            let c0=s.msaa_image_create(4,4,28,9,4,0,None)?;
+            let c1=s.msaa_image_create(4,4,28,9,4,0,None)?;
+            let z=s.msaa_image_create(4,4,20,10,4,0,None)?;
+            let resolve=s.image_create(4,4,28)?;
+            s.retail_depth_clear(z,1.0,7)?;
+            let draw_attachments=|s:&mut Store,targets:&[u64],depth,green|->Result<()>{
+                let args=snapshot(s,green)?;
+                s.bindless_graphics_draw_attachments(&mrt,targets,depth,args,&[bank],&fallback,sampler,&[vv],Some(iv),-1,3,1,0,0,None)
+            };
+            for (targets,depth) in [(vec![c0,c0],Some((z,7))),(vec![c0,target],Some((z,7))),
+                (vec![c0,c1],None),(vec![c0,c1],Some((z,256)))]{
+                assert!(draw_attachments(s,&targets,depth,80).is_err());
+            }
+            draw_attachments(s,&[c0,c1],Some((z,7)),80)?;
+            // Equal depth must fail LESS, even though stencil still passes.
+            draw_attachments(s,&[c0,c1],Some((z,7)),160)?;
+            s.retail_depth_clear(z,1.0,7)?;
+            // Depth would pass; mismatched stencil reference must fail.
+            draw_attachments(s,&[c0,c1],Some((z,8)),240)?;
+            for (id,expected) in [(c0,[255,80,32,255]),(c1,[32,80,255,255])]{
+                s.image_batch(&[[7,resolve,id,0,0,0],[2,resolve,readback,0,16,0]])?;
+                assert_eq!(s.read(readback,0,64)?,expected.repeat(16));
+            }
+            for id in [c0,c1,z,resolve]{s.image_destroy(id)?;}
+            drop(mrt);
+            s.placed_destroy(vb)?;s.placed_destroy(ib)?;drop(indexed);
+            println!("V07 GRAPHICS_STORE_ATTACHMENTS PASS draws=3 pixels=32 colors=2 samples=4 depth=1 stencil=1 negatives=4");
             s.release_graphics_physical_table(st)?;s.release_graphics_physical_table(table)?;
             assert_eq!(s.logical,before);
             drop(raster);
