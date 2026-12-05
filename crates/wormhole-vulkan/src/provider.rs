@@ -249,14 +249,21 @@ fn graphics_record_plan_words(slots:&[crate::containers::GraphicsLogicalSlot],re
     Ok(out)
 }
 pub fn graphics_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
+    graphics_record_plan_impl(id,data,out,false)
+}
+pub fn graphics_raw_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
+    graphics_record_plan_impl(id,data,out,true)
+}
+fn graphics_record_plan_impl(id:u64,data:&[u8],out:&mut [u32;66],raw:bool)->i32{
     status(||{
+        if raw&&std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").ok().as_deref()!=Some("1"){return Err(UNSUPPORTED);}
         if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
         if !(15..=3*1024*1024+12).contains(&data.len()){return Err(INVALID);}
         let parts=crate::programs::request(data).map_err(|_|INVALID)?;
         if parts.iter().any(|p|p.is_empty()||p.len()>1024*1024){return Err(INVALID);}
         let sig=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
         let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&sig).map_err(|_|INVALID)?;
-        let slots=pair.logical_slots(&sig).map_err(|_|INVALID)?;
+        let slots=if raw{pair.raw_capture_slots(&sig)}else{pair.logical_slots(&sig)}.map_err(|_|INVALID)?;
         let physical=pair.shared_resources().map_err(|_|INVALID)?;
         let plan=graphics_record_plan_words(&slots,&physical.resources)?;
         metadata_call(id,|_|Ok(()))?;
@@ -274,6 +281,22 @@ pub fn graphics_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
         let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature).map_err(|_|INVALID)?;
         let (table,_)=buffer_call(id,|s|s.capture_graphics_pair_records(&signature,r.parameter,&pair,&r.records,&r.buffers,true))?;
         *out=table;
+        Ok(())
+    })
+}
+/// Raw observation uses a distinct RPC and coordinate space. The result
+/// cannot be used as a logical-root argument snapshot.
+pub fn graphics_raw_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok())||
+            std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").ok().as_deref()!=Some("1"){return Err(UNSUPPORTED);}
+        let r=graphics_record_request(data)?;
+        let parts=crate::programs::request(r.pair).map_err(|_|INVALID)?;
+        let signature=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
+        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature).map_err(|_|INVALID)?;
+        let (table,_)=buffer_call(id,|s|s.capture_graphics_raw_pair_records(&signature,r.parameter,&pair,&r.records,&r.buffers))?;
+        *out=table;
+        println!("V07 GRAPHICS_RAW_CAPTURE PASS records={} logical_origin=0 runtime_admitted=0",r.records.len());
         Ok(())
     })
 }

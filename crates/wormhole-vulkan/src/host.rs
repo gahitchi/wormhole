@@ -947,6 +947,12 @@ pub fn graphics_pair_preflight(root:&Path,vs:&Path,ps:&Path,vspv:&Path,pspv:&Pat
     let pair=crate::containers::GraphicsPairBindings::parse(&v,&p,&signature)?;
     let shared=pair.shared_resources()?;
     println!("V07 GRAPHICS_PAIR_PHYSICAL PASS slots={}",shared.resources.len());
+    // Separate raw capture feasibility from declared logical resolution.
+    // These are FSSM offsets, not evidence that a live heap contains them.
+    if let Ok(slots)=pair.raw_capture_slots(&signature){
+        let extent=slots.iter().map(|s|s.descriptor+1).max().unwrap_or(0);
+        println!("V07 GRAPHICS_RAW_PLAN PASS records={} extent_slots={} runtime_admitted=0",slots.len(),extent);
+    }
     match pair.logical_slots(&signature){
         Ok(slots)=>println!("V07 GRAPHICS_PAIR_LOGICAL PASS slots={} volatile={}",slots.len(),slots.iter().filter(|s|s.flags&1!=0).count()),
         Err(why)=>{println!("V07 GRAPHICS_PAIR_LOGICAL REJECT {why}");return Err(why.into());}

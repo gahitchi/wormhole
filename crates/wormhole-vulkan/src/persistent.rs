@@ -1455,6 +1455,23 @@ impl Store{
         let sources=self.graphics_record_sources(&plan,&locations,records,buffers)?;
         self.capture_graphics_pair_table(sig,parameter,pair,&sources,execution_snapshot)
     }
+    /// Observe typed raw slots at their FSSM offsets, with independent
+    /// live resource resolution. The result deliberately has NO logical
+    /// root origin, so snapshot_graphics_arguments cannot bind it.
+    /// It is releasable by the normal retirement RPC.
+    pub(crate) fn capture_graphics_raw_pair_records(&mut self,sig:&crate::rootsig::Signature,
+        parameter:usize,pair:&crate::containers::GraphicsPairBindings,
+        records:&BTreeMap<(usize,u32),crate::descriptor::Key>,buffers:&[GraphicsGuestBuffer])
+        ->Result<(u64,u32)>{
+        if parameter!=0{return Err(Error::Invalid);}
+        let plan=pair.shared_resources().map_err(|_|Error::Invalid)?;
+        let locations=pair.raw_capture_slots(sig).map_err(|_|Error::Invalid)?;
+        let sources=self.graphics_record_sources(&plan,&locations,records,buffers)?;
+        let rows=locations.iter().map(|slot|sources.get(&(slot.parameter,slot.descriptor))
+            .copied().map(|source|GraphicsPhysicalRow{byte_offset:slot.byte_offset,source})
+            .ok_or(Error::Invalid)).collect::<Result<Vec<_>>>()?;
+        self.capture_graphics_physical_table(&plan,&rows)
+    }
     /// Materialize a root-backed physical table from resolved logical
     /// descriptor coordinates. Sources must be captured under the caller's
     /// execution-time descriptor synchronization contract. Multiple logical

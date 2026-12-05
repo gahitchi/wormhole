@@ -478,6 +478,39 @@ impl GraphicsPairBindings{
         };
         Ok(GraphicsPhysicalBindings{resources:resources.into_values().collect(),inline})
     }
+    /// Separate physical capture coordinate space. FSSM table offsets
+    /// describe the bytes addressed from the original s8 table pointer;
+    /// they need not equal the serialized logical root offsets. Only the
+    /// bounded single-table, volatile profile can be observed here.
+    /// This does NOT extend the declared root or authorize shader execution.
+    pub(crate) fn raw_capture_slots(&self,sig:&crate::rootsig::Signature)
+        ->Result<Vec<GraphicsLogicalSlot>,String>{
+        use crate::rootsig::Binding;
+        crate::rootsig::retained_root_cost(sig)?;
+        if sig.version!=2||sig.flags&0x800==0||!sig.stage_allowed(1)||!sig.stage_allowed(5)||
+            !sig.static_samplers.is_empty()||sig.parameters.is_empty(){
+            return Err("unsupported physical graphics root profile".into());
+        }
+        let root=&sig.parameters[0];
+        let Binding::Table(ranges)=&root.binding else{return Err("physical graphics table ordinal".into());};
+        if root.visibility!=0||ranges.is_empty()||ranges.iter().any(|r|!matches!(r.kind,0|2)||r.flags!=1)||
+            sig.parameters[1..].iter().any(|p|!matches!(&p.binding,Binding::Constants{..})){
+            return Err("ambiguous physical graphics table base".into());
+        }
+        crate::rootsig::table_spans(ranges)?;
+        let shared=self.shared_resources()?;
+        if shared.resources.is_empty()||shared.resources.len()>32{return Err("physical graphics capture budget".into());}
+        let mut result=Vec::with_capacity(shared.resources.len());
+        for r in shared.resources{
+            if r.byte_offset%32!=0||r.byte_offset>=1024||!matches!(r.class,0|2){
+                return Err("physical graphics record extent".into());
+            }
+            // descriptor is the RAW slot index from the bound table base.
+            // Never use this as a logical descriptor coordinate.
+            result.push(GraphicsLogicalSlot{byte_offset:r.byte_offset,parameter:0,descriptor:r.byte_offset/32,flags:1});
+        }
+        Ok(result)
+    }
     pub(crate) fn sampler_word(&self)->Option<u32>{self.sampler_word}
     pub(crate) fn stage_inline(&self,stage:u32)->Option<(usize,u32)>{
         match stage{1=>self.vertex.inline,5=>self.fragment.inline,_=>None}
@@ -594,6 +627,27 @@ mod tests{
         let Binding::Table(r)=&mut wrong.parameters[0].binding else{unreachable!()};
         r[1].register=3;
         assert!(pair.logical_slots(&wrong).is_err());
+        // The physical capture path must keep physical offset 32 even
+        // when logical register resolution no longer matches the root.
+        let raw=pair.raw_capture_slots(&wrong).unwrap();
+        assert_eq!(raw[1].descriptor,1);
+        assert!(pair.logical_slots(&wrong).is_err());
+        let mut static_root=sig.clone();
+        let Binding::Table(r)=&mut static_root.parameters[0].binding else{unreachable!()};
+        r[0].flags=0;
+        assert!(pair.raw_capture_slots(&static_root).is_err());
+        let mut ambiguous=sig.clone();ambiguous.parameters.push(sig.parameters[0].clone());
+        assert!(pair.raw_capture_slots(&ambiguous).is_err());
+        let wide_users=vec![[3,0,1,7,8],[3,8,1,8,8],[3,24,1,0,8],
+            [0,0,2,500,0x109],[6,0,1,0,11]];
+        let wide_v=PhysicalComputeBindings{users:wide_users.clone(),
+            used:vec![[0x302,24,0,0,0x804]],psv:vec![[2,1,0,0]]};
+        let wide_p=PhysicalComputeBindings{users:wide_users,
+            used:vec![[0x300,0,7,4,0x808],[0x300,8,8,4,0x808],[2,0,500,0,0x10904]],
+            psv:vec![[3,1,7,7],[3,1,8,8],[2,0,500,500]]};
+        let wide=GraphicsPairBindings::from_rows(&wide_v,&wide_p,&sig).unwrap();
+        assert!(wide.logical_slots(&sig).is_err());
+        assert_eq!(wide.raw_capture_slots(&sig).unwrap().iter().map(|s|s.descriptor).collect::<Vec<_>>(),[0,1,3]);
         p.users[1][3]=3;
         assert!(GraphicsPairBindings::from_rows(&v,&p,&sig).is_err());
         let mut pair=pair;

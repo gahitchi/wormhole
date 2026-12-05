@@ -3563,8 +3563,11 @@ static void *retain_graphics_record_range(void *ctx,uint64_t address,uint64_t by
     *out=(WhGraphicsGuestBuffer){r->va,r->id,0,r->desc.Width};return r;
 }
 static void release_graphics_record_range(void *ctx,void *owner){(void)ctx;release(&((Resource *)owner)->obj);}
-HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handle,
-    const uint8_t *vs,size_t nv,const uint8_t *ps,size_t np,WhGuestGraphicsCapture *out){
+static HRESULT wh_guest_graphics_capture_impl(Device *d,Root *root,Heap *heap,uint64_t handle,
+    const uint8_t *vs,size_t nv,const uint8_t *ps,size_t np,WhGuestGraphicsCapture *out,
+    const uint64_t *bound_tables,int raw){
+    const char *observe=getenv("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE");
+    if(raw&&(!observe||strcmp(observe,"1")||!bound_tables))return E_NOTIMPL;
     const char *enabled=getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
     if(!enabled||strcmp(enabled,"1")||!d||!d->input_assembly||!out||out->table||out->device||out->ranges.count)return E_NOTIMPL;
     if(!child(root?&root->obj:NULL,d,ROOT)||!child(heap?&heap->obj:NULL,d,HEAP)||
@@ -3576,13 +3579,14 @@ HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handl
     uint8_t *pair=malloc(pair_bytes);if(!pair)return E_OUTOFMEMORY;
     uint8_t reply[WH_GRAPHICS_RECORD_PLAN_BYTES];WhGraphicsRecordPlan plan;
     if(!wh_graphics_record_plan_request(root->bytes,root->len,vs,nv,ps,np,pair,pair_bytes)){free(pair);return E_INVALIDARG;}
-    HRESULT hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RECORD_PLAN_RPC,pair,pair_bytes,reply,sizeof(reply)));free(pair);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,raw?WH_GRAPHICS_RAW_PLAN_RPC:WH_GRAPHICS_RECORD_PLAN_RPC,pair,pair_bytes,reply,sizeof(reply)));free(pair);
     if(FAILED(hr))return hr;
     if(!wh_graphics_record_plan_decode(reply,sizeof(reply),&plan))return E_FAIL;
     unsigned kinds[32],types[32];
     int params=wh_raster_root_recording_profile(root,kinds,NULL,NULL,types,1);
     if(params<0||plan.parameter>=(unsigned)params||kinds[plan.parameter]!=0||
-       types[plan.parameter]!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)return E_INVALIDARG;
+       types[plan.parameter]!=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV||
+       (bound_tables&&bound_tables[plan.parameter]!=handle))return E_INVALIDARG;
     WhGraphicsRecord records[32];
     uint64_t first=(handle-heap->base)/WH_DESCRIPTOR_STRIDE;
     if(first>=heap->desc.NumDescriptors)return E_INVALIDARG;
@@ -3599,12 +3603,25 @@ HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handl
     else{
         size_t n=wh_graphics_record_wire(plan.parameter,root->bytes,root->len,vs,nv,ps,np,records,count,
             pending.ranges.ranges,pending.ranges.count,wire,capacity);
-        uint8_t id[8]={0};hr=n?status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RECORD_CAPTURE_RPC,wire,n,id,sizeof(id))):E_INVALIDARG;
+        uint8_t id[8]={0};hr=n?status(wh_rpc_call(&d->rpc,raw?WH_GRAPHICS_RAW_CAPTURE_RPC:WH_GRAPHICS_RECORD_CAPTURE_RPC,wire,n,id,sizeof(id))):E_INVALIDARG;
         free(wire);
         if(SUCCEEDED(hr)){pending.table=wh_get64(id);if(!pending.table)hr=E_FAIL;}
     }
     if(FAILED(hr)){wh_graphics_record_ranges_release(&pending.ranges,d,release_graphics_record_range);return hr;}
     addref(&d->obj);pending.device=d;*out=pending;return S_OK;
+}
+HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handle,
+    const uint8_t *vs,size_t nv,const uint8_t *ps,size_t np,WhGuestGraphicsCapture *out){
+    return wh_guest_graphics_capture_impl(d,root,heap,handle,vs,nv,ps,np,out,NULL,0);
+}
+/* Raw observation uses the recorded table binding, not a caller-provided
+ * address. Must be called under the list's execution synchronization
+ * contract; never issue a draw with the returned observation table. */
+HRESULT wh_guest_graphics_raw_observe(List *l,const uint8_t *vs,size_t nv,
+    const uint8_t *ps,size_t np,WhGuestGraphicsCapture *out){
+    if(!l||!l->root||!l->bound_heaps[0]||!l->graphics_tables[0])return E_INVALIDARG;
+    return wh_guest_graphics_capture_impl(l->obj.parent,l->root,l->bound_heaps[0],
+        l->graphics_tables[0],vs,nv,ps,np,out,l->graphics_tables,1);
 }
 /* Whole directly indexed sampler heap snapshot. The caller must retain
  * root/heap identity and independently qualify all shader indices before

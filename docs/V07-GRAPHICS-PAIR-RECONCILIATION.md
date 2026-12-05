@@ -83,3 +83,22 @@ with spirv-val. Opt-in normalization must be enabled for the reduced
 profiles. This is not a GPU execution admission decision: address masks,
 index bounds, sampler semantics and live bound root/heap state must still
 be established. The 17 previously unmatched root signatures remain open.
+
+## Physical table capture versus declared root
+
+The shared root of the 21-pair corpus declares two records, while some
+FSSM layouts consume three or four records, including a CBV at physical
+slot 3 that names a register declared at logical slot 1. Treating the two
+coordinate spaces as interchangeable is not justified. A separate raw
+observation plan derives offsets directly from corroborated original
+FSSM records, requires a unique volatile root table at parameter 0, and
+validates all raw records against actual retained resources and registered
+buffer extents. Private RPCs 120/121 use the distinct physical coordinate
+space, enabled only by WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE=1 in addition
+to the existing recording gates. The guest helper uses the recorded
+list heap and handle; it does not accept an arbitrary caller table base.
+The resulting native table deliberately has no logical root origin and
+cannot enter the existing argument snapshot/draw path. This is a safe
+relocation candidate, not evidence of live descriptor population; the
+actual title execution path still must invoke the capture and establish
+pointer/index semantics. Existing strict logical RPCs are unchanged.
