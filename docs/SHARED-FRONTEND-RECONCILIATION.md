@@ -1,0 +1,49 @@
+# Shared frontend reconciliation — 2026-12-05
+
+Base: 477133fe428410ab680b92a10b2080a9869c8b8a. This branch retains the entire
+native Vulkan implementation and existing integration tools. The prior
+integration/native-vulkan-rtx4050-v07 head is an ancestor (503 commits behind).
+The base native CPU/provider check succeeded. No new hardware run or retail
+draw admission is claimed.
+
+The TuxBox upstream repository currently returns HTTP 451. This is a blocker
+to direct upstream source review and merging. Do not fetch alternative copies
+to evade the restriction, publish restricted material, or infer licensing
+clearance from the historical Apache notice. Source-level reuse requires
+authorized inputs and provenance review. This branch adds independent tooling
+only; no TuxBox source is acquired or imported.
+
+## Ownership of shared contracts
+
+| Contract | Existing Wormhole boundary | Consolidation action |
+| --- | --- | --- |
+| Launch, platform services, CPU execution | integration/tuxbox, integration/wine, native bundle supervisor | Preserve independently qualified reference; select backend explicitly. |
+| XMem backing, leases, write tracking | guest/xmem-backing.c, heap_bridge.rs, production_overlay.py | Reuse existing verified memory contract; preserve provider identity. |
+| XG texture interpretation | crates/wormhole-vulkan/vendor/tuxbox-xg-layout, xg.rs | Existing reuse; do not reimplement format and layout semantics without evidence. |
+| Xbox device ABI, descriptors, command semantics | guest/xbox-native-provider.c, rootsig.rs, retail_descriptor.rs | Compare named exports and ordinals first; verify signatures and slots separately; then extract shared semantic contracts. |
+| RDNA2 decode and shader metadata | compile_rdna2.py, compile_fspx.py, shader_reflection.rs | Retain verified compiler interface; do not duplicate decoding solely for Vulkan. |
+| Native execution | persistent.rs, commands.rs, gpu.rs, memory.rs, texture.rs | Retain native Vulkan execution, lifetime and performance work. |
+
+Existing source and binary audits are the baseline, not a declaration of full
+compatibility. Never route individual calls between incompatible backend
+objects, mix descriptor/cache namespaces, or replace a working provider in place.
+
+## First implemented gate
+
+Run the offline comparison on two independently authorized provider DLLs:
+    python3 tools/native-vulkan/reconcile_backend_exports.py --reference /path/to/reference.dll --native /path/to/native.dll
+
+It reuses the bounded PE parser already in Wormhole, reports common exports,
+missing names, ordinal conflicts, aliases and forwarder presence. Exit 1
+indicates a static reconciliation blocker, not a failed GPU test. Exit 0
+does not establish ABI equivalence. No file is written; output may be kept
+privately. The comparison does not retrieve sources or load DLLs.
+
+Synthetic regression:
+    python3 -m unittest discover -s tools/native-vulkan -p test_reconcile_backend_exports.py
+
+Next gates: authorized reference provenance; signature/vtable/ownership
+comparison; shared semantic abstraction with independent negative controls;
+matched reference/native synthetic readback; physical qualification on the
+target RTX 4050. Keep raw title data and private receipts outside Git.
+No fallback or new runtime admission is enabled by this change.
