@@ -2038,11 +2038,15 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     char captured[1200]={0};
     if(child(r?&r->obj:NULL,d,ROOT))wh_capture_raster(r,p,"graphics_constructor",captured,sizeof(captured));
     int retail_raster=child(r?&r->obj:NULL,d,ROOT)&&wh_retail_raster_candidate(r);
-    /* Capture-only route: serialize the same normalized state as opcode
-       112, but never send it to the host or return a live pipeline. */
-    int capture_only=!retail_raster&&captured[0]&&child(r?&r->obj:NULL,d,ROOT)&&
-        getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING")&&
+    /* Evidence capture has its own 128-request budget. Never make that
+       budget a prerequisite for the explicitly enabled observation path.
+       Every observation PSO still requires an independent host raw plan. */
+    const char *observe_env=getenv("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE");
+    const char *record_env=getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
+    int raw_observe=observe_env&&!strcmp(observe_env,"1")&&record_env&&!strcmp(record_env,"1");
+    int eligible=!retail_raster&&child(r?&r->obj:NULL,d,ROOT)&&record_env&&
         wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0;
+    int capture_only=wh_graphics_capture_route(retail_raster,eligible,captured[0]!=0,raw_observe);
     if(captured[0]){
         char route[256];
         int len=snprintf(route,sizeof(route),"{\"ordinary\":%u,\"capture_only\":%u,\"bindless_recording\":%u,\"input_assembly\":%u,\"metadata_only\":%u}\n",
@@ -2151,8 +2155,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     }
     if(capture_only){
         if(!profile)fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE unavailable normalized_profile=0\n");
-        const char *observe=getenv("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE");
-        if(!profile||!observe||strcmp(observe,"1")){
+        if(!profile||!raw_observe){
             free(o->input);free(o);free(packet);
             return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
         }
@@ -2163,10 +2166,15 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
         hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RAW_PLAN_RPC,b+header-12,12+r->len+v+f,
             plan_wire,sizeof(plan_wire)));
         if(SUCCEEDED(hr)&&(!wh_graphics_record_plan_decode(plan_wire,sizeof(plan_wire),&raw_plan)||raw_plan.parameter!=0))hr=E_INVALIDARG;
-        if(FAILED(hr)){free(o->input);free(o);free(packet);return hr;}
+        if(FAILED(hr)){
+            fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=physical_plan hr=%08lx\n",(unsigned long)(uint32_t)hr);
+            free(o->input);free(o);free(packet);return hr;
+        }
         LONG64 charge=(LONG64)(v+f);
         if(InterlockedAdd64(&raw_pair_bytes,charge)>WH_RAW_PAIR_BUDGET){
-            InterlockedAdd64(&raw_pair_bytes,-charge);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
+            InterlockedAdd64(&raw_pair_bytes,-charge);
+            fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=retained_pair_budget\n");
+            free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
         }
         o->raw_pair=malloc(v+f);
         if(!o->raw_pair){InterlockedAdd64(&raw_pair_bytes,-charge);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;}

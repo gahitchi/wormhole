@@ -24,6 +24,16 @@ static void test_ranges(void){
 }
 int main(void){
     test_ranges();
+    /* Exhaust evidence budget: qualified diagnostic routes must persist
+       but ordinary execution and unsupported root profiles stay separate. */
+    for(unsigned i=0;i<16384;i++){
+        int captured=i<128;
+        assert(wh_graphics_capture_route(0,1,captured,1));
+        assert(wh_graphics_capture_route(0,1,captured,0)==captured);
+        assert(!wh_graphics_capture_route(1,1,captured,1));
+        assert(!wh_graphics_capture_route(0,0,captured,1));
+    }
+    puts("V07 GUEST_RAW_OBSERVATION_ROUTE PASS requests=16384 capture_limit=128");
     WhInputDraw observation={.image=1,.count=3,.instances=1};
     uint8_t draw_wire[WH_INPUT_DRAW_MAX]={0};
     assert(wh_ia_draw_valid(&observation,1,0));

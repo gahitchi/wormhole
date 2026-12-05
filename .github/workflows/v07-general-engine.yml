@@ -75,6 +75,7 @@ jobs:
           grep -Fx "V07 GUEST_GRAPHICS_RECORD_RANGES PASS dedup=1 rollback=1 malformed=1 missing=1" /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_GRAPHICS_SAMPLER_WIRE PASS slots=2 stride=16 padding_reject=1" /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_RAW_OBSERVATION_WIRE PASS no_pipeline=1 no_draw_wire=1" /tmp/wh-graphics-record-wire.log
+          grep -Fx "V07 GUEST_RAW_OBSERVATION_ROUTE PASS requests=16384 capture_limit=128" /tmp/wh-graphics-record-wire.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
