@@ -34,3 +34,9 @@ This path is not a guest draw admission route. The recorded title corpus still
 has unresolved original SGPR semantics, sampler index bounds and missing root
 sources; no private shader values are invented and no production game draw is
 claimed. External XMem coherency and physical title qualification remain open.
+
+The original compiler's `--pc-tail-ubo` declares four separate packed DWORD
+members rather than a single vector. The argument inventory handles both
+layouts, verifies all member offsets, and exercises the flat form in the
+native vertex GPU control. This closes a structural incompatibility with the
+pinned translator, without making claims about the semantic SGPR map.

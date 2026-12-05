@@ -3030,11 +3030,11 @@ fn qualify_graphics_heap_mode(instance:&Instance,physical:vk::PhysicalDevice,d:&
     }
     let vs=compile("vertex",if split{br#"#version 450
 layout(push_constant,std430) uniform Words {uint words[32];} vpc;
-layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} vtail;
+layout(set=1,binding=0,std140) uniform Tail {uint lo;uint hi;uint codeLo;uint codeHi;} vtail;
 layout(location=0) flat out float alpha;
 void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);
-alpha=float(vpc.words[0]+vtail.words.x)/255.0;}
+alpha=float(vpc.words[0]+vtail.lo)/255.0;}
 "#}else{br#"#version 450
 void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}

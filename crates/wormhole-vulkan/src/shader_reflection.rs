@@ -201,7 +201,9 @@ pub(crate) fn lower_graphics_sampled_banks(words:&[u32],model:u32)->Result<(Vec<
 }
 
 /// Conservative argument access inventory for the original compiler ABI:
-/// push { uint[32] } and optional set 1 binding 0 tail { uvec4 }.
+/// push { uint[32] } and optional set 1 binding 0 tail of four DWORDs:
+/// the pinned translator emits four individual scalar members; equivalent
+/// tightly packed vector/array controls are also supported.
 /// Run on independently validated, pre-split SPIR-V. This proves potential
 /// argument reads, not which original Xbox register or resource they mean.
 /// Direct constant-index chains are narrowed; dynamic indexing and pointer
@@ -244,7 +246,8 @@ pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsAr
     }
     let literal=|id:u32|constants.get(&id).filter(|(ty,_)|ints.contains(ty)).map(|(_,v)|*v);
     // Each pointer is a contiguous range in the 36-word original ABI.
-    // depth 0 = block, 1 = array/vector, 2 = scalar.
+    // depth 0 = single-member block, 1 = array/vector, 2 = scalar,
+    // 3 = flat block with individually addressed DWORD members.
     #[derive(Clone,Copy)]
     struct Region{first:u32,count:u32,depth:u32}
     impl Region{fn mask(self)->u64{((1u64<<self.count)-1)<<self.first}}
@@ -256,15 +259,22 @@ pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsAr
         if is_push{push_count+=1;}
         let &(actual,block)=ptrs.get(&ptr).ok_or("missing argument block pointer")?;
         let members=structs.get(&block).ok_or("missing argument block structure")?;
-        if actual!=storage||!blocks.contains(&block)||members.len()!=1||offsets.get(&(block,0))!=Some(&0){
+        if actual!=storage||!blocks.contains(&block)||offsets.get(&(block,0))!=Some(&0)||
+            offsets.keys().filter(|(b,_)|*b==block).count()!=members.len(){
             return Err("unsupported graphics argument block layout".into());
         }
-        let count=if is_push{32}else{4};let ty=members[0];
-        let packed_array=arrays.get(&ty).is_some_and(|(element,length)|
-            ints.contains(element)&&literal(*length)==Some(count)&&strides.get(&ty)==Some(&4));
-        let packed_tail=!is_push&&vectors.get(&ty).is_some_and(|(element,width)|ints.contains(element)&&*width==4);
-        if !packed_array&&!packed_tail{return Err("unsupported graphics argument word layout".into());}
-        regions.insert(var,Region{first:if is_push{0}else{32},count,depth:0});
+        let count=if is_push{32}else{4};
+        let flat_tail=!is_push&&members.len()==4&&members.iter().enumerate().all(|(i,ty)|
+            ints.contains(ty)&&offsets.get(&(block,i as u32))==Some(&(4*i as u32)));
+        if !flat_tail{
+            if members.len()!=1{return Err("unsupported graphics argument word layout".into());}
+            let ty=members[0];
+            let packed_array=arrays.get(&ty).is_some_and(|(element,length)|
+                ints.contains(element)&&literal(*length)==Some(count)&&strides.get(&ty)==Some(&4));
+            let packed_tail=!is_push&&vectors.get(&ty).is_some_and(|(element,width)|ints.contains(element)&&*width==4);
+            if !packed_array&&!packed_tail{return Err("unsupported graphics argument word layout".into());}
+        }
+        regions.insert(var,Region{first:if is_push{0}else{32},count,depth:if flat_tail{3}else{0}});
     }
     if push_count>1||(push_count==1)!=inv.push_constants||tail.is_some_and(|(v,_)|!regions.contains_key(v)){
         return Err("missing or ambiguous graphics argument variables".into());
@@ -281,7 +291,7 @@ pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsAr
                 for &index in &a[4..]{
                     match (r.depth,literal(index)){
                         (0,Some(0))=>r.depth=1,
-                        (1,Some(k)) if k<r.count=>{r.first+=k;r.count=1;r.depth=2;},
+                        (1|3,Some(k)) if k<r.count=>{r.first+=k;r.count=1;r.depth=2;},
                         _=>{exact=false;break;},
                     }
                 }
@@ -461,6 +471,25 @@ mod tests{
         let mut bad=w.clone();op(&mut bad,72,&[7,0,35,4]);assert!(graphics_argument_reads(&bad,4).is_err());
         let mut alias=w.clone();op(&mut alias,59,&[13,16,2]);op(&mut alias,71,&[16,34,1]);op(&mut alias,71,&[16,33,0]);
         assert!(graphics_argument_reads(&alias,4).is_err());
+    }
+    #[test]fn graphics_argument_inventory_translator_flat_tail(){
+        // The pinned translator uses OpTypeStruct %uint %uint %uint %uint
+        // and a one-index AccessChain into the tail UBO, not a uvec4.
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[4,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,21,&[1,32,0]);op(&mut w,43,&[1,2,0]);op(&mut w,43,&[1,3,3]);
+        op(&mut w,30,&[12,1,1,1,1]);op(&mut w,71,&[12,2]);
+        for i in 0..4{op(&mut w,72,&[12,i,35,4*i]);}
+        op(&mut w,32,&[13,2,12]);op(&mut w,32,&[14,2,1]);op(&mut w,59,&[13,15,2]);
+        op(&mut w,71,&[15,34,1]);op(&mut w,71,&[15,33,0]);
+        op(&mut w,54,&[80,90,0,81]);
+        op(&mut w,65,&[14,22,15,2]);op(&mut w,61,&[1,23,22]);
+        op(&mut w,65,&[14,24,15,3]);op(&mut w,61,&[1,25,24]);op(&mut w,56,&[]);
+        assert_eq!(graphics_argument_reads(&w,4).unwrap(),GraphicsArgumentReads{mask:(1u64<<32)|(1u64<<35),conservative:false});
+        let mut bad=w.clone();let mut i=5;
+        while i<bad.len(){let n=(bad[i]>>16) as usize;
+            if bad[i]&65535==72&&n==5&&bad[i+1]==12&&bad[i+2]==2{bad[i+4]=16;break;}i+=n;}
+        assert!(graphics_argument_reads(&bad,4).is_err());
     }
     #[test]fn lower_shared_sampled_arrays_to_stable_typed_banks(){
         let mut w=vec![0x07230203,0x00010500,0,100,0];
