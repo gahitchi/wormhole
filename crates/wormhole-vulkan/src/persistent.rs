@@ -120,6 +120,18 @@ mod placement_index_tests{
 // inventory is also the retention count; no separate counter can drift.
 struct ImageHeap{memory:vk::DeviceMemory,ty:u32,heap:usize,bytes:u64,open:bool,ranges:BTreeMap<u64,(u64,u64)>}
 struct Placed{heap:u64,offset:u64,size:u64,reserved:u64,pin:std::sync::Arc<()>}
+/// A retained translation into the existing compiler's bounded GPU aperture.
+/// Guest addresses never enter this structure.
+struct ArenaPointer{base:u64,offset:u32,bytes:u64,_pin:std::sync::Arc<()>}
+fn checked_aperture_offset(heap_offset:u64,placed_offset:u64,resource_size:u64,
+    offset:u64,bytes:u64,capacity:u64,alignment:u64)->Result<u32>{
+    if bytes==0||!alignment.is_power_of_two()||
+        offset.checked_add(bytes).is_none_or(|end|end>resource_size){return Err(Error::Invalid);}
+    let start=heap_offset.checked_add(placed_offset).and_then(|v|v.checked_add(offset)).ok_or(Error::Invalid)?;
+    let end=start.checked_add(bytes).ok_or(Error::Invalid)?;
+    if start==0||start%alignment!=0||end>capacity||end>u64::from(u32::MAX)+1{return Err(Error::Invalid);}
+    u32::try_from(start).map_err(|_|Error::Invalid)
+}
 const PLACEMENT_ALIGN:u64=65536;
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum ImageDimension { Line { mips:u32 }, Plane, MipPlane { mips:u32 }, Volume }
@@ -1243,11 +1255,21 @@ impl Store{
         self.placed.remove(&id);
         self.release_heap_if_unused(heap)
     }
-    fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
+    fn resolve_arena_pointer(&self,id:u64,offset:u64,size:u64,alignment:u64)->Result<ArenaPointer>{
+        if !self.bda{return Err(Error::Invalid);}
         let p=self.placed.get(&id).ok_or(Error::Invalid)?;
         let b=self.live.get(&p.heap).filter(|b|b.arena_slot.is_some()).ok_or(Error::Invalid)?;
-        if size==0||offset.checked_add(size).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
-        b.offset.checked_add(p.offset).and_then(|v|v.checked_add(offset)).filter(|&v|v>0&&v<u32::MAX as u64).ok_or(Error::Invalid)
+        let arena=self.arena.as_ref().ok_or(Error::Invalid)?;
+        if b.handle!=arena.backing.handle||arena.backing.address==0||
+            p.offset.checked_add(p.size).is_none_or(|end|end>b.size){return Err(Error::Invalid);}
+        let relocated=checked_aperture_offset(b.offset,p.offset,p.size,offset,size,arena.backing.size,alignment)?;
+        if arena.backing.address.checked_add(u64::from(relocated)).and_then(|v|v.checked_add(size-1)).is_none(){
+            return Err(Error::Invalid);
+        }
+        Ok(ArenaPointer{base:arena.backing.address,offset:relocated,bytes:size,_pin:std::sync::Arc::clone(&p.pin)})
+    }
+    fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
+        Ok(u64::from(self.resolve_arena_pointer(id,offset,size,1)?.offset))
     }
     /// Immutable snapshot of one raw UAV. Allocate only the descriptor bytes;
     /// materialize them after whole-batch preflight, in the consuming command
@@ -3805,12 +3827,11 @@ impl Store{
             }else{
                 let a=args[i];if a[3]!=0||args[i+1][1..4]!=[0;3]{return Err(Error::Invalid);}
                 if self.table_snapshots.contains_key(&a[1]){return Err(Error::Invalid);}
-                let p=self.placed.get(&a[1]).ok_or(Error::Invalid)?;
-                let b=self.live.get(&p.heap).filter(|b|b.arena_slot.is_some()).ok_or(Error::Invalid)?;
                 let align=if kind==2{256}else{4};let minimum=if kind==2{256}else{4};
-                if a[2]%align!=0||a[2].checked_add(minimum).ok_or(Error::Invalid)?>p.size{return Err(Error::Invalid);}
-                let va=b.offset.checked_add(p.offset).and_then(|v|v.checked_add(a[2])).filter(|&v|v>0&&v<u32::MAX as u64).ok_or(Error::Invalid)?;
-                push[i*4..i*4+8].copy_from_slice(&va.to_le_bytes());
+                if a[2]%align!=0{return Err(Error::Invalid);}
+                let pointer=self.resolve_arena_pointer(a[1],a[2],minimum,align)?;
+                if pointer.base!=arena.backing.address||pointer.bytes!=minimum{return Err(Error::Invalid);}
+                push[i*4..i*4+8].copy_from_slice(&u64::from(pointer.offset).to_le_bytes());
             }
         }
         for (i,a) in args.iter().enumerate(){if a[0]!=43||a[4..].iter().any(|&v|v!=0)||(!used[i]&&a[1..4]!=[0;3]){return Err(Error::Invalid);}}
@@ -5669,5 +5690,21 @@ mod native_graphics_heap_controls{
                 .map_err(|why|{eprintln!("graphics heap native control: {why}");super::Error::Backend})
         }).unwrap();
         context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod aperture_pointer_tests{
+    use super::*;
+    #[test]fn checked_aperture_whole_interval(){
+        assert_eq!(checked_aperture_offset(65536,65536,1024,256,256,262144,256).unwrap(),131328);
+        assert!(checked_aperture_offset(65536,65536,1024,768,257,262144,256).is_err());
+        assert!(checked_aperture_offset(65536,65536,1024,1,4,262144,4).is_err());
+        assert!(checked_aperture_offset(65536,65536,1024,0,4,131074,4).is_err());
+        assert!(checked_aperture_offset(u64::MAX,1,1024,0,4,u64::MAX,4).is_err());
+        assert!(checked_aperture_offset(0,0,1024,0,4,262144,4).is_err());
+        assert!(checked_aperture_offset(65536,0,1024,0,0,262144,4).is_err());
+        assert!(checked_aperture_offset(65536,0,1024,0,4,262144,3).is_err());
+        assert!(checked_aperture_offset(u64::from(u32::MAX)-3,0,8,0,8,u64::MAX,4).is_err());
     }
 }
