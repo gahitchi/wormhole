@@ -390,6 +390,55 @@ impl GraphicsPhysicalBindings{
         Ok(Self{resources,inline})
     }
 }
+/// A shared physical table is only established when both original stages
+/// carry identical complete user-data records. Retain the independently
+/// corroborated consumed slots; unused user rows are not resource bindings.
+pub(crate) struct GraphicsPairBindings{
+    vertex:GraphicsPhysicalBindings,fragment:GraphicsPhysicalBindings,
+}
+impl GraphicsPairBindings{
+    pub(crate) fn parse(vs:&[u8],ps:&[u8],sig:&crate::rootsig::Signature)->Result<Self,String>{
+        let v=PhysicalComputeBindings::parse_stage(vs,1,4)?;
+        let p=PhysicalComputeBindings::parse_stage(ps,0,5)?;
+        Self::from_rows(&v,&p,sig)
+    }
+    fn from_rows(v:&PhysicalComputeBindings,p:&PhysicalComputeBindings,sig:&crate::rootsig::Signature)->Result<Self,String>{
+        if v.users!=p.users{return Err("graphics stage user-data layouts differ".into());}
+        let pair=Self{vertex:GraphicsPhysicalBindings::from_rows(v,sig,1)?,
+            fragment:GraphicsPhysicalBindings::from_rows(p,sig,5)?};
+        pair.shared_resources()?;
+        Ok(pair)
+    }
+    pub(crate) fn shared_resources(&self)->Result<GraphicsPhysicalBindings,String>{
+        let mut resources=std::collections::BTreeMap::new();
+        for r in self.vertex.resources.iter().chain(&self.fragment.resources){
+            if let Some(old)=resources.insert(r.byte_offset,*r){
+                if old!=*r{return Err("conflicting graphics stage physical slot".into());}
+            }
+        }
+        let inline=match (self.vertex.inline,self.fragment.inline){
+            (Some(a),Some(b)) if a!=b=>return Err("conflicting graphics stage inline constants".into()),
+            (a,b)=>a.or(b),
+        };
+        Ok(GraphicsPhysicalBindings{resources:resources.into_values().collect(),inline})
+    }
+    /// Both stages must independently resolve visibility and register
+    /// identity; matching physical records alone do not prove root mapping.
+    pub(crate) fn logical_slots(&self,sig:&crate::rootsig::Signature)->Result<Vec<GraphicsLogicalSlot>,String>{
+        self.shared_resources()?;
+        let mut by_offset=std::collections::BTreeMap::new();
+        let mut by_logical=std::collections::BTreeMap::new();
+        for slot in self.vertex.logical_slots(sig,1)?.into_iter().chain(self.fragment.logical_slots(sig,5)?){
+            if let Some(old)=by_offset.insert(slot.byte_offset,slot){
+                if old!=slot{return Err("conflicting graphics stage logical slot".into());}
+            }
+            if let Some(old)=by_logical.insert((slot.parameter,slot.descriptor),slot.byte_offset){
+                if old!=slot.byte_offset{return Err("aliased graphics pair logical slot".into());}
+            }
+        }
+        Ok(by_offset.into_values().collect())
+    }
+}
 pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
     if data.starts_with(b"DXBC"){validate_dxbc(data)}else{Ok(())}
 }
@@ -432,6 +481,33 @@ mod tests{
         m.used[0][4]=0x10408;assert!(!m.corroborates(0,1,10,0));
     }
     // Structural wire regression, not shader execution or a title fixture.
+    #[test]fn graphics_pair_shared_layout(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature};
+        let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![
+                Range{kind:0,count:1,register:2,space:1,flags:1,offset:u32::MAX},
+                Range{kind:2,count:1,register:0,space:1,flags:1,offset:u32::MAX}])},
+            Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:2}}]};
+        let users=vec![[3,0,1,2,8],[3,8,1,0,8],[0,0,2,500,0x109],[6,0,1,0,11]];
+        let v=PhysicalComputeBindings{users:users.clone(),used:vec![[0x302,8,0,0,0x804]],psv:vec![[2,1,0,0]]};
+        let mut p=PhysicalComputeBindings{users,used:vec![[0x300,0,2,4,0x808],[2,0,500,0,0x10904]],
+            psv:vec![[3,1,2,2],[2,0,500,500]]};
+        let pair=GraphicsPairBindings::from_rows(&v,&p,&sig).unwrap();
+        assert_eq!(pair.shared_resources().unwrap().resources.len(),2);
+        assert_eq!(pair.shared_resources().unwrap().inline,Some((1,2)));
+        assert_eq!(pair.logical_slots(&sig).unwrap(),[
+            GraphicsLogicalSlot{byte_offset:0,parameter:0,descriptor:0,flags:1},
+            GraphicsLogicalSlot{byte_offset:32,parameter:0,descriptor:1,flags:1}]);
+        let mut wrong=sig.clone();
+        let Binding::Table(r)=&mut wrong.parameters[0].binding else{unreachable!()};
+        r[1].register=3;
+        assert!(pair.logical_slots(&wrong).is_err());
+        p.users[1][3]=3;
+        assert!(GraphicsPairBindings::from_rows(&v,&p,&sig).is_err());
+        let mut pair=pair;
+        pair.fragment.resources[0].byte_offset=32;
+        assert!(pair.shared_resources().is_err());
+    }
     #[test]fn graphics_logical_slot_reconciliation(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};
         let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![

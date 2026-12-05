@@ -1319,6 +1319,23 @@ impl Store{
         let locations=plan.logical_slots(sig,stage).map_err(|why|{
             eprintln!("V07 GRAPHICS_ROOT_TABLE_REJECT {why}");Error::Invalid
         })?;
+        self.capture_graphics_resolved_table(parameter,plan,&locations,slots,execution_snapshot)
+    }
+    /// Materialize one shared resource table only after both shader stages
+    /// independently resolve the logical slots. The original pair parser
+    /// checks full physical user-data layout equality before this path.
+    pub(crate) fn capture_graphics_pair_table(&mut self,sig:&crate::rootsig::Signature,parameter:usize,
+        pair:&crate::containers::GraphicsPairBindings,slots:&BTreeMap<(usize,u32),GraphicsPhysicalSource>,
+        execution_snapshot:bool)->Result<(u64,u32)>{
+        let plan=pair.shared_resources().map_err(|_|Error::Invalid)?;
+        let locations=pair.logical_slots(sig).map_err(|why|{
+            eprintln!("V07 GRAPHICS_PAIR_TABLE_REJECT {why}");Error::Invalid
+        })?;
+        self.capture_graphics_resolved_table(parameter,&plan,&locations,slots,execution_snapshot)
+    }
+    fn capture_graphics_resolved_table(&mut self,parameter:usize,plan:&crate::containers::GraphicsPhysicalBindings,
+        locations:&[crate::containers::GraphicsLogicalSlot],slots:&BTreeMap<(usize,u32),GraphicsPhysicalSource>,
+        execution_snapshot:bool)->Result<(u64,u32)>{
         if locations.len()!=slots.len(){return Err(Error::Invalid);}
         let mut rows=Vec::with_capacity(locations.len());
         for slot in locations{
