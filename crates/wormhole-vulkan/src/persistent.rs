@@ -3,7 +3,7 @@
 //! The buffer API is independent of the batch-local V04 fixture handles.
 use ash::{vk,Device,Instance};
 use ash::vk::Handle;
-use std::collections::{BTreeMap,VecDeque};
+use std::collections::{BTreeMap,BTreeSet,VecDeque};
 pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
 const MIB:u64=1024*1024;
@@ -169,13 +169,31 @@ struct GraphicsPhysicalTable{
     _buffers:Vec<ArenaPointer>,
     _images:Vec<std::sync::Arc<RegisteredView>>,
     _samplers:Vec<crate::retail_compute::NativeSampler>,
+    image_keys:BTreeSet<crate::descriptor::Key>,
+    sampler_keys:BTreeSet<[u32;4]>,
     sampler_table:bool,
 }
 /// Immutable payload plus placement holds. Releasing a materialized table
 /// while a recorded argument snapshot holds it is forbidden.
 pub(crate) struct GraphicsArgumentSnapshot{
     pub payloads:crate::rootsig::GraphicsStagePayloads,
+    arena_base:u64,
+    image_keys:BTreeSet<crate::descriptor::Key>,
+    sampler_keys:BTreeSet<[u32;4]>,
     _tables:Vec<std::sync::Arc<()>>,
+}
+/// Native descriptor sets retain real view/sampler ownership; the backing
+/// buffer is a private Store allocation held through the pending ticket.
+enum GraphicsHeapPin{
+    Image{_view:std::sync::Arc<RegisteredView>},
+    Sampler{_sampler:std::sync::Arc<crate::retail_compute::NativeSampler>},
+    Backing,
+}
+struct PendingGraphicsHeapDraw{
+    _batch:crate::retail_vk_descriptor::GraphicsHeapBatch<GraphicsHeapPin>,
+    _raster:std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+    _arguments:GraphicsArgumentSnapshot,
+    backing:u64,target:u64,recorded:bool,
 }
 fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:&[GraphicsPhysicalRow])->Result<usize>{
     if plan.resources.is_empty()||plan.resources.len()>32||plan.resources.len()!=rows.len(){return Err(Error::Invalid);}
@@ -782,7 +800,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
  // Round to the nearest representable whole tick per second; never saturate.
@@ -865,7 +883,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1419,7 +1437,10 @@ impl Store{
             let at=row.byte_offset as usize;
             data[at..at+32].copy_from_slice(&record);
         }
-        self.upload_graphics_table(data,buffers,images,Vec::new(),false)
+        let keys=rows.iter().filter_map(|row|match row.source{
+            GraphicsPhysicalSource::Sampled(key)=>Some(key),_=>None,
+        }).collect();
+        self.upload_graphics_table(data,buffers,images,Vec::new(),keys,BTreeSet::new(),false)
     }
     /// The compiler's direct sampler loads use 16-byte S# records; do not
     /// copy the guest provider's padded descriptor slots as an opaque heap.
@@ -1434,10 +1455,12 @@ impl Store{
                 .map_err(|_|Error::Invalid)?);
             for w in key{data.extend(w.to_le_bytes());}
         }
-        self.upload_graphics_table(data,Vec::new(),Vec::new(),samplers,true)
+        let keys=rows.iter().map(|(key,_)|*key).collect();
+        self.upload_graphics_table(data,Vec::new(),Vec::new(),samplers,BTreeSet::new(),keys,true)
     }
     fn upload_graphics_table(&mut self,data:Vec<u8>,buffers:Vec<ArenaPointer>,
         images:Vec<std::sync::Arc<RegisteredView>>,samplers:Vec<crate::retail_compute::NativeSampler>,
+        image_keys:BTreeSet<crate::descriptor::Key>,sampler_keys:BTreeSet<[u32;4]>,
         sampler_table:bool)->Result<(u64,u32)>{
         // Reuse committed placement and transfer accounting.
         let extent=data.len();
@@ -1451,7 +1474,7 @@ impl Store{
             if let Err(e)=self.copy(staging,0,id,0,extent as u64){
                 drop(pointer);self.placed_destroy(id)?;return Err(e);
             }
-            Ok((id,GraphicsPhysicalTable{origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,sampler_table}))
+            Ok((id,GraphicsPhysicalTable{origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,image_keys,sampler_keys,sampler_table}))
         })();
         let cleanup=self.destroy(staging);
         match (result,cleanup){
@@ -1511,7 +1534,160 @@ impl Store{
             Constant{parameter,word}=>constants.get(&(parameter,word)).copied(),
             _=>None,
         }).map_err(|_|Error::Invalid)?;
-        Ok(GraphicsArgumentSnapshot{payloads,_tables:pins.into_values().collect()})
+        let mut image_keys=BTreeSet::new();let mut sampler_keys=BTreeSet::new();
+        for id in pins.keys(){
+            let table=self.graphics_physical_tables.get(id).ok_or(Error::Invalid)?;
+            image_keys.extend(table.image_keys.iter().copied());
+            sampler_keys.extend(table.sampler_keys.iter().copied());
+        }
+        Ok(GraphicsArgumentSnapshot{payloads,arena_base:base,image_keys,sampler_keys,_tables:pins.into_values().collect()})
+    }
+    /// Resolve registered native views to the exact sampled bank used by
+    /// the compiler. This subset deliberately excludes incoherent addressed
+    /// images, depth views and unknown typed formats.
+    fn graphics_heap_image(&self,key:&crate::descriptor::Key)->Result<(crate::shader_reflection::SampledBank,
+        crate::retail_vk_descriptor::GraphicsView,std::sync::Arc<RegisteredView>)>{
+        use crate::retail_descriptor::{View,Dimension};
+        use crate::retail_vk_descriptor::{GraphicsView,NativeView};
+        let image=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
+        if !image.initialized||image.dimension!=Plane||image.samples!=1||image.microtile||
+            image.typed_backing.is_some()||image.linear_backing.is_some()||
+            !image.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
+        let resolved=self.resolve_descriptor_view(key,1).ok_or(Error::Invalid)?;
+        let View::Image{dimension:Dimension::D2,arrayed,format,writable:false,..}=resolved.view else{return Err(Error::Invalid);};
+        let scalar=crate::retail_format::graphics_sampled_class(vk::Format::from_raw(format as i32)).ok_or(Error::Invalid)?;
+        let NativeView::Image(view)=resolved.native else{return Err(Error::Invalid);};
+        let bank=crate::shader_reflection::SampledBank{binding:16+3*u32::from(arrayed)+scalar-1,arrayed,scalar};
+        Ok((bank,GraphicsView::Image{view,layout:vk::ImageLayout::GENERAL,usage:image.usage},resolved.pin))
+    }
+    /// Build the lookup exclusively from the resources retained by the
+    /// immutable argument snapshot, not an independently supplied list.
+    pub(crate) fn graphics_heap_plan(&self,args:&GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank])
+        ->Result<crate::descriptor::GraphicsHeapPlan>{
+        if self.arena.as_ref().map(|a|a.backing.address)!=Some(args.arena_base){return Err(Error::Invalid);}
+        let mut images=Vec::with_capacity(args.image_keys.len());
+        for key in &args.image_keys{
+            let (bank,_,_)=self.graphics_heap_image(key)?;
+            images.push((*key,bank));
+        }
+        let samplers:Vec<_>=args.sampler_keys.iter().copied().collect();
+        let l=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let sampled=l.max_descriptor_set_sampled_images.min(l.max_per_stage_descriptor_sampled_images);
+        let sampler_count=l.max_descriptor_set_samplers.min(l.max_per_stage_descriptor_samplers);
+        crate::descriptor::GraphicsHeapPlan::new(banks,&images,&samplers,crate::descriptor::GraphicsHeapLimits{
+            per_bank:sampled,total_sampled:sampled,samplers:sampler_count,
+        }).map_err(|_|Error::Invalid)
+    }
+    /// Integrated native bindless draw. The caller must independently prove
+    /// original shader/SGPR semantics, all table sources, and the fallback
+    /// policy for unused typed slots. This is intentionally not an RPC or
+    /// automatic retail admission. No implicit dummy resource is created.
+    pub(crate) fn bindless_graphics_draw_simple(&mut self,raster:&std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+        target:u64,args:GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank],
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],count:u32,instances:u32,first:u32,first_instance:u32)->Result<()>{
+        use crate::retail_vk_descriptor::{GraphicsView,HeapResolved,HeapSource};
+        use std::sync::Arc;
+        if !self.graphics||!self.bda||count==0||instances==0||
+            u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none()||
+            first_instance.checked_add(instances-1).is_none(){return Err(Error::Invalid);}
+        self.drain()?;
+        let plan=self.graphics_heap_plan(&args,banks)?;
+        if !raster.layout.split_compatible(&plan)||fallbacks.len()!=plan.banks.len(){return Err(Error::Invalid);}
+        let t=self.images.get(&target).ok_or(Error::Invalid)?;
+        if !raster.matches_simple_target(&self.device,t.format)||t.dimension!=Plane||t.depth!=1||t.samples!=1||
+            !t.usage.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT)||t.microtile||t.typed_backing.is_some()||
+            t.linear_backing.is_some(){return Err(Error::Invalid);}
+        let (image,view,width,height,initialized)=(t.handle,t.view,t.width,t.height,t.initialized);
+        let l=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let mut image_views=BTreeMap::new();
+        let mut keys=args.image_keys.clone();
+        keys.extend(fallbacks.values().copied());
+        let integer=plan.banks.iter().any(|b|b.scalar!=1);
+        let mut sampler_keys=args.sampler_keys.clone();sampler_keys.insert(sampler_fallback);
+        let mut sampler_views=BTreeMap::new();let mut linear=false;
+        for key in sampler_keys{
+            let sampler=Arc::new(crate::retail_compute::NativeSampler::from_physical_graphics(&self.device,key,integer,&l).map_err(|_|Error::Invalid)?);
+            linear|=sampler.linear;
+            sampler_views.insert(key,(GraphicsView::Sampler(sampler.handle),Arc::new(GraphicsHeapPin::Sampler{_sampler:sampler})));
+        }
+        for key in keys{
+            let source=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
+            if source.handle==image{return Err(Error::Invalid);}
+            let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,source.format)}.optimal_tiling_features;
+            if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
+                (linear&&!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)){return Err(Error::Invalid);}
+            let (bank,native,pin)=self.graphics_heap_image(&key)?;
+            image_views.insert((bank,key),(native,Arc::new(GraphicsHeapPin::Image{_view:pin})));
+        }
+        for bank in &plan.banks{
+            let key=fallbacks.get(bank).ok_or(Error::Invalid)?;
+            if !image_views.contains_key(&(*bank,*key)){return Err(Error::Invalid);}
+        }
+        // Pack the lookup and all three argument buffers into one coherent
+        // backing. Physical table pointers remain pinned by args.
+        let align=l.min_storage_buffer_offset_alignment.max(l.min_uniform_buffer_offset_alignment).max(4);
+        if !align.is_power_of_two(){return Err(Error::Backend);}
+        let lookup=plan.lookup.bytes();
+        let vertex=args.payloads.vertex.push_bytes();
+        let vtail=args.payloads.vertex.tail_bytes();
+        let ftail=args.payloads.fragment.tail_bytes();
+        let mut data=Vec::new();let mut offsets=Vec::new();
+        for bytes in [lookup.as_slice(),vertex.as_slice(),vtail.as_slice(),ftail.as_slice()]{
+            let offset=(data.len() as u64).checked_add(align-1).ok_or(Error::Limit)?&!(align-1);
+            let end=offset.checked_add(bytes.len() as u64).filter(|&v|v<=self.resource_limit).ok_or(Error::Limit)?;
+            data.resize(usize::try_from(end).map_err(|_|Error::Limit)?,0);
+            data[offset as usize..end as usize].copy_from_slice(bytes);
+            offsets.push((offset,bytes.len() as u64));
+        }
+        let backing=self.create(data.len() as u64)?;
+        let batch=(||->Result<_>{
+            self.write(backing,0,&data)?;
+            let buffer=self.live.get(&backing).ok_or(Error::Backend)?.handle;
+            let pin=Arc::new(GraphicsHeapPin::Backing);
+            let view_buffer=|i:usize,usage|Some(HeapResolved{
+                view:GraphicsView::Buffer{buffer,offset:offsets[i].0,bytes:offsets[i].1,buffer_bytes:data.len() as u64,usage},
+                pin:pin.clone(),
+            });
+            unsafe{raster.layout.allocate(&plan,args.payloads.fragment.push,|source|match source{
+                HeapSource::Image{bank,key}=>{
+                    let key=key.or_else(||fallbacks.get(&bank).copied())?;
+                    let (view,pin)=image_views.get(&(bank,key))?;
+                    Some(HeapResolved{view:*view,pin:pin.clone()})
+                },
+                HeapSource::Sampler{key}=>{
+                    let (view,pin)=sampler_views.get(&key.unwrap_or(sampler_fallback))?;
+                    Some(HeapResolved{view:*view,pin:pin.clone()})
+                },
+                HeapSource::Lookup=>view_buffer(0,vk::BufferUsageFlags::STORAGE_BUFFER),
+                HeapSource::VertexWords=>view_buffer(1,vk::BufferUsageFlags::STORAGE_BUFFER),
+                HeapSource::VertexTail=>view_buffer(2,vk::BufferUsageFlags::UNIFORM_BUFFER),
+                HeapSource::UniformTail=>view_buffer(3,vk::BufferUsageFlags::UNIFORM_BUFFER),
+            })}.map_err(|_|Error::Invalid)
+        })();
+        let batch=match batch{Ok(b)=>b,Err(e)=>{self.destroy(backing)?;return Err(e);}};
+        let mut recorded=false;
+        let queued=self.enqueue(|d,cb|{
+            let transition=|from,to|{
+                let barriers=[vk::ImageMemoryBarrier2::default().image(image).subresource_range(Self::image_range())
+                    .old_layout(from).new_layout(to).src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(if from==vk::ImageLayout::UNDEFINED{vk::PipelineStageFlags2::NONE}else{vk::PipelineStageFlags2::ALL_COMMANDS})
+                    .src_access_mask(if from==vk::ImageLayout::UNDEFINED{vk::AccessFlags2::NONE}else{vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS).dst_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)];
+                unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+            };
+            transition(if initialized{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
+            recorded=unsafe{raster.record(cb,&batch,&[(view,initialized)],width,height,&[],None,count,instances,first,first_instance,None,None)}.is_ok();
+            transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
+        });
+        if let Err(e)=queued{drop(batch);self.destroy(backing)?;return Err(e);}
+        // Publish the ownership bundle before waiting. A failed wait cannot
+        // drop descriptors, physical table pins or shader argument backing.
+        self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,backing,target,recorded});
+        self.drain()?;
+        if !recorded{return Err(Error::Backend);}
+        println!("V07 NATIVE_BINDLESS_DRAW_COMPLETED images={} samplers={}",plan.images.len(),plan.samplers.len());
+        Ok(())
     }
     fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
         Ok(u64::from(self.resolve_arena_pointer(id,offset,size,1)?.offset))
@@ -2006,6 +2182,15 @@ impl Store{
         if let Some(ticket)=self.progress.pending{self.wait_through(ticket)?;}
         self.collect_retired_buffers()?;
         self.draw_samplers.clear();
+        if let Some(draw)=self.pending_graphics_heap.take(){
+            let (backing,target,recorded)=(draw.backing,draw.target,draw.recorded);
+            drop(draw);
+            self.destroy(backing)?;
+            if recorded{
+                let target=self.images.get_mut(&target).ok_or(Error::Backend)?;
+                target.initialized=true;target.retail_drawn=true;
+            }
+        }
         Ok(())
     }
     // A separate batch backend uses this semaphore only after draining.
@@ -4706,6 +4891,7 @@ impl Store{
     }
 
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
+        if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.target==id){return Err(Error::Invalid);}
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         if img.retail_views.values().any(|view|std::sync::Arc::strong_count(view)>1){return Err(Error::Invalid);}
         if let Some((pool,offset,size))=img.placement{
@@ -4896,7 +5082,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.pending_graphics_heap.take();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
@@ -6116,6 +6302,115 @@ mod aperture_pointer_tests{
             s.placed_destroy(buffer)?;s.image_destroy(image)?;s.destroy(readback)?;
             s.audit_memory_accounting()?;
             println!("V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan, physical buffer addresses, glslc and configured arena"]
+    fn graphics_store_heap_draw_vulkan(){
+        use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
+        use crate::rootsig::{Binding,Parameter,Range,Signature,GraphicsArgumentPlan,GraphicsWordMapping,GraphicsWordSource};
+        use crate::shader_reflection::SampledBank;
+        use std::{io::Write,process::{Command,Stdio},sync::Arc};
+        fn compile(stage:&str,source:&str)->Vec<u32>{
+            let mut child=Command::new("glslc").args([format!("-fshader-stage={stage}"),"--target-env=vulkan1.2".into(),"-o".into(),"-".into(),"-".into()])
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+            let out=child.wait_with_output().unwrap();assert!(out.status.success());
+            ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap()
+        }
+        let vs=compile("vertex",r#"#version 450
+layout(push_constant,std430) uniform Push {uint words[32];} pc;
+layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
+layout(location=0) flat out float alpha;
+void main(){
+    vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
+    gl_Position=vec4(xy*2.0-1.0,0.0,1.0);
+    alpha=float(pc.words[7]+tail.words.x)/255.0;
+}
+"#);
+        let vs=crate::shader_reflection::lower_split_vertex_arguments(&vs).unwrap();
+        let ps=compile("fragment",r#"#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(buffer_reference,std430,buffer_reference_align=4) readonly buffer Words {uint words[];};
+layout(push_constant,std430) uniform Push {uint words[32];} pc;
+layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
+layout(set=0,binding=16) uniform texture2D images[2];
+layout(set=0,binding=1) uniform sampler samplers[2];
+layout(set=0,binding=2,std430) readonly buffer Lookup {uint words[];} table;
+layout(location=0) flat in float alpha;
+layout(location=0) out vec4 color;
+uint lookup(uint key[8]){
+    uint h=2166136261u;for(int j=0;j<8;j++)h=(h^key[j])*16777619u;
+    for(uint j=0u;j<8u;j++){uint at=1u+((h+j)&table.words[0])*10u;bool same=true;
+        for(uint k=0u;k<8u;k++)same=same&&(key[k]==table.words[at+k]);
+        if(same)return table.words[at+8u];}
+    return 0u;
+}
+void main(){
+    uint64_t base=uint64_t(tail.words.x)|(uint64_t(tail.words.y)<<32);
+    Words resource=Words(base+uint64_t(pc.words[3]));
+    Words samplerData=Words(base+uint64_t(pc.words[5]));
+    uint key[8];for(int i=0;i<8;i++)key[i]=resource.words[i];
+    uint skey[8];for(int i=0;i<4;i++){skey[i]=samplerData.words[i];skey[i+4]=0xffffffffu;}
+    float red=(lookup(key)==1u&&lookup(skey)==1u)?textureLod(sampler2D(images[1],samplers[1]),vec2(0.5),0.0).r:0.0;
+    color=vec4(red,float(pc.words[7])/255.0,32.0/255.0,alpha);
+}
+"#);
+        let mut context=crate::host::Context::session(34).unwrap();
+        context.buffer_op(|s|{
+            let source=s.image_create(4,4,28)?;
+            let target=s.image_create(4,4,28)?;
+            let readback=s.create(64)?;
+            s.image_batch(&[[1,source,0x3f800000,0,0,0x3f800000]])?;
+            let key=s.retail_native_view(source,1,28,5768,9,None,(0,1))?;
+            let sampler=[146,0,(1<<26)|(1<<29),0];
+            let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+                Parameter{visibility:5,binding:Binding::Table(vec![Range{kind:0,count:1,register:2,space:1,flags:1,offset:7}])},
+                Parameter{visibility:0,binding:Binding::Constants{register:500,space:0,words:3}}]};
+            let physical=GraphicsPhysicalBindings{resources:vec![GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:0}],inline:None};
+            let before=s.logical;
+            let (table,_)=s.capture_graphics_root_table(&sig,5,0,&physical,&BTreeMap::from([((0,7),GraphicsPhysicalSource::Sampled(key))]),true)?;
+            let (st,_)=s.capture_graphics_sampler_table(&[(sampler,false)])?;
+            let map=[
+                GraphicsWordMapping{destination:3,stages:32,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}},
+                GraphicsWordMapping{destination:5,stages:32,source:GraphicsWordSource::DirectSamplerPointer},
+                GraphicsWordMapping{destination:7,stages:2,source:GraphicsWordSource::Constant{parameter:1,word:0}},
+                GraphicsWordMapping{destination:7,stages:32,source:GraphicsWordSource::Constant{parameter:1,word:1}},
+                GraphicsWordMapping{destination:32,stages:2,source:GraphicsWordSource::Constant{parameter:1,word:2}},
+                GraphicsWordMapping{destination:32,stages:32,source:GraphicsWordSource::ArenaBaseWord{word:0}},
+                GraphicsWordMapping{destination:33,stages:32,source:GraphicsWordSource::ArenaBaseWord{word:1}},
+            ];
+            let abi=GraphicsArgumentPlan::new(&sig,(1<<7)|(1u64<<32),(1<<3)|(1<<5)|(1<<7)|(3u64<<32),&map).unwrap();
+            let resources=BTreeMap::from([((5,0),table)]);let samplers=BTreeMap::from([(5,st)]);
+            let snapshot=|s:&Store,green|s.snapshot_graphics_arguments(&sig,&abi,&resources,&samplers,&BTreeMap::from([((1,0),127),((1,1),green),((1,2),128)]));
+            let bank=SampledBank{binding:16,arrayed:false,scalar:1};
+            let args=snapshot(s,64)?;
+            let plan=s.graphics_heap_plan(&args,&[bank])?;
+            assert_eq!(plan.images.len(),1);assert_eq!(plan.samplers.len(),1);
+            assert!(s.release_graphics_physical_table(table).is_err());
+            let raster=Arc::new(crate::gpu::BindlessRetailRaster::new(&s.instance,s.physical,&s.device,s.cache,&vs,&ps,&plan,
+                crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},None,None,&[],Default::default())
+                .map_err(|why|{eprintln!("bindless Store pipeline: {why}");Error::Backend})?);
+            let baseline=s.logical;
+            assert!(s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::new(),sampler,3,1,0,0).is_err());
+            assert_eq!(s.logical,baseline);
+            for green in [64u32,192]{
+                let args=snapshot(s,green)?;
+                s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,3,1,0,0)?;
+                s.image_batch(&[[2,target,readback,0,16,0]])?;
+                assert_eq!(s.read(readback,0,64)?,[255,green as u8,32,255].repeat(16));
+                assert_eq!(s.logical,baseline);
+                assert!(s.pending_graphics_heap.is_none());
+            }
+            s.release_graphics_physical_table(st)?;s.release_graphics_physical_table(table)?;
+            assert_eq!(s.logical,before);
+            drop(raster);
+            s.image_destroy(source)?;s.image_destroy(target)?;s.destroy(readback)?;
+            s.audit_memory_accounting()?;
+            println!("V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1");
             Ok(())
         }).unwrap();
         context.close().unwrap();

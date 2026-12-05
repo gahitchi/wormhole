@@ -132,6 +132,8 @@ jobs:
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_physical_table_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1" /tmp/wh-graphics-physical-table.log
           grep -Fx "V07 GRAPHICS_ARGUMENT_SNAPSHOT PASS physical_tables=2 sampler_stride=16 native_tail=1 retained=1" /tmp/wh-graphics-physical-table.log
+          WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_store_heap_draw_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-store-heap.log
+          grep -Fx "V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1" /tmp/wh-graphics-store-heap.log
           WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-mixed-lane.log
           grep -Fx "CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64" /tmp/wh-core-mixed-lane.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_async_reclamation_vulkan -- --ignored --nocapture | tee /tmp/wh-core-reclaim.log
