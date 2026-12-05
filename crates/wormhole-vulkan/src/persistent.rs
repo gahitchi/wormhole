@@ -196,6 +196,7 @@ struct PendingGraphicsHeapDraw{
     _batch:crate::retail_vk_descriptor::GraphicsHeapBatch<GraphicsHeapPin>,
     _raster:std::sync::Arc<crate::gpu::BindlessRetailRaster>,
     _arguments:GraphicsArgumentSnapshot,
+    _inputs:Vec<ArenaPointer>,
     backing:u64,target:u64,recorded:bool,
 }
 fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:&[GraphicsPhysicalRow])->Result<usize>{
@@ -1595,12 +1596,60 @@ impl Store{
         target:u64,args:GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank],
         fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
         sampler_fallback:[u32;4],count:u32,instances:u32,first:u32,first_instance:u32)->Result<()>{
+        self.bindless_graphics_draw_input(raster,target,args,banks,fallbacks,sampler_fallback,
+            &[],None,0,count,instances,first,first_instance,None)
+    }
+    /// Input assembly uses the same range oracle as ordinary native raster
+    /// execution. Only arena-backed inputs are admitted here: their pins
+    /// prohibit destruction or placement reuse until the ticket retires.
+    pub(crate) fn bindless_graphics_draw_input(&mut self,raster:&std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+        target:u64,args:GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank],
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],vertices:&[crate::vertex_input::ResourceView],index_view:Option<crate::vertex_input::IndexView>,
+        base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
         use crate::retail_vk_descriptor::{GraphicsView,HeapResolved,HeapSource};
+        use crate::vertex_input::{View,Draw,index_bounds};
         use std::sync::Arc;
         if !self.graphics||!self.bda||count==0||instances==0||
             u64::from(count)*u64::from(instances)>1048576||first.checked_add(count-1).is_none()||
             first_instance.checked_add(instances-1).is_none(){return Err(Error::Invalid);}
         self.drain()?;
+        let mut input_pins=Vec::new();
+        let mut draw=Draw{first_vertex:first,vertices:count,first_instance,instances};
+        let index=if let Some(v)=index_view{
+            let (width,ty)=match v.dxgi{42=>(4u64,vk::IndexType::UINT32),57=>(2u64,vk::IndexType::UINT16),_=>return Err(Error::Invalid)};
+            let (size,_)=self.input_extent(v.resource)?;
+            let start=u64::from(first)*width;let bytes=u64::from(count)*width;
+            if v.offset%width!=0||v.bytes%width!=0||v.offset.checked_add(v.bytes).is_none_or(|end|end>size)||
+                start.checked_add(bytes).is_none_or(|end|end>v.bytes){return Err(Error::Invalid);}
+            let selected=v.offset.checked_add(start).ok_or(Error::Invalid)?;
+            let pointer=self.resolve_arena_pointer(v.resource,selected,bytes,width)?;
+            let data=self.input_indices(v.resource,selected,bytes)?;
+            let (min,max)=index_bounds(&data,v.dxgi,base_vertex).map_err(|_|Error::Invalid)?;
+            draw.first_vertex=min;draw.vertices=max.checked_sub(min).and_then(|n|n.checked_add(1)).ok_or(Error::Invalid)?;
+            let (buffer,offset)=self.transfer_range(v.resource,selected,bytes)?;
+            if offset!=u64::from(pointer.offset){return Err(Error::Invalid);}
+            let bound=offset.checked_sub(start).ok_or(Error::Invalid)?;
+            input_pins.push(pointer);
+            Some((buffer,bound,ty,base_vertex))
+        }else{if base_vertex!=0{return Err(Error::Invalid);}None};
+        let mut views=Vec::with_capacity(vertices.len());
+        for v in vertices{
+            let (size,_)=self.input_extent(v.resource)?;
+            views.push(View{slot:v.slot,offset:v.offset,bytes:v.bytes,buffer_bytes:size});
+        }
+        let ranges=if let Some(layout)=&raster.input_layout{
+            layout.ranges(&views,draw).map_err(|_|Error::Invalid)?
+        }else if views.is_empty(){BTreeMap::new()}else{return Err(Error::Invalid);};
+        let mut buffers=Vec::with_capacity(vertices.len());
+        for v in vertices{
+            let &(begin,end)=ranges.get(&v.slot).ok_or(Error::Invalid)?;
+            let pointer=self.resolve_arena_pointer(v.resource,begin,end-begin,1)?;
+            let (buffer,offset)=self.transfer_range(v.resource,begin,end-begin)?;
+            if offset!=u64::from(pointer.offset){return Err(Error::Invalid);}
+            buffers.push((v.slot,buffer,offset.checked_sub(begin-v.offset).ok_or(Error::Invalid)?));
+            input_pins.push(pointer);
+        }
         let plan=self.graphics_heap_plan(&args,banks)?;
         if !raster.layout.split_compatible(&plan)||fallbacks.len()!=plan.banks.len(){return Err(Error::Invalid);}
         let t=self.images.get(&target).ok_or(Error::Invalid)?;
@@ -1609,6 +1658,7 @@ impl Store{
             t.linear_backing.is_some(){return Err(Error::Invalid);}
         let (image,view,width,height,initialized)=(t.handle,t.view,t.width,t.height,t.initialized);
         let l=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let dynamic=dynamic.map(|s|s.lower(width,height,&l)).transpose().map_err(|_|Error::Invalid)?;
         let mut image_views=BTreeMap::new();
         let mut keys=args.image_keys.clone();
         keys.extend(fallbacks.values().copied());
@@ -1686,13 +1736,13 @@ impl Store{
                 unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
             };
             transition(if initialized{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED},vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-            recorded=unsafe{raster.record(cb,&batch,&[(view,initialized)],width,height,&[],None,count,instances,first,first_instance,None,None)}.is_ok();
+            recorded=unsafe{raster.record(cb,&batch,&[(view,initialized)],width,height,&buffers,index,count,instances,first,first_instance,None,dynamic)}.is_ok();
             transition(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,vk::ImageLayout::GENERAL);
         });
         if let Err(e)=queued{drop(batch);self.destroy(backing)?;return Err(e);}
         // Publish the ownership bundle before waiting. A failed wait cannot
         // drop descriptors, physical table pins or shader argument backing.
-        self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,backing,target,recorded});
+        self.pending_graphics_heap=Some(PendingGraphicsHeapDraw{_batch:batch,_raster:raster.clone(),_arguments:args,_inputs:input_pins,backing,target,recorded});
         self.drain()?;
         if !recorded{return Err(Error::Backend);}
         println!("V07 NATIVE_BINDLESS_DRAW_COMPLETED images={} samplers={}",plan.images.len(),plan.samplers.len());
@@ -6428,6 +6478,44 @@ void main(){
                 assert_eq!(s.logical,baseline);
                 assert!(s.pending_graphics_heap.is_none());
             }
+            // An independently linked vertex-input pipeline uses real
+            // indexed arena geometry, including signed base-vertex handling.
+            let indexed_vs=compile("vertex",r#"#version 450
+layout(location=0) in vec2 position;
+layout(push_constant,std430) uniform Push {uint words[32];} pc;
+layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
+layout(location=0) flat out float alpha;
+void main(){
+    gl_Position=vec4(position,0.0,1.0);
+    alpha=float(pc.words[7]+tail.words.x)/255.0;
+}
+"#);
+            let indexed_vs=crate::shader_reflection::lower_split_vertex_arguments(&indexed_vs).unwrap();
+            use crate::vertex_input::{Spec,Binding as VertexBinding,Attribute,ResourceView,IndexView};
+            let spec=Spec{topology:4,bindings:vec![VertexBinding{slot:0,stride:8,per_instance:false}],
+                attributes:vec![Attribute{location:0,slot:0,offset:0,dxgi:16}]};
+            let args=snapshot(s,96)?;
+            let indexed=Arc::new(crate::gpu::BindlessRetailRaster::new(&s.instance,s.physical,&s.device,s.cache,&indexed_vs,&ps,&plan,
+                crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},Some(&spec),None,&[],Default::default())
+                .map_err(|why|{eprintln!("bindless input pipeline: {why}");Error::Backend})?);
+            let vb=s.committed_create(24)?;let ib=s.committed_create(8)?;
+            let staging=s.create(32)?;
+            let vertex_bytes:Vec<_>=[-1.0f32,-1.0,3.0,-1.0,-1.0,3.0].into_iter().flat_map(f32::to_le_bytes).collect();
+            s.write(staging,0,&vertex_bytes)?;
+            s.write(staging,24,&[1,0,2,0,3,0,0,0])?;
+            s.copy(staging,0,vb,0,24)?;s.copy(staging,24,ib,0,8)?;s.destroy(staging)?;
+            let vv=ResourceView{slot:0,resource:vb,offset:0,bytes:24};
+            let iv=IndexView{resource:ib,offset:0,bytes:8,dxgi:57};
+            let fallback=BTreeMap::from([(bank,key)]);
+            assert!(s.bindless_graphics_draw_input(&indexed,target,snapshot(s,96)?,&[bank],&fallback,sampler,
+                &[ResourceView{bytes:16,..vv}],Some(iv),-1,3,1,0,0,None).is_err());
+            assert!(s.bindless_graphics_draw_input(&indexed,target,snapshot(s,96)?,&[bank],&fallback,sampler,
+                &[vv],Some(iv),0,3,1,0,0,None).is_err());
+            s.bindless_graphics_draw_input(&indexed,target,args,&[bank],&fallback,sampler,&[vv],Some(iv),-1,3,1,0,0,None)?;
+            s.image_batch(&[[2,target,readback,0,16,0]])?;
+            assert_eq!(s.read(readback,0,64)?,[255,96,32,255].repeat(16));
+            s.placed_destroy(vb)?;s.placed_destroy(ib)?;drop(indexed);
+            println!("V07 GRAPHICS_STORE_INDEXED PASS draws=1 pixels=16 arena_inputs=2 bounds_rejected=2");
             s.release_graphics_physical_table(st)?;s.release_graphics_physical_table(table)?;
             assert_eq!(s.logical,before);
             drop(raster);

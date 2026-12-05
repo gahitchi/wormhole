@@ -2578,11 +2578,12 @@ pub(crate) struct BindlessRetailRaster{
     device:Device,pipeline:vk::Pipeline,
     pub(crate) layout:std::sync::Arc<crate::retail_vk_descriptor::GraphicsHeapLayout>,
     simple_color:Option<vk::Format>,
+    pub(crate) input_layout:Option<crate::vertex_input::Layout>,
 }
 impl BindlessRetailRaster{
-    /// This first Store execution route deliberately accepts only a native
-    /// single-color, single-sample, vertexless pipeline. Other normalized
-    /// PSO states still need their input/attachment ownership wired.
+    /// The Store execution route currently accepts single-color,
+    /// single-sample pipelines, with explicit validated input geometry.
+    /// Depth and additional attachments require separate ownership wiring.
     pub(crate) fn matches_simple_target(&self,device:&Device,format:vk::Format)->bool{
         self.device.handle()==device.handle()&&self.simple_color==Some(format)
     }
@@ -2656,10 +2657,10 @@ impl BindlessRetailRaster{
             vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
         let pipeline=RetailRaster::create_variant_with_input(instance,physical,d,r.cache,layout.pipeline_layout(),&stages,
             key,input_layout.as_ref(),topology,depth,extra,profile)?;
-        let simple_color=if input.is_none()&&depth.is_none()&&extra.is_empty()&&key.depth_stencil==0&&profile.samples()==1{
+        let simple_color=if depth.is_none()&&extra.is_empty()&&key.depth_stencil==0&&profile.samples()==1{
             Some(key.formats()?.0)
         }else{None};
-        Ok(Self{device:d.clone(),pipeline,layout,simple_color})
+        Ok(Self{device:d.clone(),pipeline,layout,simple_color,input_layout})
     }
     /// Safety: caller owns and transitions the attachments, validates input
     /// fetches and retains this pipeline and batch through the GPU ticket.
