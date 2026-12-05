@@ -870,6 +870,23 @@ fn read_command_stream(path:&Path)->Result<Vec<u8>>{
     std::fs::File::open(path)?.take((wormhole_vulkan::commands::MAX_INPUT+1) as u64).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
+/// Private exact-package argument preflight. The mapping is host-owned
+/// reviewed input, not a guest RPC. No GPU work or execution admission.
+pub fn graphics_argument_preflight(package:&Path,mapping:&Path)->Result<()>{
+    use std::io::Read;
+    let package=crate::programs::load_retail(package)?;
+    let mut bytes=Vec::new();
+    std::fs::File::open(mapping)?.take(16+24*72+1).read_to_end(&mut bytes)?;
+    if bytes.len()>16+24*72{return Err("graphics argument map extent".into());}
+    let v=crate::shader_reflection::graphics_argument_reads(&package.vs,0)?;
+    let p=crate::shader_reflection::graphics_argument_reads(&package.ps,4)?;
+    println!("V07 GRAPHICS_ARGUMENT_READS vertex={:#011x} fragment={:#011x} conservative_v={} conservative_p={}",
+        v.mask,p.mask,u32::from(v.conservative),u32::from(p.conservative));
+    let prepared=package.prepare_graphics_arguments([&package.root,&package.vs_code,&package.ps_code],&bytes)?;
+    let _=prepared.package();
+    println!("V07 GRAPHICS_ARGUMENT_PREFLIGHT PASS structural_only=1 semantic_verified=0 runtime_admitted=0");
+    Ok(())
+}
 /// Real-input compiler ABI qualification; no GPU work or admission.
 pub fn graphics_pair_preflight(root:&Path,vs:&Path,ps:&Path,vspv:&Path,pspv:&Path)->Result<()>{
     use std::io::{Cursor,Read};

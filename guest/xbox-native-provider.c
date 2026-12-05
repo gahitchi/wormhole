@@ -3606,6 +3606,28 @@ HRESULT wh_guest_graphics_capture(Device *d,Root *root,Heap *heap,uint64_t handl
     if(FAILED(hr)){wh_graphics_record_ranges_release(&pending.ranges,d,release_graphics_record_range);return hr;}
     addref(&d->obj);pending.device=d;*out=pending;return S_OK;
 }
+/* Whole directly indexed sampler heap snapshot. The caller must retain
+ * root/heap identity and independently qualify all shader indices before
+ * binding this table. It shares the resource snapshot retirement path. */
+HRESULT wh_guest_graphics_sampler_capture(Device *d,Heap *heap,WhGuestGraphicsCapture *out){
+    const char *enabled=getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
+    if(!enabled||strcmp(enabled,"1")||!d||!d->input_assembly||!out||
+       out->table||out->device||out->ranges.count)return E_NOTIMPL;
+    if(!child(heap?&heap->obj:NULL,d,HEAP)||!heap->free_arena||
+       heap->desc.Type!=D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER||
+       heap->desc.Flags!=D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE||
+       !heap->desc.NumDescriptors||heap->desc.NumDescriptors>2048)return E_INVALIDARG;
+    size_t cap=16+16*(size_t)heap->desc.NumDescriptors;uint8_t *wire=malloc(cap);
+    if(!wire)return E_OUTOFMEMORY;
+    AcquireSRWLockShared(&d->heap_lock);
+    size_t n=wh_graphics_sampler_wire((const uint8_t *)(uintptr_t)heap->base,
+        (size_t)heap->desc.NumDescriptors*WH_DESCRIPTOR_STRIDE,wire,cap);
+    ReleaseSRWLockShared(&d->heap_lock);
+    uint8_t id[8]={0};HRESULT hr=n?status(wh_rpc_call(&d->rpc,WH_GRAPHICS_SAMPLER_CAPTURE_RPC,wire,n,id,sizeof(id))):E_INVALIDARG;
+    free(wire);if(FAILED(hr))return hr;
+    uint64_t table=wh_get64(id);if(!table)return E_FAIL;
+    addref(&d->obj);*out=(WhGuestGraphicsCapture){.device=d,.table=table};return S_OK;
+}
 HRESULT wh_guest_graphics_retire(WhGuestGraphicsCapture *capture){
     if(!capture||!capture->device||!capture->table)return E_INVALIDARG;
     Device *d=capture->device;uint8_t wire[8];wh_put64(wire,capture->table);

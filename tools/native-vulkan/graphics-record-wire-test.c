@@ -24,6 +24,15 @@ static void test_ranges(void){
 }
 int main(void){
     test_ranges();
+    uint8_t sampler_heap[64]={0},sampler_wire[48]={0};
+    wh_ia_u32(sampler_heap,146);wh_ia_u32(sampler_heap+32,147);
+    assert(wh_graphics_sampler_wire(sampler_heap,sizeof(sampler_heap),sampler_wire,sizeof(sampler_wire))==48);
+    assert(!memcmp(sampler_wire,"WHGSS1\0\0",8)&&wh_gr_u32(sampler_wire+8)==2);
+    assert(wh_gr_u32(sampler_wire+16)==146&&wh_gr_u32(sampler_wire+32)==147);
+    assert(!wh_graphics_sampler_wire(sampler_heap,sizeof(sampler_heap),sampler_wire,47));
+    sampler_heap[63]=1;assert(!wh_graphics_sampler_wire(sampler_heap,sizeof(sampler_heap),sampler_wire,48));
+    assert(wh_gr_u32(sampler_wire+32)==147);
+    puts("V07 GUEST_GRAPHICS_SAMPLER_WIRE PASS slots=2 stride=16 padding_reject=1");
     const uint8_t root[]={'r'},vs[]={'v'},ps[]={'s'};
     WhGraphicsRecord records[2]={{2,7,{11,1,2,3,4,5,6,7}},{2,8,{19,1,2,3,4,5,6,7}}};
     WhGraphicsGuestBuffer buffer={0x1000,9,16,128};

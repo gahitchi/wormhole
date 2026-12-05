@@ -5,6 +5,8 @@
 #define WH_GRAPHICS_RECORD_CAPTURE_RPC 116u
 #define WH_GRAPHICS_RECORD_RELEASE_RPC 117u
 #define WH_GRAPHICS_RECORD_PLAN_RPC 118u
+#define WH_GRAPHICS_SAMPLER_CAPTURE_RPC 119u
+#define WH_GRAPHICS_SAMPLER_MAX (16u+2048u*16u)
 #define WH_GRAPHICS_RECORD_PLAN_BYTES 264u
 #define WH_GRAPHICS_RECORD_CBV 0x100u
 #define WH_GRAPHICS_RECORD_FLAGS 0x101u
@@ -14,6 +16,17 @@ typedef struct{uint64_t guest_base,resource,resource_offset,bytes;} WhGraphicsGu
 typedef struct{uint32_t parameter,count,descriptor[32],flags[32];} WhGraphicsRecordPlan;
 static inline uint32_t wh_gr_u32(const uint8_t *p){
     return (uint32_t)p[0]|((uint32_t)p[1]<<8)|((uint32_t)p[2]<<16)|((uint32_t)p[3]<<24);
+}
+/* Convert the full 32-byte-stride guest sampler heap into a tight
+ * 16-byte-stride snapshot. Never compact slots or silently fill holes.
+ * Host independently validates each physical sampler before allocating. */
+static inline size_t wh_graphics_sampler_wire(const uint8_t *heap,size_t bytes,uint8_t *out,size_t cap){
+    if(!heap||!out||!bytes||bytes%32||bytes/32>2048)return 0;
+    size_t count=bytes/32,n=16+count*16;if(n>cap)return 0;
+    for(size_t i=0;i<count;i++)for(size_t j=16;j<32;j++)if(heap[32*i+j])return 0;
+    memset(out,0,16);memcpy(out,"WHGSS1\0\0",8);wh_ia_u32(out+8,(uint32_t)count);
+    for(size_t i=0;i<count;i++)memcpy(out+16+16*i,heap+32*i,16);
+    return n;
 }
 /* Plan request uses the exact original pair envelope; no heap coordinates
  * or offsets are supplied by the guest. */

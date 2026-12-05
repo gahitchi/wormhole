@@ -277,6 +277,24 @@ pub fn graphics_record_capture(id:u64,data:&[u8],out:&mut u64)->i32{
         Ok(())
     })
 }
+// Private sampler snapshot: retain the complete supplied heap interval
+// in original index order. This does not certify shader index bounds or
+// integer-image compatibility. All rows must be valid ordinary samplers.
+fn graphics_sampler_request(data:&[u8])->std::result::Result<Vec<([u32;4],bool)>,i32>{
+    if data.len()<16||data.len()>16+2048*16||&data[..8]!=b"WHGSS1\0\0"{return Err(INVALID);}
+    let count=u32::from_le_bytes(data[8..12].try_into().unwrap()) as usize;
+    if !(1..=2048).contains(&count)||data[12..16]!=[0;4]||data.len()!=16+16*count{return Err(INVALID);}
+    Ok(data[16..].chunks_exact(16).map(|p|(std::array::from_fn(|i|
+        u32::from_le_bytes(p[i*4..i*4+4].try_into().unwrap())),false)).collect())
+}
+pub fn graphics_sampler_capture(id:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
+        let rows=graphics_sampler_request(data)?;
+        let (table,_)=buffer_call(id,|s|s.capture_graphics_sampler_table(&rows))?;
+        *out=table;Ok(())
+    })
+}
 pub fn graphics_record_release(id:u64,table:u64)->i32{
     status(||{
         if !graphics_record_mode(|k|std::env::var(k).ok()){return Err(UNSUPPORTED);}
@@ -286,6 +304,17 @@ pub fn graphics_record_release(id:u64,table:u64)->i32{
 #[cfg(test)]
 mod graphics_record_wire_tests{
     use super::*;
+    #[test]fn graphics_sampler_wire(){
+        let mut b=b"WHGSS1\0\0".to_vec();
+        for v in [2u32,0,146,0,(1<<26)|(1<<29),0,146,1,(1<<26)|(1<<29),0]{b.extend(v.to_le_bytes());}
+        let rows=graphics_sampler_request(&b).unwrap();
+        assert_eq!(rows,[([146,0,(1<<26)|(1<<29),0],false),([146,1,(1<<26)|(1<<29),0],false)]);
+        for n in 0..b.len(){assert!(graphics_sampler_request(&b[..n]).is_err());}
+        for (off,value) in [(8,0u32),(8,2049),(12,1)]{
+            let mut bad=b.clone();bad[off..off+4].copy_from_slice(&value.to_le_bytes());
+            assert!(graphics_sampler_request(&bad).is_err());
+        }
+    }
     #[test]fn graphics_record_plan_coordinates(){
         use crate::containers::GraphicsLogicalSlot;
         let a=GraphicsLogicalSlot{byte_offset:32,parameter:2,descriptor:9,flags:1};
