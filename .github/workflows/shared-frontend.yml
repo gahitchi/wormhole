@@ -25,6 +25,11 @@ jobs:
           mod frontend_resource;
           #[path = "$GITHUB_WORKSPACE/crates/wormhole-vulkan/src/retail_descriptor.rs"]
           mod retail_descriptor;
+          #[path = "$GITHUB_WORKSPACE/crates/wormhole-vulkan/src/frontend_root.rs"]
+          mod frontend_root;
           EOF
           rustc +1.85.1 --edition=2021 --test "$RUNNER_TEMP/frontend-contract.rs" -o "$RUNNER_TEMP/frontend-contract-tests"
           "$RUNNER_TEMP/frontend-contract-tests"
+      - name: Native crate integration and root regressions
+        working-directory: crates/wormhole-vulkan
+        run: cargo +1.85.1 test --locked --release --lib rootsig::

@@ -63,3 +63,16 @@ regressions plus a standalone Rust harness compiling the real shared module
 and retail adapter together without external source downloads or GPU access.
 It does not establish full crate or physical GPU qualification. Prior accepted
 runtime receipts remain tied to their original revisions.
+
+## Shared root-signature semantics
+
+frontend_root owns the existing RTS0 1.0/1.1 wire decoder, table spans,
+logical register resolution, stage visibility and bounded retained-root
+metadata cost. The native rootsig adapter re-exports its prior public
+types/functions and retains native descriptor coordinates, physical
+argument placement, inline compute policy and graphics-specific lowering.
+The moved implementation is unchanged apart from module visibility.
+No new flag combination, root type, shader or descriptor is admitted.
+The shared root module is compiled independently in CI; the native crate
+also runs its existing rootsig tests to check integration. Root metadata
+acceptance does not imply executable backend equivalence.

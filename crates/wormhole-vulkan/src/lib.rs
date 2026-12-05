@@ -13,6 +13,7 @@ mod compiler_scheduler;
 mod hazards;
 mod retail_compute;
 pub mod containers;
+pub mod frontend_root;
 pub mod rootsig;
 pub mod graphics_state;
 pub mod vertex_input;
