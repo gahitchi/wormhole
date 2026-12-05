@@ -6968,7 +6968,9 @@ mod depth_plane_transfer_controls{
     #[test]
     #[ignore="requires Vulkan and validation layer"]
     fn depth_plane_roundtrip_vulkan(){
-        let mut context=crate::host::Context::session(0).unwrap();
+        // Graphics is required by retail_depth_clear. BDA also supplies the
+        // storage-buffer usage needed for the separate backing contract.
+        let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
             let (width,height)=(17,9);
             let mut cases=0;
@@ -7106,7 +7108,9 @@ mod depth_storage_coherence_controls{
     #[test]
     #[ignore="requires Vulkan and validation layer"]
     fn depth_storage_coherence_vulkan(){
-        let mut context=crate::host::Context::session(0).unwrap();
+        // Graphics is required by retail_depth_clear. BDA also supplies the
+        // storage-buffer usage needed for the separate backing contract.
+        let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
             let mut cases=0;
             for format in [19,39,44,53]{
