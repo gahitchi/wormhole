@@ -3588,17 +3588,30 @@ impl Store{
                 crate::programs::configured_retail_baseline(parts)
                     .map_err(|why|{eprintln!("V07 RETAIL_PACKAGE_ERROR {why}");Error::Invalid})?
             }else{None};
-            let cached=if let Some(package)=existing{Some(package.clone())}else if baseline.is_some(){baseline}
-            else if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
-                let dir=std::path::Path::new(&dir);
-                if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
-                if self.retail_library.is_none(){
-                    self.retail_library=Some(crate::programs::Library::load(dir)
-                        .map_err(|why|{eprintln!("V07 RETAIL_LIBRARY_ERROR {why}");Error::Invalid})?);
+            // The observer can explicitly prefer its physically replayed
+            // library. Keep an existing live family immutable and preserve
+            // the old baseline for identities absent from that library.
+            // Otherwise a legacy WHPSO1 baseline can shadow a newly
+            // qualified WHPSO2 named-input package for the exact same pair.
+            let prefer=std::env::var("WORMHOLE_NATIVE_RETAIL_PSO_PREFER_LIBRARY").as_deref()==Ok("1");
+            let cached=if let Some(package)=existing{Some(package.clone())}
+            else if baseline.is_some()&&!prefer{baseline}
+            else{
+                let library=if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY"){
+                    let dir=std::path::Path::new(&dir);
+                    if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
+                    if self.retail_library.is_none(){
+                        self.retail_library=Some(crate::programs::Library::load(dir)
+                            .map_err(|why|{eprintln!("V07 RETAIL_LIBRARY_ERROR {why}");Error::Invalid})?);
+                    }
+                    self.retail_library.as_ref().ok_or(Error::Backend)?
+                        .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone())
+                }else{None};
+                if prefer&&library.is_some()&&baseline.is_some(){
+                    println!("V07 RETAIL_QUALIFIED_LIBRARY_SELECTED");
                 }
-                self.retail_library.as_ref().ok_or(Error::Backend)?
-                    .resolve_parts(parts[0],parts[1],parts[2]).map(|(_,p)|p.clone())
-            }else{None};
+                library.or(baseline)
+            };
             let (package,jit)=match cached{
                 Some(p)=>(p,false),
                 None=>{

@@ -313,7 +313,7 @@ def main():
     # Existing metadata-derived argument preparation is distinct from
     # driver creation. Execute it once per exact pair; do not convert either
     # success into draw admission. Reuse the same module bytes.
-    argument_rows=[]
+    argument_rows=[];raw_argument_rows=[]
     os.environ["WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE"]="1"
     for ids,(_,_,_,package) in split.items():
         try:
@@ -323,15 +323,26 @@ def main():
             log=(e.stdout or b"").decode(errors="replace");code=-1
         (private/(package.stem+".arguments.log")).write_text(log)
         argument_rows.append(dict(package_sha256=package.stem,structural_pass=code==0 and "V07 GRAPHICS_ARGUMENT_PREFLIGHT PASS" in log,exit=code))
+        # Raw physical provenance and logical register resolution are
+        # independent. Record both; never count a raw plan as an executed draw.
+        try:
+            proc=subprocess.run([str(host),"--graphics-argument-preflight",str(package),"--raw-metadata"],stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=120)
+            rawlog=proc.stdout.decode(errors="replace");rawcode=proc.returncode
+        except subprocess.TimeoutExpired as e:
+            rawlog=(e.stdout or b"").decode(errors="replace");rawcode=-1
+        (private/(package.stem+".raw-arguments.log")).write_text(rawlog)
+        raw_argument_rows.append(dict(package_sha256=package.stem,
+            structural_pass=rawcode==0 and "V07 RAW_GRAPHICS_ARGUMENT_PLAN PASS" in rawlog,exit=rawcode))
     for row in results:print(json.dumps(row,separators=(",",":")),flush=True)
     summary=dict(scope="private_exact_graphics_candidate_library",captured_graphics_requests=len(records),unique_pairs=len(pairs),unique_stages=len(originals),
         stage_selection=dict(Counter(reason for _,reason in selection.values())),packages=len(packages),
         outcomes=dict(Counter(r["outcome"] for r in results)),guest_complete_profiles=len(guest_records),guest_only_replayed_requests=guest_only_requests,
         existing_packages_scanned=scanned,split_profiles=dict(Counter(r["outcome"] for r in split_rows)),
         split_arguments=dict(Counter(str(r["structural_pass"]) for r in argument_rows)),
+        raw_split_arguments=dict(Counter(str(r["structural_pass"]) for r in raw_argument_rows)),
         host_sha256=a.host_sha256,device=a.require_device,
         retail_draw_admitted=False,gameplay_verified=False)
-    (out/"receipt.json").write_text(json.dumps(dict(summary, pairs=list(status.values()),results=results,split_results=split_rows,argument_results=argument_rows),indent=2)+"\n")
+    (out/"receipt.json").write_text(json.dumps(dict(summary, pairs=list(status.values()),results=results,split_results=split_rows,argument_results=argument_rows,raw_argument_results=raw_argument_rows),indent=2)+"\n")
     print(json.dumps(summary,indent=2),flush=True)
     return 0 if results and all(r["outcome"]=="pipeline_created" for r in results) and all(
         r["outcome"]=="split_pipeline_created" for r in split_rows) and all(r["structural_pass"] for r in argument_rows) else 1

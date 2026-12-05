@@ -89,7 +89,8 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None):
                  'WORMHOLE_NATIVE_INPUT_ASSEMBLY="1",'
                  'WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING="1",'
                  f'WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE="{int(raw_first_draw)}",'
-                 + (f'WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY={str(graphics_library)!r},' if graphics_library is not None else "")
+                 + (f'WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY={str(graphics_library)!r},'
+                    'WORMHOLE_NATIVE_RETAIL_PSO_PREFER_LIBRARY="1",' if graphics_library is not None else "")
                  + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).resolve().parent/"private-pipeline-captures",'
                  f'Path({execution}).resolve().parent/"private-guest-pipeline-captures")')
