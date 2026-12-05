@@ -7070,15 +7070,24 @@ impl<'a> DepthStorage<'a>{
         self.store.retail_depth_clear(image,depth,stencil)?;
         self.authority=next;Ok(())
     }
-    /// Full zero is a valid depth/stencil value for all supported families.
-    /// GPU transfer write, not proof of guest shader storage semantics.
-    fn zero_storage_gpu(&mut self)->Result<()>{
+    /// Internal trusted storage writer. Partial writes first import every
+    /// authoritative aspect. The writer must not retain the backing handle,
+    /// destroy it or write outside its declared representation. Completion is
+    /// observed before updating authority; failed submission poisons the pair.
+    fn write_storage(&mut self,full_overwrite:bool,
+        write:impl FnOnce(&mut Store,u64,crate::frontend_depth::TransferLayout)->Result<()>)->Result<()>{
         use crate::frontend_depth::{Authority,Representation};
+        if !full_overwrite{self.synchronize(Representation::Storage)?;}
         let next=self.authority.written(Representation::Storage).ok_or(Error::Invalid)?;
         let backing=self.backing.ok_or(Error::Invalid)?;
         self.authority=Authority::Poisoned;
-        self.store.fill(backing,0,self.layout.total,0)?;
+        write(self.store,backing,self.layout)?;
+        self.store.drain()?;
         self.authority=next;Ok(())
+    }
+    /// Full zero is a valid depth/stencil value for all supported families.
+    fn zero_storage_gpu(&mut self)->Result<()>{
+        self.write_storage(true,|s,backing,layout|s.fill(backing,0,layout.total,0))
     }
     fn read_storage(&mut self)->Result<Vec<u8>>{
         self.synchronize(crate::frontend_depth::Representation::Storage)?;
@@ -7159,6 +7168,91 @@ mod depth_storage_coherence_controls{
             }
             assert_eq!(cases,4);
             println!("V07 DEPTH_STORAGE_COHERENCE PASS families=4 transfers=12 gpu_zero=4 cached_reads=4");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod depth_storage_shader_controls{
+    use super::*;
+    use crate::frontend_depth::{Authority,DepthFamily,Representation};
+    #[test]
+    #[ignore="requires Vulkan, validation and glslc"]
+    fn depth_storage_shader_vulkan(){
+        use std::{io::Write,process::{Command,Stdio}};
+        // An independent synthetic shader writes ONLY the depth-plane words.
+        // Stencil and any later buffer words are preserved.
+        let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","--target-env=vulkan1.2","-o","-","-"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        compiler.stdin.take().unwrap().write_all(br#"#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0,std430) buffer Plane { uint words[]; } plane;
+layout(push_constant) uniform Params { uint count; uint pattern; } pc;
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i<pc.count) plane.words[i]=pc.pattern;
+}
+"#).unwrap();
+        let out=compiler.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let words=ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap();
+        let mut context=crate::host::Context::session(34).unwrap();
+        context.buffer_op(|s|{
+            let mut cases=0;
+            for format in [19,39,44,53]{
+                let family=DepthFamily::from_dxgi(format).unwrap();
+                let mut pair=DepthStorage::create(s,17,9,format)?;
+                // Partial writes cannot initialize an empty resource.
+                assert!(pair.write_storage(false,|_,_,_|panic!("uninitialized writer invoked")).is_err());
+                assert_eq!(pair.authority,Authority::Empty);
+                pair.clear(1.0,if family.has_stencil(){0x5a}else{0})?;
+                let pattern=match family{
+                    DepthFamily::D16=>0x8000_8000u32,
+                    DepthFamily::D24S8=>0x0080_0000,
+                    _=>0.5f32.to_bits(),
+                };
+                pair.write_storage(false,|s,backing,layout|{
+                    if !s.bda||!s.direct_host_buffer(backing){return Err(Error::Invalid);}
+                    let (buf,offset)=s.transfer_range(backing,0,layout.total)?;
+                    if offset!=0{return Err(Error::Invalid);}
+                    let count=u32::try_from(layout.depth.bytes.div_ceil(4)).map_err(|_|Error::Limit)?;
+                    let device=s.device.clone();
+                    let limits=unsafe{s.instance.get_physical_device_properties(s.physical)}.limits;
+                    let mut kernel=crate::gpu::DepthPlaneWriteControl::new(&device,s.props,&limits,&words,buf,layout.total,count,pattern)
+                        .map_err(|why|{eprintln!("depth shader control: {why}");Error::Backend})?;
+                    s.submit(|d,cb|kernel.record(d,cb))
+                })?;
+                assert_eq!(pair.authority,Authority::Storage);
+                assert_eq!(pair.transfers,1);
+                pair.synchronize(Representation::Attachment)?;
+                assert_eq!(pair.transfers,2);
+                // Copy the real attachment to a different allocation, so this
+                // cannot pass by observing only the shader's original buffer.
+                let check=pair.store.create(pair.layout.total)?;
+                pair.store.write(check,0,&vec![0xa5;pair.layout.total as usize])?;
+                pair.store.depth_plane_transfer(pair.image.unwrap(),format,check,false)?;
+                let got=pair.store.read(check,0,pair.layout.total as usize)?;
+                for pixel in got[..pair.layout.depth.bytes as usize].chunks_exact(family.depth_bytes() as usize){
+                    match family{
+                        DepthFamily::D16=>assert_eq!(u16::from_le_bytes(pixel.try_into().unwrap()),0x8000),
+                        DepthFamily::D24S8=>assert_eq!(u32::from_le_bytes(pixel.try_into().unwrap())&0xffffff,0x800000),
+                        _=>assert_eq!(u32::from_le_bytes(pixel.try_into().unwrap()),0.5f32.to_bits()),
+                    }
+                }
+                if let Some(q)=pair.layout.stencil{assert!(got[q.offset as usize..(q.offset+q.bytes) as usize].iter().all(|&b|b==0x5a));}
+                pair.store.destroy(check)?;
+                // Failed writer is fail-closed and cannot publish old data.
+                assert!(pair.write_storage(false,|_,_,_|Err(Error::Invalid)).is_err());
+                assert_eq!(pair.authority,Authority::Poisoned);
+                assert!(pair.read_storage().is_err());
+                pair.close()?;
+                s.audit_memory_accounting()?;
+                cases+=1;
+            }
+            assert_eq!(cases,4);
+            println!("V07 DEPTH_STORAGE_SHADER PASS families=4 dispatches=4 pixels=612 stencil_preserved=2 poison=4");
             Ok(())
         }).unwrap();
         context.close().unwrap();

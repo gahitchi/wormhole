@@ -3202,3 +3202,59 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     else{println!("V07 GRAPHICS_HEAP_NATIVE PASS draws=2 pixels=32 lookup=1 immutable_push_tail=1 missing_rejected=2");}
     Ok(())
 }
+
+// Synthetic compute qualification only. The production writer boundary lives
+// in persistent.rs. No guest shader module or untrusted descriptor is accepted.
+#[cfg(test)]
+pub(crate) struct DepthPlaneWriteControl<'a>{
+    resources:Resources<'a>,
+    layout:vk::PipelineLayout,
+    pipeline:vk::Pipeline,
+    set:vk::DescriptorSet,
+    push:[u8;8],
+    groups:u32,
+}
+#[cfg(test)]
+impl<'a> DepthPlaneWriteControl<'a>{
+    pub(crate) fn new(d:&'a Device,props:vk::PhysicalDeviceMemoryProperties,
+        limits:&vk::PhysicalDeviceLimits,words:&[u32],buffer:vk::Buffer,bytes:u64,count:u32,pattern:u32)->Result<Self>{
+        let groups=count.div_ceil(64);
+        if buffer==vk::Buffer::null()||count==0||bytes%4!=0||
+            u64::from(count)*4>bytes||bytes>u64::from(limits.max_storage_buffer_range)||
+            limits.max_compute_work_group_invocations<64||limits.max_compute_work_group_size[0]<64||
+            groups>limits.max_compute_work_group_count[0]{return Err("depth storage control limits".into());}
+        let mut r=Resources::new(d,props,HeapLimits::new(vec![]),PlacementMode::Staged);
+        let bindings=[vk::DescriptorSetLayoutBinding::default().binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::COMPUTE)];
+        let set_layout=unsafe{d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),None)?};
+        r.set_layouts.push(set_layout);
+        let sizes=[vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+        r.descriptor_pool=unsafe{d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes),None)?};
+        let ls=[set_layout];
+        let set=unsafe{d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(r.descriptor_pool).set_layouts(&ls))?}[0];
+        let bi=[vk::DescriptorBufferInfo::default().buffer(buffer).offset(0).range(bytes)];
+        let writes=[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0)
+            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi)];
+        unsafe{d.update_descriptor_sets(&writes,&[]);}
+        let ranges=[vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
+        let layout=r.layout(&ls,&ranges)?;
+        let module=r.shader(words)?;
+        let stage=vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        let infos=[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        let pipeline=r.save_pipeline(unsafe{d.create_compute_pipelines(vk::PipelineCache::null(),&infos,None)})?;
+        let mut push=[0;8];push[..4].copy_from_slice(&count.to_le_bytes());push[4..].copy_from_slice(&pattern.to_le_bytes());
+        Ok(Self{resources:r,layout,pipeline,set,push,groups})
+    }
+    pub(crate) fn record(&mut self,d:&Device,cb:vk::CommandBuffer){
+        // Even a failed submit retains the descriptor and pipeline until
+        // Resources observes device idle at destruction.
+        self.resources.submitted=true;
+        unsafe{
+            d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,self.pipeline);
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,self.layout,0,&[self.set],&[]);
+            d.cmd_push_constants(cb,self.layout,vk::ShaderStageFlags::COMPUTE,0,&self.push);
+            d.cmd_dispatch(cb,self.groups,1,1);
+        }
+    }
+}

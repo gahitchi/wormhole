@@ -146,3 +146,16 @@ attachment readback, repeat clear and three coherence transfers per family.
 This deliberately does not admit raw flags, guest resource creation, shader
 UAV access or asynchronous ownership. It is an executable native control,
 not a claim of retail draw or gameplay qualification.
+
+## Depth storage partial-write execution contract
+
+The owning depth pair exposes a private synchronous storage-write boundary.
+Partial writes import authoritative attachment data before invoking the writer;
+all writes drain before publishing authority, and failures poison the pair.
+A separate synthetic Vulkan compute pipeline uses the actual storage buffer,
+writes only depth words, and imports into the real attachment. Independent
+readback verifies changed depth and preserved stencil across all four families.
+The compute pipeline is test-only; the generic writer boundary is internal
+production code. No new Xbox descriptor, raw flag or guest allocation is
+admitted. The next step requires evidence for the original console resource
+semantics and a physical hardware run of the qualified controls.
