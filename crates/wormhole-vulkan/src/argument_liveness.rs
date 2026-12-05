@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Narrow dead initialization reduction for validated logical SPIR-V.
 //! A direct push load and its sole local store can be removed only when
-//! the cell has no overlapping read, or is overwritten in the same basic
-//! block before a possible observation. Dynamic indexing, escaped pointers,
+//! the cell has no overlapping read, or all paths from the store reach
+//! an overwrite or end of its lifetime before a possible observation.
+//! Dynamic indexing, escaped pointers,
 //! memory access operands and unsupported aliases preserve the original.
 use std::collections::{BTreeMap,BTreeSet};
 use crate::Result;
@@ -21,6 +22,90 @@ impl Cell{
 struct Inst{at:usize,n:usize,op:u32,block:u32}
 #[derive(Clone)]
 struct Access{index:usize,cell:Cell,write:bool}
+#[derive(Clone,Copy)]
+struct Block{first:usize,end:usize,function:u32}
+struct ControlFlow{
+    blocks:BTreeMap<u32,Block>,
+    entry_points:BTreeSet<u32>,
+}
+impl ControlFlow{
+    fn new(words:&[u32],insts:&[Inst])->Self{
+        let mut blocks=BTreeMap::<u32,Block>::new();
+        let mut entry_points=BTreeSet::new();let mut function=0;
+        for (i,inst) in insts.iter().enumerate(){
+            let a=&words[inst.at..inst.at+inst.n];
+            match inst.op{
+                15 if inst.n>=4=>{entry_points.insert(a[2]);},
+                54 if inst.n==5=>function=a[2],
+                56=>function=0,
+                248 if inst.n==2&&function!=0=>{blocks.insert(a[1],Block{first:i,end:i+1,function});},
+                _=>{if let Some(b)=blocks.get_mut(&inst.block){b.end=i+1;}},
+            }
+        }
+        Self{blocks,entry_points}
+    }
+    /// Prove absence of observations along every reachable path until a
+    /// covering store or end of lifetime. A visited full-block entry can
+    /// be skipped: its suffix is identical on each visit while this value
+    /// remains live. The first, partial block is visited separately.
+    /// No assumptions about branch predicates, loop bounds or call effects.
+    fn overwritten_before_read(&self,words:&[u32],insts:&[Inst],accesses:&[Access],
+        calls:&BTreeSet<usize>,index:usize,cell:&Cell,budget:&mut usize)->bool{
+        let initial=insts[index].block;
+        let Some(start)=self.blocks.get(&initial)else{return false;};
+        let function=start.function;
+        let end_is_dead=cell.storage==7||self.entry_points.contains(&function);
+        let mut work=vec![(initial,index+1)];
+        let mut visited=BTreeSet::new();
+        while let Some((id,first))=work.pop(){
+            if *budget==0{return false;}*budget-=1;
+            let Some(b)=self.blocks.get(&id)else{return false;};
+            if b.function!=function||first<b.first||first>b.end{return false;}
+            if first==b.first&&!visited.insert(id){continue;}
+            let mut limit=b.end;let mut killed=false;
+            let at=accesses.partition_point(|a|a.index<first);
+            for a in &accesses[at..]{
+                if a.index>=b.end{break;}
+                if *budget==0{return false;}*budget-=1;
+                if !a.cell.overlaps(cell){continue;}
+                if !a.write{return false;}
+                if a.cell.covers(cell){limit=a.index;killed=true;break;}
+            }
+            // Even a function-local pointer may be used indirectly by
+            // an unsupported operation. Calls remain a conservative barrier.
+            if calls.range(first..limit).next().is_some(){return false;}
+            if killed{continue;}
+            let term=insts[b.end-1];
+            let a=&words[term.at..term.at+term.n];
+            match term.op{
+                249 if term.n==2=>work.push((a[1],self.blocks.get(&a[1]).map_or(usize::MAX,|q|q.first))),
+                250 if matches!(term.n,4|6)=>{
+                    for &target in &a[2..4]{work.push((target,self.blocks.get(&target).map_or(usize::MAX,|q|q.first)));}
+                },
+                251 if term.n>=3=>{
+                    // Switch literals can be 32 or 64 bits. On validated
+                    // modules every real case target is a block label.
+                    // Including literal/label collisions only adds paths.
+                    if !self.blocks.get(&a[2]).is_some_and(|q|q.function==function){return false;}
+                    let mut targets=BTreeSet::new();
+                    for &target in &a[2..]{
+                        if *budget==0{return false;}*budget-=1;
+                        if let Some(q)=self.blocks.get(&target){
+                            if q.function==function&&targets.insert(target){work.push((target,q.first));}
+                        }
+                    }
+                },
+                252|4416 if term.n==1=>{}, // invocation termination
+                253 if term.n==1&&end_is_dead=>{},
+                254 if term.n==2&&end_is_dead=>{},
+                // Unknown terminators and private-memory return to caller
+                // cannot establish that the previous value is dead.
+                _=>return false,
+            }
+        }
+        true
+    }
+}
 pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>{
     // The calling package path independently validates before and after.
     // These limits also keep this analysis bounded on malformed input.
@@ -124,7 +209,8 @@ pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>
         }
     }
     let calls:BTreeSet<_>=insts.iter().enumerate().filter_map(|(i,x)|(x.op==57).then_some(i)).collect();
-    let mut remove=BTreeSet::new();let mut examined=0;
+    let cfg=ControlFlow::new(words,&insts);
+    let mut remove=BTreeSet::new();let mut examined=0;let mut cfg_budget=2_000_000;
     for (index,value,cell) in stores{
         let Some(&load)=push_loads.get(&value)else{continue;};
         if examined>=128{break;}examined+=1;
@@ -132,20 +218,10 @@ pub(crate) fn remove_dead_initialization(words:&[u32])->Result<(Vec<u32>,usize)>
         if uses.get(&value)!=Some(&2)||load>=index||escaped.contains(&cell.root)||
             escaped.contains(&source.root){continue;}
         let accesses=&access[&cell.root];
-        // No read anywhere includes reads by other functions/loops. If
-        // there are reads, require a covering same-block overwrite before
-        // any overlapping read or call. No inter-block proof is assumed.
+        // No read anywhere includes reads by other functions/loops.
+        // Otherwise independently prove the old value dead on every path.
         let never_read=!accesses.iter().any(|a|!a.write&&a.cell.overlaps(&cell));
-        let overwritten=if never_read{false}else{
-            let mut proof=false;
-            for a in accesses.iter().filter(|a|a.index>index&&a.cell.overlaps(&cell)){
-                if insts[a.index].block!=insts[index].block||
-                    calls.range(index+1..a.index).next().is_some(){break;}
-                if !a.write{break;}
-                if a.cell.covers(&cell){proof=true;break;}
-            }
-            proof
-        };
+        let overwritten=!never_read&&cfg.overwritten_before_read(words,&insts,accesses,&calls,index,&cell,&mut cfg_budget);
         if never_read||overwritten{
             remove.insert(index);remove.insert(load);
         }
@@ -189,6 +265,36 @@ mod tests{
         let mut w=base();op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,62,&[22,3]);op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,1,1<<8);
     }
+    #[test]fn cross_block_overwrites_and_branches(){
+        // All branches overwrite word 7 before the merge reads it.
+        let mut w=base();op(&mut w,250,&[60,92,93]);
+        op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);op(&mut w,249,&[94]);
+        op(&mut w,248,&[93]);op(&mut w,62,&[22,5]);op(&mut w,249,&[94]);
+        op(&mut w,248,&[94]);op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);
+        check(w,1,1<<8);
+        // A single bypass path must retain the original value.
+        let mut w=base();op(&mut w,250,&[60,92,93]);
+        op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);op(&mut w,249,&[94]);
+        op(&mut w,248,&[93]);op(&mut w,249,&[94]);
+        op(&mut w,248,&[94]);op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);
+        check(w,0,(1<<7)|(1<<8));
+        // A loop may iterate zero times: read at exit remains live.
+        let mut w=base();op(&mut w,249,&[92]);op(&mut w,248,&[92]);op(&mut w,250,&[60,93,94]);
+        op(&mut w,248,&[93]);op(&mut w,62,&[22,3]);op(&mut w,249,&[92]);
+        op(&mut w,248,&[94]);op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);
+        check(w,0,(1<<7)|(1<<8));
+        // Mandatory pre-loop overwrite makes the original dead.
+        let mut w=base();op(&mut w,249,&[92]);op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);op(&mut w,249,&[93]);
+        op(&mut w,248,&[93]);op(&mut w,250,&[60,93,94]);op(&mut w,248,&[94]);
+        op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,1,1<<8);
+        // Switch follows default AND every possible case.
+        let mut w=base();op(&mut w,251,&[60,92,7,93]);op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);op(&mut w,249,&[94]);
+        op(&mut w,248,&[93]);op(&mut w,249,&[94]);op(&mut w,248,&[94]);
+        op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
+        // Unresolved call before overwrite is an observation barrier.
+        let mut w=base();op(&mut w,57,&[80,26,95]);op(&mut w,62,&[22,3]);
+        op(&mut w,61,&[1,27,22]);op(&mut w,61,&[1,28,25]);check(w,0,(1<<7)|(1<<8));
+    }
     #[test]fn conservatively_preserves_dynamic_and_escaping_memory(){
         let mut w=base();op(&mut w,65,&[12,26,13,50]);op(&mut w,61,&[1,27,26]);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,57,&[80,26,92,13]);check(w,0,(1<<7)|(1<<8));
@@ -205,6 +311,6 @@ mod tests{
         let mut phi=Vec::new();op(&mut phi,245,&[12,40,22,91]);
         w.splice(i..i,phi);check(w,0,(1<<7)|(1<<8));
         let mut w=base();op(&mut w,249,&[92]);op(&mut w,248,&[92]);op(&mut w,62,&[22,3]);
-        op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,0,(1<<7)|(1<<8));
+        op(&mut w,61,&[1,26,22]);op(&mut w,61,&[1,27,25]);check(w,1,1<<8);
     }
 }
