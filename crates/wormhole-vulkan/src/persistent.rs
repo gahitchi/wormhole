@@ -6374,9 +6374,9 @@ uint lookup(uint key[8]){
 }
 void main(){
     uint64_t base=uint64_t(tail.words.x)|(uint64_t(tail.words.y)<<32);
-    Words resource=Words(base+uint64_t(pc.words[3]));
+    Words resourceData=Words(base+uint64_t(pc.words[3]));
     Words samplerData=Words(base+uint64_t(pc.words[5]));
-    uint key[8];for(int i=0;i<8;i++)key[i]=resource.words[i];
+    uint key[8];for(int i=0;i<8;i++)key[i]=resourceData.words[i];
     uint skey[8];for(int i=0;i<4;i++){skey[i]=samplerData.words[i];skey[i+4]=0xffffffffu;}
     float red=(lookup(key)==1u&&lookup(skey)==1u)?textureLod(sampler2D(images[1],samplers[1]),vec2(0.5),0.0).r:0.0;
     color=vec4(red,float(pc.words[7])/255.0,32.0/255.0,alpha);
