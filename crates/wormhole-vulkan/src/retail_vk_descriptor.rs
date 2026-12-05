@@ -370,6 +370,9 @@ impl GraphicsHeapLayout{
             image_count:plan.image_count,sampler_count:plan.sampler_count,limits:*limits,split}))
     }
     pub(crate) fn pipeline_layout(&self)->vk::PipelineLayout{self.pipeline}
+    pub(crate) fn split_compatible(&self,plan:&GraphicsHeapPlan)->bool{
+        self.split&&self.banks==plan.banks&&self.image_count==plan.image_count&&self.sampler_count==plan.sampler_count
+    }
     /// Safety: the resolver supplies matching, retained native typed views.
     /// Lookup must contain exactly plan.lookup.bytes(); UniformTail must
     /// contain the caller's independently established 16-byte ABI tail.
@@ -426,6 +429,7 @@ impl Drop for GraphicsHeapLayout{
     }}
 }
 impl<T:?Sized> GraphicsHeapBatch<T>{
+    pub(crate) fn belongs_to(&self,layout:&Arc<GraphicsHeapLayout>)->bool{Arc::ptr_eq(&self.layout,layout)}
     /// Safety: compatible graphics pipeline and recording command buffer.
     /// Retain the batch through the final GPU ticket and transition all views.
     pub(crate) unsafe fn bind(&self,cb:vk::CommandBuffer){

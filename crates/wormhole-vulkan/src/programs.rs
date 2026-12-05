@@ -71,7 +71,7 @@ pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,Strin
     validate_runtime_graphics_spirv(&package.ps)?;
     Ok(Some(package))
 }
-fn validate_runtime_graphics_spirv(words:&[u32])->Result<(),String>{
+pub(crate) fn validate_runtime_graphics_spirv(words:&[u32])->Result<(),String>{
     use std::{io::Write,process::{Command,Stdio}};
     // The local translator is not the final authority on its generated
     // modules. Validate both modules independently before driver admission.

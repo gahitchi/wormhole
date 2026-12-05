@@ -2558,6 +2558,108 @@ impl Drop for RetailRaster{
     }}
 }
 
+/// The bindless pipeline shares the normalized retail PSO state and command
+/// recorder, rather than the synthetic fixed-state graphics pipeline.
+/// This route consumes explicit native heap snapshots; callers must prove
+/// original metadata, pointer relocation, synchronization and draw ownership.
+pub(crate) struct BindlessRetailRaster{
+    device:Device,pipeline:vk::Pipeline,
+    pub(crate) layout:std::sync::Arc<crate::retail_vk_descriptor::GraphicsHeapLayout>,
+}
+impl BindlessRetailRaster{
+    /// Modules must be independently translated, lowered and linked; every
+    /// compiler descriptor coordinate is checked against the actual layout.
+    pub(crate) fn new(instance:&Instance,physical:vk::PhysicalDevice,d:&Device,cache:Option<vk::PipelineCache>,
+        vs:&[u32],ps:&[u32],heap:&crate::descriptor::GraphicsHeapPlan,key:RetailRasterKey,
+        input:Option<&crate::vertex_input::Spec>,depth:Option<crate::graphics_state::DepthStencil>,
+        extra:&[RetailRasterKey],profile:crate::graphics_state::RasterProfile)->Result<Self>{
+        use crate::rootsig::DescriptorKind;
+        let vi=crate::shader_reflection::reflect_graphics(vs,0)?;
+        let fi=crate::shader_reflection::reflect_graphics(ps,4)?;
+        if vi.push_constants||!fi.push_constants||vi.bindings.len()!=2||
+            !vi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,1,DescriptorKind::ReadBuffer,1))||
+            !vi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1)){
+            return Err("split graphics vertex descriptor contract".into());
+        }
+        let mut banks=std::collections::BTreeSet::new();
+        let mut mandatory=0;
+        for b in &fi.bindings{
+            match (b.set,b.binding,b.kind,b.count){
+                (0,1,DescriptorKind::Sampler,n) if n==0||n==heap.sampler_count=>mandatory|=1,
+                (0,2,DescriptorKind::ReadBuffer,1)=>mandatory|=2,
+                (1,0,DescriptorKind::ConstantBuffer,1)=>mandatory|=4,
+                (0,16..=21,DescriptorKind::SampledImage,n) if n==0||n==heap.image_count=>{
+                    let shape=b.image.ok_or("missing bindless image shape")?;
+                    let bank=crate::shader_reflection::SampledBank{binding:b.binding,arrayed:shape.arrayed,scalar:shape.sampled_type};
+                    if shape.dim!=1||shape.depth!=0||shape.multisampled||shape.format!=0||
+                        !heap.banks.contains(&bank)||!banks.insert(bank){return Err("bindless sampled bank mismatch".into());}
+                },
+                _=>return Err("unexpected split graphics fragment resource".into()),
+            }
+        }
+        if mandatory!=7||banks.len()!=heap.banks.len(){return Err("incomplete bindless graphics heap contract".into());}
+        // Validate the transformed modules, including pointer storage class
+        // changes, before letting any driver parse them.
+        crate::programs::validate_runtime_graphics_spirv(vs)?;
+        crate::programs::validate_runtime_graphics_spirv(ps)?;
+        let mut f12=vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13=vk::PhysicalDeviceVulkan13Features::default();
+        let mut features=vk::PhysicalDeviceFeatures2::default().push_next(&mut f12).push_next(&mut f13);
+        unsafe{instance.get_physical_device_features2(physical,&mut features);}
+        let core=features.features;
+        for words in [vs,ps]{
+            let mut i=5;
+            while i<words.len(){
+                let n=(words[i]>>16) as usize;
+                if words[i]&65535==17{
+                    let cap=words[i+1];
+                    if !indexing_capability_supported(cap,&core,&f12)||
+                        (cap==5347&&f12.buffer_device_address!=vk::TRUE)||
+                        (cap==11&&core.shader_int64!=vk::TRUE)||
+                        (cap==5379&&f13.shader_demote_to_helper_invocation!=vk::TRUE){
+                        return Err(format!("bindless graphics capability unavailable {cap}").into());
+                    }
+                }
+                i+=n;
+            }
+        }
+        let props=unsafe{instance.get_physical_device_properties(physical)};
+        let input_layout=input.map(|s|crate::vertex_input::Layout::new(&s.bindings,&s.attributes,&props.limits,|format|
+            unsafe{instance.get_physical_device_format_properties(physical,format)}.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER))).transpose()?;
+        let topology=input.map(|s|crate::vertex_input::topology(s.topology)).transpose()?.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST);
+        RetailRaster::link_colors(vs,ps,key,extra,input_layout.as_ref())?;
+        let layout=unsafe{crate::retail_vk_descriptor::GraphicsHeapLayout::new_split(d,heap,&props.limits)?};
+        let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
+        let mut r=Resources::new(d,memory,HeapLimits::new(vec![]),PlacementMode::Default);
+        if let Some(cache)=cache{r.cache=cache;}
+        let vs=r.shader(vs)?;let ps=r.shader(ps)?;
+        let stages=[vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+            vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(ps).name(c"main")];
+        let pipeline=RetailRaster::create_variant_with_input(instance,physical,d,r.cache,layout.pipeline_layout(),&stages,
+            key,input_layout.as_ref(),topology,depth,extra,profile)?;
+        Ok(Self{device:d.clone(),pipeline,layout})
+    }
+    /// Safety: caller owns and transitions the attachments, validates input
+    /// fetches and retains this pipeline and batch through the GPU ticket.
+    pub(crate) unsafe fn record<T:?Sized>(&self,cb:vk::CommandBuffer,
+        batch:&crate::retail_vk_descriptor::GraphicsHeapBatch<T>,
+        colors:&[(vk::ImageView,bool)],width:u32,height:u32,
+        buffers:&[(u32,vk::Buffer,u64)],index:Option<(vk::Buffer,u64,vk::IndexType,i32)>,
+        count:u32,instances:u32,first:u32,first_instance:u32,
+        depth:Option<(vk::ImageView,bool,Option<u32>)>,dynamic:Option<(vk::Viewport,vk::Rect2D)>)->Result<()>{
+        if !batch.belongs_to(&self.layout)||colors.is_empty()||width==0||height==0||count==0||instances==0{
+            return Err("bindless graphics draw/layout mismatch".into());
+        }
+        unsafe{batch.bind(cb);}
+        RetailRaster::record_input_draw(&self.device,cb,colors,width,height,self.pipeline,self.layout.pipeline_layout(),
+            &[],buffers,index,count,instances,first,first_instance,depth,dynamic);
+        Ok(())
+    }
+}
+impl Drop for BindlessRetailRaster{
+    fn drop(&mut self){unsafe{self.device.destroy_pipeline(self.pipeline,None);}}
+}
+
 // Physical acceptance of the actual translated modules and all six PSOs.
 // Do not draw with invented title buffer contents. The command recorder and
 // actual guest virtual-address resolution are a separate integration gate.
@@ -2956,8 +3058,10 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     let key=[1,2,3,4,0,0,0,0];let sampler_key=[146,0,(1<<26)|(1<<29),0];
     let plan=GraphicsHeapPlan::new(&[bank],&[(key,bank)],&[sampler_key],
         GraphicsHeapLimits{per_bank:2,total_sampled:2,samplers:2})?;
-    let layout=unsafe{if split{GraphicsHeapLayout::new_split(d,&plan,&limits)?}else{GraphicsHeapLayout::new(d,&plan,&limits)?}};
-    let pipeline=make_graphics_modules(&mut r,layout.pipeline_layout(),&vs,&ps,15,false)?;
+    let bindless=if split{Some(BindlessRetailRaster::new(instance,physical,d,None,&vs,&ps,&plan,
+        RetailRasterKey{depth_clip:true,..RetailRasterKey::legacy(28,0)},None,None,&[],Default::default())?)}else{None};
+    let layout=if let Some(b)=&bindless{b.layout.clone()}else{unsafe{GraphicsHeapLayout::new(d,&plan,&limits)?}};
+    let pipeline=if split{vk::Pipeline::null()}else{make_graphics_modules(&mut r,layout.pipeline_layout(),&vs,&ps,15,false)?};
     let lookup_data=plan.lookup.bytes();
     let lookup=r.staging_usage(lookup_data.len() as u64,vk::BufferUsageFlags::STORAGE_BUFFER)?;
     let tails=[r.staging_usage(16,vk::BufferUsageFlags::UNIFORM_BUFFER)?,
@@ -3033,9 +3137,13 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     let sub=Subresource{id:0,mip:0,layer:0};
     for (i,((image,view),batch)) in targets.into_iter().zip(&batches).enumerate(){
         transition_subresource(d,cb,image,sub,State::Undefined,State::Color);
-        unsafe{batch.bind(cb);}
-        draw_persistent_view(d,cb,view,pipeline,layout.pipeline_layout(),4,4,
-            DrawRect{x:0,y:0,width:4,height:4},&[],false,false,false,true);
+        if let Some(b)=&bindless{
+            unsafe{b.record(cb,batch,&[(view,false)],4,4,&[],None,3,1,0,0,None,None)?;}
+        }else{
+            unsafe{batch.bind(cb);}
+            draw_persistent_view(d,cb,view,pipeline,layout.pipeline_layout(),4,4,
+                DrawRect{x:0,y:0,width:4,height:4},&[],false,false,false,true);
+        }
         transition_subresource(d,cb,image,sub,State::Color,State::TransferSrc);
         let copy=[vk::BufferImageCopy::default().buffer_offset(i as u64*64)
             .image_subresource(vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
@@ -3057,6 +3165,7 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
         if !valid{return Err("graphics heap native readback mismatch".into());}
     }
     if split{
+        println!("V07 GRAPHICS_BINDLESS_RETAIL_RECORDER PASS draws=2 pixels=32 normalized_pso=1");
         println!("V07 GRAPHICS_PHYSICAL_SAMPLER PASS lookup=1 decoded=1 clamp_sampling=1 invalid_rejected=1");
         println!("V07 GRAPHICS_VERTEX_LOWERING PASS independent_spirv_validation=1 pixel_readback=1");
         println!("V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1");
