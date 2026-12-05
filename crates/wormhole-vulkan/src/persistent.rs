@@ -1309,6 +1309,27 @@ impl Store{
         }
         Ok(ArenaPointer{base:arena.backing.address,offset:relocated,bytes:size,_pin:std::sync::Arc::clone(&p.pin)})
     }
+    /// Materialize a root-backed physical table from resolved logical
+    /// descriptor coordinates. Sources must be captured under the caller's
+    /// execution-time descriptor synchronization contract. Multiple logical
+    /// tables cannot be silently merged into a single root parameter.
+    pub(crate) fn capture_graphics_root_table(&mut self,sig:&crate::rootsig::Signature,stage:u32,parameter:usize,
+        plan:&crate::containers::GraphicsPhysicalBindings,slots:&BTreeMap<(usize,u32),GraphicsPhysicalSource>,
+        execution_snapshot:bool)->Result<(u64,u32)>{
+        let locations=plan.logical_slots(sig,stage).map_err(|why|{
+            eprintln!("V07 GRAPHICS_ROOT_TABLE_REJECT {why}");Error::Invalid
+        })?;
+        if locations.len()!=slots.len(){return Err(Error::Invalid);}
+        let mut rows=Vec::with_capacity(locations.len());
+        for slot in locations{
+            if slot.parameter!=parameter||(!execution_snapshot&&slot.flags&1!=0){
+                return Err(Error::Invalid);
+            }
+            let source=*slots.get(&(slot.parameter,slot.descriptor)).ok_or(Error::Invalid)?;
+            rows.push(GraphicsPhysicalRow{byte_offset:slot.byte_offset,source});
+        }
+        self.capture_graphics_physical_table(plan,&rows)
+    }
     /// Internal materializer for a stage-specific physical descriptor table.
     /// The caller must establish source identity, synchronization and that
     /// the compiler uses the reviewed raw-buffer encoding. Sparse holes are
@@ -5867,7 +5888,15 @@ mod aperture_pointer_tests{
             let mut bad_key=key;bad_key[7]^=1;
             assert!(s.capture_graphics_physical_table(&plan,&[GraphicsPhysicalRow{source:GraphicsPhysicalSource::Sampled(bad_key),..a},b]).is_err());
             assert_eq!(s.logical,before);
-            let (id,offset)=s.capture_graphics_physical_table(&plan,&[b,a])?;
+            let root=crate::rootsig::Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+                crate::rootsig::Parameter{visibility:0,binding:crate::rootsig::Binding::Table(vec![
+                    crate::rootsig::Range{kind:0,count:1,register:2,space:1,flags:1,offset:7},
+                    crate::rootsig::Range{kind:2,count:1,register:4,space:1,flags:1,offset:u32::MAX}])}]};
+            let slots=BTreeMap::from([((0,7),a.source),((0,8),b.source)]);
+            assert!(s.capture_graphics_root_table(&root,5,0,&plan,&slots,false).is_err());
+            assert!(s.capture_graphics_root_table(&root,5,1,&plan,&slots,true).is_err());
+            assert!(s.capture_graphics_root_table(&root,5,0,&plan,&BTreeMap::from([((0,0),a.source),((0,1),b.source)]),true).is_err());
+            let (id,offset)=s.capture_graphics_root_table(&root,5,0,&plan,&slots,true)?;
             assert_eq!(offset%32,0);assert_ne!(offset,0);
             assert_eq!(s.graphics_physical_tables.len(),1);
             assert!(s.placed_destroy(buffer).is_err());

@@ -308,7 +308,40 @@ pub(crate) struct GraphicsPhysicalBindings{
     pub resources:Vec<GraphicsPhysicalResource>,
     pub inline:Option<(usize,u32)>,
 }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsLogicalSlot{
+    pub byte_offset:u32,pub parameter:usize,pub descriptor:u32,pub flags:u32,
+}
 impl GraphicsPhysicalBindings{
+    /// Join physical resource records to the original logical root signature.
+    /// No register remapping, slot-zero fallback, or order-based guessing.
+    /// Volatile descriptors require an execution-time snapshot; a caller
+    /// capturing at command recording may not use those entries.
+    pub(crate) fn logical_slots(&self,sig:&crate::rootsig::Signature,stage:u32)
+        ->Result<Vec<GraphicsLogicalSlot>,String>{
+        use crate::rootsig::{BindingLocation,RegisterClass};
+        crate::rootsig::retained_root_cost(sig)?;
+        if !matches!(stage,1|5)||!sig.stage_allowed(stage)||self.resources.is_empty(){
+            return Err("invalid graphics table stage".into());
+        }
+        let mut result=Vec::new();
+        let mut physical=std::collections::BTreeSet::new();
+        let mut logical=std::collections::BTreeSet::new();
+        for r in &self.resources{
+            let class=match r.class{0=>RegisterClass::Srv,2=>RegisterClass::Cbv,_=>return Err("unknown graphics resource class".into())};
+            if r.byte_offset%32!=0||r.byte_offset>=1024||!physical.insert(r.byte_offset){
+                return Err("invalid physical graphics slot".into());
+            }
+            let Some(BindingLocation::Table{parameter,descriptor,flags})=sig.resolve_register(class,r.space,r.register,stage)?
+                else{return Err(format!("physical graphics register not declared in root: stage={stage} class={} space={} reg={}",r.class,r.space,r.register));};
+            if flags&!1!=0||!logical.insert((parameter,descriptor)){
+                return Err("unsupported or aliased logical graphics slot".into());
+            }
+            result.push(GraphicsLogicalSlot{byte_offset:r.byte_offset,parameter,descriptor,flags});
+        }
+        result.sort_unstable_by_key(|r|r.byte_offset);
+        Ok(result)
+    }
     pub(crate) fn parse(shader:&[u8],signature:&crate::rootsig::Signature,stage:u32)->Result<Self,String>{
         let (kind,slot)=match stage{1=>(1,4),5=>(0,5),_=>return Err("unsupported physical graphics stage".into())};
         let m=PhysicalComputeBindings::parse_stage(shader,kind,slot)?;
@@ -399,6 +432,28 @@ mod tests{
         m.used[0][4]=0x10408;assert!(!m.corroborates(0,1,10,0));
     }
     // Structural wire regression, not shader execution or a title fixture.
+    #[test]fn graphics_logical_slot_reconciliation(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature};
+        let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![
+                Range{kind:0,count:1,register:2,space:1,flags:1,offset:7},
+                Range{kind:2,count:1,register:0,space:1,flags:1,offset:u32::MAX}])}]};
+        let mut p=GraphicsPhysicalBindings{resources:vec![
+            GraphicsPhysicalResource{class:2,space:1,register:0,byte_offset:64},
+            GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:0}],inline:None};
+        let expected=[GraphicsLogicalSlot{byte_offset:0,parameter:0,descriptor:7,flags:1},
+            GraphicsLogicalSlot{byte_offset:64,parameter:0,descriptor:8,flags:1}];
+        assert_eq!(p.logical_slots(&sig,1).unwrap(),expected);
+        assert_eq!(p.logical_slots(&sig,5).unwrap(),expected);
+        p.resources[0].register=4;assert!(p.logical_slots(&sig,1).is_err());
+        p.resources[0].register=0;p.resources[0].space=0;assert!(p.logical_slots(&sig,1).is_err());
+        p.resources[0].space=1;p.resources[0].byte_offset=0;assert!(p.logical_slots(&sig,1).is_err());
+        p.resources[0].byte_offset=64;
+        let mut denied=sig.clone();denied.flags|=2;assert!(p.logical_slots(&denied,1).is_err());
+        denied.flags=sig.flags;denied.parameters[0].visibility=5;assert!(p.logical_slots(&denied,1).is_err());
+        let mut overlap=sig.clone();overlap.parameters.push(overlap.parameters[0].clone());
+        assert!(p.logical_slots(&overlap,5).is_err());
+    }
     #[test]fn graphics_physical_metadata_contract(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};
         let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
