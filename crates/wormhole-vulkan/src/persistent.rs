@@ -3103,8 +3103,12 @@ impl Store{
         let (_,raster)=self.retail_rasters.get(family).ok_or(Error::Invalid)?;
         let mut rows=BTreeMap::<(usize,u32),(u32,u32)>::new();
         for b in raster.root_bindings(){
-            if let BindingLocation::Table{parameter,descriptor,flags:0}=b.source{
-                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,DescriptorKind::WriteBuffer=>4,DescriptorKind::StorageImage=>5,_=>return Err(Error::Invalid)};
+            if let BindingLocation::Table{parameter,descriptor,flags}=b.source{
+                if flags&!1!=0{return Err(Error::Invalid);}
+                let kind=match b.kind{DescriptorKind::ConstantBuffer=>0,DescriptorKind::ReadBuffer=>1,DescriptorKind::SampledImage=>2,DescriptorKind::Sampler=>3,DescriptorKind::WriteBuffer=>4,DescriptorKind::StorageImage=>5};
+                // RPC 111: preserve the four-DWORD record and reserve the
+                // high kind bit for execution-time descriptor snapshots.
+                let kind=kind|((flags&1)<<31);
                 let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
                 if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
             }
