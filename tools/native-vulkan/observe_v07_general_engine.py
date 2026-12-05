@@ -85,6 +85,7 @@ def capture_environment(source):
                  'wh_dir.mkdir(mode=0o700,exist_ok=False),'
                  'wh_guest.mkdir(mode=0o700,exist_ok=False),'
                  'dict(wh_env,WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR=str(wh_dir),'
+                 'WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING="1",'
                  'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).parent/"private-pipeline-captures",'
                  f'Path({execution}).parent/"private-guest-pipeline-captures")')

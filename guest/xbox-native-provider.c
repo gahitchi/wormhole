@@ -2031,6 +2031,15 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     int capture_only=!retail_raster&&captured[0]&&child(r?&r->obj:NULL,d,ROOT)&&
         getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING")&&
         wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0;
+    if(captured[0]){
+        char route[256];
+        int len=snprintf(route,sizeof(route),"{\"ordinary\":%u,\"capture_only\":%u,\"bindless_recording\":%u,\"input_assembly\":%u,\"metadata_only\":%u}\n",
+            (unsigned)!!retail_raster,(unsigned)!!capture_only,(unsigned)(getenv("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING")!=NULL),
+            (unsigned)!!input_enabled(d),(unsigned)!!r->metadata_only);
+        if(len>0&&(size_t)len<sizeof(route))wh_raster_capture_blob(captured,"route.json",route,(SIZE_T)len);
+        fprintf(stderr,"V07 PRIVATE_RASTER_ROUTE ordinary=%u capture_only=%u input_assembly=%u\n",
+            (unsigned)!!retail_raster,(unsigned)!!capture_only,(unsigned)!!input_enabled(d));
+    }
     if(capture_only)retail_raster=1;
     if(!child(r?&r->obj:NULL,d,ROOT)||(!retail_raster&&(r->metadata_only||r->compute))||!p->VS.pShaderBytecode||!p->PS.pShaderBytecode||
        !p->VS.BytecodeLength||!p->PS.BytecodeLength||p->VS.BytecodeLength>1048576||p->PS.BytecodeLength>1048576)return wh_xdxr_trace_hr(__func__,__LINE__,E_INVALIDARG);
