@@ -2930,16 +2930,19 @@ layout(set=0,binding=2,std430) readonly buffer Lookup {uint words[];} table;
 layout(set=1,binding=0,std140) uniform Tail {uvec4 words;} tail;
 layout(push_constant,std430) uniform Push {uint words[32];} pc;
 layout(location=0) out vec4 color;
-void main(){
-uint key[8]=uint[8](1u,2u,3u,4u,0u,0u,0u,0u);
+uint lookup(uint key[8]){
 uint h=2166136261u;
 for(int j=0;j<8;j++)h=(h^key[j])*16777619u;
 uint idx=0u;
 for(uint j=0u;j<8u;j++){uint at=1u+((h+j)&table.words[0])*10u;bool same=true;
 for(uint k=0u;k<8u;k++)same=same&&(key[k]==table.words[at+k]);
 if(same){idx=table.words[at+8u];break;}}
-float red=idx==1u?texelFetch(sampler2D(images[1],samplers[1]),ivec2(0),0).r:
-texelFetch(sampler2D(images[0],samplers[0]),ivec2(0),0).r;
+return idx;
+}
+void main(){
+uint idx=lookup(uint[8](1u,2u,3u,4u,0u,0u,0u,0u));
+uint smp=lookup(uint[8](146u,0u,603979776u,0u,0xffffffffu,0xffffffffu,0xffffffffu,0xffffffffu));
+float red=(idx==1u&&smp==1u)?textureLod(sampler2D(images[1],samplers[1]),vec2(1.5),0.0).r:0.0;
 color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
 "#;
     let ps_source=if split{source.replace("layout(location=0) out vec4 color;","layout(location=0) flat in float alpha;\nlayout(location=0) out vec4 color;")
@@ -2950,7 +2953,7 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(4*1024*1024)).collect();
     let mut r=Resources::new(d,memory,HeapLimits::new(caps),PlacementMode::Default);
     let bank=SampledBank{binding:16,arrayed:false,scalar:1};
-    let key=[1,2,3,4,0,0,0,0];let sampler_key=[1,2,3,4];
+    let key=[1,2,3,4,0,0,0,0];let sampler_key=[146,0,(1<<26)|(1<<29),0];
     let plan=GraphicsHeapPlan::new(&[bank],&[(key,bank)],&[sampler_key],
         GraphicsHeapLimits{per_bank:2,total_sampled:2,samplers:2})?;
     let layout=unsafe{if split{GraphicsHeapLayout::new_split(d,&plan,&limits)?}else{GraphicsHeapLayout::new(d,&plan,&limits)?}};
@@ -2984,10 +2987,10 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
         &BTreeMap::from([(1,ImageDesc::new(1,1,1,1)?),(2,ImageDesc::new(1,1,1,1)?)]),&BTreeSet::from([1,2]))?;
     let mut views=Vec::new();
     for id in [1,2]{views.push(persistent_view(&mut r,sources[&id],Subresource{id,mip:0,layer:0},Format::Rgba8)?);}
-    let sampler=unsafe{d.create_sampler(&vk::SamplerCreateInfo::default().mag_filter(vk::Filter::NEAREST)
-        .min_filter(vk::Filter::NEAREST).mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE).address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),None)?};r.samplers.push(sampler);
+    let physical_sampler=crate::retail_compute::NativeSampler::from_physical_graphics(d,sampler_key,false,&limits)?;
+    let sampler=physical_sampler.handle;
+    assert!(!physical_sampler.linear);
+    assert!(crate::retail_compute::NativeSampler::from_physical_graphics(d,[146,0,0,0],false,&limits).is_err());
     let targets=[r.color_image(4,4)?,r.color_image(4,4)?];
     let mut batches=Vec::new();
     // In this synchronous fixture Resources owns every native handle for
@@ -3054,6 +3057,7 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
         if !valid{return Err("graphics heap native readback mismatch".into());}
     }
     if split{
+        println!("V07 GRAPHICS_PHYSICAL_SAMPLER PASS lookup=1 decoded=1 clamp_sampling=1 invalid_rejected=1");
         println!("V07 GRAPHICS_VERTEX_LOWERING PASS independent_spirv_validation=1 pixel_readback=1");
         println!("V07 GRAPHICS_HEAP_SPLIT PASS draws=2 pixels=32 independent_stage_words=1 independent_stage_tail=1");
     }
