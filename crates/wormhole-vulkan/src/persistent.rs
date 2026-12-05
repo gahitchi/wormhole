@@ -123,6 +123,39 @@ struct Placed{heap:u64,offset:u64,size:u64,reserved:u64,pin:std::sync::Arc<()>}
 /// A retained translation into the existing compiler's bounded GPU aperture.
 /// Guest addresses never enter this structure.
 struct ArenaPointer{base:u64,offset:u32,bytes:u64,_pin:std::sync::Arc<()>}
+/// Explicit, already corroborated source for one physical descriptor slot.
+/// RawBuffer is the compiler's reviewed stride-zero V# encoding, NOT a
+/// general decoder for original Xbox CBV bytes.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) enum GraphicsPhysicalSource{
+    Sampled(crate::descriptor::Key),
+    RawBuffer{resource:u64,offset:u64,bytes:u64},
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsPhysicalRow{
+    pub byte_offset:u32,pub source:GraphicsPhysicalSource,
+}
+struct GraphicsPhysicalTable{
+    pointer:ArenaPointer,
+    _buffers:Vec<ArenaPointer>,
+    _images:Vec<std::sync::Arc<RegisteredView>>,
+}
+fn graphics_table_extent(plan:&crate::containers::GraphicsPhysicalBindings,rows:&[GraphicsPhysicalRow])->Result<usize>{
+    if plan.resources.is_empty()||plan.resources.len()>32||plan.resources.len()!=rows.len(){return Err(Error::Invalid);}
+    let mut seen=std::collections::BTreeSet::new();
+    let mut extent=0usize;
+    for r in &plan.resources{
+        if r.byte_offset%32!=0||r.byte_offset>=1024||!seen.insert(r.byte_offset){return Err(Error::Invalid);}
+        let mut matches=rows.iter().filter(|v|v.byte_offset==r.byte_offset);
+        let row=matches.next().ok_or(Error::Invalid)?;
+        if matches.next().is_some()||!matches!((r.class,row.source),
+            (0,GraphicsPhysicalSource::Sampled(_))|(2,GraphicsPhysicalSource::RawBuffer{..})){
+            return Err(Error::Invalid);
+        }
+        extent=extent.max(r.byte_offset as usize+32);
+    }
+    Ok(extent)
+}
 fn checked_aperture_offset(heap_offset:u64,placed_offset:u64,resource_size:u64,
     offset:u64,bytes:u64,capacity:u64,alignment:u64)->Result<u32>{
     if bytes==0||!alignment.is_power_of_two()||
@@ -712,7 +745,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
  // Round to the nearest representable whole tick per second; never saturate.
@@ -795,7 +828,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1267,6 +1300,69 @@ impl Store{
             return Err(Error::Invalid);
         }
         Ok(ArenaPointer{base:arena.backing.address,offset:relocated,bytes:size,_pin:std::sync::Arc::clone(&p.pin)})
+    }
+    /// Internal materializer for a stage-specific physical descriptor table.
+    /// The caller must establish source identity, synchronization and that
+    /// the compiler uses the reviewed raw-buffer encoding. Sparse holes are
+    /// zero bytes, never permission to access an undeclared slot. No RPC
+    /// exposes this private table or admits a retail shader automatically.
+    pub(crate) fn capture_graphics_physical_table(&mut self,plan:&crate::containers::GraphicsPhysicalBindings,
+        rows:&[GraphicsPhysicalRow])->Result<(u64,u32)>{
+        if !self.graphics||!self.bda||self.arena_capacity.is_none(){return Err(Error::Invalid);}
+        if self.graphics_physical_tables.len()>=128{return Err(Error::Limit);}
+        let extent=graphics_table_extent(plan,rows)?;
+        let mut data=vec![0u8;extent];let mut buffers=Vec::new();let mut images=Vec::new();
+        for row in rows{
+            let record=match row.source{
+                GraphicsPhysicalSource::Sampled(key)=>{
+                    let view=self.resolve_descriptor_view(&key,1).ok_or(Error::Invalid)?;
+                    images.push(view.pin);
+                    let mut record=[0;32];
+                    for (i,w) in key.iter().enumerate(){record[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());}
+                    record
+                },
+                GraphicsPhysicalSource::RawBuffer{resource,offset,bytes}=>{
+                    let pointer=self.resolve_arena_pointer(resource,offset,bytes,4)?;
+                    let record=crate::descriptor::raw_buffer_vsharp(u64::from(pointer.offset),bytes).map_err(|_|Error::Invalid)?;
+                    buffers.push(pointer);record
+                },
+            };
+            let at=row.byte_offset as usize;
+            data[at..at+32].copy_from_slice(&record);
+        }
+        // Reuse committed placement and transfer accounting. This initial
+        // materializer is synchronous and reserves one aligned placement
+        // per table; later batching can use a smaller dedicated ring.
+        let staging=self.create(extent as u64)?;
+        let result=(||->Result<(u64,GraphicsPhysicalTable)>{
+            self.write(staging,0,&data)?;
+            let id=self.committed_create(extent as u64)?;
+            let pointer=match self.resolve_arena_pointer(id,0,extent as u64,32){
+                Ok(p)=>p,Err(e)=>{self.placed_destroy(id)?;return Err(e);}
+            };
+            if let Err(e)=self.copy(staging,0,id,0,extent as u64){
+                drop(pointer);self.placed_destroy(id)?;return Err(e);
+            }
+            Ok((id,GraphicsPhysicalTable{pointer,_buffers:buffers,_images:images}))
+        })();
+        let cleanup=self.destroy(staging);
+        match (result,cleanup){
+            (Ok((id,table)),Ok(()))=>{
+                let offset=table.pointer.offset;
+                self.graphics_physical_tables.insert(id,table);
+                Ok((id,offset))
+            },
+            (Ok((id,table)),Err(e))=>{drop(table);self.placed_destroy(id)?;Err(e)},
+            (Err(e),_)=>Err(e),
+        }
+    }
+    /// Retire after all recorded uses. Drain is conservative until the
+    /// persistent retail graphics ticket path owns these snapshots.
+    pub(crate) fn release_graphics_physical_table(&mut self,id:u64)->Result<()>{
+        if !self.graphics_physical_tables.contains_key(&id){return Err(Error::Invalid);}
+        self.drain()?;
+        let table=self.graphics_physical_tables.remove(&id).ok_or(Error::Backend)?;
+        drop(table);self.placed_destroy(id)
     }
     fn arena_offset(&self,id:u64,offset:u64,size:u64)->Result<u64>{
         Ok(u64::from(self.resolve_arena_pointer(id,offset,size,1)?.offset))
@@ -4572,7 +4668,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
@@ -5696,6 +5792,19 @@ mod native_graphics_heap_controls{
 #[cfg(test)]
 mod aperture_pointer_tests{
     use super::*;
+    #[test]fn physical_graphics_table_layout_checks(){
+        use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
+        let plan=GraphicsPhysicalBindings{resources:vec![
+            GraphicsPhysicalResource{class:0,space:1,register:2,byte_offset:0},
+            GraphicsPhysicalResource{class:2,space:1,register:4,byte_offset:64}],inline:None};
+        let a=GraphicsPhysicalRow{byte_offset:0,source:GraphicsPhysicalSource::Sampled([1;8])};
+        let b=GraphicsPhysicalRow{byte_offset:64,source:GraphicsPhysicalSource::RawBuffer{resource:1,offset:0,bytes:64}};
+        assert_eq!(graphics_table_extent(&plan,&[b,a]).unwrap(),96);
+        assert!(graphics_table_extent(&plan,&[a]).is_err());
+        assert!(graphics_table_extent(&plan,&[a,a]).is_err());
+        assert!(graphics_table_extent(&plan,&[a,GraphicsPhysicalRow{byte_offset:64,..a}]).is_err());
+        assert!(graphics_table_extent(&plan,&[a,GraphicsPhysicalRow{byte_offset:32,..b}]).is_err());
+    }
     #[test]fn checked_aperture_whole_interval(){
         assert_eq!(checked_aperture_offset(65536,65536,1024,256,256,262144,256).unwrap(),131328);
         assert!(checked_aperture_offset(65536,65536,1024,768,257,262144,256).is_err());
