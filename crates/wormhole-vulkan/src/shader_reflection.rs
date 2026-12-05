@@ -213,7 +213,9 @@ pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsAr
     if !matches!(model,0|4){return Err("argument inventory requires graphics stage".into());}
     let mut vars=BTreeMap::new();
     let inv=reflect_impl(words,model,true,Some(&mut vars))?;
-    let tail=vars.iter().find(|(_,b)|b.set==1&&b.binding==0);
+    let mut tails=vars.iter().filter(|(_,b)|b.set==1&&b.binding==0);
+    let tail=tails.next();
+    if tails.next().is_some(){return Err("ambiguous graphics argument tail".into());}
     if tail.is_some_and(|(_,b)|b.kind!=DescriptorKind::ConstantBuffer||b.count!=1){
         return Err("invalid graphics argument tail descriptor".into());
     }
@@ -443,6 +445,8 @@ mod tests{
         let mut escape=base;op(&mut escape,57,&[80,24,91,15]);op(&mut escape,56,&[]);
         assert_eq!(graphics_argument_reads(&escape,4).unwrap(),GraphicsArgumentReads{mask:(1<<7)|(15u64<<32),conservative:true});
         let mut bad=w.clone();op(&mut bad,72,&[7,0,35,4]);assert!(graphics_argument_reads(&bad,4).is_err());
+        let mut alias=w.clone();op(&mut alias,59,&[13,16,2]);op(&mut alias,71,&[16,34,1]);op(&mut alias,71,&[16,33,0]);
+        assert!(graphics_argument_reads(&alias,4).is_err());
     }
     #[test]fn lower_shared_sampled_arrays_to_stable_typed_banks(){
         let mut w=vec![0x07230203,0x00010500,0,100,0];

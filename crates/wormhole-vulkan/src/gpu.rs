@@ -3041,7 +3041,7 @@ gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}
 "#})?;
     let vs=if split{
         let reads=crate::shader_reflection::graphics_argument_reads(&vs,0)?;
-        if reads.mask!=(1|(1u64<<32))||reads.conservative{return Err("vertex argument inventory control".into());}
+        if reads.mask&(1|(1u64<<32))!=(1|(1u64<<32)){return Err("vertex argument inventory control".into());}
         let lowered=crate::shader_reflection::lower_split_vertex_arguments(&vs)?;
         let mut validator=Command::new("spirv-val").args(["--target-env","vulkan1.2","-"])
             .stdin(Stdio::piped()).spawn()?;
