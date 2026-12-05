@@ -165,7 +165,19 @@ fn validate_mvp_capacity(get:&impl Fn(&str)->Option<String>,cpu:bool)->Result<bo
 // Production title features are negotiated separately; do not infer them.
 fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool>{
     let Some(profile)=get("WORMHOLE_NATIVE_MVP") else{return Ok(false);};
-    if profile!="1"||mask!=18{return Err("invalid consolidated MVP feature mask".into());}
+    // The historical MVP has graphics + translated compute (18).
+    // An explicitly opted-in private bindless recording observation also
+    // negotiates the input-assembly/BDA bit (32). Never broaden the normal
+    // MVP contract or imply that recording qualifies retail draw execution.
+    let recording=get("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
+    let input=get("WORMHOLE_NATIVE_INPUT_ASSEMBLY");
+    let capture=get("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR");
+    let capture_profile=recording.as_deref()==Some("1")&&input.as_deref()==Some("1")&&
+        capture.as_deref().is_some_and(|p|std::path::Path::new(p).is_absolute());
+    if profile!="1"||!(mask==18&&recording.is_none()&&input.as_deref()!=Some("1")||
+        mask==50&&capture_profile){
+        return Err(format!("invalid consolidated MVP feature mask {mask} (private recording requires explicit input assembly and capture directory)").into());
+    }
     for (name,value) in [
         ("WORMHOLE_NATIVE_GRAPHICS","1"),("WORMHOLE_NATIVE_COMPUTE","1"),
         ("WORMHOLE_NATIVE_PRESENT","1"),("WORMHOLE_NATIVE_INLINE_ROOTS","1"),
@@ -214,6 +226,20 @@ mod mvp_profile_tests{
         ]);
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).unwrap());
         assert!(validate_mvp_profile(2,|k|env.get(k).map(|v|v.to_string())).is_err());
+        assert!(validate_mvp_profile(50,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_INPUT_ASSEMBLY","1");
+        assert!(validate_mvp_profile(50,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING","1");
+        assert!(validate_mvp_profile(50,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR","relative");
+        assert!(validate_mvp_profile(50,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.insert("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR","/private/captures");
+        assert!(validate_mvp_profile(50,|k|env.get(k).map(|v|v.to_string())).unwrap());
+        assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
+        assert!(validate_mvp_profile(51,|k|env.get(k).map(|v|v.to_string())).is_err());
+        env.remove("WORMHOLE_NATIVE_INPUT_ASSEMBLY");
+        env.remove("WORMHOLE_NATIVE_GRAPHICS_BINDLESS_RECORDING");
+        env.remove("WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR");
         env.insert("WORMHOLE_NATIVE_XBOX_SPARSE","1");
         assert!(validate_mvp_profile(18,|k|env.get(k).map(|v|v.to_string())).is_err());
         env.remove("WORMHOLE_NATIVE_XBOX_SPARSE");
