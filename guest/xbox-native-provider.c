@@ -80,7 +80,11 @@ typedef struct { Resource *views[32]; uint64_t offsets[32];
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT parameter,descriptor,kind,stages; uint64_t sampler; } GraphicsTableRow;
-typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; UINT table_count; GraphicsTableRow *table; } InputSnapshot;
+typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; UINT table_count,static_table_count; GraphicsTableRow *table;
+    /* Volatile descriptors retain the bound heap/handle, not its contents.
+       Rows are acquired per actual execution, including after a queue wait. */
+    Heap *table_heaps[2]; uint64_t table_handles[32];
+} InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
 #define WH_DEPTH_CLEAR_OP UINT64_C(4097)
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; GraphicsArgs graphics; InputSnapshot *input; } ImageOp;
@@ -359,6 +363,7 @@ static void input_snapshot_release(InputSnapshot *s){
     if(s->depth)release(&s->depth->obj);
     for(UINT i=0;i<s->table_count;i++)if(s->table[i].resource)release(&s->table[i].resource->obj);
     free(s->table);
+    for(UINT i=0;i<2;i++)if(s->table_heaps[i])release(&s->table_heaps[i]->obj);
     for(UINT i=0;i<s->extra_count;i++)release(&s->extra[i]->obj);
     input_state_clear(&s->bindings);free(s);
 }
@@ -1937,8 +1942,8 @@ static int wh_raster_root_recording_profile(const Root *r,unsigned kinds[32],uns
     if(!root||bytes<24)return -1;
     UINT version=wh_get32(root),p=wh_get32(root+8),params=wh_get32(root+4);
     const UINT root_flags=wh_get32(root+20);
-    /* IA permission and per-stage deny flags have explicit semantics.
-       Stream output, local roots and directly indexed heaps remain gated. */
+    /* IA permission, stage deny flags and descriptor volatility have explicit
+       semantics. Stream output, local roots and directly indexed heaps remain gated. */
     int tables=r->obj.parent->input_assembly;
     UINT samplers=wh_get32(root+12),sampler_at=wh_get32(root+16);
     if((version!=1&&version!=2)||params>32||(!tables&&samplers)||samplers>32||
@@ -1959,7 +1964,7 @@ static int wh_raster_root_recording_profile(const Root *r,unsigned kinds[32],uns
             for(UINT j=0;j<ranges;j++){
                 const uint8_t *range=root+range_at+j*range_stride;UINT type=wh_get32(range);
                 if((type!=0&&type!=1&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
-                   (version==2&&(wh_get32(range+16)&~(bindless?1u:0u))))return -1;
+                   (version==2&&(wh_get32(range+16)&~1u)))return -1;
             }
         }else if(kind==1&&bindless){
             if(bytes-at<12||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32)return -1;
@@ -3554,19 +3559,24 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
     }
     input_binding_clear(&l->input.index);l->input.index=b;l->input.index_format=format;
 }
-static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
-    if(!p->table_count)return S_OK;
-    if(p->table_count>128)return E_NOTIMPL;
-    s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
+/* RPC 111 keeps its four-word row. The high bit of kind denotes
+   DESCRIPTORS_VOLATILE; older providers reject it rather than recording
+   a stale descriptor. The low bits retain the original kind values. */
+#define WH_GRAPHICS_TABLE_VOLATILE UINT32_C(0x80000000)
+static HRESULT capture_graphics_table_rows(Pipeline *p,InputSnapshot *s,int execution){
+    if(p->table_count>128||s->table_count>p->table_count)return E_INVALIDARG;
     for(UINT i=0;i<p->table_count;i++){
-        const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2],stages=plan[3];
+        const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2]&~WH_GRAPHICS_TABLE_VOLATILE,stages=plan[3];
+        int is_volatile=(plan[2]&WH_GRAPHICS_TABLE_VOLATILE)!=0;
         if(param>=32||!stages||(stages&~34u)||kind>5)return E_INVALIDARG;
-        Heap *h=l->bound_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
+        Heap *h=s->table_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
         if(!base||h->free_arena)return E_NOTIMPL;
-        uint64_t handle=l->graphics_tables[param];
+        uint64_t handle=s->table_handles[param];
         if(handle<base||(handle-base)%WH_DESCRIPTOR_STRIDE)return E_INVALIDARG;
         uint64_t first=(handle-base)/WH_DESCRIPTOR_STRIDE;
         if(first>=h->desc.NumDescriptors||slot>=h->desc.NumDescriptors-first)return E_INVALIDARG;
+        if(is_volatile!=execution)continue;
+        if(s->table_count>=p->table_count)return E_INVALIDARG;
         Descriptor *v=&h->slots[first+slot];Resource *r=v->resource;uint64_t offset=0,bytes=0;
         if(kind==3){
             if(v->kind!=VIEW_SAMPLER||r)return E_INVALIDARG;
@@ -3611,6 +3621,46 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
         addref(&r->obj);s->table[s->table_count++]=(GraphicsTableRow){r,offset,bytes,param,slot,kind,stages,0};
     }
     return S_OK;
+}
+static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
+    if(!p->table_count)return S_OK;
+    if(p->table_count>128)return E_NOTIMPL;
+    s->table=calloc(p->table_count,sizeof(*s->table));if(!s->table)return E_OUTOFMEMORY;
+    memcpy(s->table_handles,l->graphics_tables,sizeof(s->table_handles));
+    for(UINT i=0;i<2;i++)if(l->bound_heaps[i]){
+        s->table_heaps[i]=l->bound_heaps[i];addref(&s->table_heaps[i]->obj);
+    }
+    HRESULT hr=capture_graphics_table_rows(p,s,0);
+    if(SUCCEEDED(hr))s->static_table_count=s->table_count;
+    return hr;
+}
+/* execute_ordered is serialized by scheduler_lock and the input draw RPC
+   is synchronous. Shared deferred snapshots are populated once per batch,
+   then returned to their immutable recording state after retirement.
+   Descriptor writes to the same slots must obey the application's D3D12
+   CPU/GPU synchronization contract; this does not authorize racing writes. */
+static void prepare_graphics_tables(UINT count,List *const *lists){
+    for(UINT i=0;i<count;i++)for(UINT j=0;j<lists[i]->image_count;j++){
+        ImageOp *op=&lists[i]->images[j];InputSnapshot *s=op->input;
+        if(!s)continue;
+        Pipeline *p=op->pipeline;
+        if(!p||s->static_table_count>s->table_count||s->table_count>p->table_count)fatal("invalid graphics table execution snapshot");
+        if(s->table_count==p->table_count)continue;
+        if(s->table_count!=s->static_table_count||
+            FAILED(capture_graphics_table_rows(p,s,1))||s->table_count!=p->table_count)
+            fatal("volatile graphics table resolution failed");
+    }
+}
+static void retire_graphics_tables(UINT count,List *const *lists){
+    for(UINT i=0;i<count;i++)for(UINT j=0;j<lists[i]->image_count;j++){
+        InputSnapshot *s=lists[i]->images[j].input;
+        if(!s)continue;
+        while(s->table_count>s->static_table_count){
+            GraphicsTableRow *row=&s->table[--s->table_count];
+            if(row->resource)release(&row->resource->obj);
+            memset(row,0,sizeof(*row));
+        }
+    }
 }
 static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance,int indexed){
     Pipeline *p=l->pipeline;Resource *target=l->target;
@@ -4333,7 +4383,7 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
     if(dwords)printf("V07 EXTERNAL_DWORD_DEPENDENCIES PASS writes=%u\n",dwords);
 }
-static void execute_ordered(Queue *queue,UINT count,List *const *lists){
+static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
@@ -4650,6 +4700,11 @@ static void execute_ordered(Queue *queue,UINT count,List *const *lists){
     if(total_copy&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
     if(total_dispatch&&queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
     if(groups)queue->ticket=0;
+}
+static void execute_ordered(Queue *queue,UINT count,List *const *lists){
+    prepare_graphics_tables(count,lists);
+    execute_ordered_impl(queue,count,lists);
+    retire_graphics_tables(count,lists);
 }
 static int virtual_batch_live(UINT count,List *const *lists){
     for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->count;j++){
