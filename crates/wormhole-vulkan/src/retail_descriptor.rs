@@ -26,32 +26,11 @@ pub enum Source {
     StaticSampler { space: u32, register: u32 },
     RootConstant { root_parameter: u32 },
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Dimension { D1, D2 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Shape { Image { dimension:Dimension, arrayed: bool, storage_format: Option<u32> }, Uniform, Sampler }
+pub use crate::frontend_resource::{Dimension, Resource, Shape, View};
+use crate::frontend_resource::{validate_shape, ViewError};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Requirement { pub binding: Binding, pub source: Source, pub shape: Shape }
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
-pub struct Resource { pub id: u64, pub generation: u64 }
-impl Resource {
-    fn valid(self) -> bool { self.id != 0 && self.generation != 0 }
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum View {
-    Image { resource: Resource, dimension:Dimension, writable: bool, arrayed: bool, format: u32,
-            first_mip: u32, mips: u32, total_mips: u32,
-            first_layer: u32, layers: u32, total_layers: u32 },
-    Uniform { resource: Resource, offset: u64, bytes: u64, resource_bytes: u64 },
-    Sampler { resource: Resource },
-}
-impl View {
-    pub fn resource(self) -> Resource {
-        match self { Self::Image {resource,..} | Self::Uniform {resource,..}
-            | Self::Sampler {resource} => resource }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error { Layout, Duplicate, Source, Missing, Kind, Range, Format, Stale, Limit }
@@ -127,31 +106,16 @@ impl Plan {
             if !resource.valid() { return Err(Error::Stale); }
             if matches!(r.source,Source::RootConstant{..})&&
                 !matches!(view,View::Uniform{offset:0,bytes:4,resource_bytes:4,..}){return Err(Error::Range);}
-            match (r.shape,view) {
-                (Shape::Uniform,View::Uniform{offset,bytes,resource_bytes,..}) => {
-                    if offset % limits.uniform_alignment != 0 || bytes == 0
-                        || bytes > limits.max_uniform_range
-                        || offset.checked_add(bytes).is_none_or(|end|end>resource_bytes) {
-                        return Err(Error::Range);
-                    }
+            validate_shape(r.shape,view).map_err(|error|match error {
+                ViewError::Kind=>Error::Kind,
+                ViewError::Range=>Error::Range,
+                ViewError::Format=>Error::Format,
+            })?;
+            // Device-specific limits remain at the Vulkan adapter boundary.
+            if let View::Uniform{offset,bytes,..}=view {
+                if offset%limits.uniform_alignment!=0 || bytes>limits.max_uniform_range {
+                    return Err(Error::Range);
                 }
-                (Shape::Image{dimension,arrayed,storage_format},
-                    View::Image{dimension:view_dimension,writable,arrayed:actual,format,first_mip,mips,total_mips,
-                        first_layer,layers,total_layers,..}) => {
-                    if dimension!=view_dimension || arrayed!=actual || (!arrayed && layers!=1) { return Err(Error::Kind); }
-                    if mips==0 || layers==0
-                        || first_mip.checked_add(mips).is_none_or(|end|end>total_mips)
-                        || first_layer.checked_add(layers).is_none_or(|end|end>total_layers) {
-                        return Err(Error::Range);
-                    }
-                    if let Some(expected)=storage_format {
-                        if !writable { return Err(Error::Kind); }
-                        if format!=expected { return Err(Error::Format); }
-                        if mips!=1 { return Err(Error::Range); }
-                    }
-                }
-                (Shape::Sampler,View::Sampler{..}) => {},
-                _ => return Err(Error::Kind),
             }
             writes.push(Write{set:r.binding.set,binding:r.binding.vk_binding()?,view});
             resources.insert(resource);

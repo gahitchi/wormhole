@@ -47,3 +47,19 @@ comparison; shared semantic abstraction with independent negative controls;
 matched reference/native synthetic readback; physical qualification on the
 target RTX 4050. Keep raw title data and private receipts outside Git.
 No fallback or new runtime admission is enabled by this change.
+
+## Shared resource contract extraction
+
+The independent frontend_resource module now owns resource identities and
+view-shape/range validation. The existing retail_descriptor adapter re-exports
+its types (preserving type identity and public paths) and calls the shared
+validator. Logical/physical binding coordinates, root-constant constraints,
+epoch checks, pin ownership and device-specific uniform limits remain in the
+adapter. Numeric format tokens must be normalized by a backend before comparison.
+This is an actual native-side refactor, not a reference-provider import.
+
+The dedicated shared-frontend CI runs the existing PE and reconciliation
+regressions plus a standalone Rust harness compiling the real shared module
+and retail adapter together without external source downloads or GPU access.
+It does not establish full crate or physical GPU qualification. Prior accepted
+runtime receipts remain tied to their original revisions.

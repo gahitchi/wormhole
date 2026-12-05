@@ -1,0 +1,30 @@
+name: Shared frontend reconciliation
+on:
+  push:
+    branches: ['integration/shared-frontend-v07']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Static PE comparison regressions
+        run: |
+          python3 -m unittest discover -s tools/native-vulkan -p test_mvp_exports.py
+          python3 -m unittest discover -s tools/native-vulkan -p test_reconcile_backend_exports.py
+      - name: Compile independent resource contract and existing adapter together
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cat > "$RUNNER_TEMP/frontend-contract.rs" <<EOF
+          #[path = "$GITHUB_WORKSPACE/crates/wormhole-vulkan/src/frontend_resource.rs"]
+          mod frontend_resource;
+          #[path = "$GITHUB_WORKSPACE/crates/wormhole-vulkan/src/retail_descriptor.rs"]
+          mod retail_descriptor;
+          EOF
+          rustc +1.85.1 --edition=2021 --test "$RUNNER_TEMP/frontend-contract.rs" -o "$RUNNER_TEMP/frontend-contract-tests"
+          "$RUNNER_TEMP/frontend-contract-tests"
