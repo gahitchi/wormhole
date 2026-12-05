@@ -1092,6 +1092,19 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI allocation_info(D3D12_RESOURCE_AL
         }else if(typed_xg_query_desc(&descs[i])){
             HRESULT hr=typed_xg_query(d,&descs[i],&reserved,&alignment);
             if(FAILED(hr)){allocation_rejected("general_xg_requirements",visible,i,&descs[i],hr);return out;}
+        }else if(wh_depth_reference_query_flags((unsigned)descs[i].Format,descs[i].SampleDesc.Count,(unsigned)descs[i].Flags)){
+            // Reference queries for these flag combinations return the
+            // ordinary depth footprint. Keep raw flags in the caller's
+            // descriptor. Internal split backing is NOT guest reservation.
+            D3D12_RESOURCE_DESC normalized=descs[i];
+            normalized.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+            if(!retail_depth_desc(&normalized)){
+                allocation_rejected("reference_depth_query_shape",visible,i,&descs[i],0);return out;
+            }
+            HRESULT hr=retail_msaa_requirements(d,&normalized,&reserved,&alignment);
+            if(FAILED(hr)){allocation_rejected("reference_depth_query_requirements",visible,i,&descs[i],hr);return out;}
+            fprintf(stderr,"V07 REFERENCE_DEPTH_QUERY format=%u flags=%08x size=%llu alignment=%llu creation_admitted=0\n",
+                (unsigned)descs[i].Format,(unsigned)descs[i].Flags,(unsigned long long)reserved,(unsigned long long)alignment);
         }else if(retail_attachment_desc(&descs[i])){
             HRESULT hr=retail_msaa_requirements(d,&descs[i],&reserved,&alignment);
             if(FAILED(hr)){allocation_rejected("msaa_requirements",visible,i,&descs[i],hr);return out;}

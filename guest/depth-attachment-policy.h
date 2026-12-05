@@ -18,4 +18,16 @@ static inline uint32_t wh_depth_attachment_flags(uint32_t format,uint32_t sample
 #endif
     return flags==2||flags==10?flags:UINT32_MAX;
 }
+/* Reference-observed typeless single-sample depth allocation family.
+ * Metadata queries only: never use this to normalize creation, descriptors,
+ * clears, state transitions or guest backing. High bits remain opaque.
+ * The ordinary depth query supplies physical extent; no fixed size table. */
+static inline int wh_depth_reference_query_flags(uint32_t format,uint32_t samples,uint32_t flags){
+    if(samples!=1||(format!=19&&format!=39&&format!=44&&format!=53))return 0;
+    switch(flags){
+    case 0x00000006u:case 0x00300002u:case 0x00300006u:
+    case 0x80000002u:case 0x80000006u:case 0x80300002u:case 0x80300006u:return 1;
+    default:return 0;
+    }
+}
 #endif

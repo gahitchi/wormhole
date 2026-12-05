@@ -1,0 +1,331 @@
+{
+  "scope": "user_reported_local_reference_allocation_metadata_only",
+  "fixture_revision": "ec1fc7607f57c7fa240107b242a61c2f599ed352",
+  "reference_sha256": "1e4db5381d9e874ca113c62031b45ea764760b5bf97177fd9aa2df33704ff058",
+  "fixture_sha256": "d2e8ec1ea655c52e7e148fbe8a70c12cb76273bbb89cbfe8b8678cfa02979376",
+  "transcript_sha256": "61ebdce1a6acb4b5abc42dcba1e149b36361bb5c42a07c062f0f72655e84fbfd",
+  "launcher_exit": 0,
+  "guest_exit": 0,
+  "remaining_refs": 0,
+  "rows": [
+    {
+      "format": 28,
+      "flags": "0x00000001",
+      "width": 2560,
+      "height": 1440,
+      "bytes": 15728640,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x00000002",
+      "width": 2560,
+      "height": 1440,
+      "bytes": 31457280,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x80300006",
+      "width": 2560,
+      "height": 1440,
+      "bytes": 31457280,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x00000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x00000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x00300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x00300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x80000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x80000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x80300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 19,
+      "flags": "0x80300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x00000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x00000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x00300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x00300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x80000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x80000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x80300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 39,
+      "flags": "0x80300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x00000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x00000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x00300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x00300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x80000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x80000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x80300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 44,
+      "flags": "0x80300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x00000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x00000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x00300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x00300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x80000002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x80000006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x80300002",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    },
+    {
+      "format": 53,
+      "flags": "0x80300006",
+      "width": 17,
+      "height": 9,
+      "bytes": 65536,
+      "alignment": 65536,
+      "result": "extent"
+    }
+  ],
+  "guest_flag_semantics_verified": false,
+  "retail_resource_admitted": false,
+  "gameplay_verified": false,
+  "production_authorized": false
+}
