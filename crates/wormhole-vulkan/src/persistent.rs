@@ -3111,6 +3111,12 @@ impl Store{
                 let kind=kind|((flags&1)<<31);
                 let row=rows.entry((parameter,descriptor)).or_insert((kind,0));
                 if row.0!=kind{return Err(Error::Invalid);}row.1|=b.stages;
+            }else if let BindingLocation::Constants{parameter,words}=b.source{
+                if b.kind!=DescriptorKind::ConstantBuffer||!(1..=64).contains(&words){return Err(Error::Invalid);}
+                for word in 0..words{
+                    let row=rows.entry((parameter,word)).or_insert((6,0));
+                    if row.0!=6{return Err(Error::Invalid);}row.1|=b.stages;
+                }
             }
         }
         if rows.len()>128{return Err(Error::Limit);}
@@ -3191,6 +3197,66 @@ impl Store{
     // Table rows name the root parameter and logical descriptor offset,
     // never a Vulkan set or raw GPU address. Exact coverage is mandatory.
     pub(crate) fn retail_draw_tables(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>,table:&[[u64;5]])->Result<()>{
+        use crate::rootsig::BindingLocation;
+        use crate::retail_vk_descriptor::GraphicsView;
+        let (family,_)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
+        let (_,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+        let mut required=BTreeMap::new();
+        for b in raster.root_bindings(){
+            if let BindingLocation::Constants{parameter,words}=b.source{
+                if required.insert(parameter,words).is_some_and(|old|old!=words){return Err(Error::Invalid);}
+            }
+        }
+        if required.is_empty(){return self.retail_draw_tables_impl(request,depth,extra,dynamic,table,&BTreeMap::new());}
+        if table.len()>128{return Err(Error::Invalid);}
+        // A constant row encodes (parameter, word, raw DWORD, zero, zero).
+        // Separate it before resolving resource IDs. Exact word coverage is
+        // mandatory and missing words never become a fabricated zero.
+        let mut words=BTreeMap::new();let mut resource_rows=Vec::new();
+        for &row in table{
+            let parameter=usize::try_from(row[0]).map_err(|_|Error::Invalid)?;
+            if let Some(&extent)=required.get(&parameter){
+                let word=u32::try_from(row[1]).map_err(|_|Error::Invalid)?;
+                let value=u32::try_from(row[2]).map_err(|_|Error::Invalid)?;
+                if word>=extent||row[3]!=0||row[4]!=0||words.insert((parameter,word),value).is_some(){return Err(Error::Invalid);}
+            }else{resource_rows.push(row);}
+        }
+        if words.len()!=required.values().map(|&n|n as usize).sum::<usize>(){return Err(Error::Invalid);}
+        let limits=unsafe{self.instance.get_physical_device_properties(self.physical)}.limits;
+        let align=limits.min_uniform_buffer_offset_alignment.max(4);
+        if !align.is_power_of_two(){return Err(Error::Backend);}
+        let mut ranges=BTreeMap::new();let mut total=0u64;
+        for (&parameter,&extent) in &required{
+            let offset=total.checked_add(align-1).ok_or(Error::Limit)?&!(align-1);
+            let bytes=u64::from(extent)*4;
+            if bytes==0||bytes>u64::from(limits.max_uniform_buffer_range){return Err(Error::Invalid);}
+            total=offset.checked_add(bytes).ok_or(Error::Limit)?;
+            ranges.insert(parameter,(offset,bytes));
+        }
+        // A single host-coherent backing holds all constant blocks, aligned
+        // independently. Use the existing allocation budget and lifetime
+        // tracking; no unaccounted per-parameter Vulkan allocations.
+        self.drain()?;
+        let id=self.create(total)?;
+        let result=(||->Result<()>{
+            let mut data=vec![0u8;usize::try_from(total).map_err(|_|Error::Limit)?];
+            for ((parameter,word),value) in words{
+                let at=(ranges[&parameter].0+u64::from(word)*4) as usize;
+                data[at..at+4].copy_from_slice(&value.to_le_bytes());
+            }
+            self.write(id,0,&data)?;
+            let buffer=self.live.get(&id).ok_or(Error::Backend)?.handle;
+            let views=ranges.into_iter().map(|(parameter,(offset,bytes))|
+                (parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:total,usage:vk::BufferUsageFlags::UNIFORM_BUFFER})).collect();
+            self.retail_draw_tables_impl(request,depth,extra,dynamic,&resource_rows,&views)
+        })();
+        // On failed timeline retirement, leave the backing owned by Store;
+        // never destroy memory that might still be referenced by the GPU.
+        self.drain()?;
+        self.destroy(id)?;
+        result
+    }
+    fn retail_draw_tables_impl(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>,table:&[[u64;5]],constant_views:&BTreeMap<usize,crate::retail_vk_descriptor::GraphicsView>)->Result<()>{
 
         use crate::vertex_input::{View,Draw,index_bounds};
         use crate::rootsig::{Binding,BindingLocation,DescriptorKind};
@@ -3394,6 +3460,7 @@ impl Store{
         raster.reset_draw_pool().map_err(|_|Error::Backend)?;
         let (pipeline,pipeline_layout,sets)=raster.draw_snapshot_views(key,|binding|match binding.source{
             BindingLocation::Address{parameter,..}=>roots.get(&parameter).copied(),
+            BindingLocation::Constants{parameter,..}=>constant_views.get(&parameter).copied(),
             BindingLocation::Table{..}=>table_views.get(&(binding.set,binding.binding,binding.array_element)).copied(),_=>None,
         }).map_err(|_|Error::Invalid)?;
         let (width,height)=(img.width,img.height);

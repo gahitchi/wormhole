@@ -1966,7 +1966,7 @@ static int wh_raster_root_recording_profile(const Root *r,unsigned kinds[32],uns
                 if((type!=0&&type!=1&&type!=2&&type!=3)||(type==3)!=sampler_table||!wh_get32(range+4)||wh_get32(range+8)>=1024||wh_get32(range+12)>=32||
                    (version==2&&(wh_get32(range+16)&~1u)))return -1;
             }
-        }else if(kind==1&&bindless){
+        }else if(kind==1&&(bindless||tables)){
             if(bytes-at<12||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32)return -1;
             extent=wh_get32(root+at+8);
             if(!extent||extent>64-total)return -1;
@@ -2130,7 +2130,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
     if(FAILED(hr)){free(o->input);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
     if(retail_raster&&input_enabled(d)){
         unsigned kinds[32];UINT params=wh_retail_raster_roots(r,kinds,NULL);int has_table=0;
-        for(UINT i=0;i<params;i++)if(kinds[i]==0)has_table=1;
+        for(UINT i=0;i<params;i++)if(kinds[i]==0||kinds[i]==1)has_table=1;
         if(has_table){
             uint8_t plan[2052];HRESULT query=status(wh_rpc_call(&d->rpc,111,result,8,plan,sizeof(plan)));
             UINT count=SUCCEEDED(query)?wh_get32(plan):0;
@@ -3444,9 +3444,10 @@ static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
 }
 static void WINAPI constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!graphics_recording(l))return;
-    if(l->root&&l->root->metadata_only){
+    if(l->root&&(l->root->metadata_only||l->root->compute)){
         unsigned kinds[32],extents[32];
-        int params=wh_raster_root_recording_profile(l->root,kinds,NULL,extents,NULL,1);
+        int params=wh_raster_root_recording_profile(l->root,kinds,NULL,extents,NULL,0);
+        if(params<0)params=wh_raster_root_recording_profile(l->root,kinds,NULL,extents,NULL,1);
         if(params<0||index>=(UINT)params||kinds[index]!=1||!data||!count||
             offset>extents[index]||count>extents[index]-offset){l->error=E_INVALIDARG;return;}
         unsigned start=0;
@@ -3563,12 +3564,24 @@ static void WINAPI input_index(List *l,const D3D12_INDEX_BUFFER_VIEW *view){
    DESCRIPTORS_VOLATILE; older providers reject it rather than recording
    a stale descriptor. The low bits retain the original kind values. */
 #define WH_GRAPHICS_TABLE_VOLATILE UINT32_C(0x80000000)
-static HRESULT capture_graphics_table_rows(Pipeline *p,InputSnapshot *s,int execution){
+static HRESULT capture_graphics_table_rows(Pipeline *p,InputSnapshot *s,int execution,const GraphicsArgs *args){
+    unsigned kinds[32],extents[32];
+    int params=wh_raster_root_recording_profile(p->root,kinds,NULL,extents,NULL,0);
+    if(params<0)return E_INVALIDARG;
     if(p->table_count>128||s->table_count>p->table_count)return E_INVALIDARG;
     for(UINT i=0;i<p->table_count;i++){
         const uint32_t *plan=p->table_plan[i];UINT param=plan[0],slot=plan[1],kind=plan[2]&~WH_GRAPHICS_TABLE_VOLATILE,stages=plan[3];
         int is_volatile=(plan[2]&WH_GRAPHICS_TABLE_VOLATILE)!=0;
-        if(param>=32||!stages||(stages&~34u)||kind>5)return E_INVALIDARG;
+        if(param>=(UINT)params||!stages||(stages&~34u)||kind>6)return E_INVALIDARG;
+        if(kind==6){
+            if(is_volatile||kinds[param]!=1||slot>=extents[param])return E_INVALIDARG;
+            if(execution)continue;
+            unsigned word=slot;for(UINT j=0;j<param;j++)word+=extents[j];
+            if(word>=64||!args||!(args->initialized&(UINT64_C(1)<<word))||s->table_count>=p->table_count)return E_INVALIDARG;
+            s->table[s->table_count++]=(GraphicsTableRow){NULL,0,0,param,slot,kind,stages,args->values[word]};
+            continue;
+        }
+        if(kinds[param]!=0)return E_INVALIDARG;
         Heap *h=s->table_heaps[kind==3?1:0];uint64_t base=h?gpu_handle(h):0;
         if(!base||h->free_arena)return E_NOTIMPL;
         uint64_t handle=s->table_handles[param];
@@ -3630,7 +3643,7 @@ static HRESULT capture_graphics_tables(List *l,Pipeline *p,InputSnapshot *s){
     for(UINT i=0;i<2;i++)if(l->bound_heaps[i]){
         s->table_heaps[i]=l->bound_heaps[i];addref(&s->table_heaps[i]->obj);
     }
-    HRESULT hr=capture_graphics_table_rows(p,s,0);
+    HRESULT hr=capture_graphics_table_rows(p,s,0,&l->graphics);
     if(SUCCEEDED(hr))s->static_table_count=s->table_count;
     return hr;
 }
@@ -3647,7 +3660,7 @@ static void prepare_graphics_tables(UINT count,List *const *lists){
         if(!p||s->static_table_count>s->table_count||s->table_count>p->table_count)fatal("invalid graphics table execution snapshot");
         if(s->table_count==p->table_count)continue;
         if(s->table_count!=s->static_table_count||
-            FAILED(capture_graphics_table_rows(p,s,1))||s->table_count!=p->table_count)
+            FAILED(capture_graphics_table_rows(p,s,1,NULL))||s->table_count!=p->table_count)
             fatal("volatile graphics table resolution failed");
     }
 }
@@ -4090,7 +4103,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 validate_input_binding(&s->bindings.index,D3D12_RESOURCE_STATE_INDEX_BUFFER,resources,states,&used);
             for(UINT slot=0;slot<s->table_count;slot++){
                 GraphicsTableRow *t=&s->table[slot];Resource *r=t->resource;
-                if(t->kind==3){if(r)fatal("invalid sampler snapshot");continue;}
+                if(t->kind==3||t->kind==6){if(r)fatal("invalid scalar graphics snapshot");continue;}
                 UINT required=(t->kind==4||t->kind==5)?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     ((t->stages&2?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:0)|(t->stages&32?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:0));
                 if(t->kind==2||t->kind==5){if(!barrier_image_owned(r))fatal("table image ownership changed");}
@@ -4588,7 +4601,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                     for(UINT i=0;i<input->extra_count;i++)wh_put64(draw_wire+60+8*i,input->extra[i]->id);
                     for(UINT i=0;i<input->table_count;i++){
                         const GraphicsTableRow *t=&input->table[i];uint8_t *at=draw_wire+60+8*input->extra_count+40*i;
-                        wh_put64(at,t->parameter);wh_put64(at+8,t->descriptor);wh_put64(at+16,t->kind==3?t->sampler:t->resource->id);wh_put64(at+24,t->offset);wh_put64(at+32,t->bytes);
+                        wh_put64(at,t->parameter);wh_put64(at+8,t->descriptor);wh_put64(at+16,(t->kind==3||t->kind==6)?t->sampler:t->resource->id);wh_put64(at+24,t->offset);wh_put64(at+32,t->bytes);
                     }
                     size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,1);
                     if(!draw_bytes||wh_rpc_call(&d->rpc,110,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");

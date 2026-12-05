@@ -2235,7 +2235,7 @@ impl RetailRaster{
         // The general table route preserves the translator's explicit
         // space/register == set/binding convention. Cross-class collisions
         // are rejected by reflection and the root plan; no ordinal guessing.
-        if !signature.static_samplers.is_empty()||signature.parameters.iter().any(|p|matches!(p.binding,Binding::Table(_))){
+        if !signature.static_samplers.is_empty()||signature.parameters.iter().any(|p|matches!(p.binding,Binding::Table(_)|Binding::Constants{..})){
             use crate::rootsig::{DescriptorKind,DescriptorUse,BindingLocation};
             let mut uses=Vec::new();let mut shapes=BTreeMap::new();
             for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
@@ -2259,10 +2259,18 @@ impl RetailRaster{
                         }
                         if shapes.insert((b.set,b.binding),shape).is_some_and(|old|old!=shape){return Err("graphics image shape mismatch across stages".into());}
                     }
+                    if b.kind==DescriptorKind::ConstantBuffer{
+                        if let Some(BindingLocation::Constants{words:extent,..})=signature.resolve_register(
+                            crate::rootsig::RegisterClass::Cbv,b.set,b.binding,stage)?{
+                            if b.count!=1||!crate::shader_reflection::packed_root_uniform(words,model,b.set,b.binding,extent){
+                                return Err("graphics root constant uniform layout mismatch".into());
+                            }
+                        }
+                    }
                     uses.push((DescriptorUse{stage,kind:b.kind,space:b.set,register:b.binding,set:b.set,binding:b.binding},b.count));
                 }
             }
-            let plan=crate::rootsig::descriptor_array_plan(&signature,&uses)?;
+            let plan=crate::rootsig::graphics_descriptor_array_plan(&signature,&uses)?;
             let runtime_count=uses.iter().filter(|(_,count)|*count==0).count();
             if runtime_count>0{println!("V07 GRAPHICS_RUNTIME_DESCRIPTOR_PLAN bindings={runtime_count} elements={}",plan.len());}
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
@@ -2280,6 +2288,7 @@ impl RetailRaster{
                     },
                     BindingLocation::Table{flags:0|1,..}=>{},
                     BindingLocation::Address{flags:0,..}=>{},
+                    BindingLocation::Constants{..} if binding.kind==DescriptorKind::ConstantBuffer=>{},
                     _=>return Err("unsupported graphics descriptor source or flags".into()),
                 }
             }

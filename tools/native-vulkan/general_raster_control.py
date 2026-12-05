@@ -392,6 +392,37 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 call(24,struct.pack("<Q",vpipeline))
                 table_body=original_body
                 print("V07 VOLATILE_GRAPHICS_TABLE_RPC PASS draws=2 pixels=128 missing_rejected=1",flush=True)
+                # Replace the CBV table range with four inline root DWORDs.
+                # Retain the volatile SRV and static sampler.
+                root_words=[2,2,24,1,92,1, 0,5,48, 1,5,80,
+                            1,56, 0,1,1,0,1,7, 3,0,4,
+                            0,3,3,3,0,1,8,0,0,0,2,0,5]
+                root_payload=struct.pack("<"+"I"*len(root_words),*root_words)
+                root_bytes=struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(root_payload),1,36,0x30535452,len(root_payload))+root_payload
+                cb=[root_bytes,*table_blobs[1:]]
+                cb_shaders=struct.pack("<3I",*(len(b) for b in cb))+b"".join(cb)
+                cp=handle(102,state+struct.pack("<I",len(named))+named+cb_shaders)
+                plan=struct.unpack("<513I",call(111,struct.pack("<Q",cp)))
+                expect=(5,0,7,0x80000002,32,1,0,6,32,1,1,6,32,1,2,6,32,1,3,6,32)
+                if plan[:len(expect)]!=expect or any(plan[len(expect):]):
+                    raise RuntimeError("inline graphics root constant plan mismatch")
+                original_body=table_body
+                table_body=bytearray(table_body)
+                struct.pack_into("<Q",table_body,8,cp)
+                table_body=bytes(table_body)
+                constants=[(1,i,v,0,0) for i,v in enumerate((0,one,one,one))]
+                cr=[(0,7,tex,0,0)]+constants
+                table_draw(cr)
+                colors(green,green)
+                table_draw([(0,7,uninit,0,0)]+constants)
+                colors(blue,blue)
+                table_draw(cr[:-1],expected=-1)
+                table_draw(cr+[cr[-1]],expected=-1)
+                table_draw(cr[:-1]+[(1,3,1<<32,0,0)],expected=-1)
+                table_draw(cr[:-1]+[(1,3,one,1,0)],expected=-1)
+                call(24,struct.pack("<Q",cp))
+                table_body=original_body
+                print("V07 GRAPHICS_ROOT_CONSTANT_RPC PASS draws=2 pixels=128 negatives=4",flush=True)
                 call(22,struct.pack("<Q",tex))
                 table_draw(rows,expected=-1)
                 call(24,struct.pack("<Q",tp))

@@ -274,6 +274,15 @@ pub fn runtime_descriptor_extent(signature:&Signature,u:DescriptorUse)->Result<u
 /// The physical coordinate remains unchanged; only the array element varies.
 /// All stages sharing a physical binding must declare the same extent.
 pub fn descriptor_array_plan(signature:&Signature,uses:&[(DescriptorUse,u32)])->Result<Vec<DescriptorBinding>,String>{
+    descriptor_array_plan_impl(signature,uses,false)
+}
+/// Graphics caller must independently verify each constant's packed shader
+/// uniform layout. Ordinary compute and legacy callers retain their contract.
+pub(crate) fn graphics_descriptor_array_plan(signature:&Signature,uses:&[(DescriptorUse,u32)])->Result<Vec<DescriptorBinding>,String>{
+    if uses.iter().any(|(u,_)|!matches!(u.stage,1|5)){return Err("invalid graphics descriptor stage".into());}
+    descriptor_array_plan_impl(signature,uses,true)
+}
+fn descriptor_array_plan_impl(signature:&Signature,uses:&[(DescriptorUse,u32)],constants:bool)->Result<Vec<DescriptorBinding>,String>{
     use std::collections::BTreeMap;
     if !signature.explicit_graphics_flags()||(uses.first().is_some_and(|(u,_)|u.stage==0)&&signature.flags!=0){
         return Err("descriptor plan requires explicit root flag semantics".into());
@@ -301,7 +310,9 @@ pub fn descriptor_array_plan(signature:&Signature,uses:&[(DescriptorUse,u32)])->
         }
         let source=signature.resolve_register(u.kind.class(),u.space,register,u.stage)?
             .ok_or("missing or invisible root descriptor")?;
-        if !u.kind.accepts(source){return Err("root descriptor kind/source mismatch".into());}
+        let inline=constants&&count==1&&u.kind==DescriptorKind::ConstantBuffer&&
+            matches!(source,BindingLocation::Constants{words:1..=64,..});
+        if !u.kind.accepts(source)&&!inline{return Err("root descriptor kind/source mismatch".into());}
         if count>1{
             let BindingLocation::Table{parameter,descriptor,flags}=source else{return Err("descriptor array requires table source".into());};
             if let Some((p,d,f))=first_slot{
@@ -400,6 +411,15 @@ mod descriptor_plan_tests {
             assert_eq!(descriptor_plan(&s,&[ps]).is_ok(),ps_ok,"flags {flags:x}");
             assert_eq!(descriptor_plan(&s,&[vs,ps]).is_ok(),vs_ok&&ps_ok,"flags {flags:x}");
         }
+    }
+    #[test]fn graphics_constants_require_explicit_plan(){
+        let s=signature();let u=use_at(5,DescriptorKind::ConstantBuffer,7,10);
+        assert!(descriptor_plan(&s,&[u]).is_err());
+        let plan=graphics_descriptor_array_plan(&s,&[(u,1)]).unwrap();
+        assert_eq!(plan[0].source,BindingLocation::Constants{parameter:4,words:4});
+        assert!(graphics_descriptor_array_plan(&s,&[(u,2)]).is_err());
+        assert!(graphics_descriptor_array_plan(&s,&[(DescriptorUse{stage:0,..u},1)]).is_err());
+        assert!(graphics_descriptor_array_plan(&s,&[(DescriptorUse{kind:DescriptorKind::ReadBuffer,..u},1)]).is_err());
     }
     #[test]fn rejects_alias_visibility_and_unsupported_source(){
         use DescriptorKind::*;
