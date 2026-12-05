@@ -159,3 +159,16 @@ The compute pipeline is test-only; the generic writer boundary is internal
 production code. No new Xbox descriptor, raw flag or guest allocation is
 admitted. The next step requires evidence for the original console resource
 semantics and a physical hardware run of the qualified controls.
+
+## Persistent depth/storage resource registry
+
+The native Store now maintains bounded independently identified depth-storage
+pairs across session operations. Actual VkImage and VkBuffer requirements
+are queried without reserving memory; both allocations use normal budget
+admission. Internal backing IDs are protected from ordinary destruction while
+parked, and the memory audit checks the retained pair members without double
+charging. The new control verifies separate calls, independent contents,
+non-reserving queries, stale ID rejection and retirement. These are native
+requirements for two allocations, not an Xbox heap-footprint answer. Raw
+0x80300006 meaning and guest descriptor lowering are still unresolved. No
+new guest RPC or game allocation is admitted.

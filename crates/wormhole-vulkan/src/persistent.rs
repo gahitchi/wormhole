@@ -800,6 +800,7 @@ struct CoreStats{
     parallel_batches:u64,
 }
 pub(crate) struct Store{
+    depth_storage_pairs:BTreeMap<u64,DepthStorageRecord>,
     query_pools:BTreeMap<u64,QueryPool>,
     query_count:u32,
     raytrace:Option<crate::raytrace::NativeBuilder>,
@@ -912,7 +913,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -968,6 +969,13 @@ impl Store{
             if img.placement.is_none(){
                 add_logical(img.logical)?;
                 charge(img.heap,img.allocated)?;
+            }
+        }
+        let mut pair_members=std::collections::BTreeSet::new();
+        for (&id,r) in &self.depth_storage_pairs{
+            if id==r.image||id==r.backing||!pair_members.insert(r.image)||!pair_members.insert(r.backing)||
+                !self.images.contains_key(&r.image)||!self.live.get(&r.backing).is_some_and(|b|b.size==r.layout.total){
+                return Err(Error::Backend);
             }
         }
         let physical=heaps.iter().try_fold(0u64,|sum,&n|sum.checked_add(n).ok_or(Error::Backend))?;
@@ -5253,6 +5261,7 @@ impl Store{
     }
 
     pub(crate) fn image_destroy(&mut self,id:u64)->Result<()>{
+        if self.depth_storage_pairs.values().any(|r|r.image==id){return Err(Error::Invalid);}
         if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.colors.contains(&id)||draw.depth==Some(id)){return Err(Error::Invalid);}
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         if img.retail_views.values().any(|view|std::sync::Arc::strong_count(view)>1){return Err(Error::Invalid);}
@@ -5414,6 +5423,7 @@ impl Store{
         self.destroy(id)
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.depth_storage_pairs.values().any(|r|r.backing==id){return Err(Error::Invalid);}
         if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.backing==id){return Err(Error::Invalid);}
         if self.blas.contains_key(&id){return Err(Error::Invalid);}
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
@@ -7022,6 +7032,92 @@ mod depth_plane_transfer_controls{
     }
 }
 
+// Persistent native-only record. Separate monotonically assigned pair ID
+// keeps internal image and buffer handles out of the caller's identity space.
+#[derive(Clone,Copy)]
+struct DepthStorageRecord{
+    image:u64,backing:u64,format:u32,
+    layout:crate::frontend_depth::TransferLayout,
+    authority:crate::frontend_depth::Authority,transfers:u64,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct DepthStorageRequirements{
+    attachment_bytes:u64,attachment_alignment:u64,
+    backing_bytes:u64,backing_alignment:u64,plane_bytes:u64,
+}
+#[allow(dead_code)]
+impl Store{
+    /// Actual native requirements for two independent allocations, not a
+    /// claim about Xbox placed-resource footprints or opaque metadata.
+    fn depth_storage_requirements(&self,width:u32,height:u32,format:u32)->Result<DepthStorageRequirements>{
+        use crate::frontend_depth::{DepthFamily,TransferLayout};
+        if !self.graphics||!self.bda{return Err(Error::Invalid);}
+        let family=DepthFamily::from_dxgi(format).ok_or(Error::Invalid)?;
+        let plan=TransferLayout::new(family,width,height).ok_or(Error::Invalid)?;
+        let (info,texel)=self.image_spec_dim_with_depth_transfer(width,height,1,Plane,format,Some(2),true,1,true)?;
+        let image=self.create_image_checked(&info)?;
+        let (req,_)=self.image_requirements_native(image);
+        unsafe{self.device.destroy_image(image,None);}
+        let (attachment_bytes,attachment_alignment)=Self::image_extent(req)?;
+        if req.size<u64::from(width)*u64::from(height)*texel||!(0..self.props.memory_type_count).any(|i|
+            req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)){
+            return Err(Error::Invalid);
+        }
+        let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|
+            vk::BufferUsageFlags::VERTEX_BUFFER|vk::BufferUsageFlags::INDEX_BUFFER|
+            vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::UNIFORM_BUFFER;
+        if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
+        let buffer=unsafe{self.device.create_buffer(&vk::BufferCreateInfo::default().size(plan.total).usage(usage).sharing_mode(vk::SharingMode::EXCLUSIVE),None)?};
+        let b=unsafe{self.device.get_buffer_memory_requirements(buffer)};
+        unsafe{self.device.destroy_buffer(buffer,None);}
+        if b.size<plan.total||!b.alignment.is_power_of_two()||!(0..self.props.memory_type_count).any(|i|
+            b.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE|vk::MemoryPropertyFlags::HOST_COHERENT)){
+            return Err(Error::Invalid);
+        }
+        Ok(DepthStorageRequirements{attachment_bytes,attachment_alignment,backing_bytes:b.size,backing_alignment:b.alignment,plane_bytes:plan.total})
+    }
+    fn depth_storage_create(&mut self,width:u32,height:u32,format:u32)->Result<u64>{
+        if self.depth_storage_pairs.len()>=1024{return Err(Error::Limit);}
+        let requirements=self.depth_storage_requirements(width,height,format)?;
+        // Both actual allocations still go through their normal budget gates.
+        let pair=DepthStorage::create(self,width,height,format)?;
+        let (id,record)=pair.park()?;
+        debug_assert_eq!(record.layout.total,requirements.plane_bytes);
+        let old=self.depth_storage_pairs.insert(id,record);
+        debug_assert!(old.is_none());
+        Ok(id)
+    }
+    fn with_depth_storage<T>(&mut self,id:u64,f:impl FnOnce(&mut DepthStorage<'_>)->Result<T>)->Result<T>{
+        let r=self.depth_storage_pairs.remove(&id).ok_or(Error::Invalid)?;
+        let mut pair=DepthStorage{store:self,image:Some(r.image),backing:Some(r.backing),format:r.format,
+            layout:r.layout,authority:r.authority,transfers:r.transfers};
+        let result=f(&mut pair);
+        // Keep a poisoned record live after a failed write, so it remains
+        // explicitly destroyable and cannot be mistaken for a fresh pair.
+        let record=pair.detach()?;
+        drop(pair);
+        self.depth_storage_pairs.insert(id,record);
+        result
+    }
+    fn depth_storage_clear(&mut self,id:u64,depth:f32,stencil:u32)->Result<()>{
+        self.with_depth_storage(id,|pair|pair.clear(depth,stencil))
+    }
+    fn depth_storage_read(&mut self,id:u64)->Result<Vec<u8>>{
+        self.with_depth_storage(id,|pair|pair.read_storage())
+    }
+    fn depth_storage_zero(&mut self,id:u64)->Result<()>{
+        self.with_depth_storage(id,|pair|pair.zero_storage_gpu())
+    }
+    fn depth_storage_prepare_attachment(&mut self,id:u64)->Result<()>{
+        self.with_depth_storage(id,|pair|pair.synchronize(crate::frontend_depth::Representation::Attachment))
+    }
+    fn depth_storage_destroy(&mut self,id:u64)->Result<()>{
+        self.drain()?;
+        let r=self.depth_storage_pairs.remove(&id).ok_or(Error::Invalid)?;
+        DepthStorage{store:self,image:Some(r.image),backing:Some(r.backing),format:r.format,
+            layout:r.layout,authority:r.authority,transfers:r.transfers}.close()
+    }
+}
 // Owns both native allocations under the exclusive Store borrow. No native
 // handle escapes this boundary; a failure after an attempted write poisons
 // the pair rather than publishing a potentially stale representation.
@@ -7049,6 +7145,20 @@ impl<'a> DepthStorage<'a>{
         };
         Ok(Self{store,image:Some(image),backing:Some(backing),format,layout,
             authority:Authority::Empty,transfers:0})
+    }
+    fn detach(&mut self)->Result<DepthStorageRecord>{
+        let image=self.image.ok_or(Error::Invalid)?;
+        let backing=self.backing.ok_or(Error::Invalid)?;
+        self.image=None;self.backing=None;
+        Ok(DepthStorageRecord{image,backing,format:self.format,layout:self.layout,
+            authority:self.authority,transfers:self.transfers})
+    }
+    fn park(mut self)->Result<(u64,DepthStorageRecord)>{
+        let id=self.store.next;
+        let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let record=self.detach()?;
+        self.store.next=next;
+        Ok((id,record))
     }
     fn synchronize(&mut self,target:crate::frontend_depth::Representation)->Result<()>{
         use crate::frontend_depth::{Authority,Transfer};
@@ -7102,6 +7212,7 @@ impl<'a> DepthStorage<'a>{
 }
 impl Drop for DepthStorage<'_>{
     fn drop(&mut self){
+        if self.image.is_none()&&self.backing.is_none(){return;}
         // Failure-safe fallback: never destroy while GPU work is pending.
         // Store retains any unreleased allocation until its own teardown.
         if self.store.drain().is_err(){return;}
@@ -7256,5 +7367,55 @@ void main(){
             Ok(())
         }).unwrap();
         context.close().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod depth_storage_registry_controls{
+    use super::*;
+    use crate::frontend_depth::Authority;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn depth_storage_registry_vulkan(){
+        let mut context=crate::host::Context::session(34).unwrap();
+        // Exercise separate session operations, not just one scoped borrow.
+        let (a,b)=context.buffer_op(|s|{
+            let before=(s.logical,s.allocated,s.allocation_slots());
+            let req=s.depth_storage_requirements(17,9,19)?;
+            assert_eq!(req.plane_bytes,768);
+            assert!(req.attachment_bytes>=17*9*8&&req.backing_bytes>=req.plane_bytes);
+            assert!(req.attachment_alignment.is_power_of_two()&&req.backing_alignment.is_power_of_two());
+            assert!(s.depth_storage_requirements(0,9,19).is_err());
+            assert!(s.depth_storage_requirements(17,9,28).is_err());
+            assert_eq!(before,(s.logical,s.allocated,s.allocation_slots()));
+            let a=s.depth_storage_create(17,9,19)?;
+            let b=s.depth_storage_create(17,9,44)?;
+            assert_ne!(a,b);
+            assert!(s.depth_storage_read(a).is_err());
+            let r=s.depth_storage_pairs[&a];
+            assert!(s.image_destroy(r.image).is_err());
+            assert!(s.destroy(r.backing).is_err());
+            Ok((a,b))
+        }).unwrap();
+        context.buffer_op(|s|{
+            s.depth_storage_clear(a,1.0,0x5a)?;
+            s.depth_storage_clear(b,1.0,0x23)?;
+            s.depth_storage_zero(a)?;
+            s.depth_storage_prepare_attachment(a)?;
+            assert_eq!(s.depth_storage_pairs[&a].authority,Authority::Both);
+            assert!(s.depth_storage_read(a)?.iter().all(|&b|b==0));
+            let other=s.depth_storage_read(b)?;
+            let q=s.depth_storage_pairs[&b].layout.stencil.unwrap();
+            assert!(other[q.offset as usize..(q.offset+q.bytes) as usize].iter().all(|&v|v==0x23));
+            s.depth_storage_destroy(a)?;
+            assert!(s.depth_storage_read(a).is_err());
+            assert!(s.depth_storage_destroy(a).is_err());
+            assert_eq!(s.depth_storage_read(b)?,other);
+            s.depth_storage_destroy(b)?;
+            assert!(s.depth_storage_pairs.is_empty());
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("V07 DEPTH_STORAGE_REGISTRY PASS pairs=2 independent=1 stale_rejected=1 query_no_reservation=1 accounting=1");
     }
 }
