@@ -19,3 +19,18 @@ The pair materializer requires equality of full user-data rows, independently
 decoded used-resource rows, no conflicting physical slots, and exact
 logical root resolution in both stages. Volatile slots still require
 execution-time synchronization. It does not activate retail draw admission.
+
+## Prepared native execution
+
+The host-internal prepared execution path now combines exact-pair argument
+preparation, actual retained descriptor snapshots, native heap layout, immutable
+PSO state and the existing ordered native draw recorder. A bounded per-device
+variant cache matches full translated module bytes, normalized state and live
+descriptor layout capacities. Pending submissions independently retain their
+pipeline even after cache eviction. Synthetic controls exercise real Vulkan
+readback, cache reuse, changed PSO state and failed-creation rollback.
+
+This path is not a guest draw admission route. The recorded title corpus still
+has unresolved original SGPR semantics, sampler index bounds and missing root
+sources; no private shader values are invented and no production game draw is
+claimed. External XMem coherency and physical title qualification remain open.

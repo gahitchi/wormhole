@@ -27,6 +27,18 @@ impl<'a> PreparedGraphicsArguments<'a>{
     pub(crate) fn package(&self)->&'a Package{self.package}
     pub(crate) fn signature(&self)->&crate::rootsig::Signature{&self.signature}
     pub(crate) fn plan(&self)->&crate::rootsig::GraphicsArgumentPlan{&self.plan}
+    /// Always lower the same immutable modules whose argument coverage
+    /// was checked. The native pipeline constructor independently validates
+    /// the transformed modules before driver use.
+    pub(crate) fn bindless_modules(&self)->Result<PreparedBindlessModules,String>{
+        let vs=crate::shader_reflection::lower_split_vertex_arguments(&self.package.vs)?;
+        let (ps,banks)=crate::shader_reflection::lower_graphics_sampled_banks(&self.package.ps,4)?;
+        crate::stage_interface::link_raster_program(&vs,&ps)?;
+        Ok(PreparedBindlessModules{vs,ps,banks})
+    }
+}
+pub(crate) struct PreparedBindlessModules{
+    pub vs:Vec<u32>,pub ps:Vec<u32>,pub banks:Vec<crate::shader_reflection::SampledBank>,
 }
 impl Package{
     /// Mapping must be supplied by independently reviewed host-side

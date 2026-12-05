@@ -199,6 +199,21 @@ enum GraphicsHeapPin{
     Sampler{_sampler:std::sync::Arc<crate::retail_compute::NativeSampler>},
     Backing,
 }
+/// Immutable native PSO state. Resource identities and dynamic draw data
+/// are deliberately excluded from the variant key.
+#[derive(Clone,Debug,Eq,PartialEq)]
+pub(crate) struct BindlessPipelineState{
+    pub key:crate::gpu::RetailRasterKey,
+    pub input:Option<crate::vertex_input::Spec>,
+    pub depth:Option<crate::graphics_state::DepthStencil>,
+    pub extra:Vec<crate::gpu::RetailRasterKey>,
+    pub profile:crate::graphics_state::RasterProfile,
+}
+struct PreparedRasterVariant{
+    vs:Vec<u32>,ps:Vec<u32>,state:BindlessPipelineState,
+    raster:std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+}
+const PREPARED_GRAPHICS_VARIANTS:usize=16;
 struct PendingGraphicsHeapDraw{
     _batch:crate::retail_vk_descriptor::GraphicsHeapBatch<GraphicsHeapPin>,
     _raster:std::sync::Arc<crate::gpu::BindlessRetailRaster>,
@@ -796,6 +811,9 @@ pub(crate) struct Store{
     retail_library:Option<crate::programs::Library>,
     retail_rasters:BTreeMap<usize,(crate::programs::Package,crate::gpu::RetailRaster)>,
     retail_idle:VecDeque<usize>,retail_next_family:usize,retail_bytes:usize,
+    // Bounded per-device cache; pending GPU tickets independently pin
+    // evicted variants. Never retain guest resource IDs in this cache.
+    prepared_graphics_variants:VecDeque<PreparedRasterVariant>,
     draw_samplers:Vec<crate::retail_compute::NativeSampler>,
     retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
@@ -894,7 +912,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1672,6 +1690,75 @@ impl Store{
         crate::descriptor::GraphicsHeapPlan::new(banks,&images,&samplers,crate::descriptor::GraphicsHeapLimits{
             per_bank:sampled,total_sampled:sampled,samplers:sampler_count,
         }).map_err(|_|Error::Invalid)
+    }
+    /// Cache exact translated modules plus immutable state and descriptor
+    /// capacities, never a shader hash alone or a particular resource ID.
+    /// Only publish a successfully created native pipeline. A failed
+    /// variant creation cannot evict a valid entry.
+    fn prepared_graphics_variant(&mut self,vs:&[u32],ps:&[u32],
+        state:&BindlessPipelineState,plan:&crate::descriptor::GraphicsHeapPlan)
+        ->Result<std::sync::Arc<crate::gpu::BindlessRetailRaster>>{
+        if !self.graphics||!self.bda||vs.is_empty()||ps.is_empty()||
+            vs.len()>262144||ps.len()>262144||state.extra.len()>7{return Err(Error::Invalid);}
+        if let Some(at)=self.prepared_graphics_variants.iter().position(|v|
+            v.vs==vs&&v.ps==ps&&v.state==*state&&v.raster.layout.split_compatible(plan)){
+            let v=self.prepared_graphics_variants.remove(at).ok_or(Error::Backend)?;
+            let raster=v.raster.clone();self.prepared_graphics_variants.push_back(v);
+            return Ok(raster);
+        }
+        let raster=std::sync::Arc::new(crate::gpu::BindlessRetailRaster::new(
+            &self.instance,self.physical,&self.device,self.cache,vs,ps,plan,state.key,
+            state.input.as_ref(),state.depth,&state.extra,state.profile)
+            .map_err(|why|{eprintln!("V07 PREPARED_GRAPHICS_VARIANT_REJECT {why}");Error::Invalid})?);
+        if self.prepared_graphics_variants.len()>=PREPARED_GRAPHICS_VARIANTS{
+            self.prepared_graphics_variants.pop_front();
+        }
+        self.prepared_graphics_variants.push_back(PreparedRasterVariant{
+            vs:vs.to_vec(),ps:ps.to_vec(),state:state.clone(),raster:raster.clone()});
+        Ok(raster)
+    }
+    /// Real native draw from a lowered exact pair and immutable resources.
+    /// Build the descriptor layout from this draw's live retained snapshot,
+    /// not the empty heap used during pipeline-only preflight.
+    fn draw_prepared_graphics_modules(&mut self,vs:&[u32],ps:&[u32],
+        state:&BindlessPipelineState,args:GraphicsArgumentSnapshot,
+        banks:&[crate::shader_reflection::SampledBank],
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],targets:&[u64],depth:Option<(u64,u32)>,
+        vertices:&[crate::vertex_input::ResourceView],index:Option<crate::vertex_input::IndexView>,
+        base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,
+        dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
+        // Fail before driver pipeline creation for absent fallback sources.
+        // The existing draw engine still checks types, feedback, attachment
+        // geometry, real input extents and synchronization.
+        let plan=self.graphics_heap_plan(&args,banks)?;
+        if fallbacks.len()!=plan.banks.len()||plan.banks.iter().any(|b|!fallbacks.contains_key(b)){
+            return Err(Error::Invalid);
+        }
+        let raster=self.prepared_graphics_variant(vs,ps,state,&plan)?;
+        self.bindless_graphics_draw_attachments(&raster,targets,depth,args,banks,
+            fallbacks,sampler_fallback,vertices,index,base_vertex,count,instances,first,first_instance,dynamic)
+    }
+    /// Connect exact-pair argument preparation to the native draw path.
+    /// This is host-internal; the caller must independently qualify original
+    /// SGPR semantics and pointer/index provenance before invoking it.
+    /// Structural preparation by itself is not a retail admission token.
+    pub(crate) fn execute_prepared_graphics(&mut self,
+        prepared:&crate::programs::PreparedGraphicsArguments<'_>,
+        state:&BindlessPipelineState,
+        resources:&BTreeMap<(u32,usize),u64>,samplers:&BTreeMap<u32,u64>,
+        constants:&BTreeMap<(usize,u32),u32>,
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],targets:&[u64],depth:Option<(u64,u32)>,
+        vertices:&[crate::vertex_input::ResourceView],index:Option<crate::vertex_input::IndexView>,
+        base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,
+        dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
+        let args=self.snapshot_prepared_graphics_arguments(prepared,resources,samplers,constants)?;
+        let modules=prepared.bindless_modules().map_err(|why|{
+            eprintln!("V07 PREPARED_GRAPHICS_MODULE_REJECT {why}");Error::Invalid
+        })?;
+        self.draw_prepared_graphics_modules(&modules.vs,&modules.ps,state,args,&modules.banks,
+            fallbacks,sampler_fallback,targets,depth,vertices,index,base_vertex,count,instances,first,first_instance,dynamic)
     }
     /// Integrated native bindless draw. The caller must independently prove
     /// original shader/SGPR semantics, all table sources, and the fallback
@@ -5279,7 +5366,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.pending_graphics_heap.take();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.pending_graphics_heap.take();self.prepared_graphics_variants.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
             for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
@@ -6631,20 +6718,34 @@ void main(){
             let plan=s.graphics_heap_plan(&args,&[bank]).expect("heap plan from retained resources");
             assert_eq!(plan.images.len(),1);assert_eq!(plan.samplers.len(),1);
             assert!(s.release_graphics_physical_table(table).is_err());
-            let raster=Arc::new(crate::gpu::BindlessRetailRaster::new(&s.instance,s.physical,&s.device,s.cache,&vs,&ps,&plan,
-                crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},None,None,&[],Default::default())
-                .map_err(|why|{eprintln!("bindless Store pipeline: {why}");Error::Backend})?);
+            let state=BindlessPipelineState{
+                key:crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},
+                input:None,depth:None,extra:vec![],profile:Default::default()};
             let baseline=s.logical;
-            assert!(s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::new(),sampler,3,1,0,0).is_err());
+            assert!(s.draw_prepared_graphics_modules(&vs,&ps,&state,args,&[bank],&BTreeMap::new(),sampler,
+                &[target],None,&[],None,0,3,1,0,0,None).is_err());
             assert_eq!(s.logical,baseline);
+            assert!(s.prepared_graphics_variants.is_empty());
             for green in [64u32,192]{
                 let args=snapshot(s,green)?;
-                s.bindless_graphics_draw_simple(&raster,target,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,3,1,0,0).expect("integrated native heap draw");
+                s.draw_prepared_graphics_modules(&vs,&ps,&state,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,
+                    &[target],None,&[],None,0,3,1,0,0,None).expect("integrated native heap draw");
                 s.image_batch(&[[2,target,readback,0,16,0]])?;
                 assert_eq!(s.read(readback,0,64)?,[255,green as u8,32,255].repeat(16));
                 assert_eq!(s.logical,baseline);
                 assert!(s.pending_graphics_heap.is_none());
             }
+            assert_eq!(s.prepared_graphics_variants.len(),1);
+            let cached=s.prepared_graphics_variants[0].raster.clone();
+            assert!(Arc::ptr_eq(&cached,&s.prepared_graphics_variant(&vs,&ps,&state,&plan)?));
+            let mut changed=state.clone();changed.key.mask=7;
+            let different=s.prepared_graphics_variant(&vs,&ps,&changed,&plan)?;
+            assert!(!Arc::ptr_eq(&cached,&different));assert_eq!(s.prepared_graphics_variants.len(),2);
+            let mut invalid=state.clone();invalid.key.mask=16;
+            assert!(s.prepared_graphics_variant(&vs,&ps,&invalid,&plan).is_err());
+            assert_eq!(s.prepared_graphics_variants.len(),2);
+            drop(cached);drop(different);
+            println!("V07 PREPARED_GRAPHICS_EXECUTION PASS draws=2 cache_reuse=1 distinct_state=1 failure_preserves_cache=1");
             // An independently linked vertex-input pipeline uses real
             // indexed arena geometry, including signed base-vertex handling.
             let indexed_vs=compile("vertex",r#"#version 450
