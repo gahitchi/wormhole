@@ -52,6 +52,17 @@ static inline void *wh_va_find(const WhVaIndex *index,uint64_t address,uint64_t 
     uint64_t offset=address-entry->base;
     return offset<=entry->size&&bytes<=entry->size-offset?entry->owner:NULL;
 }
+/* Check the entire half-open interval, including ranges that start
+ * inside it. Invalid or wrapping intervals are never treated as free. */
+static inline int wh_va_overlaps(const WhVaIndex *index,uint64_t address,uint64_t bytes){
+    if(!bytes||bytes>UINT64_MAX-address)return 1;
+    size_t upper=wh_va_upper(index,address);
+    if(upper){
+        const WhVaEntry *e=&index->entries[upper-1];
+        if(address-e->base<e->size)return 1;
+    }
+    return upper<index->count&&index->entries[upper].base-address<bytes;
+}
 static inline int wh_va_remove(WhVaIndex *index,uint64_t base,void *owner){
     size_t upper=wh_va_upper(index,base);
     if(!upper)return 0;

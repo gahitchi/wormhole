@@ -3021,17 +3021,41 @@ static void WINAPI bind_cbv(List *l,UINT index,uint64_t address){compute_view(l,
 static void WINAPI bind_srv(List *l,UINT index,uint64_t address){compute_view(l,index,address,3);}
 /* Retain an unambiguous owner of a retail-addressed buffer while the
  * index lock is held. Do not resurrect a resource whose final Release won. */
-static Resource *retain_addressed_buffer(Device *d,uint64_t address,uint64_t *offset,int *ambiguous){
+static Resource *retain_addressed_buffer(Device *d,uint64_t address,uint64_t bytes,uint64_t *offset,int *ambiguous){
+    if(!bytes||bytes>UINT64_MAX-address){*ambiguous=1;return NULL;}
     Resource *found=NULL;AcquireSRWLockShared(&d->addressed_lock);
     for(Resource *r=d->addressed_buffers;r;r=r->addressed_next){
-        if(address>=r->guest_va&&address-r->guest_va<r->desc.Width){if(found){*ambiguous=1;found=NULL;break;}found=r;}
+        if(address<r->guest_va+r->desc.Width&&r->guest_va<address+bytes){
+            if(found||address<r->guest_va||!range(r,address-r->guest_va,bytes)){
+                *ambiguous=1;found=NULL;break;
+            }
+            found=r;
+        }
     }
     if(found){
         LONG refs=InterlockedCompareExchange(&found->obj.refs,0,0);
         while(refs>0&&refs<LONG_MAX){LONG old=InterlockedCompareExchange(&found->obj.refs,refs+1,refs);if(old==refs)break;refs=old;}
-        if(refs<=0||refs==LONG_MAX)found=NULL;else *offset=address-found->guest_va;
+        if(refs<=0||refs==LONG_MAX){*ambiguous=1;found=NULL;}else *offset=address-found->guest_va;
     }
     ReleaseSRWLockShared(&d->addressed_lock);return found;
+}
+/* Resolve one complete buffer interval. Native index access retains the
+ * provider's existing externally serialized mutation/retention contract.
+ * Addressed resources are retained under addressed_lock. Unknown ranges
+ * remain distinct from conflicts, so raw XMem fallback never hides one. */
+static Resource *retain_gpu_buffer(Device *d,uint64_t address,uint64_t bytes,
+    uint64_t *offset,int *ambiguous){
+    *offset=0;*ambiguous=0;
+    if(!address||!bytes||bytes>UINT64_MAX-address){*ambiguous=1;return NULL;}
+    Resource *native=wh_va_find(&d->va_index,address,bytes);
+    int native_overlap=wh_va_overlaps(&d->va_index,address,bytes);
+    Resource *external=retain_addressed_buffer(d,address,bytes,offset,ambiguous);
+    if(*ambiguous||(native_overlap&&!native)||(native_overlap&&external)){
+        if(external)release(&external->obj);
+        *ambiguous=1;return NULL;
+    }
+    if(native){addref(&native->obj);*offset=address-native->va;return native;}
+    return external;
 }
 /* Xbox slot 72: exact timestamp packet (arg=flags=0, mode=1).
  * Native addresses are borrowed under the same external serialization
@@ -3124,12 +3148,10 @@ static void WINAPI dword_at(List *l,uint64_t address,UINT value,UINT flags,UINT 
         l->error=E_INVALIDARG;return;
     }
     Device *d=l->obj.parent;uint64_t offset=0;int ambiguous=0;
-    Resource *native=wh_va_find(&d->va_index,address,4);
-    Resource *external=retain_addressed_buffer(d,address,&offset,&ambiguous);
-    Resource *dst=NULL;const char *domain="unknown";
-    if(ambiguous||(native&&external)){if(external)release(&external->obj);l->error=E_INVALIDARG;return;}
-    if(native){dst=native;addref(&dst->obj);offset=address-dst->va;domain="native";}
-    else if(external){dst=external;domain="addressed";}
+    Resource *dst=retain_gpu_buffer(d,address,4,&offset,&ambiguous);
+    const char *domain="unknown";
+    if(ambiguous){l->error=E_INVALIDARG;return;}
+    if(dst)domain=dst->retail_addressed?"addressed":"native";
     else{
         uint64_t base=address&~(WH_PAGE-1);
         HRESULT hr=dword_arena_mirror(d,base,&dst);
@@ -3161,11 +3183,10 @@ static void WINAPI wait64_at(List *l,uint64_t address,UINT comparison,uint64_t r
     if(comparison!=7||flags!=1||l->wait64_resource){l->error=E_NOTIMPL;return;}
     if(!address||(address&7)||address>UINT64_MAX-8){l->error=E_INVALIDARG;return;}
     Device *d=l->obj.parent;uint64_t offset=0;int ambiguous=0;
-    Resource *native=wh_va_find(&d->va_index,address,8);
-    Resource *external=retain_addressed_buffer(d,address,&offset,&ambiguous);
-    int known_external=external!=NULL;
-    if(external)release(&external->obj);
-    if(native||known_external||ambiguous){l->error=E_NOTIMPL;return;}
+    Resource *known=retain_gpu_buffer(d,address,8,&offset,&ambiguous);
+    int known_buffer=known!=NULL;
+    if(known)release(&known->obj);
+    if(known_buffer||ambiguous){l->error=E_NOTIMPL;return;}
     uint64_t base=address&~(WH_PAGE-1);
     Resource *r=NULL;HRESULT hr=dword_arena_mirror(d,base,&r);
     if(FAILED(hr)){l->error=hr;return;}
@@ -3203,35 +3224,29 @@ static void WINAPI timestamp_at(List *l,uint64_t address,UINT arg,UINT flags,UIN
         l->error=E_INVALIDARG;return;
     }
     Device *d=l->obj.parent;
-    Resource *dst=wh_va_find(&d->va_index,address,8);
-    uint64_t external_offset=0;int ambiguous=0;
-    Resource *external=retain_addressed_buffer(d,address,&external_offset,&ambiguous);
-    if(ambiguous||(external&&dst)||(!external&&!dst)){
-        if(external)release(&external->obj);
-        l->error=E_NOTIMPL;return;
-    }
-    uint64_t offset=external?external_offset:address-dst->va;
-    if(external)dst=external;
+    uint64_t offset=0;int ambiguous=0;
+    Resource *dst=retain_gpu_buffer(d,address,8,&offset,&ambiguous);
+    if(ambiguous||!dst){l->error=E_NOTIMPL;return;}
     if(!timestamp_destination(l,dst,offset,1,1)){
-        if(external)release(&external->obj);
+        release(&dst->obj);
         l->error=E_INVALIDARG;return;
     }
     if(!l->timestamp_page){
         D3D12_QUERY_HEAP_DESC desc={.Type=D3D12_QUERY_HEAP_TYPE_TIMESTAMP,.Count=WH_TIMESTAMP_OPS/2};
         void *page=NULL;
         HRESULT hr=native_create_query_heap(d,&desc,&IID_ID3D12QueryHeap,&page);
-        if(FAILED(hr)){if(external)release(&external->obj);l->error=hr;return;}
+        if(FAILED(hr)){release(&dst->obj);l->error=hr;return;}
         l->timestamp_page=page;
     }
     if(l->timestamp_next>=l->timestamp_page->desc.Count){
-        if(external)release(&external->obj);
+        release(&dst->obj);
         l->error=E_INVALIDARG;return;
     }
     UINT index=l->timestamp_next++;
     timestamp_append(l,l->timestamp_page,NULL,index,1,0);
     timestamp_append(l,l->timestamp_page,dst,index,1,offset);
     l->timestamps[l->timestamp_count-1].direct_address=1;
-    if(external)release(&external->obj);
+    release(&dst->obj);
 }
 static void bind_graphics_address(List *l,UINT index,uint64_t address,unsigned kind){
     if(!graphics_recording(l))return;
@@ -3239,10 +3254,8 @@ static void bind_graphics_address(List *l,UINT index,uint64_t address,unsigned k
     unsigned alignment=kind==2?256:4;
     if(index>=count||kinds[index]!=kind||!address||address%alignment){l->error=E_NOTIMPL;return;}
     Device *d=l->obj.parent;uint64_t offset=0;
-    Resource *r=wh_va_find(&d->va_index,address,4);
-    int ambiguous=0;Resource *raw=retain_addressed_buffer(d,address,&offset,&ambiguous);
-    if(ambiguous||(r&&raw)){if(raw)release(&raw->obj);l->error=E_INVALIDARG;return;}
-    if(r){addref(&r->obj);offset=address-r->va;}else r=raw;
+    int ambiguous=0;Resource *r=retain_gpu_buffer(d,address,4,&offset,&ambiguous);
+    if(ambiguous){l->error=E_INVALIDARG;return;}
     if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||r->reserved||offset>r->desc.Width||r->desc.Width-offset<4||
        (r->backing&&!r->retail_addressed)||(r->retail_addressed&&r->desc.Width-offset>8u*1024u*1024u)){
         if(r)release(&r->obj);fprintf(stderr,"V07 RETAIL_ROOT_SRV_REJECT reason=range_or_owner\n");l->error=E_NOTIMPL;return;

@@ -52,6 +52,12 @@ int main(void){
     assert(wh_va_find(&index,cursor+255,1)==owners);
     assert(!wh_va_find(&index,cursor+256,1));
     assert(!wh_va_find(&index,cursor,UINT64_MAX));
+    assert(wh_va_overlaps(&index,cursor-1,2));
+    assert(!wh_va_overlaps(&index,cursor-1,1));
+    assert(wh_va_overlaps(&index,cursor+255,2));
+    assert(!wh_va_overlaps(&index,cursor+256,1));
+    assert(wh_va_overlaps(&index,UINT64_MAX-2,4));
+    assert(wh_va_overlaps(&index,cursor,0));
     assert(!wh_va_find(&index,base[0],1));
     wh_va_clear(&index);assert(!index.entries&&!index.count&&!index.capacity);
     puts("VA INDEX PASS entries=4096 differential=65536 stale=checked overflow=checked");
