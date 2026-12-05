@@ -32,17 +32,22 @@ def bounded(path, limit):
 def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
-def qualify(host, stage, source):
+def qualify(host, stage, source, normalize=False):
     require(stage in ("vs", "ps"), "invalid stage")
+    env = dict(os.environ)
+    env.pop("WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE", None)
+    if normalize:
+        env["WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE"] = "1"
     p = subprocess.run([str(host), "--graphics-argument-module", stage, str(source)],
-                       capture_output=True, text=True, timeout=100)
+                       env=env, capture_output=True, text=True, timeout=150)
     require(p.returncode == 0, "native module qualification failed")
     rows = [RESULT.fullmatch(line) for line in p.stdout.splitlines()]
     rows = [row for row in rows if row]
     require(len(rows) == 1, "missing or ambiguous native module receipt")
     before, after = (int(rows[0][i], 16) for i in (1, 2))
     nw, mw, cb, ca = (int(rows[0][i]) for i in (3, 4, 5, 6))
-    require(before < 1 << 36 and not after & ~before and 5 <= mw <= nw <= 262144,
+    require(before < 1 << 36 and not after & ~before and 5 <= mw <= 262144 and
+            5 <= nw <= 262144 and (normalize or mw <= nw),
             "inconsistent native reduction receipt")
     return dict(before_mask=before, after_mask=after,
                 before_words=before.bit_count(), after_words=after.bit_count(),
@@ -115,9 +120,11 @@ OpFunctionEnd
             if not bypass:
                 require(result["reduced_spirv_words"] < result["original_spirv_words"],
                         "binary reduction did not remove code")
+                normalized = qualify(host, "ps", spv, normalize=True)
+                require(normalized["after_mask"] == 1 << 8, "host normalization read mask")
     print("V07 ARGUMENT_REDUCTION_BINARY PASS branches=2 bypass=1 validated=2")
 
-def corpus(host, family, evidence_path, out, optimizer=False):
+def corpus(host, family, evidence_path, out, optimizer=False, normalize=False):
     family = family.resolve(strict=True)
     evidence_bytes = bounded(evidence_path, 16 * 1024 * 1024)
     evidence = json.loads(evidence_bytes)
@@ -156,7 +163,7 @@ def corpus(host, family, evidence_path, out, optimizer=False):
             with tempfile.TemporaryDirectory(prefix="wh-argument-module-") as tmp:
                 local = Path(tmp) / "module.spv"
                 local.write_bytes(raw)
-                record.update(qualify(host, row["role"], local), validated=True)
+                record.update(qualify(host, row["role"], local, normalize=normalize), validated=True)
                 if optimizer:
                     record["optimizer"] = opt.analyze(host, row["role"], local, profiles, qualify)
         except (RuntimeError, subprocess.TimeoutExpired, OSError) as exc:
@@ -172,6 +179,8 @@ def corpus(host, family, evidence_path, out, optimizer=False):
                   removed_argument_reads=sum(r["before_words"] - r["after_words"] for r in good),
                   runtime_admitted=False, semantic_equivalence_verified=False,
                   gameplay_verified=False, records=records)
+    if normalize:
+        report["scope"] = "private_host_graphics_argument_normalization"
     if optimizer:
         report["scope"] = "private_exact_graphics_argument_optimizer_matrix"
         report["optimizer_version"] = optimizer_version
@@ -195,12 +204,15 @@ def main():
     p.add_argument("--self-test", action="store_true")
     p.add_argument("--optimizer-matrix", action="store_true",
                    help="test independent normalization profiles; never admit transformed modules")
+    p.add_argument("--host-normalize", action="store_true",
+                   help="qualify opt-in native host -O transformation")
     args = p.parse_args()
     host = args.host.resolve(strict=True)
     if args.self_test:
         self_test(host)
         return 0
-    return corpus(host, args.family, args.evidence, args.out, args.optimizer_matrix)
+    require(not (args.optimizer_matrix and args.host_normalize), "choose one qualification mode")
+    return corpus(host, args.family, args.evidence, args.out, args.optimizer_matrix, args.host_normalize)
 
 if __name__ == "__main__":
     raise SystemExit(main())

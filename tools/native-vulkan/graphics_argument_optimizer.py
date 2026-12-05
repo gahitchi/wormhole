@@ -14,8 +14,9 @@ import tempfile
 def available_profiles():
     p = subprocess.run(["spirv-opt", "--help"], capture_output=True, text=True, timeout=15, check=True)
     help_text = p.stdout + p.stderr
-    version = subprocess.run(["spirv-opt", "--version"], capture_output=True, text=True,
-                             timeout=15, check=True).stdout.strip()[:500]
+    v = subprocess.run(["spirv-opt", "--version"], capture_output=True, text=True,
+                       timeout=15, check=True)
+    version = (v.stdout + v.stderr).strip()[:500]
     def supported(flag):
         return flag.split("=")[0] in help_text
     inline = ["--inline-entry-points-exhaustive", "--eliminate-dead-functions"]

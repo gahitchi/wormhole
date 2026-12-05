@@ -142,6 +142,21 @@ fn reflect_impl(words:&[u32],model:u32,allow_runtime:bool,mut variables_out:Opti
     bindings.sort_by_key(|b|(b.set,b.binding));
     Ok(Inventory{bindings,push_constants})
 }
+/// Normalization may remove unused resources, but may not introduce,
+/// duplicate or mutate any descriptor coordinate or reflected shape.
+/// Compare as a multiset: the pre-lowering compiler can use typed aliases.
+pub(crate) fn validate_graphics_normalization(original:&[u32],candidate:&[u32],model:u32)->Result<()>{
+    let mut a=BTreeMap::new();let mut b=BTreeMap::new();
+    let original=reflect_impl(original,model,true,Some(&mut a))?;
+    let candidate=reflect_impl(candidate,model,true,Some(&mut b))?;
+    if candidate.push_constants&&!original.push_constants{return Err("normalization introduced push constants".into());}
+    let mut available=original.bindings;
+    for binding in candidate.bindings{
+        let at=available.iter().position(|v|*v==binding).ok_or("normalization changed descriptor inventory")?;
+        available.swap_remove(at);
+    }
+    Ok(())
+}
 /// A stable descriptor-bank namespace for the Leonida bindless graphics
 /// ABI. Each bank must use the SAME lookup index as the original shared
 /// array. This transform does not authorize an allocation, fallback view,

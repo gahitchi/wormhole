@@ -52,3 +52,17 @@ dynamic access paths and helper-call usage, without exporting any shader
 or admitting a candidate for execution. Candidate transformations are
 separately validated; neither a narrower mask nor validation proves the
 original root or SGPR semantic mapping.
+
+## Native normalization candidate
+
+The private optimizer matrix reported 31/31 narrowed for both -O and
+inline/scalar/SSA, with zero expanded masks; inlining alone narrowed 0/31.
+The host preparation path now offers explicitly opt-in standard -O under
+WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE=1. The input and exact output
+are validated, the reflected resource inventory cannot grow or change,
+user output interfaces are preserved, surviving inputs must match, and
+argument reads cannot expand. The same transformed modules enter the
+prepared argument path. No new guest admission is authorized. The
+original per-module reduced masks and physical runtime argument semantics
+still require qualification. Optimizer versions are recorded by the private
+matrix; this opt-in is not a production toolchain pin.

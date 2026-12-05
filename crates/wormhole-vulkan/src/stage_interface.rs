@@ -206,6 +206,15 @@ pub(crate) fn validate_semantic_locations(vs:&[u32],map:&crate::vertex_input::Se
     if mapped.len()!=map.0.len()||mapped!=locations{return Err("translator semantic map differs from reflected inputs".into());}
     Ok(())
 }
+/// A compiler normalization may drop unused input locations; surviving
+/// locations and all declared user outputs must retain their exact shape.
+pub(crate) fn validate_normalized_interface(original:&[u32],candidate:&[u32],model:u32)->Result<()>{
+    let a=reflect(original,model)?;let b=reflect(candidate,model)?;
+    if b.outputs!=a.outputs||b.inputs.iter().any(|(k,v)|a.inputs.get(k)!=Some(v)){
+        return Err("normalization changed graphics stage interface".into());
+    }
+    Ok(())
+}
 /// Structural validation independent of a particular attachment variant.
 pub(crate) fn link_raster_program(vs:&[u32],ps:&[u32])->Result<()>{
     // Package validation establishes inter-stage linkage only. Pipeline

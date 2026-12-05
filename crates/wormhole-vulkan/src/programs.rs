@@ -56,8 +56,9 @@ impl Package{
         validate_runtime_graphics_spirv(&self.vs)?;
         validate_runtime_graphics_spirv(&self.ps)?;
         crate::stage_interface::link_raster_program(&self.vs,&self.ps)?;
-        let vs=reduce_graphics_argument_initialization(&self.vs,0)?;
-        let ps=reduce_graphics_argument_initialization(&self.ps,4)?;
+        let vs=prepare_graphics_argument_module(&self.vs,0)?;
+        let ps=prepare_graphics_argument_module(&self.ps,4)?;
+        crate::stage_interface::link_raster_program(&vs,&ps)?;
         let plan=crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&vs,&ps,mapping)?;
         plan.validate_pair_sources(&signature,&pair)?;
         Ok(PreparedGraphicsArguments{package:self,signature,plan,vs,ps})
@@ -75,6 +76,35 @@ pub(crate) fn reduce_graphics_argument_initialization(words:&[u32],model:u32)->R
         if after.mask&!before.mask!=0{return Err("argument reduction introduced reads".into());}
         println!("V07 GRAPHICS_ARGUMENT_REDUCTION stage={model} removed={removed} before={:#x} after={:#x}",before.mask,after.mask);
     }
+    Ok(reduced)
+}
+/// Host-only opt-in for the standard normalization profile qualified on
+/// the private corpus. No guest-selected flags or executable. The exact
+/// candidate is retained for argument coverage and subsequent lowering.
+pub(crate) fn prepare_graphics_argument_module(words:&[u32],model:u32)->Result<Vec<u32>,String>{
+    if std::env::var("WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE").ok().as_deref()!=Some("1"){
+        return reduce_graphics_argument_initialization(words,model);
+    }
+    use std::process::Command;
+    validate_runtime_graphics_spirv(words)?;
+    let before=crate::shader_reflection::graphics_argument_reads(words,model)?;
+    let mut command=Command::new("timeout");
+    command.args(["--kill-after=5s","60s","spirv-opt","--target-env=vulkan1.3","-O","-o","-","-"]);
+    let input:Vec<u8>=words.iter().flat_map(|w|w.to_le_bytes()).collect();
+    let output={
+        let _permit=crate::compiler_scheduler::acquire()?;
+        crate::compiler_scheduler::bounded_process(command,&input,MAX_BLOB)?
+    };
+    if output.len()<20||output.len()%4!=0{return Err("normalized graphics module extent".into());}
+    let candidate=ash::util::read_spv(&mut Cursor::new(output)).map_err(|e|e.to_string())?;
+    validate_runtime_graphics_spirv(&candidate)?;
+    crate::shader_reflection::validate_graphics_normalization(words,&candidate,model)?;
+    crate::stage_interface::validate_normalized_interface(words,&candidate,model)?;
+    let reduced=reduce_graphics_argument_initialization(&candidate,model)?;
+    let after=crate::shader_reflection::graphics_argument_reads(&reduced,model)?;
+    if after.mask&!before.mask!=0{return Err("normalized graphics argument mask expanded".into());}
+    println!("V07 GRAPHICS_ARGUMENT_NORMALIZED stage={model} before={:#x} after={:#x} original_words={} normalized_words={}",
+        before.mask,after.mask,words.len(),reduced.len());
     Ok(reduced)
 }
 fn split<const N:usize>(data:&[u8],limit:usize)->Result<[&[u8];N],String>{

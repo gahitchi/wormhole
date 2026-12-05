@@ -881,9 +881,9 @@ pub fn graphics_argument_module(stage:&str,path:&Path)->Result<()>{
     let original=ash::util::read_spv(&mut Cursor::new(bytes))?;
     crate::programs::validate_runtime_graphics_spirv(&original)?;
     let before=crate::shader_reflection::graphics_argument_reads(&original,model)?;
-    let reduced=crate::programs::reduce_graphics_argument_initialization(&original,model)?;
+    let reduced=crate::programs::prepare_graphics_argument_module(&original,model)?;
     let after=crate::shader_reflection::graphics_argument_reads(&reduced,model)?;
-    if after.mask&!before.mask!=0||reduced.len()>original.len(){return Err("invalid argument reduction".into());}
+    if after.mask&!before.mask!=0||reduced.len()>262144{return Err("invalid argument reduction".into());}
     println!("V07 GRAPHICS_ARGUMENT_MODULE PASS before={:09x} after={:09x} words_before={} words_after={} conservative_before={} conservative_after={}",
         before.mask,after.mask,original.len(),reduced.len(),u32::from(before.conservative),u32::from(after.conservative));
     Ok(())
