@@ -200,6 +200,113 @@ pub(crate) fn lower_graphics_sampled_banks(words:&[u32],model:u32)->Result<(Vec<
     Ok((lowered,banks.into_iter().collect()))
 }
 
+/// Conservative argument access inventory for the original compiler ABI:
+/// push { uint[32] } and optional set 1 binding 0 tail { uvec4 }.
+/// Run on independently validated, pre-split SPIR-V. This proves potential
+/// argument reads, not which original Xbox register or resource they mean.
+/// Direct constant-index chains are narrowed; dynamic indexing and pointer
+/// escapes retain all possible words. No dataflow through arbitrary pointer
+/// aliases is required because the escape itself consumes the full range.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct GraphicsArgumentReads{pub mask:u64,pub conservative:bool}
+pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsArgumentReads>{
+    if !matches!(model,0|4){return Err("argument inventory requires graphics stage".into());}
+    let mut vars=BTreeMap::new();
+    let inv=reflect_impl(words,model,true,Some(&mut vars))?;
+    let tail=vars.iter().find(|(_,b)|b.set==1&&b.binding==0);
+    if tail.is_some_and(|(_,b)|b.kind!=DescriptorKind::ConstantBuffer||b.count!=1){
+        return Err("invalid graphics argument tail descriptor".into());
+    }
+    let mut ints=BTreeSet::new();let mut vectors=BTreeMap::new();let mut arrays=BTreeMap::new();
+    let mut structs=BTreeMap::new();let mut ptrs=BTreeMap::new();let mut constants=BTreeMap::new();
+    let mut strides=BTreeMap::new();let mut offsets=BTreeMap::new();let mut blocks=BTreeSet::new();
+    let mut globals=BTreeMap::new();
+    let mut i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;let a=&words[i..i+n];
+        match op{
+            21 if n==4&&a[2]==32=>{ints.insert(a[1]);},
+            23 if n==4=>{vectors.insert(a[1],(a[2],a[3]));},
+            28 if n==4=>{arrays.insert(a[1],(a[2],a[3]));},
+            30 if n>=2=>{structs.insert(a[1],a[2..].to_vec());},
+            32 if n==4=>{ptrs.insert(a[1],(a[2],a[3]));},
+            43 if n==4=>{constants.insert(a[2],(a[1],a[3]));},
+            46 if n==3=>{constants.insert(a[2],(a[1],0));},
+            59 if n==4&&matches!(a[3],2|9)=>{globals.insert(a[2],(a[1],a[3]));},
+            71 if n==3&&a[2]==2=>{blocks.insert(a[1]);},
+            71 if n==4&&a[2]==6=>{if strides.insert(a[1],a[3]).is_some(){return Err("duplicate argument stride".into());}},
+            72 if n==5&&a[3]==35=>{if offsets.insert((a[1],a[2]),a[4]).is_some(){return Err("duplicate argument offset".into());}},
+            _=>{},
+        }
+        i+=n;
+    }
+    let literal=|id:u32|constants.get(&id).filter(|(ty,_)|ints.contains(ty)).map(|(_,v)|*v);
+    // Each pointer is a contiguous range in the 36-word original ABI.
+    // depth 0 = block, 1 = array/vector, 2 = scalar.
+    #[derive(Clone,Copy)]
+    struct Region{first:u32,count:u32,depth:u32}
+    impl Region{fn mask(self)->u64{((1u64<<self.count)-1)<<self.first}}
+    let mut regions=BTreeMap::<u32,Region>::new();
+    let mut push_count=0;
+    for (&var,&(ptr,storage)) in &globals{
+        let is_push=storage==9;
+        if !is_push&&tail.map(|(v,_)|*v)!=Some(var){continue;}
+        if is_push{push_count+=1;}
+        let &(actual,block)=ptrs.get(&ptr).ok_or("missing argument block pointer")?;
+        let members=structs.get(&block).ok_or("missing argument block structure")?;
+        if actual!=storage||!blocks.contains(&block)||members.len()!=1||offsets.get(&(block,0))!=Some(&0){
+            return Err("unsupported graphics argument block layout".into());
+        }
+        let count=if is_push{32}else{4};let ty=members[0];
+        let packed_array=arrays.get(&ty).is_some_and(|(element,length)|
+            ints.contains(element)&&literal(*length)==Some(count)&&strides.get(&ty)==Some(&4));
+        let packed_tail=!is_push&&vectors.get(&ty).is_some_and(|(element,width)|ints.contains(element)&&*width==4);
+        if !packed_array&&!packed_tail{return Err("unsupported graphics argument word layout".into());}
+        regions.insert(var,Region{first:if is_push{0}else{32},count,depth:0});
+    }
+    if push_count>1||(push_count==1)!=inv.push_constants||tail.is_some_and(|(v,_)|!regions.contains_key(v)){
+        return Err("missing or ambiguous graphics argument variables".into());
+    }
+    let mut result=GraphicsArgumentReads{mask:0,conservative:false};
+    let mut in_function=false;i=5;
+    while i<words.len(){
+        let n=(words[i]>>16) as usize;let op=words[i]&65535;let a=&words[i..i+n];
+        if op==54{in_function=true;}
+        if op==56{in_function=false;}
+        if in_function{
+            if matches!(op,65|66)&&n>=5&&regions.contains_key(&a[3]){
+                let original=regions[&a[3]];let mut r=original;let mut exact=true;
+                for &index in &a[4..]{
+                    match (r.depth,literal(index)){
+                        (0,Some(0))=>r.depth=1,
+                        (1,Some(k)) if k<r.count=>{r.first+=k;r.count=1;r.depth=2;},
+                        _=>{exact=false;break;},
+                    }
+                }
+                if !exact{
+                    // Includes dynamic and unsupported/out-of-range chains.
+                    result.mask|=original.mask();result.conservative=true;
+                    r=original;
+                }
+                if regions.insert(a[2],r).is_some(){return Err("duplicate argument pointer result".into());}
+                // Other operands are IDs, except no literal indices occur
+                // in these access-chain instructions. A tracked pointer in
+                // any index is outside the independently supported subset.
+                for v in &a[4..]{if let Some(r)=regions.get(v){result.mask|=r.mask();result.conservative=true;}}
+            }else if op==61&&n>=4&&regions.contains_key(&a[3]){
+                result.mask|=regions[&a[3]].mask();
+            }else{
+                // Calls, copies, stores, Phi, Select, pointer conversions
+                // and unknown instructions all fail conservatively. A
+                // literal colliding with an ID can only enlarge the mask.
+                for v in &a[1..]{if let Some(r)=regions.get(v){result.mask|=r.mask();result.conservative=true;}}
+            }
+        }
+        i+=n;
+    }
+    Ok(result)
+}
+
 /// Adapt the compiler's 32-DWORD vertex push block to the split native
 /// graphics ABI. Preserve the actual access chains and shader operations;
 /// change only pointer storage classes and descriptor decorations.
@@ -314,6 +421,28 @@ mod tests{
             op(&mut w,59,&[ptr,var,storage]);op(&mut w,71,&[var,34,2]);op(&mut w,71,&[var,33,index as u32]);
         }
         op(&mut w,71,&[21,24]);w
+    }
+    #[test]fn graphics_argument_inventory(){
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[4,90,u32::from_le_bytes(*b"main"),0]);
+        op(&mut w,21,&[1,32,0]);op(&mut w,43,&[1,2,32]);op(&mut w,43,&[1,3,0]);
+        op(&mut w,43,&[1,4,7]);op(&mut w,43,&[1,5,3]);
+        op(&mut w,28,&[6,1,2]);op(&mut w,71,&[6,6,4]);
+        op(&mut w,30,&[7,6]);op(&mut w,71,&[7,2]);op(&mut w,72,&[7,0,35,0]);
+        op(&mut w,32,&[8,9,7]);op(&mut w,32,&[9,9,1]);op(&mut w,59,&[8,10,9]);
+        op(&mut w,23,&[11,1,4]);op(&mut w,30,&[12,11]);op(&mut w,71,&[12,2]);op(&mut w,72,&[12,0,35,0]);
+        op(&mut w,32,&[13,2,12]);op(&mut w,32,&[14,2,1]);op(&mut w,59,&[13,15,2]);
+        op(&mut w,71,&[15,34,1]);op(&mut w,71,&[15,33,0]);
+        op(&mut w,54,&[80,90,0,81]);
+        op(&mut w,65,&[9,20,10,3,4]);op(&mut w,61,&[1,21,20]);
+        op(&mut w,66,&[14,22,15,3,5]);op(&mut w,61,&[1,23,22]);
+        let base=w.clone();op(&mut w,56,&[]);
+        assert_eq!(graphics_argument_reads(&w,4).unwrap(),GraphicsArgumentReads{mask:(1<<7)|(1u64<<35),conservative:false});
+        let mut dynamic=base.clone();op(&mut dynamic,65,&[9,24,10,3,50]);op(&mut dynamic,56,&[]);
+        assert_eq!(graphics_argument_reads(&dynamic,4).unwrap(),GraphicsArgumentReads{mask:0xffffffff|(1u64<<35),conservative:true});
+        let mut escape=base;op(&mut escape,57,&[80,24,91,15]);op(&mut escape,56,&[]);
+        assert_eq!(graphics_argument_reads(&escape,4).unwrap(),GraphicsArgumentReads{mask:(1<<7)|(15u64<<32),conservative:true});
+        let mut bad=w.clone();op(&mut bad,72,&[7,0,35,4]);assert!(graphics_argument_reads(&bad,4).is_err());
     }
     #[test]fn lower_shared_sampled_arrays_to_stable_typed_banks(){
         let mut w=vec![0x07230203,0x00010500,0,100,0];

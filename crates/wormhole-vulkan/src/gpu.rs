@@ -3040,6 +3040,8 @@ void main(){vec2 xy=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
 gl_Position=vec4(xy*2.0-1.0,0.0,1.0);}
 "#})?;
     let vs=if split{
+        let reads=crate::shader_reflection::graphics_argument_reads(&vs,0)?;
+        if reads.mask!=(1|(1u64<<32))||reads.conservative{return Err("vertex argument inventory control".into());}
         let lowered=crate::shader_reflection::lower_split_vertex_arguments(&vs)?;
         let mut validator=Command::new("spirv-val").args(["--target-env","vulkan1.2","-"])
             .stdin(Stdio::piped()).spawn()?;
@@ -3073,6 +3075,10 @@ color=vec4(red,float(pc.words[0])/255.0,float(tail.words.x)/255.0,1.0);}
     let ps_source=if split{source.replace("layout(location=0) out vec4 color;","layout(location=0) flat in float alpha;\nlayout(location=0) out vec4 color;")
         .replace("float(tail.words.x)/255.0,1.0","float(tail.words.x)/255.0,alpha")}else{source.to_owned()};
     let ps=compile("fragment",ps_source.as_bytes())?;
+    let reads=crate::shader_reflection::graphics_argument_reads(&ps,4)?;
+    // Literal/ID collisions can conservatively enlarge this mask; the
+    // real GLSL control must at least retain both independently used words.
+    if reads.mask&(1|(1u64<<32))!=(1|(1u64<<32)){return Err("fragment argument inventory control".into());}
     let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
     let memory=unsafe{instance.get_physical_device_memory_properties(physical)};
     let caps=memory.memory_heaps[..memory.memory_heap_count as usize].iter().map(|h|h.size.min(4*1024*1024)).collect();
