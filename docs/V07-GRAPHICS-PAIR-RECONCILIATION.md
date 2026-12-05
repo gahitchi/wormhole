@@ -66,3 +66,20 @@ prepared argument path. No new guest admission is authorized. The
 original per-module reduced masks and physical runtime argument semantics
 still require qualification. Optimizer versions are recorded by the private
 matrix; this opt-in is not a production toolchain pin.
+
+## Reduced ABI metadata candidate
+
+The complete private optimizer receipt groups the 10 vertex modules into
+reads {8,32,33} and the 21 pixel modules into {8,9,11,32,33}; both profiles
+agree. The original accepted FSSM resource records locate the single table
+at s8, inline parameter 1 at s9 and class-6 sampler heap base at s11.
+A metadata-derived candidate now builds the argument plan without a manual
+per-shader mapping, requires exact non-conservative translated read masks,
+root register/visibility resolution, unique stage table, inline parameter
+ordinal, and the exact sampler metadata plus direct-index root flag. It
+maps tail 32/33 to the native arena base. `--graphics-argument-preflight
+PACKAGE -` enables this structural candidate, and checks lowered modules
+with spirv-val. Opt-in normalization must be enabled for the reduced
+profiles. This is not a GPU execution admission decision: address masks,
+index bounds, sampler semantics and live bound root/heap state must still
+be established. The 17 previously unmatched root signatures remain open.

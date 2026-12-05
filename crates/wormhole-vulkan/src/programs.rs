@@ -48,6 +48,14 @@ impl Package{
     /// checks alone are not authorization to create a retail pipeline.
     pub(crate) fn prepare_graphics_arguments(&self,original:[&[u8];3],mapping:&[u8])
         ->Result<PreparedGraphicsArguments<'_>,String>{
+        self.prepare_graphics_arguments_impl(original,Some(mapping))
+    }
+    pub(crate) fn prepare_graphics_arguments_from_metadata(&self,original:[&[u8];3])
+        ->Result<PreparedGraphicsArguments<'_>,String>{
+        self.prepare_graphics_arguments_impl(original,None)
+    }
+    fn prepare_graphics_arguments_impl(&self,original:[&[u8];3],mapping:Option<&[u8]>)
+        ->Result<PreparedGraphicsArguments<'_>,String>{
         if self.root!=original[0]||self.vs_code!=original[1]||self.ps_code!=original[2]{
             return Err("graphics argument package identity mismatch".into());
         }
@@ -59,7 +67,14 @@ impl Package{
         let vs=prepare_graphics_argument_module(&self.vs,0)?;
         let ps=prepare_graphics_argument_module(&self.ps,4)?;
         crate::stage_interface::link_raster_program(&vs,&ps)?;
-        let plan=crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&vs,&ps,mapping)?;
+        let plan=if let Some(mapping)=mapping{
+            crate::rootsig::GraphicsArgumentPlan::decode_reflected(&signature,&vs,&ps,mapping)?
+        }else{
+            let v=crate::shader_reflection::graphics_argument_reads(&vs,0)?;
+            let p=crate::shader_reflection::graphics_argument_reads(&ps,4)?;
+            if v.conservative||p.conservative{return Err("metadata argument candidate requires exact read masks".into());}
+            crate::rootsig::GraphicsArgumentPlan::from_pair_metadata(&signature,&pair,v.mask,p.mask)?
+        };
         plan.validate_pair_sources(&signature,&pair)?;
         Ok(PreparedGraphicsArguments{package:self,signature,plan,vs,ps})
     }

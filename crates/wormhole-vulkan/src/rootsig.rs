@@ -850,6 +850,40 @@ impl GraphicsArgumentPlan{
         let p=crate::shader_reflection::graphics_argument_reads(ps,4)?;
         Self::decode(signature,v.mask,p.mask,data)
     }
+    /// Generate a candidate for the original single-table graphics ABI.
+    /// FSSM resource records accepted by GraphicsPairBindings identify the
+    /// table base at s8, inline parameter 1 at s9, and the optional class-6
+    /// sampler base at s11. Tail 32/33 belongs to the pinned translator.
+    /// Every read must resolve; no fallback to zero or root-order guessing.
+    /// This is structural qualification, not permission to issue a draw.
+    pub(crate) fn from_pair_metadata(signature:&Signature,pair:&crate::containers::GraphicsPairBindings,
+        vertex_reads:u64,fragment_reads:u64)->Result<Self,String>{
+        let requirements=pair.source_requirements(signature)?;
+        pair.logical_slots(signature)?;
+        let mut mappings=Vec::new();
+        for (stage,reads) in [(1,vertex_reads),(5,fragment_reads)]{
+            if reads>>36!=0{return Err("graphics metadata read extent".into());}
+            let tables:std::collections::BTreeSet<_>=requirements.iter().filter(|r|r.stage==stage)
+                .filter_map(|r|match r.location{Some(BindingLocation::Table{parameter,..})=>Some(parameter),_=>None}).collect();
+            for destination in 0..36{
+                if reads&(1u64<<destination)==0{continue;}
+                let source=match destination{
+                    8 if tables.len()==1=>GraphicsWordSource::PhysicalTablePointer{parameter:*tables.iter().next().unwrap()},
+                    9|10 if pair.stage_inline(stage).is_some_and(|(_,n)|destination-9<n)=>{
+                        let (parameter,_)=pair.stage_inline(stage).unwrap();
+                        GraphicsWordSource::Constant{parameter,word:destination-9}
+                    },
+                    d if pair.sampler_word()==Some(d)&&signature.flags&0x800!=0=>GraphicsWordSource::DirectSamplerPointer,
+                    32|33=>GraphicsWordSource::ArenaBaseWord{word:destination-32},
+                    _=>return Err(format!("unresolved graphics metadata argument stage={stage} destination={destination}")),
+                };
+                mappings.push(GraphicsWordMapping{destination,stages:1<<stage,source});
+            }
+        }
+        let plan=Self::new(signature,vertex_reads,fragment_reads,&mappings)?;
+        plan.validate_pair_sources(signature,pair)?;
+        Ok(plan)
+    }
     /// Cross-check each declared source against consumed original-stage
     /// metadata, not merely a root range that happens to contain it.
     /// This does not establish destination SGPR semantics or sampler indices.
@@ -874,10 +908,10 @@ impl GraphicsArgumentPlan{
                             Some(BindingLocation::Table{parameter:p,descriptor:d,..}) if p==parameter&&d==descriptor)&&
                             word<if r.resource.class==2{4}else{8}),
                     GraphicsWordSource::ArenaBaseWord{..}=>true,
-                    // Original sampler/other runtime word semantics require
-                    // independent evidence. Root permission alone is insufficient.
-                    GraphicsWordSource::DirectSamplerPointer|GraphicsWordSource::AddressWord{..}|
-                    GraphicsWordSource::RuntimeWord{..}=>false,
+                    // Exact original sampler base metadata plus root
+                    // permission; execution still requires index/stride proof.
+                    GraphicsWordSource::DirectSamplerPointer=>pair.sampler_word()==Some(m.destination)&&signature.flags&0x800!=0,
+                    GraphicsWordSource::AddressWord{..}|GraphicsWordSource::RuntimeWord{..}=>false,
                 };
                 if !valid{return Err(format!("unverified graphics argument source stage={stage} destination={}",m.destination));}
             }

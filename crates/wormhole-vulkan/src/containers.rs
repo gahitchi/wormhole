@@ -411,6 +411,10 @@ impl GraphicsPhysicalBindings{
                 }
                 let Some(BindingLocation::Constants{parameter,words:2})=sig.resolve_register(RegisterClass::Cbv,0,register,stage)?
                     else{return Err("graphics inline root mismatch".into());};
+                // The high byte of the original inline location names
+                // parameter 1; matching a register in another parameter
+                // does not establish this physical layout.
+                if parameter!=1{return Err("graphics inline parameter ordinal mismatch".into());}
                 inline=Some((parameter,2));
                 if !seen.insert([2,0,register,register]){return Err("duplicate graphics inline PSV".into());}
                 continue;
@@ -441,6 +445,7 @@ impl GraphicsPhysicalBindings{
 /// corroborated consumed slots; unused user rows are not resource bindings.
 pub(crate) struct GraphicsPairBindings{
     vertex:GraphicsPhysicalBindings,fragment:GraphicsPhysicalBindings,
+    sampler_word:Option<u32>,
 }
 impl GraphicsPairBindings{
     pub(crate) fn parse(vs:&[u8],ps:&[u8],sig:&crate::rootsig::Signature)->Result<Self,String>{
@@ -450,8 +455,13 @@ impl GraphicsPairBindings{
     }
     fn from_rows(v:&PhysicalComputeBindings,p:&PhysicalComputeBindings,sig:&crate::rootsig::Signature)->Result<Self,String>{
         if v.users!=p.users{return Err("graphics stage user-data layouts differ".into());}
+        // Class 6 is the direct sampler-heap base record, not a table
+        // descriptor. Only the exact observed singleton encoding is
+        // recognized. This does not prove a dynamic index is in bounds.
+        let sampler_rows:Vec<_>=v.users.iter().filter(|r|r[0]==6).copied().collect();
+        let sampler_word=if sampler_rows==[[6,0,1,0,11]]{Some(11)}else{None};
         let pair=Self{vertex:GraphicsPhysicalBindings::from_rows(v,sig,1)?,
-            fragment:GraphicsPhysicalBindings::from_rows(p,sig,5)?};
+            fragment:GraphicsPhysicalBindings::from_rows(p,sig,5)?,sampler_word};
         pair.shared_resources()?;
         Ok(pair)
     }
@@ -468,6 +478,7 @@ impl GraphicsPairBindings{
         };
         Ok(GraphicsPhysicalBindings{resources:resources.into_values().collect(),inline})
     }
+    pub(crate) fn sampler_word(&self)->Option<u32>{self.sampler_word}
     pub(crate) fn stage_inline(&self,stage:u32)->Option<(usize,u32)>{
         match stage{1=>self.vertex.inline,5=>self.fragment.inline,_=>None}
     }
@@ -557,6 +568,28 @@ mod tests{
         assert!(GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&bad).unwrap().validate_pair_sources(&sig,&pair).is_err());
         let mut bad=mappings;bad[1].source=GraphicsWordSource::DirectSamplerPointer;
         assert!(GraphicsArgumentPlan::new(&sig,1<<3,(1<<3)|(1<<7),&bad).unwrap().validate_pair_sources(&sig,&pair).is_err());
+        let vmask=(1u64<<8)|(3u64<<32);
+        let pmask=vmask|(1<<9)|(1<<11);
+        let inferred=GraphicsArgumentPlan::from_pair_metadata(&sig,&pair,vmask,pmask).unwrap();
+        let payload=inferred.snapshot_stages(&sig,|stage,source|Some(match source{
+            GraphicsWordSource::PhysicalTablePointer{parameter:0}=>0x1000,
+            GraphicsWordSource::Constant{parameter:1,word:0}=>42,
+            GraphicsWordSource::DirectSamplerPointer if stage==5=>0x2000,
+            GraphicsWordSource::ArenaBaseWord{word}=>0x1234+word,
+            _=>panic!("unexpected source"),
+        })).unwrap();
+        assert_eq!(payload.vertex.push[8],0x1000);assert_eq!(payload.fragment.push[8],0x1000);
+        assert_eq!(payload.fragment.push[9],42);assert_eq!(payload.fragment.push[11],0x2000);
+        assert_eq!(payload.vertex.tail[..2],[0x1234,0x1235]);
+        assert_eq!(payload.fragment.tail[..2],[0x1234,0x1235]);
+        assert!(GraphicsArgumentPlan::from_pair_metadata(&sig,&pair,vmask|1,pmask).is_err());
+        let mut denied=sig.clone();denied.flags&=!0x800;
+        assert!(GraphicsArgumentPlan::from_pair_metadata(&denied,&pair,vmask,pmask).is_err());
+        let mut absent_v=v.users.clone();absent_v.retain(|r|r[0]!=6);
+        let absent=GraphicsPairBindings::from_rows(
+            &PhysicalComputeBindings{users:absent_v.clone(),used:v.used.clone(),psv:v.psv.clone()},
+            &PhysicalComputeBindings{users:absent_v,used:p.used.clone(),psv:p.psv.clone()},&sig).unwrap();
+        assert!(GraphicsArgumentPlan::from_pair_metadata(&sig,&absent,vmask,pmask).is_err());
         let mut wrong=sig.clone();
         let Binding::Table(r)=&mut wrong.parameters[0].binding else{unreachable!()};
         r[1].register=3;
@@ -579,6 +612,7 @@ mod tests{
         let pair=GraphicsPairBindings{
             vertex:GraphicsPhysicalBindings{resources:vec![row(0,10,0),row(2,17,32),row(2,99,64)],inline:None},
             fragment:GraphicsPhysicalBindings{resources:vec![row(0,10,0),row(0,11,96),row(2,21,128),row(0,98,160)],inline:None},
+            sampler_word:None,
         };
         let req=pair.source_requirements(&sig).unwrap();
         assert_eq!(req.len(),7);
