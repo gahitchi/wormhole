@@ -573,7 +573,32 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 if call(12,struct.pack("<QQI",dest,0,768))!=expected:
                     raise RuntimeError("graphics UAV write or bounds mismatch")
                 call(24,struct.pack("<Q",up))
+                # Same fragment program, now with an explicit root UAV.
+                # Root descriptors have no supplied length: the accessible
+                # native view is the complete resource suffix.
+                root_uav_words=[2,1,24,0,48,1,4,5,36,1,0,0]
+                root_uav_payload=struct.pack("<12I",*root_uav_words)
+                root_uav=struct.pack("<11I",0x43425844,0,0,0,0,1,92,1,36,0x30535452,48)+root_uav_payload
+                ub=[root_uav,*uav_blobs[1:]]
+                up2=handle(102,state+struct.pack("<I",len(named))+named+struct.pack("<3I",*(len(b) for b in ub))+b"".join(ub))
+                if any(struct.unpack("<513I",call(111,struct.pack("<Q",up2)))):
+                    raise RuntimeError("root UAV incorrectly appeared in table plan")
+                call(11,struct.pack("<QQ",dest,0)+sentinel)
+                def root_uav_draw(resource,offset,expected=0):
+                    body=struct.pack("<QQ3Ii4I3Q",image,up2,6,2,1,-1,2,1,57,0,pi,0,16)+placed_rows
+                    body+=struct.pack("<IIQQ",0,0,resource,offset)
+                    call(110,bytes(16)+struct.pack("<6f4iI",0.,0.,8.,8.,0.,1.,0,0,8,8,0)+body,expected)
+                for resource,offset in [(dest,1),(dest,768),(pv,0),(pi,0)]:
+                    root_uav_draw(resource,offset,expected=-1)
+                if call(12,struct.pack("<QQI",dest,0,768))!=sentinel:
+                    raise RuntimeError("rejected root UAV modified destination")
+                root_uav_draw(dest,256)
+                colors(green,green)
+                if call(12,struct.pack("<QQI",dest,0,768))!=expected:
+                    raise RuntimeError("root UAV write or bounds mismatch")
+                call(24,struct.pack("<Q",up2))
                 call(15,struct.pack("<Q",dest))
+                print("V07 GRAPHICS_ROOT_UAV_RPC PASS draws=1 pixels=64 storage_words=64 negatives=4",flush=True)
                 print("P1 GRAPHICS_BUFFER_UAV PASS draws=1 pixels=64 storage_words=64 negatives=5",flush=True)
                 # Four actual samples per pixel. Resolve through the existing
                 # native image operation, never use a single-sample substitute.

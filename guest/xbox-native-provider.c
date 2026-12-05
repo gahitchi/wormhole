@@ -1971,7 +1971,7 @@ static int wh_raster_root_recording_profile(const Root *r,unsigned kinds[32],uns
             extent=wh_get32(root+at+8);
             if(!extent||extent>64-total)return -1;
             total+=extent;
-        }else if((kind!=2&&kind!=3)||bytes-at<stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
+        }else if((kind!=2&&kind!=3&&(kind!=4||!tables))||bytes-at<stride||wh_get32(root+at)>=1024||wh_get32(root+at+4)>=32||
             (version==2&&wh_get32(root+at+8)))return -1;
         UINT effective=visibility;
         if(!visibility){
@@ -3304,6 +3304,9 @@ static void bind_graphics_address(List *l,UINT index,uint64_t address,unsigned k
         if(r)release(&r->obj);fprintf(stderr,"V07 RETAIL_ROOT_SRV_REJECT reason=range_or_owner\n");l->error=E_NOTIMPL;return;
     }
     if(offset%alignment){release(&r->obj);l->error=E_INVALIDARG;return;}
+    if(kind==4&&(!(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)||r->backing||r->retail_addressed||r->xg_addressed||r->attachment_addressed)){
+        release(&r->obj);l->error=E_INVALIDARG;return;
+    }
     if(l->graphics.views[index])release(&l->graphics.views[index]->obj);
     l->graphics.views[index]=r;l->graphics.offsets[index]=offset;
     fprintf(stderr,"V07 RETAIL_ROOT_BUFFER_BOUND parameter=%u kind=%u addressed=%d range=%llu\n",index,kind,r->retail_addressed,(unsigned long long)(r->desc.Width-offset));
@@ -3311,6 +3314,7 @@ static void bind_graphics_address(List *l,UINT index,uint64_t address,unsigned k
 }
 static void WINAPI bind_graphics_srv(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,3);}
 static void WINAPI bind_graphics_cbv(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,2);}
+static void WINAPI bind_graphics_uav(List *l,UINT index,uint64_t address){bind_graphics_address(l,index,address,4);}
 static void WINAPI compute_constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!state_recording(l,1))return;
     if(l->compute_root&&l->compute_root->metadata_only&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")){
@@ -4122,12 +4126,14 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 size_t sr=0;while(sr<used&&resources[sr]!=r)sr++;
                 if(sr==used){if(used==256)fatal("too many multi-root resources");resources[used]=r;states[used++]=r->state;}
                 UINT state=states[sr];
-                UINT required=kinds[slot]==2?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
+                UINT required=kinds[slot]==4?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+                    kinds[slot]==2?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     visibility[slot]==5?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:
                     visibility[slot]==1?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE|D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
                 if(r->mapped||!resource_resident(r)||!backing_live(r)||r->reserved||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||
-                    (state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("multi-root resource state or backing mismatch");
+                    (kinds[slot]==4?(state!=required||!op->input||r->backing||!(r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)):
+                    (state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required)))fatal("multi-root resource state or backing mismatch");
             }
             if(bound!=(op->input?op->input->draw.root_count:op->words[5]))fatal("multi-root binding count mismatch");
         }
@@ -6251,6 +6257,9 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
     SLOT(retail_list6_vt,42,bind_graphics_cbv);
     SLOT(retail_list6_vt,44,bind_graphics_srv);
+    /* Standard paired root-descriptor methods. The host still validates
+       the explicit root UAV declaration and normalized input draw. */
+    SLOT(retail_list6_vt,46,bind_graphics_uav);
     SLOT(retail_list6_vt,131,retail_cache_barrier);
     SLOT(retail_list6_vt,132,retail_cache_barrier);
     memcpy(retail_device_vt,retail_device_missing,sizeof(retail_device_vt));

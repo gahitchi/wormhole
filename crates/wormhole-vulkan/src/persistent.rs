@@ -3340,15 +3340,23 @@ impl Store{
         for &(parameter,resource,start) in &request.roots{
             let p=signature.parameters.get(parameter).ok_or(Error::Invalid)?;
             let Binding::Address{kind,flags:0,..}=p.binding else{return Err(Error::Invalid);};
-            if !matches!(kind,2|3)||start%(if kind==2{256}else{4})!=0{return Err(Error::Invalid);}
+            if !matches!(kind,2|3|4)||start%(if kind==2{256}else{4})!=0{return Err(Error::Invalid);}
             // Sparse allocations currently have only transfer/input usage,
             // not descriptor usage. Keep them out of root descriptors.
             if self.sparse.contains_key(&resource){return Err(Error::Invalid);}
             let (size,physical_size)=self.input_extent(resource)?;
             let remaining=size.checked_sub(start).filter(|n|*n>0).ok_or(Error::Invalid)?;
             let bytes=if kind==2{remaining.min(65536)}else{remaining};
-            if kind==3&&bytes%4!=0{return Err(Error::Invalid);}
-            if !self.physical_accesses(resource,start,bytes,false,&mut accesses)?{return Err(Error::Limit);}
+            if kind!=2&&bytes%4!=0{return Err(Error::Invalid);}
+            let mut spans=Vec::new();
+            if !self.physical_accesses(resource,start,bytes,kind==4,&mut spans)?{return Err(Error::Limit);}
+            // Apply the same physical alias rules to root UAVs as table
+            // UAVs. Order is irrelevant: a read after a write is rejected
+            // just as a write after a read is.
+            if spans.iter().any(|a|accesses.iter().any(|b|a.backing==b.backing&&a.start<b.end&&b.start<a.end&&(a.write||b.write))){
+                return Err(Error::Invalid);
+            }
+            accesses.extend(spans);
             let (buffer,offset)=self.transfer_range(resource,start,bytes)?;
             let usage=if kind==2{vk::BufferUsageFlags::UNIFORM_BUFFER}else{vk::BufferUsageFlags::STORAGE_BUFFER};
             if roots.insert(parameter,GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical_size,usage}).is_some(){return Err(Error::Invalid);}

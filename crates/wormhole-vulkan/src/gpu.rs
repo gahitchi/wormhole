@@ -2235,7 +2235,7 @@ impl RetailRaster{
         // The general table route preserves the translator's explicit
         // space/register == set/binding convention. Cross-class collisions
         // are rejected by reflection and the root plan; no ordinal guessing.
-        if !signature.static_samplers.is_empty()||signature.parameters.iter().any(|p|matches!(p.binding,Binding::Table(_)|Binding::Constants{..})){
+        if !signature.static_samplers.is_empty()||signature.parameters.iter().any(|p|matches!(p.binding,Binding::Table(_)|Binding::Constants{..}|Binding::Address{kind:4,..})){
             use crate::rootsig::{DescriptorKind,DescriptorUse,BindingLocation};
             let mut uses=Vec::new();let mut shapes=BTreeMap::new();
             for (words,model,stage) in [(vs,0,1),(ps,4,5)]{
@@ -2276,8 +2276,11 @@ impl RetailRaster{
             let limits=unsafe{instance.get_physical_device_properties(physical)}.limits;
             let mut samplers=BTreeMap::new();
             for binding in &plan{
-                if matches!(binding.kind,DescriptorKind::WriteBuffer|DescriptorKind::StorageImage)&&!matches!(binding.source,BindingLocation::Table{flags:0|1,..}){
-                    return Err("graphics writable resource requires explicit UAV table".into());
+                if binding.kind==DescriptorKind::StorageImage&&!matches!(binding.source,BindingLocation::Table{flags:0|1,..}){
+                    return Err("graphics storage image requires explicit UAV table".into());
+                }
+                if binding.kind==DescriptorKind::WriteBuffer&&!matches!(binding.source,BindingLocation::Table{flags:0|1,..}|BindingLocation::Address{flags:0,..}){
+                    return Err("graphics writable buffer requires explicit UAV source".into());
                 }
                 match binding.source{
                     BindingLocation::StaticSampler{index}=>{
