@@ -2336,7 +2336,7 @@ static HRESULT WINAPI native_create_pipeline_stream_impl(Device *d,const WhPipel
         Root *root=(Root*)p.g.pRootSignature;Root snapshot;SIZE_T got=0;
         if(ReadProcessMemory(GetCurrentProcess(),root,&snapshot,sizeof(snapshot),&got)&&got==sizeof(snapshot)&&
            child(&snapshot.obj,d,ROOT)&&snapshot.len&&snapshot.len<=1048576)
-            wh_capture_raster(root,&p.g,"stream_validation_failed");
+            wh_capture_raster(root,&p.g,"stream_validation_failed",NULL,0);
     }
     if(SUCCEEDED(hr)){
         if(trace)fprintf(stderr,"V07 STREAM_PROFILE vs=%llu ps=%llu cs=%llu node=%u flags=%u targets=%u topology=%u depth=%u cull=%u\n",(unsigned long long)p.g.VS.BytecodeLength,(unsigned long long)p.g.PS.BytecodeLength,(unsigned long long)p.cs.BytecodeLength,p.g.NodeMask,(unsigned)p.g.Flags,p.g.NumRenderTargets,(unsigned)p.g.PrimitiveTopologyType,(unsigned)p.g.DepthStencilState.DepthEnable,(unsigned)p.g.RasterizerState.CullMode);
