@@ -1824,13 +1824,34 @@ impl Store{
             found
         }
         let fi=crate::shader_reflection::reflect_graphics(&modules.ps,4).map_err(|_|Error::Invalid)?;
-        if !prepared.plan().logical_constant_only()||!modules.banks.is_empty()||
-            !args.image_keys.is_empty()||!args.sampler_keys.is_empty()||
-            !logical(&modules.vs)||!logical(&modules.ps)||
+        if !modules.banks.is_empty()||!args.image_keys.is_empty()||!args.sampler_keys.is_empty()||
             fi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)!=(1,0,crate::rootsig::DescriptorKind::ConstantBuffer,1)){
-            println!("V07 LIVE_RAW_EXECUTION_REJECT reason=unqualified_physical_or_sampled_access");
+            println!("V07 LIVE_RAW_EXECUTION_REJECT reason=unqualified_sampled_access");
             return Ok(false);
         }
+        let logical_only=prepared.plan().logical_constant_only()&&logical(&modules.vs)&&logical(&modules.ps);
+        let physical_reads=if logical_only{0}else{
+            // The snapshot holds exact table pins. No unrelated live arena
+            // allocation may authorize a pointer. Immutable table contents
+            // can be folded, but mutable CBV payload bytes cannot.
+            let mut regions=Vec::new();
+            for table in self.graphics_physical_tables.values(){
+                if !args._tables.iter().any(|pin|std::sync::Arc::ptr_eq(pin,&table.pointer._pin)){continue;}
+                let Some(address)=table.pointer.base.checked_add(u64::from(table.pointer.offset))else{return Err(Error::Invalid);};
+                regions.push(crate::physical_read_proof::ReadRegion{address,bytes:table.pointer.bytes,
+                    known:(!table.sampler_table&&table.data.len() as u64==table.pointer.bytes).then_some(table.data.as_slice())});
+                for p in &table._buffers{
+                    let Some(address)=p.base.checked_add(u64::from(p.offset))else{return Err(Error::Invalid);};
+                    regions.push(crate::physical_read_proof::ReadRegion{address,bytes:p.bytes,known:None});
+                }
+            }
+            let (vs,ps)=prepared.argument_modules();
+            match (crate::physical_read_proof::verify(vs,0,&args.payloads.vertex,&regions),
+                   crate::physical_read_proof::verify(ps,4,&args.payloads.fragment,&regions)){
+                (Ok(v),Ok(p)) if v+p>0=>v+p,
+                (v,p)=>{eprintln!("V07 LIVE_RAW_PHYSICAL_READ_REJECT vertex={v:?} fragment={p:?}");return Ok(false);}
+            }
+        };
         let mut targets=vec![draw.image];targets.extend_from_slice(extra);
         // The layout is a compatible superset, so its unused sampler slot
         // receives the ordinary point/wrap sampler; the verified modules
@@ -1838,7 +1859,7 @@ impl Store{
         self.draw_prepared_graphics_modules(&modules.vs,&modules.ps,&state,args,&modules.banks,
             &BTreeMap::new(),[0,0,(1<<26)|(1<<29),0],&targets,depth,
             &draw.vertices,draw.index,draw.base_vertex,draw.count,draw.instances,draw.first,draw.first_instance,Some(dynamic))?;
-        println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only=1");
+        println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only={} proven_physical_reads={}",u32::from(logical_only),physical_reads);
         Ok(true)
     }
     /// Resolve registered native views to the exact sampled bank used by

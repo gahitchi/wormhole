@@ -30,6 +30,7 @@ impl<'a> PreparedGraphicsArguments<'a>{
     pub(crate) fn signature(&self)->&crate::rootsig::Signature{&self.signature}
     pub(crate) fn plan(&self)->&crate::rootsig::GraphicsArgumentPlan{&self.plan}
     pub(crate) fn raw_identity(&self)->Option<[u8;32]>{self.raw_identity}
+    pub(crate) fn argument_modules(&self)->(&[u32],&[u32]){(&self.vs,&self.ps)}
     /// Always lower the same immutable modules whose argument coverage
     /// was checked. The native pipeline constructor independently validates
     /// the transformed modules before driver use.

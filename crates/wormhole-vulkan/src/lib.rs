@@ -26,6 +26,7 @@ pub mod recycle;
 pub mod shader;
 mod shader_reflection;
 mod argument_liveness;
+mod physical_read_proof;
 pub mod runtime;
 pub mod heap_bridge;
 pub mod descriptor;
