@@ -79,7 +79,27 @@ impl Tail {
     }
 }
 pub(super) struct TailBacking {pub memory:vk::DeviceMemory,pub bytes:u64}
-pub(super) struct SparsePage {pub memory:vk::DeviceMemory,initialized:bool}
+pub(super) struct SparsePage {pub memory:vk::DeviceMemory,pub offset:u64,pub pooled:bool,initialized:bool}
+const POOL_PAGES:u32=16;
+const POOLED_PAGE_LIMIT:usize=4096;
+pub(super) struct SparseImagePool{
+    pub memory:vk::DeviceMemory,pub ty:u32,pub heap:usize,pub block:u64,pub capacity:u32,pub used:u32,
+}
+impl SparseImagePool{
+    fn take(&mut self)->Option<u64>{
+        let index=(!self.used).trailing_zeros();
+        if index>=self.capacity{return None;}
+        self.used|=1u32<<index;Some(u64::from(index)*self.block)
+    }
+    fn release(&mut self,offset:u64)->Result<()>{
+        if self.block==0||offset%self.block!=0{return Err(Error::Backend);}
+        let index=offset/self.block;
+        if index>=u64::from(self.capacity)||self.used&(1u32<<index)==0{return Err(Error::Backend);}
+        self.used&=!(1u32<<index);Ok(())
+    }
+    pub(super) fn bytes(&self)->u64{self.block*u64::from(self.capacity)}
+}
+
 pub(super) struct SparseImage {
     pub handle:vk::Image,pub logical:u64,pub block_bytes:u64,pub heap:usize,
     ty:u32,format:vk::Format,geometry:Geometry,tail:Option<Tail>,pub sampled_views:BTreeMap<SparseViewRange,vk::ImageView>,registered_views:BTreeMap<crate::descriptor::Key,std::sync::Arc<RegisteredView>>,pub tails:BTreeMap<u32,TailBacking>,tail_initialized:BTreeSet<(u32,u32)>,pub pages:BTreeMap<Tile,SparsePage>,pub snapshots:BTreeMap<Tile,Vec<u8>>,pub tail_snapshots:BTreeMap<u32,BTreeMap<Tile,Vec<u8>>>,layouts:BTreeSet<(u32,u32)>,
@@ -161,6 +181,95 @@ impl Store {
         if self.managed_sparse.contains_key(&(id,k))||self.sparse_images.get(&id).ok_or(Error::Invalid)?.snapshots.contains_key(&k){return Err(Error::Invalid);}
         self.sparse_image_set_raw(id,k,resident)
     }
+    fn take_existing_sparse_page(&mut self,ty:u32,block:u64)->Option<SparsePage>{
+        let key=self.sparse_image_pools.iter().filter(|(_,p)|p.ty==ty&&p.block==block&&p.used.count_ones()<p.capacity)
+            .max_by_key(|(&k,p)|(p.used.count_ones(),std::cmp::Reverse(k))).map(|(&k,_)|k)?;
+        let p=self.sparse_image_pools.get_mut(&key)?;
+        Some(SparsePage{memory:p.memory,offset:p.take()?,pooled:true,initialized:false})
+    }
+    fn allocate_sparse_page(&mut self,ty:u32,block:u64)->Result<SparsePage>{
+        let heap=heap_for_type(&self.props,ty);
+        if !self.sparse_image_pool_enabled{
+            if self.sparse_dedicated_pages()>=64||!slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+            self.admit_allocation(block,ty)?;
+            let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block).memory_type_index(ty),None)?};
+            self.allocated+=block;self.heap_usage[heap]+=block;
+            return Ok(SparsePage{memory,offset:0,pooled:false,initialized:false});
+        }
+        let pooled=self.sparse_image_pools.values().map(|p|p.used.count_ones() as usize).sum::<usize>();
+        if pooled>=POOLED_PAGE_LIMIT{return Err(Error::Limit);}
+        if let Some(page)=self.take_existing_sparse_page(ty,block){return Ok(page);}
+        let full=block.checked_mul(u64::from(POOL_PAGES)).ok_or(Error::Limit)?;
+        // Do not reclaim unrelated data just to reserve unused slab slots.
+        let host_backed=self.shared_device_memory||
+            !self.props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+        let capacity=if self.check_allocation(full,ty).is_ok()&&
+            (!host_backed||crate::host_pressure::allows(self.host_reserve,full)){POOL_PAGES}else{1};
+        if capacity==1{
+            // A pressure eviction can make a slot reusable without freeing
+            // physical memory; recheck compatible slabs before admission.
+            if self.check_allocation(block,ty).is_err()&&self.evict_sparse_managed(heap)?{
+                if let Some(page)=self.take_existing_sparse_page(ty,block){return Ok(page);}
+            }
+        }
+        if !slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+        let bytes=block.checked_mul(u64::from(capacity)).ok_or(Error::Limit)?;
+        self.admit_allocation(bytes,ty)?;
+        if let Some(page)=self.take_existing_sparse_page(ty,block){return Ok(page);}
+        if !slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+        let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
+        let mut pool=SparseImagePool{memory,ty,heap,block,capacity,used:0};
+        let offset=pool.take().expect("nonempty fresh pool");
+        self.sparse_image_pools.insert(memory.as_raw(),pool);
+        self.allocated+=bytes;self.heap_usage[heap]+=bytes;
+        println!("CORE SPARSE_POOL_ALLOC bytes={bytes} pages={capacity} heap={heap}");
+        Ok(SparsePage{memory,offset,pooled:true,initialized:false})
+    }
+    fn release_sparse_page_backing(&mut self,page:SparsePage,heap:usize,block:u64)->Result<()>{
+        if !page.pooled{
+            unsafe{self.device.free_memory(page.memory,None);}
+            self.allocated-=block;self.heap_usage[heap]-=block;
+            return Ok(());
+        }
+        let key=page.memory.as_raw();
+        let p=self.sparse_image_pools.get_mut(&key).ok_or(Error::Backend)?;
+        if p.heap!=heap||p.block!=block{return Err(Error::Backend);}
+        p.release(page.offset)?;
+        if p.used==0{
+            let p=self.sparse_image_pools.remove(&key).ok_or(Error::Backend)?;
+            let bytes=p.bytes();
+            unsafe{self.device.free_memory(p.memory,None);}
+            self.allocated-=bytes;self.heap_usage[heap]-=bytes;
+            println!("CORE SPARSE_POOL_FREE bytes={bytes} heap={heap}");
+        }
+        Ok(())
+    }
+    fn sparse_snapshot_slot_available(&self,id:u64,k:Tile)->bool{
+        let Some(page)=self.sparse_images.get(&id).and_then(|i|i.pages.get(&k))else{return false;};
+        !page.pooled||self.sparse_image_pools.get(&page.memory.as_raw()).is_some_and(|p|p.used.count_ones()==1)
+            ||slots_fit(self.allocation_slots(),1,self.max_count)
+    }
+    pub(super) fn audit_sparse_image_pools(&self)->Result<()>{
+        let mut seen=BTreeMap::<u64,u32>::new();
+        for img in self.sparse_images.values(){
+            for page in img.pages.values(){
+                if !page.pooled{if page.offset!=0{return Err(Error::Backend);}continue;}
+                let key=page.memory.as_raw();
+                let p=self.sparse_image_pools.get(&key).ok_or(Error::Backend)?;
+                if p.block!=img.block_bytes||p.heap!=img.heap||p.ty!=img.ty||p.block==0||page.offset%p.block!=0{return Err(Error::Backend);}
+                let index=page.offset/p.block;
+                if index>=u64::from(p.capacity)||index>=32{return Err(Error::Backend);}
+                let bit=1u32<<index;
+                let mask=seen.entry(key).or_default();
+                if *mask&bit!=0{return Err(Error::Backend);}*mask|=bit;
+            }
+        }
+        for (&key,p) in &self.sparse_image_pools{
+            if key!=p.memory.as_raw()||key==0||p.block==0||p.capacity==0||p.capacity>POOL_PAGES||
+                p.used==0||p.used>>p.capacity!=0||seen.get(&key).copied()!=Some(p.used){return Err(Error::Backend);}
+        }
+        Ok(())
+    }
     fn sparse_image_set_raw(&mut self,id:u64,k:Tile,resident:bool)->Result<()>{
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (offset,extent,_)=img.geometry.tile(k)?;
@@ -170,21 +279,19 @@ impl Store {
         let sub=vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(k.mip).array_layer(k.layer);
         let mut bind=vk::SparseImageMemoryBind::default().subresource(sub).offset(offset).extent(extent);
         if resident{
-            if self.sparse_pages>=64||!slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
-            self.admit_allocation(bytes,ty)?;
-            let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
-            bind=bind.memory(memory);
-            if let Err(e)=self.enqueue_sparse_image(handle,bind){unsafe{self.device.free_memory(memory,None);}return Err(e);}
+            let page=self.allocate_sparse_page(ty,bytes)?;
+            bind=bind.memory(page.memory).memory_offset(page.offset);
+            if let Err(e)=self.enqueue_sparse_image(handle,bind){self.release_sparse_page_backing(page,heap,bytes)?;return Err(e);}
             // Once submitted, store ownership even if completion fails.
-            self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.pages.insert(k,SparsePage{memory,initialized:false});
-            self.sparse_pages+=1;self.allocated+=bytes;self.heap_usage[heap]+=bytes;
+            self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.pages.insert(k,page);
+            self.sparse_pages+=1;
             self.drain().map_err(|_|Error::Backend)?;
         }else{
             self.enqueue_sparse_image(handle,bind)?;
             self.drain().map_err(|_|Error::Backend)?;
             let page=self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.pages.remove(&k).ok_or(Error::Backend)?;
-            unsafe{self.device.free_memory(page.memory,None);}
-            self.sparse_pages-=1;self.allocated-=bytes;self.heap_usage[heap]-=bytes;
+            self.release_sparse_page_backing(page,heap,bytes)?;
+            self.sparse_pages-=1;
         }
         Ok(())
     }
@@ -215,7 +322,7 @@ impl Store {
         if resident==img.tails.contains_key(&key){return Err(Error::Invalid);}
         let mut bind=vk::SparseMemoryBind::default().resource_offset(offset).size(bytes);
         if resident{
-            if self.sparse_pages>=64||!slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+            if self.sparse_dedicated_pages()>=64||!slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
             self.admit_allocation(bytes,ty)?;
             let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
             bind=bind.memory(memory);
@@ -352,7 +459,7 @@ impl Store {
         if self.shared_device_memory||!self.props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL){return Ok(false);}
         let candidate=self.managed_sparse.iter().filter_map(|(&(id,k),&age)|{
             let img=self.sparse_images.get(&id)?;
-            if img.heap!=heap||self.sparse_protected.contains(&(id,k))||!img.pages.get(&k)?.initialized{return None;}
+            if img.heap!=heap||self.sparse_protected.contains(&(id,k))||!img.pages.get(&k)?.initialized||!self.sparse_snapshot_slot_available(id,k){return None;}
             let (_,_,n)=img.geometry.tile(k).ok()?;
             if self.evicted_bytes.checked_add(n)?>self.snapshot_limit||
                 !crate::host_pressure::allows(self.host_reserve,n){return None;}
@@ -370,6 +477,7 @@ impl Store {
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
         if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
+        if !self.sparse_snapshot_slot_available(id,k){return Err(Error::Limit);}
         if self.evicted_bytes.checked_add(bytes).is_none_or(|n|n>self.snapshot_limit)||
             !crate::host_pressure::allows(self.host_reserve,bytes){return Err(Error::Limit);}
         self.sparse_image_transfer_raw(id,k,staging,0,false)?;
@@ -389,7 +497,7 @@ impl Store {
         let (_,_,bytes)=img.geometry.tile(k)?;
         if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
         let fits=|s:&Store|s.evicted_bytes.checked_add(bytes).is_some_and(|n|n<=s.snapshot_limit)
-            &&crate::host_pressure::allows(s.host_reserve,bytes);
+            &&crate::host_pressure::allows(s.host_reserve,bytes)&&s.sparse_snapshot_slot_available(id,k);
         if !fits(self){return Err(Error::Limit);}
         if let Some(staging)=self.sparse_staging.filter(|_|bytes<=65536){return self.sparse_image_evict_staged(id,k,staging);}
         let data=self.with_xg_staging(u32::try_from(bytes).map_err(|_|Error::Limit)?,|s,staging|{
@@ -399,7 +507,7 @@ impl Store {
             s.read(staging,0,usize::try_from(bytes).map_err(|_|Error::Limit)?)
         })?;
         // Shared snapshot capacity may have changed during staging admission.
-        if self.evicted_bytes.checked_add(bytes).is_none_or(|n|n>self.snapshot_limit){return Err(Error::Limit);}
+        if !fits(self){return Err(Error::Limit);}
         self.sparse_image_set_raw(id,k,false)?;
         self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.snapshots.insert(k,data);
         self.evicted_bytes+=bytes;
@@ -689,9 +797,9 @@ impl Store {
         self.drain()?;
         let img=self.sparse_images.remove(&id).ok_or(Error::Backend)?;
         unsafe{for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}self.device.destroy_image(img.handle,None);}
-        for page in img.pages.values(){
-            unsafe{self.device.free_memory(page.memory,None);}
-            self.sparse_pages-=1;self.allocated-=img.block_bytes;self.heap_usage[img.heap]-=img.block_bytes;
+        for page in img.pages.into_values(){
+            self.release_sparse_page_backing(page,img.heap,img.block_bytes)?;
+            self.sparse_pages-=1;
         }
         for backing in img.tails.values(){
             unsafe{self.device.free_memory(backing.memory,None);}
@@ -1033,6 +1141,64 @@ mod tests{
         }).unwrap();
         ctx.close().unwrap();
         println!("CORE SPARSE_COMPUTE_DESCRIPTOR PASS retained=1 dispatches=2 restored=2 invalid=1 budget=1 cleanup=1");
+    }
+    #[test]
+    fn sparse_image_pool_slots(){
+        let mut p=SparseImagePool{memory:vk::DeviceMemory::null(),ty:0,heap:0,block:65536,capacity:16,used:0};
+        for i in 0..16{assert_eq!(p.take(),Some(i*65536));}
+        assert_eq!(p.take(),None);assert_eq!(p.bytes(),1048576);
+        assert!(p.release(1).is_err());assert!(p.release(16*65536).is_err());
+        p.release(7*65536).unwrap();assert!(p.release(7*65536).is_err());
+        assert_eq!(p.take(),Some(7*65536));assert_eq!(p.take(),None);
+        for i in 0..16{p.release(i*65536).unwrap();}assert_eq!(p.used,0);
+    }
+    #[test]
+    #[ignore="requires discrete sparse images and WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1"]
+    fn native_sparse_image_pools_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            assert!(s.sparse_image_pool_enabled);
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            let a=s.sparse_image_create(1024,1024,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let b=s.sparse_image_create(1024,1024,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let g=s.sparse_images[&a].geometry;
+            assert_eq!((g.gran.width,g.gran.height,g.tail),(128,128,1));
+            let keys=SparseViewRange{first_mip:0,mips:1,first_layer:0,layers:1,arrayed:false}.read_tiles(g)?;
+            let staging=s.create(65536)?;
+            for (i,&k) in keys.iter().take(48).enumerate(){
+                for (id,v) in [(a,i as u8),(b,128+i as u8)]{
+                    s.sparse_image_set(id,k,true)?;
+                    s.write(staging,0,&vec![v;65536])?;
+                    s.sparse_image_transfer(id,k,staging,0,true)?;
+                }
+            }
+            assert_eq!(s.sparse_pages,96);assert_eq!(s.sparse_image_pools.len(),6);
+            assert!(s.sparse_image_pools.values().all(|p|p.capacity==16&&p.used.count_ones()==16));
+            s.audit_memory_accounting()?;
+            for (id,v) in [(a,47),(b,175)]{
+                s.sparse_image_transfer(id,keys[47],staging,0,false)?;
+                assert_eq!(s.read(staging,0,65536)?,vec![v;65536]);
+            }
+            s.manage_sparse_tile(a,keys[0],true)?;
+            let cap=s.allocation_limit;s.allocation_limit=s.allocated;
+            let physical=s.allocated;
+            s.sparse_image_evict(a,keys[0])?;
+            assert_eq!(s.allocated,physical); // slab still has other live tiles
+            s.sparse_image_restore(a,keys[0])?;
+            assert_eq!(s.allocated,physical);
+            s.sparse_image_transfer(a,keys[0],staging,0,false)?;
+            assert_eq!(s.read(staging,0,65536)?,vec![0;65536]);
+            s.audit_memory_accounting()?;
+            s.allocation_limit=cap;
+            s.sparse_image_destroy(a)?;
+            assert_eq!(s.sparse_pages,48);assert_eq!(s.sparse_image_pools.len(),6);
+            s.audit_memory_accounting()?;
+            s.sparse_image_destroy(b)?;s.destroy(staging)?;
+            assert!(s.sparse_image_pools.is_empty());
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);
+            s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("CORE SPARSE_IMAGE_POOLS PASS tiles=96 slabs=6 shared=1 reuse=1 readback=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

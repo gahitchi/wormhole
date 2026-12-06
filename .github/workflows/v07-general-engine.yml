@@ -40,6 +40,7 @@ on:
       - v07/native-sparse-sampled-views
       - v07/native-sparse-compute-descriptors
       - v07/native-sparse-graphics-descriptors
+      - v07/native-sparse-image-pools
   workflow_dispatch:
 permissions:
   contents: read

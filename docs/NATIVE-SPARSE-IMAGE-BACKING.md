@@ -158,3 +158,28 @@ The physical regression shares the existing split-ABI raster fixture, verifies
 two draws with eviction between them, failed-budget admission, retained table
 lifetime and readback. Run using the existing graphics heap control environment
 with sparse images enabled and the filter `native_sparse_graphics_descriptors_vulkan`.
+
+## Pooled native sparse image backing
+
+The opt-in `WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1` profile suballocates ordinary
+image tiles from compatible 16-page device memory slabs, grouped by exact
+memory type and driver block size. The full slab is budgeted once; each bound
+page owns a distinct aligned offset. Empty slabs are freed immediately after
+unbind retirement. Under tight budget, smaller one-page slabs are allowed.
+Independent backing remains the default for regression comparison; opaque mip
+tails retain their existing dedicated allocations. A 4096 resident pooled-page
+limit bounds metadata independently of the 64 dedicated-page ceiling.
+
+The accounting oracle reconstructs every pool's occupancy from the actual
+image bindings and rejects overlapping, missing, or invalid offsets. Snapshot
+admission accounts for the fact that an eviction from a partially occupied slab
+does not release physical VRAM. Pools can span multiple compatible images.
+
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_image_pools_vulkan -- --ignored --nocapture
+```
+
+The physical control binds 96 tiles in six slabs, reads independent contents,
+restores an evicted tile without growing physical allocation, destroys one of
+two sharing images, and verifies complete final cleanup. Queue binding remains
+synchronous; guest reserved texture mapping is not yet exposed.

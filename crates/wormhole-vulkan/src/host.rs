@@ -191,7 +191,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
         let value=get(name);
         if (xmem&&value.as_deref()!=Some("1"))||(!xmem&&value.is_some()){return Err(format!("MVP invalid {name}").into());}
     }
-    for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_SPARSE_IMAGES","WORMHOLE_NATIVE_XBOX_SPARSE",
+    for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_SPARSE_IMAGES","WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS","WORMHOLE_NATIVE_XBOX_SPARSE",
         "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE","WORMHOLE_NATIVE_ASYNC_ORDERED","WORMHOLE_NATIVE_XDAT_HELPER"]{
         if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
     }

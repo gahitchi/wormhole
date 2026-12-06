@@ -853,7 +853,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
-    sparse_staging:Option<u64>,sparse_clock:u64,managed_sparse:BTreeMap<(u64,sparse_images::Tile),u64>,sparse_protected:BTreeSet<(u64,sparse_images::Tile)>,
+    sparse_staging:Option<u64>,sparse_clock:u64,managed_sparse:BTreeMap<(u64,sparse_images::Tile),u64>,sparse_protected:BTreeSet<(u64,sparse_images::Tile)>,sparse_image_pool_enabled:bool,sparse_image_pools:BTreeMap<u64,sparse_images::SparseImagePool>,
     host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,deferred_image_heaps:bool,independent_image_heaps:bool,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_images_enabled:bool,sparse_images:BTreeMap<u64,sparse_images::SparseImage>,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
@@ -900,6 +900,10 @@ impl Store{
             Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|(16..=4095).contains(n)).ok_or(Error::Invalid)?*MIB;
                 if !bda||runtime.is_none_or(|budget|n>=budget){return Err(Error::Invalid);}Some(n)},
             Err(std::env::VarError::NotPresent)=>None,Err(_)=>return Err(Error::Invalid),
+        };
+        let sparse_image_pool_enabled=match std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS"){
+            Ok(v) if v=="1"&&sparse_images_enabled=>true,
+            Err(std::env::VarError::NotPresent)=>false,_=>return Err(Error::Invalid),
         };
         let max_count=if runtime.is_some(){physical_limits.max_memory_allocation_count.saturating_sub(64).min(16384)}else{physical_limits.max_memory_allocation_count.min(64)} as usize;
         let logical_limit=runtime.unwrap_or(MAX_BYTES);
@@ -969,7 +973,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,sparse_staging:None,sparse_clock:0,managed_sparse:BTreeMap::new(),sparse_protected:BTreeSet::new(),host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,sparse_staging:None,sparse_clock:0,managed_sparse:BTreeMap::new(),sparse_protected:BTreeSet::new(),sparse_image_pool_enabled,sparse_image_pools:BTreeMap::new(),host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -987,8 +991,11 @@ impl Store{
         self.copy_lane=Some(CopyLane{queue,primary_done,secondary_done,cbs});
         Ok(())
     }
+    fn sparse_dedicated_pages(&self)->usize{
+        self.sparse_pages.saturating_sub(self.sparse_image_pools.values().map(|p|p.used.count_ones() as usize).sum::<usize>())
+    }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len() +self.sparse_images.len()+self.sparse_images.values().map(|i|i.snapshots.len()+i.tail_snapshots.len()).sum::<usize>()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len() +self.sparse_images.len()+self.sparse_images.values().map(|i|i.snapshots.len()+i.tail_snapshots.len()).sum::<usize>()+self.sparse_dedicated_pages()+self.sparse_image_pools.len()+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -1035,13 +1042,15 @@ impl Store{
             for page in img.pages.values(){
                 if page.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
                 pages=pages.checked_add(1).ok_or(Error::Backend)?;
-                charge(img.heap,img.block_bytes)?;
+                if !page.pooled{charge(img.heap,img.block_bytes)?;}
             }
             for tail in img.tails.values(){
                 if tail.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
                 pages=pages.checked_add(1).ok_or(Error::Backend)?;charge(img.heap,tail.bytes)?;
             }
         }
+        self.audit_sparse_image_pools()?;
+        for p in self.sparse_image_pools.values(){charge(p.heap,p.bytes())?;}
         for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
         for p in self.image_heaps.values(){
             add_logical(p.bytes)?;
@@ -2452,7 +2461,7 @@ impl Store{
         let (handle,ty,heap,previous)=(b.handle,b.ty,b.heap,b.pages.get(&offset).copied());
         if resident{
             if previous.is_some(){return Err(Error::Invalid);}
-            if self.sparse_pages>=64||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
+            if self.sparse_dedicated_pages()>=64||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
             self.admit_allocation(PLACEMENT_ALIGN,ty)?;
             let alloc=vk::MemoryAllocateInfo::default().allocation_size(PLACEMENT_ALIGN).memory_type_index(ty);
             let memory=unsafe{self.device.allocate_memory(&alloc,None)?};
@@ -6059,9 +6068,10 @@ impl Drop for Store{
             for img in self.sparse_images.values(){
                 for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}
                 self.device.destroy_image(img.handle,None);
-                for page in img.pages.values(){self.device.free_memory(page.memory,None);}
+                for page in img.pages.values(){if !page.pooled{self.device.free_memory(page.memory,None);}}
                 for tail in img.tails.values(){self.device.free_memory(tail.memory,None);}
             }
+            for p in self.sparse_image_pools.values(){self.device.free_memory(p.memory,None);}
             for v in self.tile_views.values(){self.device.destroy_buffer(v.handle,None);}
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}
             if let Some(a)=self.arena.take(){a.backing.free_owned(&self.device);}
