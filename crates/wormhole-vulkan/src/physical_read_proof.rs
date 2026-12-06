@@ -53,7 +53,10 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
         instructions.push((words[at]&65535,&words[at..at+n]));at+=n;
     }
     let mut ints=BTreeMap::new();let mut vectors=BTreeMap::new();
-    let mut pointers=BTreeMap::new();let mut structs=BTreeMap::new();
+    let mut pointers=BTreeMap::new();let mut structs=BTreeMap::<u32,Vec<u32>>::new();
+    let mut arrays=BTreeMap::<u32,(u32,Option<u32>)>::new();
+    let mut strides=BTreeMap::<u32,u32>::new();let mut offsets=BTreeMap::<(u32,u32),u32>::new();
+    let mut forwards=BTreeSet::new();
     let mut physical=BTreeMap::new();let mut converted=BTreeSet::new();
     let mut sets=BTreeMap::new();let mut bindings=BTreeMap::new();
     let mut memory_model=None;
@@ -62,20 +65,28 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             14 if a.len()==3=>{if memory_model.replace(a[1]).is_some(){return Err("duplicate memory model".into());}},
             21 if a.len()==4=>{ints.insert(a[1],a[2]);},
             23 if a.len()==4=>{vectors.insert(a[1],(a[2],a[3]));},
-            30 if a.len()>=2=>{structs.insert(a[1],a.len()-2);},
+            28 if a.len()==4=>{arrays.insert(a[1],(a[2],Some(a[3])));},
+            29 if a.len()==3=>{arrays.insert(a[1],(a[2],None));},
+            30 if a.len()>=2=>{structs.insert(a[1],a[2..].to_vec());},
             32 if a.len()==4=>{
                 pointers.insert(a[1],(a[2],a[3]));
                 if a[2]==5349{physical.insert(a[1],a[3]);}
             },
-            39=>return Err("forward pointer not supported by physical proof".into()),
+            39 if a.len()==3&&a[2]==5349=>{forwards.insert(a[1]);},
+            39=>return Err("unsupported forward pointer storage".into()),
+            71 if a.len()==4&&a[2]==6=>{if strides.insert(a[1],a[3]).is_some(){return Err("duplicate physical array stride".into());}},
+            72 if a.len()==5&&a[3]==35=>{if offsets.insert((a[1],a[2]),a[4]).is_some(){return Err("duplicate physical member offset".into());}},
             71 if a.len()==4&&a[2]==34=>{sets.insert(a[1],a[3]);},
             71 if a.len()==4&&a[2]==33=>{bindings.insert(a[1],a[3]);},
             _=>{},
         }
     }
     if !matches!(memory_model,Some(0|5348)){return Err("unsupported physical memory model".into());}
+    if forwards.iter().any(|id|!physical.contains_key(id)){return Err("unresolved physical forward pointer".into());}
     for &(op,a) in &instructions{
-        if op==120&&a.len()==4&&physical.contains_key(&a[1]){converted.insert(a[2]);}
+        if ((op==120&&a.len()==4)||(matches!(op,65|66)&&a.len()>=5))&&physical.contains_key(&a[1]){
+            converted.insert(a[2]);
+        }
     }
     // A validated module cannot use a physical pointer without its type
     // or a value of that type. Permit only direct conversion and load;
@@ -84,12 +95,12 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     for &(op,a) in &instructions{
         for (i,id) in a.iter().enumerate().skip(1){
             if physical.contains_key(id){
-                if !matches!((op,i),(32,1)|(120,1)|(5,1)|(71,1)){
+                if !matches!((op,i),(32,1)|(39,1)|(120,1)|(65,1)|(66,1)|(5,1)|(71,1)){
                     return Err("physical pointer type escape".into());
                 }
             }
             if converted.contains(id){
-                if !matches!((op,i),(120,2)|(61,3)|(5,1)|(71,1)){
+                if !matches!((op,i),(120,2)|(65,2|3)|(66,2|3)|(61,3)|(5,1)|(71,1)){
                     return Err("physical pointer value escape".into());
                 }
             }
@@ -112,7 +123,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     for w in payload.push.iter().chain(payload.tail.iter()){args.extend(w.to_le_bytes());}
     let mut arg_regions=BTreeMap::<u32,ArgRegion>::new();
     let mut values=BTreeMap::<u32,Value>::new();
-    let mut addresses=BTreeMap::<u32,(u64,u32)>::new();
+    let mut addresses=BTreeMap::<u32,(u64,u32,u64)>::new();
     let mut loads=0usize;
     for &(op,a) in &instructions{
         let n=a.len();
@@ -120,7 +131,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             59 if n==4&&(a[3]==9||(a[3]==2&&sets.get(&a[2])==Some(&1)&&bindings.get(&a[2])==Some(&0)))=>{
                 let &(_,block)=pointers.get(&a[1]).ok_or("missing argument pointer type")?;
                 let count=if a[3]==9{32}else{4};
-                let flat=count==4&&structs.get(&block)==Some(&4);
+                let flat=count==4&&structs.get(&block).is_some_and(|members|members.len()==4);
                 arg_regions.insert(a[2],ArgRegion{first:if count==32{0}else{32},count,level:if flat{3}else{0}});
             },
             43 if n==4&&ints.get(&a[1])==Some(&32)=>{values.insert(a[2],Value::Scalar(a[3] as u64));},
@@ -165,6 +176,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
                 let v=match (shape(a[1]),values.get(&a[3])){
                     (Some((64,1)),Some(Value::Words(v))) if v.len()==2=>Some(Value::Scalar(v[0] as u64|((v[1] as u64)<<32))),
                     (Some((32,2)),Some(Value::Scalar(v)))=>Some(Value::Words(vec![*v as u32,(*v>>32) as u32])),
+                    (Some((w,1)),Some(Value::Scalar(v)))=>mask(w).map(|m|Value::Scalar(*v&m)),
                     _=>None,
                 };
                 if let Some(v)=v{values.insert(a[2],v);}
@@ -183,15 +195,42 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             },
             120 if n==4&&physical.contains_key(&a[1])=>{
                 let address=scalar(&values,a[3]).ok_or("dynamic physical pointer")?;
-                addresses.insert(a[2],(address,physical[&a[1]]));
+                addresses.insert(a[2],(address,physical[&a[1]],address));
+            },
+            65|66 if n>=5&&physical.contains_key(&a[1])=>{
+                let (mut address,mut ty,origin)=*addresses.get(&a[3]).ok_or("unresolved physical access chain base")?;
+                for &index in &a[4..]{
+                    let i=scalar(&values,index).ok_or("dynamic physical access chain index")?;
+                    let (next,offset)=if let Some(members)=structs.get(&ty){
+                        let member=u32::try_from(i).map_err(|_|"physical struct index")?;
+                        let next=*members.get(member as usize).ok_or("physical struct member extent")?;
+                        (next,u64::from(*offsets.get(&(ty,member)).ok_or("missing physical member offset")?))
+                    }else if let Some(&(element,length))=arrays.get(&ty){
+                        if let Some(length)=length{
+                            if i>=scalar(&values,length).ok_or("nonliteral physical array length")?{return Err("physical fixed array index".into());}
+                        }
+                        let stride=u64::from(*strides.get(&ty).filter(|s|**s>0).ok_or("missing physical array stride")?);
+                        (element,i.checked_mul(stride).ok_or("physical array offset overflow")?)
+                    }else{return Err("unsupported physical access chain type".into());};
+                    address=address.checked_add(offset).ok_or("physical access chain overflow")?;ty=next;
+                }
+                if ty!=physical[&a[1]]{return Err("physical access chain result type".into());}
+                addresses.insert(a[2],(address,ty,origin));
             },
             61 if n>=4&&converted.contains(&a[3])=>{
-                let (address,ty)=*addresses.get(&a[3]).ok_or("unresolved physical pointer")?;
+                let (address,ty,origin)=*addresses.get(&a[3]).ok_or("unresolved physical pointer")?;
                 let (w,count)=shape(ty).ok_or("unsupported physical load type")?;
                 if ty!=a[1]||n!=6||a[4]!=2{return Err("physical load requires explicit alignment".into());}
                 let bytes=u64::from(w*count/8);
                 let alignment=u64::from(a[5]);
                 if alignment<u64::from(w/8){return Err("physical load scalar alignment".into());}
+                // An access chain cannot cross from one retained allocation
+                // into another even if the final pointer lands in a live range.
+                let end=address.checked_add(bytes).ok_or("physical read overflow")?;
+                if !regions.iter().any(|r|r.address<=origin&&origin<=address&&
+                    r.address.checked_add(r.bytes).is_some_and(|e|end<=e)){
+                    return Err("physical access chain crossed allocation".into());
+                }
                 if let Some(data)=read_region(regions,address,bytes,alignment)?{
                     if let Some(v)=decode(ty,data){values.insert(a[2],v);}
                 }
@@ -226,6 +265,21 @@ mod tests{
         add(120,&[12,14,13]);add(61,&[10,15,14,2,4]);
         if escape{add(62,&[14,15,2,4]);}
         w
+    }
+    #[test]fn bounded_struct_and_runtime_array_chain(){
+        let mut w=vec![0x07230203,0x00010300,0,256,0];
+        let mut add=|op:u32,a:&[u32]|{w.push(((a.len() as u32+1)<<16)|op);w.extend(a);};
+        add(14,&[5348,1]);add(15,&[4,100,u32::from_le_bytes(*b"main"),0]);
+        add(21,&[10,32,0]);add(21,&[11,64,0]);add(39,&[40,5349]);
+        add(29,&[30,10]);add(71,&[30,6,4]);add(30,&[31,30]);add(72,&[31,0,35,0]);
+        add(32,&[40,5349,31]);add(32,&[41,5349,10]);
+        add(43,&[11,13,4096,0]);add(43,&[10,16,0]);add(43,&[10,17,2]);
+        add(120,&[40,42,13]);add(65,&[41,43,42,16,17]);add(61,&[10,44,43,2,4]);
+        let p=GraphicsAbiPayload{push:[0;32],tail:[0;4]};
+        let r=[ReadRegion{address:4096,bytes:12,known:None}];
+        assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
+        let adjacent=[ReadRegion{address:4096,bytes:8,known:None},ReadRegion{address:4104,bytes:4,known:None}];
+        assert!(verify(&w,4,&p,&adjacent).is_err());
     }
     #[test]fn direct_load_and_escape_rejection(){
         let r=[ReadRegion{address:0x1000,bytes:16,known:None}];
