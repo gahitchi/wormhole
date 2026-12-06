@@ -5969,6 +5969,7 @@ impl Drop for Store{
                 for page in b.pages.values(){if let SparsePage::Owned(memory)=page{self.device.free_memory(*memory,None);}}
             }
             for img in self.sparse_images.values(){
+                for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}
                 self.device.destroy_image(img.handle,None);
                 for page in img.pages.values(){self.device.free_memory(page.memory,None);}
                 for tail in img.tails.values(){self.device.free_memory(tail.memory,None);}

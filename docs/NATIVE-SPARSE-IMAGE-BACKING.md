@@ -97,3 +97,27 @@ restorations resident but never executes the callback or loses logical data.
 A physical regression checks simultaneous residency under pressure, duplicate
 requests, insufficient capacity rejection and cleanup. This private synchronous
 contract is groundwork for descriptor admission, not yet shader integration.
+
+## Protected sampled image views
+
+A sampled-view range enumerates every ordinary tile and opaque tail subresource
+reachable by shader sampling. All requested views share one protected read set,
+including overlapping views and array layers. Invalid ranges, unsupported linear
+filtering, uninitialized data, and oversized sets are rejected before execution.
+Immutable native views are cached (64 per image), and GENERAL-layout shader-read
+barriers are recorded before the synchronous callback. Views remain owned until
+image destruction or Store teardown. No assumption about dynamic shader access
+patterns is made. This is a conservative host-side sampled-view contract, not
+retail descriptor transport or sparse shader residency feedback.
+
+Physical regression on a 128x128-granularity discrete GPU:
+
+```sh
+glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/sparse_sample.comp -o /tmp/wh-sparse-sample.spv
+WORMHOLE_SPARSE_SAMPLE_SPV=/tmp/wh-sparse-sample.spv WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_sampled_view_vulkan -- --ignored --nocapture
+```
+
+The fixture samples four tile contents through a real Vulkan compute descriptor,
+with an eviction/restore, insufficient-budget rejection, and view deduplication.
+The ordinary CI builds and validates the fixture and runs CPU range tests; physical
+sampling remains hardware-dependent.
