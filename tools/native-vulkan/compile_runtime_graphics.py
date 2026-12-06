@@ -52,7 +52,7 @@ def configured_path(name, *, directory=False, required=True):
     require(path.is_dir() if directory else path.is_file(), name + " is unavailable")
     return path
 
-def exact_stage_modules(stages, manifest):
+def exact_stage_modules(stages, manifest, *, partial=False):
     originals = {(role, sha(blob)): blob for role, blob in stages.items()}
     variants = {key: [] for key in originals}
     for key, row in manifest_candidates(manifest, originals):
@@ -63,6 +63,11 @@ def exact_stage_modules(stages, manifest):
     result = {}
     for key, original in originals.items():
         row, reason = choose(original, variants[key])
+        if row is None and partial:
+            # Only the fixed selection category is emitted; no local path
+            # or original shader data enters the log.
+            print(f"V07 GRAPHICS_STAGE_REJECT role={key[0]} reason={reason}",file=sys.stderr)
+            continue
         require(row is not None, key[0] + " compiler selection: " + reason)
         module = bounded(Path(row["module"]))
         require(sha(module) == row["module_sha256"], "compiler module changed")
@@ -97,7 +102,7 @@ def compiler_inputs():
     require((helper is None) == (receipt is None), "XDAT helper and receipt must be paired")
     return source, helper, receipt
 
-def compile_stage_modules(stages, inputs):
+def compile_stage_modules(stages, inputs, *, partial=False):
     require(bool(stages) and set(stages)<= {"vs","ps"},"invalid stage request")
     source, helper, receipt = inputs
     with tempfile.TemporaryDirectory(prefix="wormhole-graphics-jit-") as directory:
@@ -127,8 +132,16 @@ def compile_stage_modules(stages, inputs):
                       f"exit={status} processed={int(report.get('processed',0))} "
                       f"validated={int(census.get('validated_original_stage_shaders',0))}",
                       file=sys.stderr)
-            raise RuntimeError("translation_not_qualified")
-        return exact_stage_modules(stages,out / "candidates" / "manifest.json")
+            # Exit 1 is the corpus tool's normal incomplete-qualification
+            # status. Keep only independently corroborated successful stages.
+            # Other failures (including termination) never produce cache data.
+            if not partial or status!=1 or not receipt_path.is_file():
+                raise RuntimeError("translation_not_qualified")
+            require(report.get("scope")=="original_local_shader_corpus_analysis" and
+                    (report.get("compiler_pin"),report.get("compiler_tree"),report.get("translator_blob"))==(PIN,TREE,TRANSLATOR) and
+                    report.get("processed")==len(stages) and report.get("unique_shaders")==len(stages),
+                    "translation_not_qualified")
+        return exact_stage_modules(stages,out / "candidates" / "manifest.json",partial=partial)
 
 def stage_envelope(role, original, module):
     require(role in ("vs","ps") and 0<len(module)<=MAX,"stage cache extent")
@@ -158,13 +171,14 @@ def stage_modules_cached(stages, inputs, root, seed, fingerprint):
         if existing is None:missing[role]=blob
         else:result[role]=validate_stage(private_file(existing),role,blob)
     if missing:
-        compiled=compile_stage_modules(missing,inputs)
-        require(set(compiled)==set(missing),"stage translation inventory")
+        compiled=compile_stage_modules(missing,inputs,partial=True)
+        require(set(compiled)<=set(missing),"stage translation inventory")
         for role,module in compiled.items():
             raw=stage_envelope(role,missing[role],module)
             result[role]=validate_stage(raw,role,missing[role])
             store_cache(root,paths[role],raw)
-    print(f"V07 GRAPHICS_STAGE_CACHE reused={len(stages)-len(missing)} compiled={len(missing)}",file=sys.stderr)
+    print(f"V07 GRAPHICS_STAGE_CACHE reused={len(stages)-len(missing)} compiled={len(result)-(len(stages)-len(missing))} rejected={len(stages)-len(result)}",file=sys.stderr)
+    require(set(result)==set(stages),"translation_not_qualified")
     return result
 
 def compile_exact(parts, *, split=False, inputs=None, cache_root=None, seed=None, fingerprint=None):
@@ -419,7 +433,7 @@ def self_test():
         seed=Path(tmp)/"stage-seed"
         # Deliberately change both root and fragment; the vertex is exact.
         # The fixture exercises cache transport, not real translation.
-        def translate(stages,inputs):
+        def translate(stages,inputs,*,partial=False):
             return {role:b"compiled-"+role.encode()+b":"+blob for role,blob in stages.items()}
         def reflect(module):
             return {"model":0 if module.startswith(b"compiled-vs:") else 4,"push":False}
@@ -438,6 +452,20 @@ def self_test():
                 try:validate_stage(corrupt,role,original)
                 except RuntimeError:pass
                 else:raise AssertionError("invalid stage cache accepted")
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)/"partial-cache";root.mkdir(mode=0o700)
+        with patch(__name__+".compile_stage_modules",side_effect=[
+                {"vs":b"compiled-vs:v1"}, {"ps":b"compiled-ps:p2"}]) as compiler, \
+             patch(__name__+".stage_info",side_effect=reflect):
+            try:stage_modules_cached({"vs":b"v1","ps":b"bad"},(None,None,None),root,None,"test")
+            except RuntimeError as e:assert str(e)=="translation_not_qualified"
+            else:raise AssertionError("incomplete pair admitted")
+            assert len(list(root.glob("*.whstage")))==1
+            result=stage_modules_cached({"vs":b"v1","ps":b"p2"},(None,None,None),root,None,"test")
+            assert result=={"vs":b"compiled-vs:v1","ps":b"compiled-ps:p2"}
+            assert compiler.call_args.args[0]=={"ps":b"p2"}
+            assert compiler.call_count==2
+    print("V07 GRAPHICS_STAGE_PARTIAL_CACHE PASS rejected_pair=1 retained_stage=1 exact_reuse=1")
     print("V07 GRAPHICS_STAGE_CACHE PASS unique_stages=3 exact_reuse=3 negatives=3")
     print("V07 GRAPHICS_JIT SHARED_ROUTE_CACHE PASS translate=1 wrong_route_reject=2 exact_reuse=1")
     print("V07 GRAPHICS_JIT SELF_TEST PASS malformed=5 incompatible=3 unproven=1 ordinary=1 split=1 cache_hit=1 cache_negatives=2 capacity=1 synthetic_only=1")
