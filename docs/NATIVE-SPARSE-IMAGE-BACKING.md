@@ -54,3 +54,18 @@ discards contents and requires explicit reinitialization. No global automatic
 pressure eviction or descriptor-driven scheduling is enabled. The physical
 regression checks RGBA8 and BC7, snapshot-limit rejection, restore-limit rejection,
 transparent read restoration, repeat cycles, neighboring data and cleanup.
+
+## Content-preserving opaque tail groups
+
+Eviction snapshots every initialized subresource of a single opaque binding,
+including every array layer for SINGLE_MIPTAIL. It reuses one bounded staging
+buffer, validates the combined shared snapshot budget, and unbinds only after
+all reads have completed. Restore retains the snapshot until all uploads retire.
+Undefined subresources remain undefined; invalid reads do not trigger restore.
+Both buffer and image snapshots share accounting. Raw destructive tail unbind
+remains a separate operation and cannot overwrite a saved group. The physical
+control covers three initialized subresources in two layers, snapshot and restore
+budget rollback, byte-exact transfer-driven restoration, and destruction with
+saved data. The tile and tail paths remain private; shader residency admission
+and automatic pressure selection are separate work. Hosted and physical tests
+of the preservation changes are required.
