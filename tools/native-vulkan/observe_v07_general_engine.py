@@ -309,6 +309,8 @@ def main():
     mode=parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--authorize-initialization",action="store_true")
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
+    parser.add_argument("--original-resources",type=Path,
+        help="bind intact original archive roots read-only instead of historical staging placeholders")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--capture-pipelines",action="store_true",help="retain exact title PSO requests privately for local replay")
     parser.add_argument("--graphics-library",type=Path,help="private ordinary PSO library from exact captured pipeline replay")
@@ -362,11 +364,20 @@ def main():
         for p in entries:verified(p,p.stem)
         require(all(any(r.get("package_sha256")==sha and r.get("outcome")=="split_pipeline_created" and r.get("physical_identity_verified") is True and r.get("validation_errors")==0 for r in receipt["split_results"]) and any(r.get("package_sha256")==sha and r.get("structural_pass") is True for r in receipt["raw_argument_results"]) for sha in wanted),"split library missing qualification evidence")
     require(10<=a.timeout<=300,"invalid timeout")
+    require(not a.original_resources or a.authorize_initialization,"original resources require title observation")
+    import native_resource_view as resource_view
+    original_inventory=None
+    if a.original_resources:
+        a.original_resources=a.original_resources.resolve(strict=True)
+        original_inventory=resource_view.inventory(a.original_resources)
+        print("V07 ORIGINAL RESOURCE PREFLIGHT archives="+str(original_inventory["archive_count"])+
+              " bytes="+str(original_inventory["archive_bytes"]),flush=True)
     hw,checkout,prior,observer=(p.resolve(strict=True) for p in (a.hardware,a.checkout,a.prior,a.prior_observer))
     out=a.out.resolve()
     require(not out.exists(),"output already exists")
     require(out.parent.is_dir() and shutil.disk_usage(out.parent).free>=8*1024**3,"less than 8 GiB available")
-    require(all(out!=p and p not in out.parents and out not in p.parents for p in (hw,checkout,prior,observer)),
+    inputs=(hw,checkout,prior,observer)+((a.original_resources,) if a.original_resources else ())
+    require(all(out!=p and p not in out.parents and out not in p.parents for p in inputs),
             "output overlaps inputs")
     previous=prior/"native-color-integration-receipt.json"
     previous_data=load(verified(previous,PRIOR_RECEIPT))
@@ -483,6 +494,10 @@ def main():
                 path=path.resolve(strict=True)
                 evidence[str(path)]=digest(path)
                 jit_env[name]=str(path)
+    if a.authorize_initialization:
+        resource_helper=Path(resource_view.__file__).resolve()
+        evidence[str(resource_helper)]=digest(resource_helper)
+        evidence[str(resource_view.REFERENCE)]=digest(resource_view.REFERENCE)
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
         revision=revision,host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
@@ -490,7 +505,9 @@ def main():
         logical_raw_execution=a.execute_logical_raw,proven_raw_execution=a.execute_logical_raw,
         prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
-        native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
+        native_host_sha256=evidence[str(host)],sha256=evidence,
+        original_resources=str(a.original_resources) if a.original_resources else None,
+        original_resource_inventory=original_inventory),indent=2)+"\n")
     receipt_sha=digest(receipt)
     if a.qualify_only:
         print("G08 QUALIFICATION_ONLY PASS receipt="+receipt_sha,flush=True)
@@ -516,6 +533,16 @@ def main():
         source=str(candidate),device=st.st_dev,inode=st.st_ino,
         size=st.st_size,mtime_ns=st.st_mtime_ns)
     hashes["d3d12_xs.dll"]=general_receipt["provider_sha256"]
+    import runpy
+    resource_ops=runpy.run_path({str(resource_helper)!r})
+    if general_receipt["original_resources"]:
+        records,archive_inventory=resource_ops["rebind"](records,hashes,
+            general_receipt["original_resources"],general_receipt["original_resource_inventory"])
+        require(resource_ops["validate"](records)==archive_inventory,"native resource inventory differs from original")
+    else:
+        archive_inventory=resource_ops["validate"](records)
+    print("V07 NATIVE RESOURCE PREFLIGHT archives="+str(archive_inventory["archive_count"])+
+          " bytes="+str(archive_inventory["archive_bytes"]),flush=True)
 '''
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")

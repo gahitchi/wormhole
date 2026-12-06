@@ -24,5 +24,10 @@ Reach repeatable interactive gameplay on Arch Linux using lawfully supplied loca
 
 A launcher preflight, successful build, shader compilation, pipeline creation, presentation counter or synthetic control alone does not satisfy this gate. A reference run is not proof of direct Vulkan gameplay. Record exact revision, backend, hardware, workload and limitations for every acceptance result.
 
+## Reuse-first native production architecture
+TuxBox is the correctness reference, not the production memory-management architecture. Preserve its verified Xbox API, runtime-service, descriptor, pipeline, resource-layout and shader semantics where source and licensing permit. Prefer shared implementations or explicit backend adapters over independent reconstruction. Preserve provenance and compiler/cache identities; measure compatibility against the strongest available reference, not an arbitrary newest build. Do not copy backend-specific memory duplication or unbounded allocation behavior.
+ 
+Bounded RAM, VRAM and disk use is a functional requirement on the target laptop. Logical reservation must be distinguished from physical residency; prioritize demand-backed allocations, safe retirement, bounded transfers and streaming without dropping live resource contents. Direct Vulkan alone is not evidence of lower memory use.
+ 
 ## Current critical path
-Recover the intact reference source/package pair without modifying original title files. Establish the furthest observed reference milestone, then reconcile whole compatibility families against that reference. Integrate and qualify native replacements without regressing the reference. Keep private local input paths and runtime logs outside public history.
+Reuse the original-resource preflight proven by the reference run in the native observer, retaining read-only mounts and existing provider identities. Recover and qualify the strongest local compiler semantics and reuse them across backends where compatible. Reconcile entire semantic families, implement general residency and validate direct Vulkan against the reference. Measure interactive gameplay and peak working set. Keep private local input paths and runtime logs outside public history.
