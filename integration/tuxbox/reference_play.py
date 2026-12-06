@@ -6,6 +6,7 @@ No source acquisition, package staging, DLL replacement or cache deletion.
 Only pre-existing local inputs are used. A run is never proof of gameplay.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 import os
@@ -40,7 +41,7 @@ def regular(path):
     return path.is_file() and not path.is_symlink()
 def run_git(source, *args):
     return subprocess.check_output(["git","-C",str(source),*args], text=True,
-        env={**os.environ,"GIT_OPTIONAL_LOCKS":"0"},timeout=30).strip()
+        env={**os.environ,"GIT_OPTIONAL_LOCKS":"0"},stderr=subprocess.PIPE,timeout=30).strip()
 def source_revision(source):
     require(regular(source/"tuxbox.py"),"local TuxBox launcher missing")
     require(Path(run_git(source,"rev-parse","--show-toplevel")).resolve()==source,
@@ -58,34 +59,81 @@ def inventory(root, paths):
     return result
 def matching(source, package):
     return inventory(source/"build",PROVIDERS)==inventory(package,{n:n for n in PROVIDERS})
-def directories(root, kind):
-    # Bounded by directory structure, not by the size of the game archives.
-    children=[p for p in sorted(root.iterdir()) if p.is_dir() and not p.is_symlink()]
-    names=("source","engine","integration","worktree") if kind=="source" else ("stage","package","candidate","application","scarlett-run")
-    for p in [root,*children]:
+# Bound filesystem discovery without assuming a particular integration layout.
+# Do not traverse build products, game contents, caches, or Wine prefixes.
+SKIP_DIRS = {".git", ".venv", "target", "build", "node_modules", "__pycache__",
+             "drive_c", "dosdevices", "prefix", "pfx", "shader-cache", "GLCache",
+             ".cache", "candidate-target", "execution"}
+def directories(root, original, max_depth=7, max_dirs=30000):
+    pending=[(root,0)]
+    visited=0
+    while pending:
+        p,depth=pending.pop()
+        if p==original or p.is_relative_to(original):
+            continue
+        visited+=1
+        require(visited<=max_dirs,"discovery directory limit reached; specify --source and --package")
         yield p
-        for name in names:
-            q=p/name
-            if q.is_dir() and not q.is_symlink():yield q
-def locate(root, original, source=None, package=None):
-    sources=[source] if source else list(directories(root,"source"))
-    packages=[package] if package else list(directories(root,"package"))
+        if depth>=max_depth or regular(p/EXE):
+            continue
+        try:
+            children=sorted(p.iterdir(),reverse=True)
+        except OSError:
+            continue
+        for q in children:
+            if q.name not in SKIP_DIRS and not q.is_symlink() and q.is_dir():
+                pending.append((q,depth+1))
+
+def locate(root, original, source=None, package=None, diagnostics=None):
+    counts=Counter()
+    details=[]
+    def reject(kind,p,exc):
+        counts[kind+"_rejected"]+=1
+        if len(details)<40:
+            message=str(exc)
+            if isinstance(exc,subprocess.CalledProcessError):
+                message=(exc.stderr or message).strip()
+            details.append((kind,str(p),message))
+    candidates=list(directories(root,original)) if not (source and package) else []
+    sources=[source] if source else candidates
+    packages=[package] if package else candidates
     src=[];pkgs=[];pairs=[]
     for p in dict.fromkeys(sources):
+        if not source and not regular(p/"tuxbox.py"):
+            continue
+        counts["source_candidates"]+=1
         try:
-            if regular(p/"tuxbox.py") and regular(p/"build/d3d12-smoke/d3d12_xs.dll"):
-                rev=source_revision(p)
-                src.append((p,rev,inventory(p/"build",PROVIDERS)))
-        except (OSError,ValueError,subprocess.SubprocessError):continue
+            rev=source_revision(p)
+            src.append((p,rev,inventory(p/"build",PROVIDERS)))
+            counts["source_qualified"]+=1
+        except (OSError,ValueError,subprocess.SubprocessError) as exc:
+            reject("source",p,exc)
     for p in dict.fromkeys(packages):
+        if p==original or p.is_relative_to(original):
+            if package:reject("package",p,ValueError("original game directory is not a staged package"))
+            continue
+        if not package and not regular(p/EXE):
+            continue
+        counts["package_candidates"]+=1
         try:
-            if p==original or p.is_relative_to(original) or not regular(p/EXE):continue
+            require(regular(p/EXE),"game executable missing")
             pkgs.append((p,inventory(p,{n:n for n in PROVIDERS})))
-        except (OSError,ValueError):continue
+            counts["package_qualified"]+=1
+        except (OSError,ValueError) as exc:
+            reject("package",p,exc)
     for s,rev,providers in src:
         for p,staged in pkgs:
-            if providers==staged:pairs.append((s,p,rev))
+            if providers==staged:
+                pairs.append((s,p,rev))
+            else:
+                counts["provider_mismatch_pairs"]+=1
+    counts["matched_pairs"]=len(pairs)
+    if diagnostics is not None:
+        diagnostics.update(counts=counts,details=details,
+            sources=[(str(p),rev) for p,rev,_ in src],
+            packages=[str(p) for p,_ in pkgs])
     return sorted(pairs,key=lambda row:(row[2]!=PIN,str(row[0]),str(row[1])))
+
 def command(python,source,package,proton,prefix,log,prepare):
     argv=[str(python),str(source/"tuxbox.py"),"run","--backend","proton",
           "--proton",str(proton),"--prefix",str(prefix),"--offline",
@@ -121,7 +169,9 @@ def main():
     root=a.root.expanduser().resolve(strict=True)
     original=a.original.expanduser().resolve()
     get=lambda n:getattr(a,n).expanduser().resolve(strict=True) if getattr(a,n) else None
-    pairs=locate(root,original,get("source"),get("package"))
+    diagnostics={}
+    pairs=locate(root,original,get("source"),get("package"),diagnostics)
+    print("REFERENCE_DISCOVERY",json.dumps(diagnostics),flush=True)
     if a.expected_revision:pairs=[row for row in pairs if row[2]==a.expected_revision]
     for s,pkg,rev in pairs:print("REFERENCE_PAIR",json.dumps(dict(source=str(s),package=str(pkg),revision=rev)),flush=True)
     require(pairs,"no matching local checkout and staged package; provide --source and --package")
