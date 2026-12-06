@@ -276,6 +276,18 @@ def parse_run_help(help_text):
         options.update(re.findall(r"(?<![\w-])--[A-Za-z0-9][A-Za-z0-9-]*(?=[\s=,]|$)",declaration))
     return options
 
+def select_python(explicit, source, root):
+    # The executable's invocation path determines pyvenv.cfg discovery.
+    # Resolving the final symlink silently switches venvs to system Python.
+    if explicit is not None:
+        candidates=[explicit.expanduser().absolute()]
+    else:
+        candidates=[source/".venv/bin/python",root/"TuxBox/.venv/bin/python"]
+    for path in candidates:
+        if path.is_file() and os.access(path,os.X_OK):
+            return path
+    raise ValueError("existing TuxBox Python environment required; specify --python")
+
 def launcher_capabilities(python,source,env):
     result=subprocess.run([str(python),str(source/"tuxbox.py"),"run","--help"],
                           cwd=source,env=env,capture_output=True,text=True,timeout=30)
@@ -357,9 +369,8 @@ def main():
     require(prefix.is_dir() and not prefix.is_relative_to(package) and not prefix.is_relative_to(original),
             "existing reference prefix required; specify --prefix")
     require(os.access(proton/"proton",os.X_OK),"existing GE-Proton required; specify --proton")
-    python=get("python") or source/".venv/bin/python"
-    if not os.access(python,os.X_OK):python=root/"TuxBox/.venv/bin/python"
-    require(os.access(python,os.X_OK),"existing TuxBox Python environment required; specify --python")
+    python=select_python(a.python,source,root)
+    print("REFERENCE_PYTHON",str(python),flush=True)
     require(shutil.disk_usage(prefix).free>=8*1024**3,"less than 8 GiB free in reference prefix filesystem")
     require(subprocess.run(["unshare","-Urn","true"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0,
             "offline namespace unavailable")
@@ -373,7 +384,7 @@ def main():
     run=Path(tempfile.mkdtemp(prefix="wormhole-reference.",dir=root))
     report=dict(backend="tuxbox_d3d12_vkd3d",reference_revision=revision,documented_pin=revision==PIN,
         providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
-        source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),
+        source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),python=str(python),
         recovery=a.recover,original_view=a.original_view,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
         resource_preflight=resources,
         launcher_capabilities=sorted(capabilities),

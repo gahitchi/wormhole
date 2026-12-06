@@ -143,6 +143,22 @@ class ReferencePlay(unittest.TestCase):
             (view/"resource.rpf").unlink()
             (view/"other.rpf").write_bytes(b"data")
             self.assertNotEqual(r.resource_inventory(view),r.resource_inventory(original))
+    def test_python_selection_preserves_virtual_environment(self):
+        import venv
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            virtual=root/"TuxBox/.venv"
+            venv.EnvBuilder(with_pip=False,symlinks=True).create(virtual)
+            interpreter=virtual/"bin/python"
+            self.assertTrue(interpreter.is_symlink())
+            for explicit in (interpreter,None):
+                selected=r.select_python(explicit,root/"source",root)
+                self.assertEqual(selected,interpreter)
+                actual=subprocess.check_output([str(selected),"-c",
+                    "import sys; print(sys.prefix)"],text=True).strip()
+                self.assertEqual(Path(actual).resolve(),virtual.resolve())
+            with self.assertRaisesRegex(ValueError,"existing TuxBox Python"):
+                r.select_python(root/"missing",root/"source",root)
     def test_real_launcher_capability_negotiation(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
