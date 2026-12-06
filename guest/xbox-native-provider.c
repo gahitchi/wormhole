@@ -735,8 +735,13 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
         (d->Alignment==4096&&d->MipLevels>1&&(layout==257||layout==258)))&&!(flags&~0x00300004u)&&
         (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
+/* The generalized projected XG plane is not inherently multi-mip.
+ * Preserve the qualified compact 4-byte microtile path; use the exact
+ * backing geometry of the general implementation for other layout-258
+ * planes. No native image is treated as directly coherent CPU memory. */
 static int typed_mip_plane(const D3D12_RESOURCE_DESC *d){
-    return typed_xg_query_desc(d)&&d->MipLevels>1&&d->DepthOrArraySize<=64;
+    return typed_xg_query_desc(d)&&d->DepthOrArraySize<=64&&
+        (d->MipLevels>1||((UINT)d->Layout==258&&!retail_microtile_execution_desc(d)));
 }
 /* Native-owned multi-mip 2D textures use physical VkImage requirements.
  * They never acquire or project an external console tiled allocation. */
@@ -5703,6 +5708,10 @@ static HRESULT retail_address_texture(Device *d,uint64_t address,const D3D12_RES
     r->addressed_next=d->addressed_attachments;d->addressed_attachments=r;
     ReleaseSRWLockExclusive(&d->addressed_lock);
     *out=r;
+    if(typed_mip_plane(desc)&&desc->MipLevels==1)
+        fprintf(stderr,"V07 GENERAL_SINGLE_MIP_PLACED format=%u layout=%u width=%llu height=%u layers=%u bytes=%llu alignment=%llu state=%u\n",
+            (UINT)desc->Format,(UINT)desc->Layout,(unsigned long long)desc->Width,desc->Height,(UINT)desc->DepthOrArraySize,
+            (unsigned long long)bytes,(unsigned long long)align,(unsigned)state);
     if(retail_microtile_execution_desc(desc))fprintf(stderr,"V07 MICROTILE_PLACED width=%llu height=%u bytes=%llu alignment=%llu state=%u\n",
         (unsigned long long)desc->Width,desc->Height,(unsigned long long)bytes,(unsigned long long)align,(unsigned)state);
     fprintf(stderr,"V07 RETAIL_XG_PLACED bytes=%llu alignment=%llu\n",(unsigned long long)bytes,(unsigned long long)align);return S_OK;

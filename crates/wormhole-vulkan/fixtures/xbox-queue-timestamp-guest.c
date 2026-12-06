@@ -1548,6 +1548,75 @@ static int aligned_mip_guest_control(void *dev,void *queue){
     puts("V07 GUEST ALIGNED_MIP PASS mips=5 payload=41984 reservation=45056 padding=preserved negatives=4");
     return 0;
 }
+/* Exact single-mip RG32_FLOAT UAV, plus representative 1/2/16-byte
+ * formats. Exercise the normal guest creation/descriptor/copy ABI,
+ * not only a native image construction control. */
+static int single_mip_projection_control(void *dev,void *queue){
+    const DXGI_FORMAT formats[]={DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R32G32_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT};
+    const UINT texels[]={1,2,8,16};
+    D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
+    unsigned cases=0,pixels=0;
+    for(UINT f=0;f<4;f++){
+        UINT w=f==2?160:17,h=f==2?90:9,pitch=(w*texels[f]+255)&~255u;
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=w,.Height=h,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},
+            .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300004u};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info);
+        CHECK(info.SizeInBytes!=UINT64_MAX&&info.SizeInBytes>=w*h*texels[f]&&info.Alignment==256);
+        if(f==2)CHECK(info.SizeInBytes==117760);
+        unsigned char *base=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes+512,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(base);memset(base,0xa7,(SIZE_T)info.SizeInBytes+512);
+        void *image=NULL,*overlap=NULL,*heap=NULL;
+        CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base+256,&rd,3,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(FAILED(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base+256,&rd,3,NULL,&IID_ID3D12Resource,&overlap))&&!overlap);
+        D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+        D3D12_CPU_DESCRIPTOR_HANDLE sh={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)},uh={.ptr=sh.ptr+32};
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=rd.Format,.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud={.Format=rd.Format,.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D};
+        CHECK(sh.ptr);METHOD(dev,18,NativeColorSrv)(dev,image,&sd,sh);METHOD(dev,19,AddressedColorUav)(dev,image,NULL,&ud,uh);
+        CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));
+        CHECK(METHOD(dev,44,CreateAddressed)(dev,(uintptr_t)base+256,&rd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        D3D12_RESOURCE_DESC bd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=(uint64_t)pitch*h,.Height=1,.DepthOrArraySize=1,
+            .MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR};
+        void *upload=NULL,*readback=NULL,*alloc=NULL,*list=NULL;
+        hp.Type=D3D12_HEAP_TYPE_UPLOAD;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,&upload)==S_OK);
+        hp.Type=D3D12_HEAP_TYPE_READBACK;
+        CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&bd,D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,&readback)==S_OK);
+        D3D12_RANGE empty={0,0},all={0,(SIZE_T)bd.Width};void *mapped=NULL;
+        CHECK(METHOD(upload,8,Map)(upload,0,&empty,&mapped)==S_OK&&mapped);
+        for(UINT y=0;y<h;y++)for(UINT i=0;i<pitch;i++)
+            ((unsigned char*)mapped)[y*pitch+i]=(unsigned char)((i+13*y+7*f)%127);
+        METHOD(upload,9,Unmap)(upload,0,&all);
+        CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
+        UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
+        CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
+        D3D12_TEXTURE_COPY_LOCATION a={.pResource=upload,.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            .PlacedFootprint={.Offset=0,.Footprint={.Format=rd.Format,.Width=w,.Height=h,.Depth=1,.RowPitch=pitch}}};
+        D3D12_TEXTURE_COPY_LOCATION b={.pResource=image,.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,.SubresourceIndex=0};
+        METHOD(list,16,BarrierCopyTexture)(list,&b,0,0,0,&a,NULL);
+        D3D12_RESOURCE_BARRIER tr={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
+        tr.Transition.pResource=image;tr.Transition.Subresource=UINT32_MAX;
+        tr.Transition.StateBefore=D3D12_RESOURCE_STATE_COPY_DEST;tr.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
+        METHOD(list,26,BarrierLegacy)(list,1,&tr);
+        a.pResource=readback;METHOD(list,16,BarrierCopyTexture)(list,&a,0,0,0,&b,NULL);
+        CHECK(METHOD(list,9,NoArg)(list)==S_OK);METHOD(queue,10,Execute)(queue,1,&list);
+        CHECK(METHOD(readback,8,Map)(readback,0,&all,&mapped)==S_OK&&mapped);
+        for(UINT y=0;y<h;y++)for(UINT i=0;i<w*texels[f];i++)
+            CHECK(((unsigned char*)mapped)[y*pitch+i]==(unsigned char)((i+13*y+7*f)%127));
+        METHOD(readback,9,Unmap)(readback,0,&empty);
+        CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
+        CHECK(!METHOD(upload,2,Release)(upload));CHECK(!METHOD(readback,2,Release)(readback));
+        CHECK(!METHOD(image,2,Release)(image));
+        for(UINT i=0;i<256;i++)CHECK(base[i]==0xa7&&base[256+info.SizeInBytes+i]==0xa7);
+        CHECK(VirtualFree(base,0,MEM_RELEASE));cases++;pixels+=w*h;hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+    }
+    printf("V07 GUEST SINGLE_MIP_PROJECTION PASS cases=%u exact_rg32=1 bytes=117760 alignment=256 views=8 pixels=%u overlap=4 guards=preserved\n",cases,pixels);
+    return 0;
+}
 static int float_attachment_guest_control(void *dev,void *queue){
     const DXGI_FORMAT formats[]={
 #define WH_FORMAT(dxgi,vk,bytes,gfx,channels,execution,xg,general,clear,storage) (DXGI_FORMAT)((general&&dxgi!=67)?dxgi:0),
@@ -1760,6 +1829,7 @@ static int microtile_execution_control(Factory create){
 #if defined(WH_ENABLE_FLOAT_ATTACHMENT_CONTROL) && WH_ENABLE_FLOAT_ATTACHMENT_CONTROL == 1
     CHECK(float_attachment_guest_control(dev,queue)==0);
     CHECK(aligned_mip_guest_control(dev,queue)==0);
+    CHECK(single_mip_projection_control(dev,queue)==0);
 #endif
     CHECK(packed_hdr_address_control(dev)==0);
     CHECK(general_xg_abi_matrix(dev)==0);

@@ -244,6 +244,9 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         aligned="V07 GUEST ALIGNED_MIP PASS mips=5 payload=41984 reservation=45056 padding=preserved negatives=4"
         require(aligned in (control/"guest.log").read_text(errors="replace").splitlines(),"aligned mip guest control not qualified")
         print(aligned.replace("PASS","HARDWARE PASS"),flush=True)
+        single="V07 GUEST SINGLE_MIP_PROJECTION PASS cases=4 exact_rg32=1 bytes=117760 alignment=256 views=8 pixels=14859 overlap=4 guards=preserved"
+        require(single in (control/"guest.log").read_text(errors="replace").splitlines(),"single mip projection not qualified")
+        print(single.replace("PASS","HARDWARE PASS"),flush=True)
     if depth_candidate:
         require("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=16 views=28 addressed=4 negatives=36" in (control/"guest.log").read_text(errors="replace"),
                 "depth attachment candidate not qualified")
