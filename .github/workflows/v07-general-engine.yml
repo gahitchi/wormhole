@@ -182,6 +182,7 @@ jobs:
           grep -Fx "V07 GRAPHICS_STORE_ATTACHMENTS PASS draws=3 pixels=32 colors=2 samples=4 depth=1 stencil=1 negatives=4" /tmp/wh-graphics-store-heap.log
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_proven_physical_read_vulkan -- --ignored --nocapture | tee /tmp/wh-proven-physical-read.log
           grep -Fx "V07 PROVEN_PHYSICAL_READ PASS draws=2 pixels=32 retained_range=1 foreign_reject=1 mutable_read=1" /tmp/wh-proven-physical-read.log
+          grep -Fx "V07 PROVEN_DYNAMIC_PHYSICAL_READ PASS draws=1 pixels=16 bounded_index=4 short_range_reject=1" /tmp/wh-proven-physical-read.log
           ! grep -F 'Vulkan validation ERROR' /tmp/wh-proven-physical-read.log
           WORMHOLE_NATIVE_PARALLEL_COPIES=shared-test WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-mixed-lane.log
           grep -Fx "CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64" /tmp/wh-core-mixed-lane.log

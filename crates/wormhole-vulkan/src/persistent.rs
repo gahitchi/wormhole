@@ -6956,7 +6956,7 @@ mod aperture_pointer_tests{
             crate::programs::validate_runtime_graphics_spirv(&words).unwrap();
             words
         }
-        fn fragment(address:u64)->Vec<u32>{
+        fn fragment(address:u64,dynamic:bool)->Vec<u32>{
             // Independently assembled validated SPIR-V, not a hand-built
             // structural fixture. The real GPU reads a retained buffer.
             let source=format!(r#"OpCapability Shader
@@ -6995,6 +6995,15 @@ OpStore %21 %25
 OpReturn
 OpFunctionEnd
 "#);
+            let source=if dynamic{
+                source.replace("OpEntryPoint Fragment %20 \"main\" %21","OpEntryPoint Fragment %20 \"main\" %21 %32")
+                    .replace("OpDecorate %21 Location 0","OpDecorate %21 Location 0\nOpDecorate %32 BuiltIn FragCoord\nOpDecorate %30 ArrayStride 4")
+                    .replace("%6 = OpTypeStruct %3","%30 = OpTypeRuntimeArray %3\n%6 = OpTypeStruct %30")
+                    .replace("%8 = OpTypePointer Output %7","%8 = OpTypePointer Output %7\n%31 = OpTypePointer Input %7")
+                    .replace("%21 = OpVariable %8 Output","%33 = OpConstant %3 3\n%21 = OpVariable %8 Output\n%32 = OpVariable %31 Input")
+                    .replace("%103 = OpAccessChain %101 %102 %9",
+                        "%34 = OpLoad %7 %32\n%35 = OpCompositeExtract %5 %34 0\n%36 = OpConvertFToU %3 %35\n%37 = OpBitwiseAnd %3 %36 %33\n%103 = OpAccessChain %101 %102 %9 %37")
+            }else{source};
             module(&source,true)
         }
         let vs=module(r#"#version 450
@@ -7008,7 +7017,7 @@ void main(){
             let buffer=s.committed_create(16)?;
             let unrelated=s.committed_create(16)?;
             let target=s.image_create(4,4,28)?;
-            let staging=s.create(4)?;
+            let staging=s.create(16)?;
             let readback=s.create(64)?;
             let pointer=s.resolve_arena_pointer(buffer,0,4,4)?;
             let address=pointer.base+u64::from(pointer.offset);
@@ -7028,13 +7037,15 @@ void main(){
             let state=BindlessPipelineState{key:crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},
                 input:None,depth:None,extra:vec![],profile:Default::default()};
             let sampler=[0,0,(1<<26)|(1<<29),0];
-            let ps=fragment(address);
+            let ps=fragment(address,false);
+            let dynamic=fragment(address,true);
             let args=snapshot(s)?;
             assert_eq!(s.prove_graphics_physical_reads(&vs,&ps,&args)?,1);
             // The backing allocation is 16 bytes, but only four bytes
             // were retained by this exact draw's captured descriptor.
-            assert!(s.prove_graphics_physical_reads(&vs,&fragment(address+4),&args).is_err());
-            assert!(s.prove_graphics_physical_reads(&vs,&fragment(foreign_address),&args).is_err());
+            assert!(s.prove_graphics_physical_reads(&vs,&fragment(address+4,false),&args).is_err());
+            assert!(s.prove_graphics_physical_reads(&vs,&fragment(foreign_address,false),&args).is_err());
+            assert!(s.prove_graphics_physical_reads(&vs,&dynamic,&args).is_err());
             assert!(s.release_graphics_physical_table(table).is_err());
             drop(args);
             for (value,expected) in [(0.0f32,0u8),(1.0f32,255u8)]{
@@ -7048,6 +7059,19 @@ void main(){
                 assert_eq!(s.read(readback,0,64)?,[0,expected,0,255].repeat(16));
             }
             s.release_graphics_physical_table(table)?;
+            let (wide,_)=s.capture_graphics_root_table(&signature,5,0,&physical,
+                &BTreeMap::from([((0,0),GraphicsPhysicalSource::RawBuffer{resource:buffer,offset:0,bytes:16})]),true)?;
+            let data:Vec<_>=[0.0f32,1.0,0.0,1.0].into_iter().flat_map(f32::to_le_bytes).collect();
+            s.write(staging,0,&data)?;s.copy(staging,0,buffer,0,16)?;
+            let args=s.snapshot_graphics_arguments(&signature,&plan,&BTreeMap::from([((5,0),wide)]),
+                &BTreeMap::new(),&BTreeMap::new())?;
+            assert_eq!(s.prove_graphics_physical_reads(&vs,&dynamic,&args)?,1);
+            s.draw_prepared_graphics_modules(&vs,&dynamic,&state,args,&[],&BTreeMap::new(),sampler,
+                &[target],None,&[],None,0,3,1,0,0,None)?;
+            s.image_batch(&[[2,target,readback,0,16,0]])?;
+            assert_eq!(s.read(readback,0,64)?,[0,0,0,255,0,255,0,255].repeat(8));
+            s.release_graphics_physical_table(wide)?;
+            println!("V07 PROVEN_DYNAMIC_PHYSICAL_READ PASS draws=1 pixels=16 bounded_index=4 short_range_reject=1");
             s.placed_destroy(buffer)?;s.placed_destroy(unrelated)?;
             s.destroy(staging)?;s.destroy(readback)?;s.image_destroy(target)?;
             s.audit_memory_accounting()?;
