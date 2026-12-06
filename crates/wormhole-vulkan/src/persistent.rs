@@ -4,6 +4,8 @@
 use ash::{vk,Device,Instance};
 use ash::vk::Handle;
 use std::collections::{BTreeMap,BTreeSet,VecDeque};
+#[path="sparse_images.rs"]
+mod sparse_images;
 pub(crate) const MAX_BYTES:u64=16*1024*1024;
 const MAX_ALLOCATED:u64=64*1024*1024;
 const MIB:u64=1024*1024;
@@ -852,7 +854,7 @@ pub(crate) struct Store{
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
     host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,deferred_image_heaps:bool,independent_image_heaps:bool,
-    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
+    live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_images_enabled:bool,sparse_images:BTreeMap<u64,sparse_images::SparseImage>,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
  // Round to the nearest representable whole tick per second; never saturate.
@@ -881,7 +883,7 @@ mod timestamp_frequency_tests{
 }
 
 impl Store{
-    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,raytrace:bool,cube_array:bool,maintenance5:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
+    pub(crate) fn new(instance:&Instance,device:&Device,physical:vk::PhysicalDevice,family:u32,queue:vk::Queue,timeline:vk::Semaphore,cache:Option<vk::PipelineCache>,graphics:bool,bda:bool,translated:bool,sparse_enabled:bool,sparse_images_enabled:bool,raytrace:bool,cube_array:bool,maintenance5:bool,present_loaders:Option<crate::presentation::Loaders>)->Result<Self>{
         let raytrace=if raytrace{Some(crate::raytrace::NativeBuilder::new(instance,physical,device)?)}else{None};
         let props=unsafe{instance.get_physical_device_memory_properties(physical)};
         let physical_props=unsafe{instance.get_physical_device_properties(physical)};
@@ -966,7 +968,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -985,7 +987,7 @@ impl Store{
         Ok(())
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_images.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -1014,6 +1016,14 @@ impl Store{
                     pages=pages.checked_add(1).ok_or(Error::Backend)?;
                     charge(b.heap,PLACEMENT_ALIGN)?;
                 }
+            }
+        }
+        for img in self.sparse_images.values(){
+            add_logical(img.logical)?;
+            for page in img.pages.values(){
+                if page.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
+                pages=pages.checked_add(1).ok_or(Error::Backend)?;
+                charge(img.heap,img.block_bytes)?;
             }
         }
         for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
@@ -5937,6 +5947,10 @@ impl Drop for Store{
             for b in self.sparse.values(){
                 self.device.destroy_buffer(b.handle,None);
                 for page in b.pages.values(){if let SparsePage::Owned(memory)=page{self.device.free_memory(*memory,None);}}
+            }
+            for img in self.sparse_images.values(){
+                self.device.destroy_image(img.handle,None);
+                for page in img.pages.values(){self.device.free_memory(page.memory,None);}
             }
             for v in self.tile_views.values(){self.device.destroy_buffer(v.handle,None);}
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}

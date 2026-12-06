@@ -32,6 +32,7 @@ on:
       - v07/native-texture-transport
       - v07/native-compiler-transport
       - v07/native-compact-xg
+      - v07/native-sparse-image-backing
   workflow_dispatch:
 permissions:
   contents: read

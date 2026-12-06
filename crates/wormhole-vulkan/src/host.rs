@@ -191,7 +191,7 @@ fn validate_mvp_profile(mask:u32,get:impl Fn(&str)->Option<String>)->Result<bool
         let value=get(name);
         if (xmem&&value.as_deref()!=Some("1"))||(!xmem&&value.is_some()){return Err(format!("MVP invalid {name}").into());}
     }
-    for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_XBOX_SPARSE",
+    for name in ["WORMHOLE_NATIVE_SPARSE_BUFFERS","WORMHOLE_NATIVE_SPARSE_IMAGES","WORMHOLE_NATIVE_XBOX_SPARSE",
         "WORMHOLE_NATIVE_RESIDENCY","WORMHOLE_NATIVE_ASYNC_COPY","WORMHOLE_NATIVE_ASYNC_COMPUTE","WORMHOLE_NATIVE_ASYNC_ORDERED","WORMHOLE_NATIVE_XDAT_HELPER"]{
         if get(name).is_some(){return Err(format!("MVP incompatible {name}").into());}
     }
@@ -344,6 +344,7 @@ impl Context {
     let layer_names = [layer.as_ptr()];
     let present=persistent_cache&&std::env::var("WORMHOLE_NATIVE_PRESENT").as_deref()==Ok("1");
     let sparse=persistent_cache&&std::env::var("WORMHOLE_NATIVE_SPARSE_BUFFERS").as_deref()==Ok("1");
+    let sparse_images=persistent_cache&&std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGES").as_deref()==Ok("1");
     let mut extensions=vec![ash::ext::debug_utils::NAME.as_ptr()];
     if present{extensions.extend([ash::khr::surface::NAME.as_ptr(),ash::khr::xlib_surface::NAME.as_ptr()]);}
     let app = vk::ApplicationInfo::default()
@@ -403,10 +404,14 @@ impl Context {
         println!("adapter={name} type={:?} vendor={:04x} device={:04x} features={required:?}",
             props.device_type, props.vendor_id, props.device_id);
         let core=unsafe{instance.get_physical_device_features(physical)};
-        if sparse{
+        if sparse||sparse_images{
             let combined=unsafe{instance.get_physical_device_queue_family_properties(physical)}.iter().any(|q|q.queue_count>0&&q.queue_flags.contains(vk::QueueFlags::GRAPHICS|vk::QueueFlags::COMPUTE|vk::QueueFlags::SPARSE_BINDING));
             println!("V02L SPARSE_CAPS vendor={:04x} device={:04x} binding={} residency={} combined_queue={combined}",props.vendor_id,props.device_id,core.sparse_binding==vk::TRUE,core.sparse_residency_buffer==vk::TRUE);
-            if core.sparse_binding!=vk::TRUE||core.sparse_residency_buffer!=vk::TRUE||!combined{continue;}
+            println!("CORE SPARSE_IMAGE_CAPS image2d={} image3d={} strict={}",
+                core.sparse_residency_image2_d==vk::TRUE,core.sparse_residency_image3_d==vk::TRUE,
+                props.sparse_properties.residency_non_resident_strict==vk::TRUE);
+            if core.sparse_binding!=vk::TRUE||(sparse&&core.sparse_residency_buffer!=vk::TRUE)||
+                (sparse_images&&core.sparse_residency_image2_d!=vk::TRUE)||!combined{continue;}
         }
         if needs_mesh{
             let ext=unsafe{instance.enumerate_device_extension_properties(physical)?};
@@ -431,7 +436,7 @@ impl Context {
         let families = unsafe { instance.get_physical_device_queue_family_properties(physical) };
         if let Some(family) = families.iter().position(|q| q.queue_count > 0
             && q.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
-            && (!sparse||q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))) {
+            && (!(sparse||sparse_images)||q.queue_flags.contains(vk::QueueFlags::SPARSE_BINDING))) {
             let priority = match props.device_type {
                 vk::PhysicalDeviceType::DISCRETE_GPU => 0,
                 vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
@@ -519,8 +524,8 @@ impl Context {
         .shader_uniform_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE)
         .shader_storage_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_buffer_array_dynamic_indexing==vk::TRUE)
         .shader_storage_image_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_image_array_dynamic_indexing==vk::TRUE)
-        .texture_compression_bc(needs_bc)
-        .sparse_binding(sparse).sparse_residency_buffer(sparse);
+        .texture_compression_bc(needs_bc||(sparse_images&&available_core.texture_compression_bc==vk::TRUE))
+        .sparse_binding(sparse||sparse_images).sparse_residency_buffer(sparse).sparse_residency_image2_d(sparse_images);
     println!("V07 GRAPHICS_DESCRIPTOR_INDEXING dynamic_uniform={} dynamic_sampled={} dynamic_storage_buffer={} dynamic_storage_image={} nonuniform_uniform={} nonuniform_sampled={} nonuniform_storage_buffer={} nonuniform_storage_image={}",
         core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE,core.shader_sampled_image_array_dynamic_indexing==vk::TRUE,
         core.shader_storage_buffer_array_dynamic_indexing==vk::TRUE,core.shader_storage_image_array_dynamic_indexing==vk::TRUE,
@@ -618,7 +623,7 @@ impl Context {
             });
         }
         if errors.load(Ordering::Relaxed)!=0{return Err("validation error during context initialization".into());}
-        let mut buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
+        let mut buffers=if persistent_cache{Some(crate::persistent::Store::new(&guard.instance,&device_guard.device,physical,family,queue,semaphore,device_guard.cache,needs_graphics_translation,needs_bda,needs_translated,sparse,sparse_images,raytrace,cube_array,maintenance5,if present{Some(crate::presentation::Loaders::new(&entry,&guard.instance,&device_guard.device))}else{None}).map_err(|e|format!("persistent buffer initialization: {e:?}"))?)}else{None};
         if physical_copy_lane||test_copy_lane{
             let copy_queue=if physical_copy_lane{unsafe{device_guard.device.get_device_queue(family,1)}}else{queue};
             buffers.as_mut().ok_or("copy lane needs persistent store")?.enable_copy_lane(copy_queue)
