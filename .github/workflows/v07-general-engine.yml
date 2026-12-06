@@ -43,6 +43,7 @@ on:
       - v07/native-sparse-image-pools
       - v07/native-sparse-binding-batches
       - v07/native-sparse-async-bindings
+      - v07/native-sparse-transfer-batches
   workflow_dispatch:
 permissions:
   contents: read

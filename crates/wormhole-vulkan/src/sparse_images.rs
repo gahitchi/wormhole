@@ -5,6 +5,15 @@ use super::*;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) struct Tile { pub mip:u32,pub layer:u32,pub x:u32,pub y:u32 }
+#[derive(Clone,Copy,Debug)]
+pub(super) struct SparseTransfer{
+    pub image:u64,pub tile:Tile,pub staging:u64,pub offset:u64,pub upload:bool,
+}
+struct SparseTransferPlan{
+    image:vk::Image,buffer:vk::Buffer,range:vk::ImageSubresourceRange,
+    region:vk::BufferImageCopy,old:bool,upload:bool,
+}
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) enum SparseBinding {
     Tile{image:u64,tile:Tile},
@@ -983,6 +992,93 @@ impl Store {
         self.sparse_image_transfer_raw(id,k,staging,at,upload)?;
         self.touch_sparse_tile(id,k);Ok(())
     }
+    // Batch transfer planning is side-effect-free. Shadow initialization
+    // and layout state allow upload/readback of the same tile in one batch
+    // without treating other tiles in its subresource as initialized.
+    pub(super) fn sparse_transfer_batch_async(&mut self,items:&[SparseTransfer])->Result<u64>{
+        use crate::hazards::Access;
+        if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
+        let mut native=Vec::new();native.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
+        let mut accesses=Vec::new();accesses.try_reserve_exact(items.len()*2).map_err(|_|Error::Limit)?;
+        let mut initialized=BTreeSet::new();
+        let mut layouts=BTreeSet::new();
+        for &SparseTransfer{image:id,tile:k,staging,offset:at,upload} in items{
+            if self.sparse_staging==Some(staging)||!self.direct_host_buffer(staging)||
+                self.managed.contains_key(&staging)||self.residency_refs.contains_key(&staging)||
+                self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
+            let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+            let in_tail=k.mip>=img.geometry.tail;
+            let (offset,extent,bytes,defined,physical)=if in_tail{
+                let (offset,extent,bytes)=img.geometry.tail_mip(k)?;
+                let (group,_,_)=img.tail.ok_or(Error::Invalid)?.range(k.layer,img.geometry.layers)?;
+                if img.tail_snapshots.contains_key(&group){return Err(Error::Invalid);}
+                let backing=img.tails.get(&group).ok_or(Error::Invalid)?;
+                (offset,extent,bytes,img.tail_initialized.contains(&(k.mip,k.layer)),
+                    Access::new(backing.memory.as_raw(),0,backing.bytes,upload).ok_or(Error::Backend)?)
+            }else{
+                let (offset,extent,bytes)=img.geometry.tile(k)?;
+                if img.snapshots.contains_key(&k){return Err(Error::Invalid);}
+                let page=img.pages.get(&k).ok_or(Error::Invalid)?;
+                (offset,extent,bytes,page.initialized,
+                    Access::new(page.memory.as_raw(),page.offset,img.block_bytes,upload).ok_or(Error::Backend)?)
+            };
+            if !upload&&!defined&&!initialized.contains(&(id,k)){return Err(Error::Invalid);}
+            if at%u64::from(img.geometry.element.max(4))!=0{return Err(Error::Invalid);}
+            let buffer=self.range(staging,at,bytes)?;
+            buffer.mapping()?;
+            accesses.push(Access::new(buffer.memory.as_raw(),at,bytes,!upload).ok_or(Error::Invalid)?);
+            accesses.push(physical);
+            let sub=(id,k.mip,k.layer);
+            let old=img.layouts.contains(&(k.mip,k.layer))||layouts.contains(&sub);
+            layouts.insert(sub);
+            if upload{initialized.insert((id,k));}
+            native.push(SparseTransferPlan{image:img.handle,buffer:buffer.handle,old,upload,
+                range:vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(k.mip).level_count(1).base_array_layer(k.layer).layer_count(1),
+                region:vk::BufferImageCopy::default().buffer_offset(at).image_subresource(vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(k.mip).base_array_layer(k.layer).layer_count(1))
+                    .image_offset(offset).image_extent(extent)});
+        }
+        self.pending_access.reserve().map_err(|_|Error::Limit)?;
+        let ticket=self.enqueue(|d,cb|unsafe{
+            // The global transfer dependency also orders overlapping
+            // staging ranges and shared opaque-tail storage in a batch.
+            let all=vk::PipelineStageFlags2::ALL_COMMANDS;
+            let rw=vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE;
+            for op in &native{
+                let image_barriers=[vk::ImageMemoryBarrier2::default().image(op.image).subresource_range(op.range)
+                    .old_layout(if op.old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED}).new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(all).src_access_mask(if op.old{rw}else{vk::AccessFlags2::NONE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                let memory=[vk::MemoryBarrier2::default().src_stage_mask(all).src_access_mask(rw)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&memory).image_memory_barriers(&image_barriers));
+                if op.upload{d.cmd_copy_buffer_to_image(cb,op.buffer,op.image,vk::ImageLayout::GENERAL,&[op.region]);}
+                else{d.cmd_copy_image_to_buffer(cb,op.image,vk::ImageLayout::GENERAL,op.buffer,&[op.region]);}
+            }
+        }).map_err(|_|Error::Backend)?;
+        self.record_async_access(ticket,Some(accesses));
+        // These are ordered-queue logical states, not host-completion
+        // evidence. Future GPU submissions depend on this exact ticket.
+        for (id,mip,layer) in layouts{
+            self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.layouts.insert((mip,layer));
+        }
+        for (id,k) in initialized{
+            let img=self.sparse_images.get_mut(&id).ok_or(Error::Backend)?;
+            if k.mip>=img.geometry.tail{img.tail_initialized.insert((k.mip,k.layer));}
+            else{img.pages.get_mut(&k).ok_or(Error::Backend)?.initialized=true;}
+        }
+        for op in items{self.touch_sparse_tile(op.image,op.tile);}
+        println!("CORE SPARSE_TRANSFER_BATCH ticket={ticket} operations={} uploads={}",items.len(),items.iter().filter(|op|op.upload).count());
+        Ok(ticket)
+    }
+    pub(super) fn sparse_transfer_batch(&mut self,items:&[SparseTransfer])->Result<u64>{
+        let ticket=self.sparse_transfer_batch_async(items)?;
+        self.wait_ticket(ticket).map_err(|_|Error::Backend)?;Ok(ticket)
+    }
     fn sparse_image_transfer_raw(&mut self,id:u64,k:Tile,staging:u64,at:u64,upload:bool)->Result<()>{
         self.drain()?;
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
@@ -1541,6 +1637,53 @@ mod tests{
             assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("CORE SPARSE_ASYNC_BIND PASS queued=3 deferred=2 no_early_reuse=1 readback=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires physical sparse image support and pooled backing"]
+    fn native_sparse_transfer_batches_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            assert!(s.sparse_image_pool_enabled);
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            let id=s.sparse_image_create(512,512,1,10,vk::Format::R8G8B8A8_UNORM)?;
+            let a=Tile{mip:0,layer:0,x:0,y:0};let b=Tile{x:1,..a};let c=Tile{x:2,..a};
+            let g=s.sparse_images[&id].geometry;
+            let tail=Tile{mip:g.mips-1,layer:0,x:0,y:0};
+            let block=s.sparse_images[&id].block_bytes;
+            let (_,_,tail_bytes)=g.tail_mip(tail)?;
+            let staging=s.create(block*8)?;
+            let op=|tile,offset,upload|SparseTransfer{image:id,tile,staging,offset,upload};
+            s.write(staging,0,&vec![0x11;block as usize])?;
+            s.write(staging,block,&vec![0x77;block as usize])?;
+            s.write(staging,2*block,&vec![0x93;tail_bytes as usize])?;
+            let first=s.sparse_image_set_batch_async(&[
+                (SparseBinding::Tile{image:id,tile:a},true),(SparseBinding::Tile{image:id,tile:b},true),
+                (SparseBinding::Tile{image:id,tile:c},true),(SparseBinding::Tail{image:id,layer:0},true)])?;
+            let prior=s.progress.pending;
+            assert!(s.sparse_transfer_batch_async(&[op(a,0,true),op(c,3*block,false)]).is_err());
+            assert!(s.sparse_transfer_batch_async(&[op(a,0,true),op(b,8*block,true)]).is_err());
+            assert_eq!(s.progress.pending,prior);
+            assert!(!s.sparse_images[&id].pages[&a].initialized);
+            let second=s.sparse_transfer_batch_async(&[
+                op(a,0,true),op(b,block,true),op(tail,2*block,true),
+                op(a,3*block,false),op(b,4*block,false),op(tail,5*block,false)])?;
+            assert_eq!(second,first+1);assert_eq!(s.progress.pending,Some(second));
+            s.write_coherent(staging,6*block,&[0x4c;32])?;
+            assert_eq!(s.progress.pending,Some(second)); // disjoint CPU range
+            assert_eq!(s.read_coherent(staging,3*block,block as usize)?,vec![0x11;block as usize]);
+            assert_eq!(s.read_coherent(staging,4*block,block as usize)?,vec![0x77;block as usize]);
+            assert_eq!(s.read_coherent(staging,5*block,tail_bytes as usize)?,vec![0x93;tail_bytes as usize]);
+            assert!(s.progress.completed.is_some_and(|t|t>=second));
+            assert!(!s.sparse_images[&id].pages[&c].initialized);
+            let third=s.sparse_transfer_batch_async(&[op(a,0,true)])?;
+            s.retire_buffer(staging)?;
+            assert!(!s.live.contains_key(&staging));
+            s.wait_ticket(third)?;
+            assert!(s.retired_buffers.is_empty());
+            s.sparse_image_destroy(id)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("CORE SPARSE_TRANSFER_BATCH PASS uploads=3 readbacks=3 ticket_chain=1 preflight=2 host_independent=1 staging_retire=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

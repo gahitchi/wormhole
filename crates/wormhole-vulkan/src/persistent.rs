@@ -6035,6 +6035,11 @@ impl Store{
         if self.heaps.contains_key(&id){return Err(Error::Invalid);}
         if let Some(bytes)=self.evicted.remove(&id){self.logical-=bytes.len() as u64;self.evicted_bytes-=bytes.len() as u64;self.residency_refs.remove(&id);self.managed.remove(&id);return Ok(());}
         let slot=self.live.get(&id).ok_or(Error::Invalid)?.arena_slot;
+        if self.direct_host_buffer(id){
+            let b=self.live.get(&id).ok_or(Error::Invalid)?;
+            let access=crate::hazards::Access::new(b.memory.as_raw(),0,b.size,true).ok_or(Error::Backend)?;
+            if let Some(ticket)=self.pending_access.conflict(access){self.wait_through(ticket)?;}
+        }
         if let Some(slot)=slot{
             self.drain()?;
             let done=self.completed_timeline()?;

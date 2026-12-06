@@ -224,3 +224,25 @@ The regression chains bind, unbind and rebind tickets, checks no premature slot
 reuse, tail retirement, readback and final reclamation. This does not yet make
 content-restoring uploads or descriptor consumption fully asynchronous, and
 no guest-facing reserved image RPC is added by this change.
+
+## Asynchronous sparse transfer batches
+
+The host-internal transfer path supports up to 4096 ordinary-tile and opaque
+mip transfers in a single command submission. Whole-batch validation uses
+shadow initialization and layout state; uploads earlier in a batch may be read
+later in that batch without marking unrelated tiles initialized. Physical access
+tracking covers exact staging ranges, pooled page offsets and complete opaque
+tail bindings. Queue timeline dependencies order transfers after pending binds.
+Host access must use the existing coherent read/write entry points or wait for
+the transfer ticket. Direct staging destruction waits on tracked conflicts;
+normal deferred retirement retains backing until completion. Existing synchronous
+transfers and content-preserving restoration remain unchanged for comparison.
+
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_transfer_batches_vulkan -- --ignored --nocapture
+```
+
+The physical control chains mapping and upload/readback without an intermediate
+wait, verifies a disjoint coherent CPU write remains independent, validates
+rejection of partially invalid batches, checks byte-exact results and staging
+retirement. Snapshot restoration and guest RPC wiring remain separate work.
