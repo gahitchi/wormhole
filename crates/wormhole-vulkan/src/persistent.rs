@@ -845,7 +845,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
-    host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,
+    host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,deferred_image_heaps:bool,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -913,6 +913,12 @@ impl Store{
             Ok(s)=>s.parse::<u64>().ok().filter(|n|*n<=512).ok_or(Error::Invalid)?*MIB,
             Err(std::env::VarError::NotPresent)=>16*MIB,Err(_)=>return Err(Error::Invalid),
         };
+        let deferred_image_heaps=match std::env::var("WORMHOLE_NATIVE_DEFER_IMAGE_HEAPS"){
+            Ok(s) if s=="1"=>true,
+            Ok(s) if s=="0"=>false,
+            Err(std::env::VarError::NotPresent)=>false,
+            _=>return Err(Error::Invalid),
+        };
         let shared_device_memory=matches!(physical_props.device_type,
             vk::PhysicalDeviceType::INTEGRATED_GPU|vk::PhysicalDeviceType::CPU);
         if runtime.is_some(){println!("CORE HOST_PRESSURE reserve={} snapshot_limit={snapshot_limit} shared_device_memory={shared_device_memory}",host_reserve.unwrap_or(0));}
@@ -944,7 +950,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -995,7 +1001,11 @@ impl Store{
             }
         }
         for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
-        for p in self.image_heaps.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
+        for p in self.image_heaps.values(){
+            add_logical(p.bytes)?;
+            if p.memory!=vk::DeviceMemory::null(){charge(p.heap,p.bytes)?;}
+            else if !p.ranges.is_empty(){return Err(Error::Backend);}
+        }
         for img in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){
             if img.placement.is_none(){
                 add_logical(img.logical)?;
@@ -3283,28 +3293,46 @@ impl Store{
         println!("V07 IMAGE_REQUIREMENTS width={width} height={height} format={dxgi} bytes={bytes} alignment={alignment} dedicated={dedicated} usage=0x{:x}",info.usage.as_raw());
         Ok((bytes,alignment))
     }
+    fn admit_image_slots(&mut self,logical:u64)->Result<()>{
+        loop{
+            if self.logical.checked_add(logical).ok_or(Error::Limit)?<=self.logical_limit&&
+                slots_fit(self.allocation_slots(),1,self.max_count){return Ok(());}
+            if !self.reclaim_one()?{return Err(Error::Limit);}
+        }
+    }
     pub(crate) fn image_heap_create(&mut self,bytes:u64)->Result<u64>{
         if bytes==0||bytes%PLACEMENT_ALIGN!=0{return Err(Error::Invalid);}
-        if bytes>self.resource_limit||self.logical.checked_add(bytes).ok_or(Error::Limit)?>self.logical_limit||self.allocation_slots()>=self.max_count{return Err(Error::Limit);}
+        if bytes>self.resource_limit{return Err(Error::Limit);}
+        self.admit_image_slots(bytes)?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         // Separate optimal-image-only heap: never mix linear buffer and
         // optimal image bindings or assume bufferImageGranularity is zero.
         let local=|i:u32|self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL);
         let ty=(0..self.props.memory_type_count).find(|&i|local(i)&&!self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::HOST_VISIBLE))
             .or_else(||(0..self.props.memory_type_count).find(|&i|local(i))).ok_or(Error::Backend)?;
-        let heap=self.admit_allocation(bytes,ty)?;
-        let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
+        let heap=heap_for_type(&self.props,ty);
+        let memory=if self.deferred_image_heaps{
+            vk::DeviceMemory::null()
+        }else{
+            self.admit_allocation(bytes,ty)?;
+            let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
+            self.allocated+=bytes;self.heap_usage[heap]+=bytes;memory
+        };
         self.image_heaps.insert(id,ImageHeap{memory,ty,heap,bytes,open:true,ranges:BTreeMap::new()});
-        self.next=next;self.logical+=bytes;self.allocated+=bytes;self.heap_usage[heap]+=bytes;
+        self.next=next;self.logical+=bytes;
         println!("V02M IMAGE_HEAP_CREATE id={id} bytes={bytes}");
+        if memory==vk::DeviceMemory::null(){println!("CORE IMAGE_HEAP_DEFERRED id={id} bytes={bytes}");}
         Ok(id)
     }
     fn release_image_heap_if_unused(&mut self,id:u64)->Result<()>{
         let p=self.image_heaps.get(&id).ok_or(Error::Backend)?;
         if !p.open&&p.ranges.is_empty(){
             let p=self.image_heaps.remove(&id).ok_or(Error::Backend)?;
-            unsafe{self.device.free_memory(p.memory,None);}
-            self.logical-=p.bytes;self.allocated-=p.bytes;self.heap_usage[p.heap]-=p.bytes;
+            if p.memory!=vk::DeviceMemory::null(){
+                unsafe{self.device.free_memory(p.memory,None);}
+                self.allocated-=p.bytes;self.heap_usage[p.heap]-=p.bytes;
+            }
+            self.logical-=p.bytes;
             println!("V02M IMAGE_HEAP_FREE id={id} bytes={}",p.bytes);
         }
         Ok(())
@@ -3386,8 +3414,8 @@ impl Store{
         let packed_storage=dxgi==86&&info.format==vk::Format::R16_UINT;
         let format=if packed_storage{vk::Format::A1R5G5B5_UNORM_PACK16}else{info.format};
         let logical=(0..dimension.mips()).map(|m|u64::from((width>>m).max(1))*u64::from(if dimension.is_mip_plane(){(height>>m).max(1)}else{height})*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
-        if logical>self.resource_limit||self.allocation_slots()>=self.max_count||
-            (place.is_none()&&self.logical.checked_add(logical).ok_or(Error::Limit)?>self.logical_limit){return Err(Error::Limit);}
+        if logical>self.resource_limit{return Err(Error::Limit);}
+        self.admit_image_slots(if place.is_none(){logical}else{0})?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
         let d=self.device.clone();
         let handle=self.create_image_checked(&info)?;
@@ -3404,7 +3432,17 @@ impl Store{
                 let end=offset.checked_add(size).ok_or(Error::Invalid)?;
                 if dedicated||offset%align!=0||end>p.bytes||req.memory_type_bits&(1<<p.ty)==0||
                     placement_conflicts(&p.ranges,offset,end){return Err(Error::Invalid);}
-                memory=p.memory;(0,p.heap,Some((pool,offset,size)),offset)
+                let (previous,ty,heap,bytes)=(p.memory,p.ty,p.heap,p.bytes);
+                memory=if previous==vk::DeviceMemory::null(){
+                    // The heap has never backed a resource. Allocate its full
+                    // extent privately; publish only after bind and view succeed.
+                    self.admit_allocation(bytes,ty)?;
+                    let allocated=unsafe{d.allocate_memory(&vk::MemoryAllocateInfo::default()
+                        .allocation_size(bytes).memory_type_index(ty),None)?};
+                    owns_memory=true;
+                    allocated
+                }else{previous};
+                (0,heap,Some((pool,offset,size)),offset)
             }else{
                 let ty=(0..self.props.memory_type_count).find(|&i|req.memory_type_bits&(1<<i)!=0&&self.props.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).ok_or(Error::Backend)?;
                 let heap=self.admit_allocation(req.size,ty)?;
@@ -3428,6 +3466,12 @@ impl Store{
             // creation succeed. Earlier failures leave the index untouched.
             let p=self.image_heaps.get_mut(&pool).expect("validated image heap retained");
             debug_assert!(!placement_conflicts(&p.ranges,offset,offset+size));
+            if p.memory==vk::DeviceMemory::null(){
+                debug_assert!(owns_memory);
+                p.memory=memory;
+                self.allocated+=p.bytes;self.heap_usage[p.heap]+=p.bytes;
+                println!("CORE IMAGE_HEAP_MATERIALIZED id={pool} bytes={}",p.bytes);
+            }
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
@@ -5753,7 +5797,7 @@ impl Drop for Store{
             self.device.destroy_command_pool(self.pool,None);
             self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.pending_graphics_heap.take();self.prepared_graphics_variants.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.placement.is_none(){self.device.free_memory(i.memory,None);}}
-            for h in self.image_heaps.values(){self.device.free_memory(h.memory,None);}
+            for h in self.image_heaps.values(){if h.memory!=vk::DeviceMemory::null(){self.device.free_memory(h.memory,None);}}
             for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
             for b in self.live.values().filter(|b|b.arena_slot.is_none()){b.free_owned(&self.device);}
             for (_,b) in &self.retired_buffers{b.free_owned(&self.device);}
@@ -6711,6 +6755,51 @@ mod core_managed_residency_tests{
         }).unwrap();
         context.close().unwrap();
         println!("CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536");
+    }
+}
+
+#[cfg(test)]
+mod deferred_image_heap_controls{
+    use super::*;
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn deferred_image_heap_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            s.deferred_image_heaps=true;
+            let (bytes,align)=s.image_requirements_with_usage(16,16,28,None)?;
+            assert_eq!(align,PLACEMENT_ALIGN);
+            let before=(s.logical,s.allocated);
+            let unused=s.image_heap_create(bytes)?;
+            assert_eq!(s.allocated,before.1);
+            s.audit_memory_accounting()?;
+            s.image_heap_destroy(unused)?;
+            assert_eq!((s.logical,s.allocated),before);
+            let heap=s.image_heap_create(bytes)?;
+            assert!(s.image_heaps[&heap].memory==vk::DeviceMemory::null());
+            assert!(matches!(s.image_placed_create(heap,align,16,16,28),Err(Error::Invalid)));
+            let limit=s.allocation_limit;
+            s.allocation_limit=s.allocated;
+            assert!(matches!(s.image_placed_create(heap,0,16,16,28),Err(Error::Limit)));
+            assert_eq!(s.allocated,before.1);
+            assert!(s.image_heaps[&heap].ranges.is_empty());
+            assert!(s.image_heaps[&heap].memory==vk::DeviceMemory::null());
+            s.audit_memory_accounting()?;
+            s.allocation_limit=limit;
+            let image=s.image_placed_create(heap,0,16,16,28)?;
+            assert_eq!(s.allocated,before.1+bytes);
+            s.audit_memory_accounting()?;
+            s.image_destroy(image)?;
+            assert_eq!(s.allocated,before.1+bytes);
+            let image=s.image_placed_create(heap,0,16,16,28)?;
+            s.image_heap_destroy(heap)?;
+            assert_eq!(s.allocated,before.1+bytes);
+            s.image_destroy(image)?;
+            assert_eq!((s.logical,s.allocated),before);
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE DEFERRED_IMAGE_HEAP PASS unused=1 rollback=1 retained=1 cleanup=1");
     }
 }
 

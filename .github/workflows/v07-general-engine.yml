@@ -218,6 +218,8 @@ jobs:
           grep -Fx "CORE COPY_JOIN PASS split_batches=2 dependent_fallback=1 verified_bytes=1310720" /tmp/wh-core-copy-join.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_managed_residency_vulkan -- --ignored --nocapture | tee /tmp/wh-core-managed.log
           grep -Fx "CORE MANAGED_RESIDENCY PASS evictions=2 restores=2 pending_protected=1 bytes=65536" /tmp/wh-core-managed.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib deferred_image_heap_vulkan -- --ignored --nocapture | tee /tmp/wh-deferred-image-heap.log
+          grep -Fx "CORE DEFERRED_IMAGE_HEAP PASS unused=1 rollback=1 retained=1 cleanup=1" /tmp/wh-deferred-image-heap.log
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan --guest-input-layout /tmp/wh-build/named-input.bin | tee /tmp/wh-general-raster.log
           grep -Fx "P1 ZERO_ATTRIBUTE_INDEXED PASS draws=1 pixels=64 negatives=2" /tmp/wh-general-raster.log
           grep -Fx "V07 VOLATILE_GRAPHICS_TABLE_RPC PASS draws=2 pixels=128 missing_rejected=1" /tmp/wh-general-raster.log
