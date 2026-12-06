@@ -74,8 +74,11 @@ def graphics_package(parts, modules, *, split=False):
     vm, fm = modules
     vi, fi = stage_info(vm), stage_info(fm)
     require(vi["model"] == 0 and fi["model"] == 4, "graphics stage mismatch")
-    require(bool(vi["push"] or fi["push"]) == split,
-            "split_argument_abi_required" if not split else "ordinary_argument_abi_required")
+    # The translated module identity does not depend on the caller's
+    # execution route. None is cache construction/validation only.
+    if split is not None:
+        require(bool(vi["push"] or fi["push"]) == split,
+                "split_argument_abi_required" if not split else "ordinary_argument_abi_required")
     try:
         wire = semantic_map(vs, vm)
     except RuntimeError:
@@ -135,8 +138,8 @@ def cache_identity(parts, split, inputs):
     versions = {}
     for tool in ("spirv-val", "spirv-as", "llvm-mc"):
         versions[tool] = subprocess.check_output([tool, "--version"],timeout=10).decode("utf-8")
-    config = dict(schema=1, pin=PIN, tree=TREE, translator=TRANSLATOR,
-                  split=split, parts=[sha(p) for p in parts],
+    config = dict(schema=2, pin=PIN, tree=TREE, translator=TRANSLATOR,
+                  parts=[sha(p) for p in parts],
                   python=sys.version, scripts=scripts, tools=versions,
                   xdat=[sha(bounded(p,128*MAX)) for p in (helper,receipt) if p is not None])
     return sha(json.dumps(config,sort_keys=True,separators=(",",":")).encode())
@@ -231,7 +234,7 @@ def cached_compile(parts, *, split=False, inputs=None):
     inputs = inputs if inputs is not None else compiler_inputs()
     root = Path(configured)
     cache_directory(root,create=True)
-    key=cache_identity(parts,split,inputs)
+    key=cache_identity(parts,None,inputs)
     path=root/(key+".whpso")
     # Serialize writers and capacity accounting; the process supervisor
     # bounds total wait. No partial entries are visible to readers.
@@ -249,12 +252,15 @@ def cached_compile(parts, *, split=False, inputs=None):
                 result=validate_cached(private_file(seed_path),parts,split)
                 print("V07 GRAPHICS_JIT_CACHE HIT readonly_seed=1",file=sys.stderr)
                 return result
-        package=compile_exact(parts,split=split,inputs=inputs)
+        # Save a qualified translation even if the caller requested the
+        # wrong execution ABI. A later split/ordinary request reuses the
+        # exact package, but only the correct route receives output.
+        package=compile_exact(parts,split=None,inputs=inputs)
         raw=sha(package).encode("ascii")+package
-        require(validate_cached(raw,parts,split)==package,"fresh cache validation")
+        require(validate_cached(raw,parts,None)==package,"fresh cache validation")
         stored=store_cache(root,path,raw)
         print(f"V07 GRAPHICS_JIT_CACHE MISS stored={int(stored)}",file=sys.stderr)
-        return package
+        return validate_cached(raw,parts,split)
 
 def self_test():
     from unittest.mock import patch
@@ -336,6 +342,23 @@ def self_test():
             with patch(__name__+".CACHE_BYTES",1),patch(__name__+".compile_exact",return_value=package):
                 assert cached_compile(parts,inputs=(None,None,None))==package
                 assert not entry.exists()
+    with tempfile.TemporaryDirectory() as tmp:
+        with patch.dict(os.environ,{"WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE":str(Path(tmp)/"routes")}), \
+             patch(__name__+".cache_identity",return_value="b"*64), \
+             patch(__name__+".stage_info",side_effect=lambda m:{"model":0 if m==modules[0] else 4,"push":m==modules[0]}), \
+             patch(__name__+".semantic_map",return_value=struct.pack("<I",0)):
+            package=graphics_package(parts,modules,split=None)
+            with patch(__name__+".compile_exact",return_value=package) as compiler:
+                try:cached_compile(parts,split=False,inputs=(None,None,None))
+                except RuntimeError as e:assert str(e)=="split_argument_abi_required"
+                else:raise AssertionError("ordinary route received split package")
+                assert cached_compile(parts,split=True,inputs=(None,None,None))==package
+                assert compiler.call_count==1
+                assert compiler.call_args.kwargs["split"] is None
+            try:cached_compile(parts,split=False,inputs=(None,None,None))
+            except RuntimeError as e:assert str(e)=="split_argument_abi_required"
+            else:raise AssertionError("cached wrong route admitted")
+    print("V07 GRAPHICS_JIT SHARED_ROUTE_CACHE PASS translate=1 wrong_route_reject=2 exact_reuse=1")
     print("V07 GRAPHICS_JIT SELF_TEST PASS malformed=5 incompatible=3 unproven=1 ordinary=1 split=1 cache_hit=1 cache_negatives=2 capacity=1 synthetic_only=1")
 
 def main():

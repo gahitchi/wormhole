@@ -379,21 +379,29 @@ static void input_snapshot_release(InputSnapshot *s){
     for(UINT i=0;i<s->extra_count;i++)release(&s->extra[i]->obj);
     input_state_clear(&s->bindings);free(s);
 }
-static void clear_list(List *l){
+/* Reset bindings without destroying commands already recorded against
+ * retained snapshots. Shared by ClearState and full list recycling. */
+static void clear_list_bindings(List *l){
     input_state_clear(&l->input);memset(l->graphics_tables,0,sizeof(l->graphics_tables));
     if(l->depth_target)release(&l->depth_target->obj);l->depth_target=NULL;l->stencil_ref=0;
     for(UINT i=0;i<l->extra_count;i++){release(&l->extra_targets[i]->obj);l->extra_targets[i]=NULL;}l->extra_count=0;
+    for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
+    if(l->root)release(&l->root->obj);if(l->pipeline)release(&l->pipeline->obj);if(l->target)release(&l->target->obj);
+    if(l->compute_root)release(&l->compute_root->obj);l->compute_root=NULL;
+    if(l->uav)release(&l->uav->obj);l->uav=NULL;l->uav_offset=0;
+    clear_args(&l->args);clear_graphics_args(&l->graphics);
+    l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
+    memset(l->constants,0,sizeof(l->constants));
+    memset(&l->viewport,0,sizeof(l->viewport));memset(&l->scissor,0,sizeof(l->scissor));
+}
+static void clear_list(List *l){
+    clear_list_bindings(l);
     if(l->wait64_resource)release(&l->wait64_resource->obj);
     l->wait64_resource=NULL;l->wait64_offset=0;l->wait64_reference=0;l->wait64_position=0;
-    for(unsigned i=0;i<2;i++){if(l->bound_heaps[i])release(&l->bound_heaps[i]->obj);l->bound_heaps[i]=NULL;}
     for(unsigned i=0;i<l->count;i++){release(&l->copies[i].src->obj);release(&l->copies[i].dst->obj);}
     l->count=0;
     for(unsigned i=0;i<l->image_count;i++){input_snapshot_release(l->images[i].input);release(&l->images[i].image->obj);if(l->images[i].buffer)release(&l->images[i].buffer->obj);if(l->images[i].pipeline)release(&l->images[i].pipeline->obj);clear_graphics_args(&l->images[i].graphics);}
     l->image_count=0;
-    if(l->root)release(&l->root->obj);if(l->pipeline)release(&l->pipeline->obj);if(l->target)release(&l->target->obj);
-    if(l->compute_root)release(&l->compute_root->obj);l->compute_root=NULL;
-    if(l->uav)release(&l->uav->obj);l->uav=NULL;
-    clear_args(&l->args);
     for(unsigned i=0;i<l->dispatch_count;i++){typed_release(l->dispatches[i].typed);release(&l->dispatches[i].pipeline->obj);if(l->dispatches[i].uav)release(&l->dispatches[i].uav->obj);clear_args(&l->dispatches[i].args);}
     for(unsigned i=0;i<l->timestamp_count;i++){
         TimestampOp *op=&l->timestamps[i];if(op->heap)release(&op->heap->obj);
@@ -403,8 +411,6 @@ static void clear_list(List *l){
     if(l->timestamp_page)release(&l->timestamp_page->obj);
     l->timestamp_page=NULL;l->timestamp_next=0;
     l->dispatch_count=0;l->ordered_count=0;l->barrier_count=0;
-    clear_graphics_args(&l->graphics);
-    l->root=NULL;l->pipeline=NULL;l->target=NULL;l->mask=0;l->topology=0;l->has_viewport=l->has_scissor=0;
 }
 static void init_obj(Obj *o,Slot *vt,unsigned kind,Device *parent){
     o->vt=vt;o->refs=1;o->kind=kind;o->parent=parent;
@@ -3103,6 +3109,18 @@ static void WINAPI bind_graphics_table(List *l,UINT index,D3D12_GPU_DESCRIPTOR_H
         (handle.ptr-base)/WH_DESCRIPTOR_STRIDE<h->desc.NumDescriptors;
     if(!valid){l->error=E_INVALIDARG;return;}
     l->graphics_tables[index]=handle.ptr;
+}
+static void WINAPI clear_command_state(List *l,Pipeline *p){
+    int compute=l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if(!state_recording(l,compute))return;
+    if(p&&(!child(&p->obj,l->obj.parent,PIPELINE)||(compute&&!p->compute))){
+        l->error=E_INVALIDARG;return;
+    }
+    /* Retain before clearing: the initial pipeline can also be the
+       currently bound pipeline with no other surviving reference. */
+    if(p)addref(&p->obj);
+    clear_list_bindings(l);
+    l->pipeline=p;
 }
 static void WINAPI bind_pipeline(List *l,Pipeline *p){
     if(!child(p?&p->obj:NULL,l->obj.parent,PIPELINE)){l->error=E_INVALIDARG;return;}
@@ -6642,6 +6660,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     /* Reviewed DEVICE11 signatures are identical to the already qualified
        normalized command entry points. Preserve the existing admission and
        resource ownership checks; do not create a second recording path. */
+    SLOT(retail_list6_vt,11,clear_command_state);
     SLOT(retail_list6_vt,13,WhNativeInputDrawIndexed);
     SLOT(retail_list6_vt,24,WhNativeStencilRef);
     SLOT(retail_list6_vt,47,input_index);
@@ -6683,6 +6702,10 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_device_vt,27,retail_committed);
     SLOT(retail_device_vt,28,create_memory_heap);
     SLOT(retail_device_vt,29,create_placed);
+    SLOT(retail_device_vt,30,create_reserved);
+    SLOT(retail_device_vt,34,make_resident);
+    SLOT(retail_device_vt,35,evict);
+    SLOT(retail_device_vt,42,resource_tiling);
     SLOT(retail_device_vt,44,retail_place_state);
     SLOT(retail_device_vt,57,retail_deserialize_graphics_x);
     SLOT(retail_device_vt,60,retail_graphics_slot60);
