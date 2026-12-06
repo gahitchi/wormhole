@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 #include "rpc-client.h"
+#include "rpc-timeout.h"
 #include <stdlib.h>
 #include <string.h>
 #define MAX_BYTES (16u*1024u*1024u)
@@ -71,7 +72,7 @@ int wh_rpc_connect(WhRpc *rpc){
     InitializeCriticalSection(&rpc->lock);rpc->ready=1;
     rpc->socket=socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     if(rpc->socket==INVALID_SOCKET)goto fail;
-    DWORD timeout=30000;
+    DWORD timeout=WH_RPC_NORMAL_TIMEOUT_MS;
     int no_delay=1;
     if(setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))||
        setsockopt(rpc->socket,SOL_SOCKET,SO_SNDTIMEO,(const char *)&timeout,sizeof(timeout))||
@@ -137,10 +138,16 @@ static int32_t call_mode(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *
         if(rpc->arena&&op==12&&n==20&&out_n&&wh_get32((const uint8_t *)body+16)==out_n){
             op=31;shared_read=1;
         }
-        // On-demand compilation is synchronous; only the pipeline-create
-        // reply may use the longer deadline. Other RPCs retain 30 seconds.
-        int compiler_wait=op==35&&getenv("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT")!=NULL;
-        DWORD timeout=300000;
+        // A compiler-bearing request may include admission waits as well
+        // as translation and validation. Do not poison a healthy channel
+        // just because ordinary RPC inactivity bounds are shorter.
+        const char *normalize=getenv("WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE");
+        DWORD timeout=wh_rpc_response_timeout(op,
+            getenv("WORMHOLE_NATIVE_COMPUTE_JIT_SCRIPT")!=NULL,
+            getenv("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT")!=NULL,
+            getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT")!=NULL,
+            normalize&&!strcmp(normalize,"1"));
+        int compiler_wait=timeout!=WH_RPC_NORMAL_TIMEOUT_MS;
         if(compiler_wait&&setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){
             closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;LeaveCriticalSection(&rpc->lock);return -3;
         }
@@ -149,7 +156,7 @@ static int32_t call_mode(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *
             status=receive_mode(rpc,shared_read?NULL:out,shared_read?0:out_n,private_output);
             if(!status&&shared_read){MemoryBarrier();memcpy(out,rpc->arena,out_n);}
         }else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
-        if(compiler_wait&&rpc->socket!=INVALID_SOCKET){timeout=30000;if(setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;status=-3;}}
+        if(compiler_wait&&rpc->socket!=INVALID_SOCKET){timeout=WH_RPC_NORMAL_TIMEOUT_MS;if(setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;status=-3;}}
     }
     LeaveCriticalSection(&rpc->lock);return status;
 }

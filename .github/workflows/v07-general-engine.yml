@@ -30,6 +30,7 @@ on:
       - v07/general-native-bgra-candidate
       - v07/native-compiler-memory-admission
       - v07/native-texture-transport
+      - v07/native-compiler-transport
   workflow_dispatch:
 permissions:
   contents: read
@@ -50,6 +51,8 @@ jobs:
       - name: Hardware runner syntax
         run: |
           bash -n tools/native-vulkan/general-engine-hardware.sh
+          cc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/rpc-timeout-test.c -o /tmp/wh-rpc-timeout-test
+          /tmp/wh-rpc-timeout-test
           python3 -m py_compile tools/native-vulkan/replay_title_pipelines.py tools/native-vulkan/qualify_title_shader_corpus.py tools/native-vulkan/observe_v07.py tools/native-vulkan/observe_v07_general_engine.py
           python3 -m py_compile tools/native-vulkan/observe_v07_general_engine.py tools/native-vulkan/core_hardware_receipt.py
           python3 tools/native-vulkan/core_hardware_receipt_test.py
