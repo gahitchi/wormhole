@@ -132,7 +132,8 @@ def self_test():
         env={"WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE":"0"}
         jit={"WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT":"/private/compile.py",
              "WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT":"/private/compile.py",
-             "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE":"/private/compiler"}
+             "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE":"/private/compiler",
+             "WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE":"/private/cache"}
         ns=dict(old=SimpleNamespace(sup=SimpleNamespace(run_peer=lambda *a:received.append(a[4]))),
             host=None,guest=None,bundle=None,execution=root/"execution",env=env,
             wine=None,server=None,Path=Path)

@@ -86,7 +86,7 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
     require(set(jit_env)<={
         "WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT","WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT",
         "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE","WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",
-        "WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT"},"unknown graphics JIT environment key")
+        "WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT","WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE"},"unknown graphics JIT environment key")
     require(not execute_logical_raw or raw_first_draw,"logical raw execution requires raw observation")
     replacement=('(lambda wh_env, wh_dir, wh_guest: ('
                  'wh_dir.mkdir(mode=0o700,exist_ok=False),'
@@ -311,6 +311,7 @@ def main():
     parser.add_argument("--raw-first-draw",action="store_true",
         help="observe first original bindless draw, retire captures and stop without rendering")
     parser.add_argument("--graphics-jit-source",type=Path,help="local pinned Leonida checkout for ordinary cache misses")
+    parser.add_argument("--graphics-jit-cache",type=Path,help="private bounded graphics package cache, reusable across runs")
     parser.add_argument("--graphics-jit-xdat-helper",type=Path)
     parser.add_argument("--graphics-jit-xdat-receipt",type=Path)
     parser.add_argument("--raw-graphics-jit",action="store_true",help="also compile exact split candidates on a raw draw cache miss")
@@ -323,6 +324,7 @@ def main():
             "graphics JIT requires captured title observation and fresh candidate controls")
     require(bool(a.graphics_jit_xdat_helper)==bool(a.graphics_jit_xdat_receipt),"XDAT helper and receipt must be paired")
     require(a.graphics_jit_source or not a.graphics_jit_xdat_helper,"XDAT helper requires graphics JIT source")
+    require(a.graphics_jit_source or not a.graphics_jit_cache,"graphics cache requires graphics JIT source")
     require(not a.raw_first_draw or (a.capture_pipelines and a.authorize_initialization and
         a.core_hardware and a.integer_candidate and a.depth_candidate_revision),
         "raw first draw requires fresh matching candidate hardware controls and private capture")
@@ -457,6 +459,10 @@ def main():
         jit_env.update(WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT=str(bridge),
                        WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE=str(source_dir))
         if a.raw_graphics_jit:jit_env["WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT"]=str(bridge)
+        if a.graphics_jit_cache:
+            require(a.graphics_jit_cache.is_absolute(),"graphics cache requires absolute path")
+            require(not a.graphics_jit_cache.is_symlink(),"graphics cache cannot be a symlink")
+            jit_env["WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE"]=str(a.graphics_jit_cache)
         if a.graphics_jit_xdat_helper:
             for name,path in (("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",a.graphics_jit_xdat_helper),
                               ("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT",a.graphics_jit_xdat_receipt)):
