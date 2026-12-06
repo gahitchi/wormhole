@@ -185,7 +185,8 @@ struct GraphicsPhysicalTable{
     origin:Option<GraphicsTableOrigin>,
     raw_origin:Option<RawGraphicsTableOrigin>,
     // Exact relocated native resource records; never guest pointers.
-    // Sampler tables need no CPU-side word snapshot.
+    // Sampler tables retain their exact packed 16-byte records as well.
+    // The proof can propagate these immutable bytes, never mutable CBV data.
     data:Vec<u8>,
     pointer:ArenaPointer,
     _buffers:Vec<ArenaPointer>,
@@ -1623,7 +1624,7 @@ impl Store{
             if let Err(e)=self.copy(staging,0,id,0,extent as u64){
                 drop(pointer);self.placed_destroy(id)?;return Err(e);
             }
-            Ok((id,GraphicsPhysicalTable{origin:None,raw_origin:None,data:if sampler_table{Vec::new()}else{data},pointer,_buffers:buffers,_images:images,_samplers:samplers,image_keys,sampler_keys,sampler_table}))
+            Ok((id,GraphicsPhysicalTable{origin:None,raw_origin:None,data,pointer,_buffers:buffers,_images:images,_samplers:samplers,image_keys,sampler_keys,sampler_table}))
         })();
         let cleanup=self.destroy(staging);
         match (result,cleanup){
@@ -1726,7 +1727,7 @@ impl Store{
             if !args._tables.iter().any(|pin|std::sync::Arc::ptr_eq(pin,&table.pointer._pin)){continue;}
             let address=table.pointer.base.checked_add(u64::from(table.pointer.offset)).ok_or(Error::Invalid)?;
             regions.push(crate::physical_read_proof::ReadRegion{address,bytes:table.pointer.bytes,
-                known:(!table.sampler_table&&table.data.len() as u64==table.pointer.bytes).then_some(table.data.as_slice())});
+                known:(table.data.len() as u64==table.pointer.bytes).then_some(table.data.as_slice())});
             for p in &table._buffers{
                 let address=p.base.checked_add(u64::from(p.offset)).ok_or(Error::Invalid)?;
                 regions.push(crate::physical_read_proof::ReadRegion{address,bytes:p.bytes,known:None});
@@ -6859,6 +6860,7 @@ mod aperture_pointer_tests{
             s.copy(sid,0,readback,0,32)?;
             let expected:Vec<_>=point.into_iter().chain(repeat).flat_map(u32::to_le_bytes).collect();
             assert_eq!(s.read(readback,0,32)?,expected);
+            assert_eq!(s.graphics_physical_tables.get(&sid).unwrap().data,expected);
             // Synthetic mapping: coordinates are a control, not inferred
             // original retail SGPR assignments.
             let map=[

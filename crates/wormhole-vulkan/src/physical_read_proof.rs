@@ -32,11 +32,18 @@ impl Bounds{
             zeros:self.zeros.saturating_add(n.trailing_zeros()).min(64)})
     }
     fn fits(self,width:u32)->bool{mask(width).is_some_and(|m|self.hi<=m)}
+    fn union(self,other:Self)->Self{
+        Self{lo:self.lo.min(other.lo),hi:self.hi.max(other.hi),zeros:self.zeros.min(other.zeros)}
+    }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 struct Address{range:Bounds,ty:u32,origin:u64}
 fn bounded(values:&BTreeMap<u32,Value>,ranges:&BTreeMap<u32,Bounds>,id:u32)->Option<Bounds>{
     scalar(values,id).map(Bounds::exact).or_else(||ranges.get(&id).copied())
+}
+fn record_bounds(values:&mut BTreeMap<u32,Value>,ranges:&mut BTreeMap<u32,Bounds>,id:u32,b:Bounds){
+    if b.lo==b.hi{values.insert(id,Value::Scalar(b.lo));}
+    else{ranges.insert(id,b);}
 }
 fn scalar(values:&BTreeMap<u32,Value>,id:u32)->Option<u64>{
     match values.get(&id)?{Value::Scalar(v)=>Some(*v),_=>None}
@@ -194,6 +201,7 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
     let lookup=heap.map(|p|p.lookup.words());
     let mut verified_resources=BTreeMap::<u32,(u32,u32,Bounds)>::new();
     let mut descriptor_loads=0usize;
+    let mut inspected_slots=0u64;
     let shape=|ty:u32|->Option<(u32,u32)>{
         if let Some(&w)=ints.get(&ty){mask(w)?;Some((w,1))}
         else{let &(elem,count)=vectors.get(&ty)?;let w=*ints.get(&elem)?;
@@ -261,14 +269,9 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                     // exist solely to satisfy the Vulkan layout.
                     let capacity=if binding==1{plan.sampler_count}else{plan.image_count};
                     if index.lo==0||index.hi>=u64::from(capacity){return Err("sampled slot out of range".into());}
-                    for i in index.lo..=index.hi{
-                        let live=if binding==1{
-                            plan.samplers.iter().any(|(slot,_)|u64::from(*slot)==i)
-                        }else{
-                            plan.images.iter().any(|(bank,slot,_)|bank.binding==binding&&u64::from(*slot)==i)
-                        };
-                        if !live{return Err("sampled slot missing or wrong bank".into());}
-                    }
+                    inspected_slots=inspected_slots.checked_add(index.hi-index.lo+1).ok_or("sampled proof work overflow")?;
+                    if inspected_slots>65536{return Err("sampled slot proof work budget".into());}
+                    if !plan.populated_range(binding,index.lo,index.hi){return Err("sampled slot missing or wrong bank".into());}
                 }
                 verified_resources.insert(a[2],(binding,element,index));
             },
@@ -276,8 +279,12 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                 let (binding,element,index)=*verified_resources.get(&a[3]).ok_or("unverified sampled pointer")?;
                 if n!=4||a[1]!=element{return Err("sampled load type or operands".into());}
                 if binding==2{
-                    if index.lo==index.hi{
-                        values.insert(a[2],Value::Scalar(u64::from(lookup.as_ref().unwrap()[index.lo as usize])));
+                    if index.hi-index.lo<=1023{
+                        let mut words=lookup.as_ref().unwrap()[index.lo as usize..=index.hi as usize].iter();
+                        if let Some(first)=words.next(){
+                            let range=words.fold(Bounds::exact(u64::from(*first)),|b,w|b.union(Bounds::exact(u64::from(*w))));
+                            record_bounds(&mut values,&mut ranges,a[2],range);
+                        }
                     }
                 }else{
                     descriptor_loads+=1;
@@ -299,12 +306,19 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                 let r=arg_regions[&a[3]];
                 if let Some(v)=decode(a[1],&args[r.first*4..(r.first+r.count)*4]){values.insert(a[2],v);}
             },
-            80 if n>=5=>{
+            44|80 if n>=5=>{
                 if let Some((32,count))=shape(a[1]){
                     if count>1&&n==3+count as usize{
                         if let Some(v)=a[3..].iter().map(|id|scalar(&values,*id).and_then(|v|u32::try_from(v).ok())).collect::<Option<Vec<_>>>(){
                             values.insert(a[2],Value::Words(v));
                         }
+                    }
+                }
+            },
+            77 if n==5=>{
+                if let (Some(Value::Words(v)),Some(index))=(values.get(&a[3]),scalar(&values,a[4])){
+                    if let Some(&w)=usize::try_from(index).ok().and_then(|i|v.get(i)){
+                        values.insert(a[2],Value::Scalar(w as u64));
                     }
                 }
             },
@@ -344,6 +358,59 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                     return Err("physical phi has unequal or unresolved origins".into());
                 }
                 addresses.insert(a[2],p);
+            },
+            164..=167 if n==5=>{
+                let x=bools.get(&a[3]).copied();let y=bools.get(&a[4]).copied();
+                let result=match (op,x,y){
+                    (164,Some(x),Some(y))=>Some(x==y),
+                    (165,Some(x),Some(y))=>Some(x!=y),
+                    (166,Some(true),_)|(166,_,Some(true))=>Some(true),
+                    (166,Some(false),y)|(166,y,Some(false))=>y,
+                    (167,Some(false),_)|(167,_,Some(false))=>Some(false),
+                    (167,Some(true),y)|(167,y,Some(true))=>y,
+                    _=>None,
+                };
+                if let Some(v)=result{bools.insert(a[2],v);}
+            },
+            168 if n==4=>{if let Some(v)=bools.get(&a[3]).copied(){bools.insert(a[2],!v);}},
+            169 if n==6=>{
+                if let Some(&condition)=bools.get(&a[3]){
+                    let id=if condition{a[4]}else{a[5]};
+                    if let Some(v)=values.get(&id).cloned(){values.insert(a[2],v);}
+                    if let Some(v)=ranges.get(&id).copied(){ranges.insert(a[2],v);}
+                    if let Some(v)=bools.get(&id).copied(){bools.insert(a[2],v);}
+                }else if let (Some(x),Some(y),Some(&width))=(bounded(&values,&ranges,a[4]),bounded(&values,&ranges,a[5]),ints.get(&a[1])){
+                    let union=x.union(y);
+                    if union.fits(width){record_bounds(&mut values,&mut ranges,a[2],union);}
+                }
+            },
+            170|171|172|174|176|178 if n==5=>{
+                if let (Some(x),Some(y))=(bounded(&values,&ranges,a[3]),bounded(&values,&ranges,a[4])){
+                    let equal=if x.lo==x.hi&&y.lo==y.hi{Some(x.lo==y.lo)}
+                        else if x.hi<y.lo||y.hi<x.lo{Some(false)}else{None};
+                    let less=|x:Bounds,y:Bounds,inclusive:bool|{
+                        if if inclusive{x.hi<=y.lo}else{x.hi<y.lo}{Some(true)}
+                        else if if inclusive{x.lo>y.hi}else{x.lo>=y.hi}{Some(false)}
+                        else{None}
+                    };
+                    let result=match op{
+                        170=>equal,171=>equal.map(|b|!b),
+                        172=>less(y,x,false),174=>less(y,x,true),
+                        176=>less(x,y,false),178=>less(x,y,true),_=>None,
+                    };
+                    if let Some(v)=result{bools.insert(a[2],v);}
+                }
+            },
+            245 if n>=5&&n%2==1=>{
+                if let Some(&width)=ints.get(&a[1]){
+                    // Use every incoming value, never assume a predecessor
+                    // or use an unresolved loop-carried value.
+                    let mut incoming=a[3..].chunks_exact(2);
+                    if let Some(initial)=incoming.next().and_then(|p|bounded(&values,&ranges,p[0])){
+                        let union=incoming.try_fold(initial,|b,p|Some(b.union(bounded(&values,&ranges,p[0])?)));
+                        if let Some(b)=union.filter(|b|b.fits(width)){record_bounds(&mut values,&mut ranges,a[2],b);}
+                    }
+                }
             },
             113 if n==4=>{
                 if let (Some(v),Some(m))=(scalar(&values,a[3]),ints.get(&a[1]).and_then(|w|mask(*w))){
@@ -394,6 +461,17 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                     if let Some(b)=result.filter(|b|b.fits(w)){ranges.insert(a[2],b);}
                 }
             },
+            203 if n==6=>{
+                if let (Some(&w),Some(offset),Some(count))=(ints.get(&a[1]),scalar(&values,a[4]),scalar(&values,a[5])){
+                    if mask(w).is_some()&&offset<=u64::from(w)&&count<=u64::from(w)-offset{
+                        let high=match count{0=>0,64=>u64::MAX,n=>(1u64<<n)-1};
+                        let b=if count==0{Bounds::exact(0)}
+                            else if let Some(x)=scalar(&values,a[3]){Bounds::exact((x>>offset)&high)}
+                            else{Bounds{lo:0,hi:high,zeros:0}};
+                        record_bounds(&mut values,&mut ranges,a[2],b);
+                    }
+                }
+            },
             120 if n==4&&physical.contains_key(&a[1])=>{
                 let address=scalar(&values,a[3]).ok_or("dynamic physical pointer")?;
                 addresses.insert(a[2],Address{range:Bounds::exact(address),ty:physical[&a[1]],origin:address});
@@ -439,11 +517,28 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
                     r.address.checked_add(r.bytes).is_some_and(|e|end<=e)){
                     return Err("physical access chain crossed allocation".into());
                 }
-                // A range can be safe without being a known value. Never
-                // fold a dynamic load even when the backing is immutable.
+                // A range can be safe without being a known value. Only
+                // immutable captured bytes may establish a loaded value.
                 if p.range.lo==p.range.hi{
                     if let Some(data)=read_region(regions,p.range.lo,bytes,alignment)?{
                         if let Some(v)=decode(p.ty,data){values.insert(a[2],v);}
+                    }
+                }else if count==1{
+                    // Conservative scalar value range from immutable
+                    // descriptor records. Visit every possible aligned
+                    // candidate, not an assumed dynamic invocation index.
+                    let step=1u64.checked_shl(p.range.zeros).unwrap_or(0);
+                    if step!=0&&p.range.lo%step==0&&(p.range.hi-p.range.lo)/step<=1023{
+                        let mut result=None::<Bounds>;let mut current=p.range.lo;
+                        loop{
+                            let Some(data)=read_region(regions,current,bytes,alignment)? else{result=None;break;};
+                            let Some(Value::Scalar(v))=decode(p.ty,data) else{result=None;break;};
+                            let b=Bounds::exact(v);
+                            result=Some(result.map_or(b,|old|old.union(b)));
+                            let Some(next)=current.checked_add(step).filter(|n|*n<=p.range.hi)else{break;};
+                            current=next;
+                        }
+                        if let Some(b)=result{record_bounds(&mut values,&mut ranges,a[2],b);}
                     }
                 }
                 loads+=1;if loads>4096{return Err("physical read proof budget".into());}
@@ -458,6 +553,14 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn bounded_union_never_excludes_incoming_values(){
+        let a=Bounds::exact(4).union(Bounds::exact(12));
+        assert_eq!(a,Bounds{lo:4,hi:12,zeros:2});
+        let b=a.union(Bounds::exact(7));
+        assert_eq!(b,Bounds{lo:4,hi:12,zeros:0});
+        assert!(b.fits(32));
+        assert!(!Bounds::exact(u64::MAX).fits(32));
+    }
     #[test]fn exact_retained_range_and_snapshot(){
         let data=[1,2,3,4,5,6,7,8];
         let r=[ReadRegion{address:0x1000,bytes:8,known:Some(&data)},ReadRegion{address:0x2000,bytes:16,known:None}];

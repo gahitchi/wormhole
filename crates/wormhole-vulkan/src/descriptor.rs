@@ -256,6 +256,16 @@ impl GraphicsHeapPlan{
         Ok(Self{lookup,banks:banks.into_iter().collect(),image_count,sampler_count,
             images:image_writes,samplers:sampler_writes})
     }
+    /// Validate a whole inclusive index interval against the sorted live
+    /// slot arrays. The contiguous sampler namespace needs no linear scan.
+    /// Image slots may contain holes belonging to other typed banks.
+    pub(crate) fn populated_range(&self,binding:u32,lo:u64,hi:u64)->bool{
+        if lo==0||lo>hi{return false;}
+        if binding==1{return hi<u64::from(self.sampler_count);}
+        if hi>=u64::from(self.image_count){return false;}
+        self.images.get(lo as usize-1..hi as usize).is_some_and(|rows|
+            rows.iter().enumerate().all(|(i,(bank,slot,_))|bank.binding==binding&&u64::from(*slot)==lo+i as u64))
+    }
     /// Validate the index/type pair when the caller can establish it.
     /// Missing and mismatched keys are never treated as a valid live view.
     pub(crate) fn image_index(&self,key:&Key,bank:SampledBank)->Option<u32>{
@@ -294,6 +304,11 @@ mod tests{
         assert_eq!(p.image_index(&keys[1],b),Some(1));
         assert_eq!(p.image_index(&keys[2],c),Some(3));
         assert_eq!(p.image_index(&keys[0],b),None);
+        assert!(p.populated_range(16,2,2));
+        assert!(p.populated_range(1,1,2));
+        for (binding,lo,hi) in [(16,0,2),(16,1,2),(16,2,3),(18,1,2),(1,1,3),(1,2,1),(19,3,u64::MAX)]{
+            assert!(!p.populated_range(binding,lo,hi));
+        }
         assert_eq!(p.image_index(&[0;8],a),None);
         assert_eq!(p.lookup.lookup(&sampler_key(samplers[0])),2);
         let mut reversed=entries;reversed.reverse();
