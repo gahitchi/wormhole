@@ -4967,6 +4967,60 @@ impl Store{
         let r=d.projected_span(sub%d.mips,sub/d.mips).map_err(|_|Error::Invalid)?;
         Ok((r.start,r.end-r.start))
     }
+    // All three XG frontends reuse the exact same checked layout plan.
+    // The staging allocation is private and coherent. Never expose a
+    // mapped slice beyond this synchronous operation or while GPU work
+    // might be accessing it.
+    fn with_xg_staging<T>(&mut self,bytes:u32,op:impl FnOnce(&mut Self,u64)->Result<T>)->Result<T>{
+        if bytes==0{return Err(Error::Invalid);}
+        let staging=self.create(u64::from(bytes).next_multiple_of(4))?;
+        let result=op(self,staging);
+        // Keep ownership if a submitted transfer cannot be retired.
+        if self.has_pending_submission(){self.drain()?;}
+        let cleanup=self.destroy(staging);
+        let value=result?;cleanup?;Ok(value)
+    }
+    fn xg_upload_mapped(&mut self,id:u64,sub:Option<u32>,pitch:u64,tiled:&[u8],plan:&crate::xg::CopyPlan)->Result<()>{
+        if tiled.len()!=plan.source_bytes as usize{return Err(Error::Invalid);}
+        self.with_xg_staging(plan.linear_bytes,|s,staging|{
+            let n=plan.linear_bytes as usize;
+            s.host_access(staging,0,n as u64,true)?;
+            if !s.direct_host_buffer(staging){return Err(Error::Backend);}
+            {
+                let b=s.range(staging,0,n as u64)?;
+                // Store is exclusively borrowed; private coherent staging
+                // has no alias or unretired conflicting access.
+                let mapped=unsafe{std::slice::from_raw_parts_mut(b.mapping()?,n)};
+                plan.copy(tiled,mapped).map_err(|_|Error::Invalid)?;
+            }
+            s.image_batch(&[[if sub.is_some(){14}else{4},id,staging,0,pitch,u64::from(sub.unwrap_or(0))]])
+        })
+    }
+    fn xg_download_mapped(&mut self,id:u64,sub:Option<u32>,pitch:u64,original:&[u8],
+        plan:&crate::xg::CopyPlan,zero_padding:bool)->Result<Vec<u8>>{
+        let bytes=plan.source_bytes as usize;
+        if !(original.len()==bytes||(zero_padding&&original.is_empty())){return Err(Error::Invalid);}
+        self.with_xg_staging(plan.linear_bytes,|s,staging|{
+            // Charge the additional output allocation against current RAM
+            // headroom; staging has already passed physical admission.
+            if !crate::host_pressure::allows(s.host_reserve,bytes as u64){return Err(Error::Limit);}
+            let mut tiled=Vec::new();
+            tiled.try_reserve_exact(bytes).map_err(|_|Error::Limit)?;
+            if original.is_empty(){tiled.resize(bytes,0);}else{tiled.extend_from_slice(original);}
+            s.image_batch(&[[if sub.is_some(){13}else{2},id,staging,0,pitch,u64::from(sub.unwrap_or(0))]])?;
+            let n=plan.linear_bytes as usize;
+            s.host_access(staging,0,n as u64,false)?;
+            if !s.direct_host_buffer(staging){return Err(Error::Backend);}
+            {
+                let b=s.range(staging,0,n as u64)?;
+                // image_batch has retired the transfer; host_access also
+                // checks the independent hazard tracker before reading.
+                let mapped=unsafe{std::slice::from_raw_parts(b.mapping()?,n)};
+                plan.retile(mapped,&mut tiled).map_err(|_|Error::Invalid)?;
+            }
+            Ok(tiled)
+        })
+    }
     pub(crate) fn typed_xg_transfer(&mut self,id:u64,sub:u32,tiled:&[u8],download:bool)->Result<Vec<u8>>{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         let (_,slice,_)=img.plane_slice(u64::from(sub))?;
@@ -4976,22 +5030,11 @@ impl Store{
         })?;
         if tiled.len()!=plan.source_bytes as usize{return Err(Error::Invalid);}
         let pitch=u64::from(slice.width)*img.texel;
-        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
-        let result=(||->Result<Vec<u8>>{
-            if download{
-                self.image_batch(&[[13,id,staging,0,pitch,u64::from(sub)]])?;
-                let data=self.read(staging,0,plan.linear_bytes as usize)?;
-                let mut out=tiled.to_vec();
-                plan.retile(&data,&mut out).map_err(|_|Error::Invalid)?;Ok(out)
-            }else{
-                let mut data=vec![0;plan.linear_bytes as usize];
-                plan.copy(tiled,&mut data).map_err(|_|Error::Invalid)?;
-                self.write(staging,0,&data)?;
-                self.image_batch(&[[14,id,staging,0,pitch,u64::from(sub)]])?;Ok(vec![])
-            }
-        })();
-        if self.has_pending_submission(){self.drain()?;}
-        let cleanup=self.destroy(staging);let result=result?;cleanup?;
+        let result=if download{
+            self.xg_download_mapped(id,Some(sub),pitch,tiled,&plan,false)?
+        }else{
+            self.xg_upload_mapped(id,Some(sub),pitch,tiled,&plan)?;Vec::new()
+        };
         println!("G05 PROJECTED_MIP_TRANSFER id={id} subresource={sub} bytes={} download={download}",tiled.len());
         Ok(result)
     }
@@ -5004,14 +5047,9 @@ impl Store{
         self.tiled_upload(id,tiled,plan)
     }
     fn tiled_upload(&mut self,id:u64,tiled:&[u8],plan:crate::xg::CopyPlan)->Result<()> {
-        let mut linear=vec![0;plan.linear_bytes as usize];
-        plan.copy(tiled,&mut linear).map_err(|_|Error::Invalid)?;
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         let pitch=u64::from(img.width)*img.texel;let volume=img.dimension==Volume;
-        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
-        let result=(||{self.write(staging,0,&linear)?;self.image_batch(&[[4,id,staging,0,pitch,0]])})();
-        if self.has_pending_submission(){self.drain()?;}
-        let cleanup=self.destroy(staging);result?;cleanup?;
+        self.xg_upload_mapped(id,None,pitch,tiled,&plan)?;
         if plan.layout==258{println!("V07 MICROTILE_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);return Ok(());}
         println!("V07 RETAIL_XG_UPLOAD bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_UPLOAD bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(())
     }
@@ -5025,19 +5063,15 @@ impl Store{
         self.tiled_read(id,original,plan)
     }
     fn tiled_read(&mut self,id:u64,original:&[u8],plan:crate::xg::CopyPlan)->Result<Vec<u8>>{
-        let mut tiled=match (plan.source_bytes,plan.linear_bytes,original.len()){
-            (bytes,_,n) if plan.layout==258&&n==bytes as usize=>original.to_vec(),
-            (32768,32768,0)=>vec![0;32768],
-            (bytes,linear,n) if bytes>=4096&&bytes<=64*32768&&linear<=bytes&&n==bytes as usize=>original.to_vec(),
+        let zero_padding=match (plan.source_bytes,plan.linear_bytes,original.len()){
+            (bytes,_,n) if plan.layout==258&&n==bytes as usize=>false,
+            (32768,32768,0)=>true,
+            (bytes,linear,n) if bytes>=4096&&bytes<=64*32768&&linear<=bytes&&n==bytes as usize=>false,
             _=>return Err(Error::Invalid),
         };
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         let pitch=u64::from(img.width)*img.texel;let volume=img.dimension==Volume;
-        let staging=self.create(u64::from(plan.linear_bytes).next_multiple_of(4))?;
-        let result=(||{self.image_batch(&[[2,id,staging,0,pitch,0]])?;self.read(staging,0,plan.linear_bytes as usize)})();
-        if self.has_pending_submission(){self.drain()?;}
-        let cleanup=self.destroy(staging);let linear=result?;cleanup?;
-        plan.retile(&linear,&mut tiled).map_err(|_|Error::Invalid)?;
+        let tiled=self.xg_download_mapped(id,None,pitch,original,&plan,zero_padding)?;
         if plan.layout==258{println!("V07 MICROTILE_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);return Ok(tiled);}
         println!("V07 RETAIL_XG_READBACK bytes={}",plan.source_bytes);if volume{println!("V07 XG_VOLUME_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}else if plan.source_bytes>4096&&plan.source_bytes!=plan.linear_bytes{println!("V07 ARRAY_READBACK bytes={} linear_bytes={}",plan.source_bytes,plan.linear_bytes);}Ok(tiled)
     }
@@ -6159,6 +6193,43 @@ mod retail_microtile_controls {
             Ok(())
         }).unwrap();
         context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn mapped_xg_staging_pressure_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            let id=s.retail_microtile_create(9,9)?;
+            let plan=crate::xg::CopyPlan::microtile(9,9).unwrap();
+            let linear=(0..plan.linear_bytes).map(|i|(i%251) as u8).collect::<Vec<_>>();
+            let mut input=vec![0x51;plan.source_bytes as usize];
+            let padding=vec![0xa7;input.len()];
+            let mut expected=padding.clone();
+            plan.retile(&linear,&mut input).unwrap();
+            plan.retile(&linear,&mut expected).unwrap();
+            let before=(s.logical,s.allocated,s.live.len());
+            assert!(s.retail_microtile_upload(id,&input[..input.len()-1]).is_err());
+            assert_eq!((s.logical,s.allocated,s.live.len()),before);
+            let cap=s.allocation_limit;
+            s.allocation_limit=s.allocated;
+            assert!(matches!(s.retail_microtile_upload(id,&input),Err(Error::Limit)));
+            assert!(!s.images[&id].initialized);
+            assert_eq!((s.logical,s.allocated,s.live.len()),before);
+            s.allocation_limit=cap;
+            s.retail_microtile_upload(id,&input)?;
+            assert_eq!((s.logical,s.allocated,s.live.len()),before);
+            s.allocation_limit=s.allocated;
+            assert!(matches!(s.retail_microtile_read(id,&padding),Err(Error::Limit)));
+            assert_eq!((s.logical,s.allocated,s.live.len()),before);
+            s.allocation_limit=cap;
+            assert_eq!(s.retail_microtile_read(id,&padding)?,expected);
+            assert_eq!((s.logical,s.allocated,s.live.len()),before);
+            s.image_destroy(id)?;
+            assert_eq!((s.logical,s.allocated),(0,0));
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE MAPPED_XG_STAGING PASS upload=1 readback=1 padding=1 pressure_rejections=2 cleanup=1");
     }
     #[test]
     #[ignore="requires Vulkan and validation layer"]

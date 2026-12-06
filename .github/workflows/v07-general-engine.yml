@@ -224,6 +224,8 @@ jobs:
           grep -Fx "CORE IMAGE_HEAP_PRESSURE PASS trims=2 live_protected=1 rematerialized=1 bytes=2048" /tmp/wh-image-heap-pressure.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib independent_image_heap_vulkan -- --ignored --nocapture | tee /tmp/wh-independent-image-heap.log
           grep -Fx "CORE INDEPENDENT_IMAGE_HEAP PASS partial=1 overlap=1 rollback=1 async_retire=1 bytes=2048" /tmp/wh-independent-image-heap.log
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib mapped_xg_staging_pressure_vulkan -- --ignored --nocapture | tee /tmp/wh-mapped-xg-staging.log
+          grep -Fx "CORE MAPPED_XG_STAGING PASS upload=1 readback=1 padding=1 pressure_rejections=2 cleanup=1" /tmp/wh-mapped-xg-staging.log
           python3 tools/native-vulkan/general_raster_control.py --out /tmp/wh-general-raster --host crates/wormhole-vulkan/target/release/wormhole-vulkan --guest-input-layout /tmp/wh-build/named-input.bin | tee /tmp/wh-general-raster.log
           grep -Fx "P1 ZERO_ATTRIBUTE_INDEXED PASS draws=1 pixels=64 negatives=2" /tmp/wh-general-raster.log
           grep -Fx "V07 VOLATILE_GRAPHICS_TABLE_RPC PASS draws=2 pixels=128 missing_rejected=1" /tmp/wh-general-raster.log
