@@ -60,11 +60,31 @@ fn read_region<'a>(regions:&'a [ReadRegion<'a>],address:u64,size:u64,alignment:u
 /// control-flow path. Unknown SSA values remain unknown; no speculative
 /// execution of branches, memory stores or function calls.
 pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:&[ReadRegion<'_>])->Result<usize>{
+    verify_with_heap(words,model,payload,regions,None).map(|p|p.0)
+}
+/// The fragment module must already have been lowered to the stable typed
+/// bank namespace. The plan is the same immutable plan used for the draw.
+pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:&[ReadRegion<'_>],
+    heap:Option<&crate::descriptor::GraphicsHeapPlan>)->Result<(usize,usize)>{
     use crate::rootsig::DescriptorKind;
+    if heap.is_some()&&model!=4{return Err("sampled proof requires fragment stage".into());}
     let inventory=crate::shader_reflection::reflect_graphics(words,model)?;
     let reads=crate::shader_reflection::graphics_argument_reads(words,model)?;
-    if reads.conservative||inventory.bindings.iter().any(|b|
-        (b.set,b.binding,b.kind,b.count)!=(1,0,DescriptorKind::ConstantBuffer,1)){
+    if reads.conservative||inventory.bindings.iter().any(|b|{
+        if (b.set,b.binding,b.kind,b.count)==(1,0,DescriptorKind::ConstantBuffer,1){return false;}
+        let Some(plan)=heap else{return true;};
+        match (b.set,b.binding,b.kind,b.count){
+            (0,1,DescriptorKind::Sampler,n)=>n!=0&&n!=plan.sampler_count,
+            (0,2,DescriptorKind::ReadBuffer,1)=>false,
+            (0,16..=21,DescriptorKind::SampledImage,n)=>{
+                let Some(shape)=b.image else{return true;};
+                let bank=crate::shader_reflection::SampledBank{binding:b.binding,arrayed:shape.arrayed,scalar:shape.sampled_type};
+                shape.dim!=1||shape.depth!=0||shape.multisampled||shape.format!=0||
+                    !plan.banks.contains(&bank)||(n!=0&&n!=plan.image_count)
+            },
+            _=>true,
+        }
+    }){
         return Err("unsupported physical-read argument ABI".into());
     }
     let mut instructions=Vec::new();let mut at=5;
@@ -129,6 +149,51 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             }
         }
     }
+    // Track every resource root and its derived pointers. Only a direct
+    // typed access chain followed by a load is allowed. The lookup buffer
+    // is a single tightly packed read-only uint array, not arbitrary SSBO.
+    let mut resource_roots=BTreeMap::<u32,(u32,u32,u32)>::new();
+    let mut resource_ptrs=BTreeSet::new();
+    let mut resource_types=BTreeSet::new();
+    if heap.is_some(){
+        for &(op,a) in &instructions{
+            if op==59&&a.len()==4&&sets.get(&a[2])==Some(&0){
+                let binding=*bindings.get(&a[2]).ok_or("missing sampled binding")?;
+                let &(storage,base)=pointers.get(&a[1]).ok_or("missing sampled pointer")?;
+                if storage!=a[3]||!matches!((binding,storage),(1|16..=21,0)|(2,12)){
+                    return Err("unsupported sampled pointer storage".into());
+                }
+                resource_roots.insert(a[2],(binding,base,storage));
+            }
+        }
+        // There are no other uniform-constant or storage-buffer descriptors
+        // in this reflected profile. Reject all alternate pointer producers.
+        resource_types.extend(pointers.iter().filter(|(_, (storage,_))|matches!(*storage,0|12)).map(|(&id,_)|id));
+        for &(op,a) in &instructions{
+            if matches!(op,65|66)&&a.len()>=5&&resource_types.contains(&a[1]){
+                if !resource_roots.contains_key(&a[3]){return Err("sampled pointer chain escape".into());}
+                resource_ptrs.insert(a[2]);
+            }
+        }
+        for &(op,a) in &instructions{
+            for (i,id) in a.iter().enumerate().skip(1){
+                if resource_types.contains(id)&&!matches!((op,i),(32,1)|(59,1)|(65,1)|(66,1)|(5,1)|(71,1)){
+                    return Err("sampled pointer type escape".into());
+                }
+                if resource_roots.contains_key(id)&&
+                    !matches!((op,i),(59,2)|(65,3)|(66,3)|(5,1)|(71,1))&&
+                    !(op==15&&i>=5){
+                    return Err("sampled root escape".into());
+                }
+                if resource_ptrs.contains(id)&&!matches!((op,i),(65,2)|(66,2)|(61,3)|(5,1)|(71,1)){
+                    return Err("sampled pointer escape".into());
+                }
+            }
+        }
+    }
+    let lookup=heap.map(|p|p.lookup.words());
+    let mut verified_resources=BTreeMap::<u32,(u32,u32,Bounds)>::new();
+    let mut descriptor_loads=0usize;
     let shape=|ty:u32|->Option<(u32,u32)>{
         if let Some(&w)=ints.get(&ty){mask(w)?;Some((w,1))}
         else{let &(elem,count)=vectors.get(&ty)?;let w=*ints.get(&elem)?;
@@ -163,6 +228,62 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             43 if n==4&&ints.get(&a[1])==Some(&32)=>{values.insert(a[2],Value::Scalar(a[3] as u64));},
             43 if n==5&&ints.get(&a[1])==Some(&64)=>{values.insert(a[2],Value::Scalar(a[3] as u64|((a[4] as u64)<<32)));},
             46 if n==3&&ints.get(&a[1]).is_some_and(|w|mask(*w).is_some())=>{values.insert(a[2],Value::Scalar(0));},
+            65|66 if n>=5&&resource_roots.contains_key(&a[3])=>{
+                let plan=heap.ok_or("missing live sampled heap")?;
+                let (binding,base,storage)=resource_roots[&a[3]];
+                let (array,index)=if binding==2{
+                    if n!=6||scalar(&values,a[4])!=Some(0)||offsets.get(&(base,0))!=Some(&0){
+                        return Err("lookup block member".into());
+                    }
+                    let members=structs.get(&base).filter(|m|m.len()==1).ok_or("lookup block shape")?;
+                    (members[0],a[5])
+                }else{
+                    if n!=5{return Err("sampled array chain shape".into());}
+                    (base,a[4])
+                };
+                let (element,length)=*arrays.get(&array).ok_or("sampled array type")?;
+                let index=bounded(&values,&ranges,index).ok_or("unbounded sampled array index")?;
+                if index.hi>i32::MAX as u64{return Err("sampled array signed index".into());}
+                if let Some(length)=length{
+                    if index.hi>=scalar(&values,length).ok_or("sampled literal array length")?{
+                        return Err("sampled declared array extent".into());
+                    }
+                }
+                if pointers.get(&a[1])!=Some(&(storage,element)){return Err("sampled array result type".into());}
+                if binding==2{
+                    if strides.get(&array)!=Some(&4)||ints.get(&element)!=Some(&32)||
+                        index.hi>=lookup.as_ref().ok_or("missing lookup words")?.len() as u64{
+                        return Err("lookup read extent or stride".into());
+                    }
+                }else{
+                    // Zero, holes, and slots populated only in another
+                    // bank are never a valid selection. Fallback views
+                    // exist solely to satisfy the Vulkan layout.
+                    let capacity=if binding==1{plan.sampler_count}else{plan.image_count};
+                    if index.lo==0||index.hi>=u64::from(capacity){return Err("sampled slot out of range".into());}
+                    for i in index.lo..=index.hi{
+                        let live=if binding==1{
+                            plan.samplers.iter().any(|(slot,_)|u64::from(*slot)==i)
+                        }else{
+                            plan.images.iter().any(|(bank,slot,_)|bank.binding==binding&&u64::from(*slot)==i)
+                        };
+                        if !live{return Err("sampled slot missing or wrong bank".into());}
+                    }
+                }
+                verified_resources.insert(a[2],(binding,element,index));
+            },
+            61 if n>=4&&resource_ptrs.contains(&a[3])=>{
+                let (binding,element,index)=*verified_resources.get(&a[3]).ok_or("unverified sampled pointer")?;
+                if n!=4||a[1]!=element{return Err("sampled load type or operands".into());}
+                if binding==2{
+                    if index.lo==index.hi{
+                        values.insert(a[2],Value::Scalar(u64::from(lookup.as_ref().unwrap()[index.lo as usize])));
+                    }
+                }else{
+                    descriptor_loads+=1;
+                    if descriptor_loads>4096{return Err("sampled load proof budget".into());}
+                }
+            },
             65|66 if n>=5&&arg_regions.contains_key(&a[3])=>{
                 let mut r=arg_regions[&a[3]];let mut valid=true;
                 for &index in &a[4..]{
@@ -331,7 +452,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
         }
     }
     if memory_model==Some(5348)&&loads==0{return Err("physical module without verified loads".into());}
-    Ok(loads)
+    Ok((loads,descriptor_loads))
 }
 
 #[cfg(test)]

@@ -1715,6 +1715,12 @@ impl Store{
     /// Collect only the ranges actually pinned by this draw. The same
     /// proof is used by live admission and the executable Vulkan control.
     fn prove_graphics_physical_reads(&self,vs:&[u32],ps:&[u32],args:&GraphicsArgumentSnapshot)->Result<usize>{
+        let (reads,_)=self.prove_graphics_reads(vs,ps,args,None)?;
+        if reads==0{return Err(Error::Invalid);}
+        Ok(reads)
+    }
+    fn prove_graphics_reads(&self,vs:&[u32],ps:&[u32],args:&GraphicsArgumentSnapshot,
+        heap:Option<&crate::descriptor::GraphicsHeapPlan>)->Result<(usize,usize)>{
         let mut regions=Vec::new();
         for table in self.graphics_physical_tables.values(){
             if !args._tables.iter().any(|pin|std::sync::Arc::ptr_eq(pin,&table.pointer._pin)){continue;}
@@ -1727,8 +1733,8 @@ impl Store{
             }
         }
         match (crate::physical_read_proof::verify(vs,0,&args.payloads.vertex,&regions),
-               crate::physical_read_proof::verify(ps,4,&args.payloads.fragment,&regions)){
-            (Ok(v),Ok(p)) if v+p>0=>Ok(v+p),
+               crate::physical_read_proof::verify_with_heap(ps,4,&args.payloads.fragment,&regions,heap)){
+            (Ok(v),Ok((p,d)))=>Ok((v+p,d)),
             (v,p)=>{eprintln!("V07 LIVE_RAW_PHYSICAL_READ_REJECT vertex={v:?} fragment={p:?}");Err(Error::Invalid)}
         }
     }
@@ -1844,26 +1850,28 @@ impl Store{
             found
         }
         let fi=crate::shader_reflection::reflect_graphics(&modules.ps,4).map_err(|_|Error::Invalid)?;
-        if !modules.banks.is_empty()||!args.image_keys.is_empty()||!args.sampler_keys.is_empty()||
-            fi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)!=(1,0,crate::rootsig::DescriptorKind::ConstantBuffer,1)){
-            println!("V07 LIVE_RAW_EXECUTION_REJECT reason=unqualified_sampled_access");
-            return Ok(false);
-        }
-        let logical_only=prepared.plan().logical_constant_only()&&logical(&modules.vs)&&logical(&modules.ps);
-        let physical_reads=if logical_only{0}else{
-            let (vs,ps)=prepared.argument_modules();
-            match self.prove_graphics_physical_reads(vs,ps,&args){
-                Ok(reads)=>reads,Err(_)=>return Ok(false),
+        let sampled=fi.bindings.iter().any(|b|b.set==0);
+        let logical_only=!sampled&&prepared.plan().logical_constant_only()&&logical(&modules.vs)&&logical(&modules.ps);
+        let (physical_reads,descriptor_reads)=if logical_only{(0,0)}else{
+            let (vs,_)=prepared.argument_modules();
+            match self.prove_graphics_reads(vs,&modules.ps,&args,sampled.then_some(&plan)){
+                Ok((p,d)) if p+d>0=>(p,d),
+                _=>return Ok(false),
             }
         };
+        // Choose real retained views for layout-only holes. The proof
+        // rejects any shader access to those holes or to index zero.
+        let mut fallbacks=BTreeMap::new();
+        for bank in &plan.banks{
+            let Some((_,_,key))=plan.images.iter().find(|(b,_,_)|b==bank)else{return Ok(false);};
+            fallbacks.insert(*bank,*key);
+        }
+        let sampler_fallback=plan.samplers.first().map(|(_,key)|*key).unwrap_or([0,0,(1<<26)|(1<<29),0]);
         let mut targets=vec![draw.image];targets.extend_from_slice(extra);
-        // The layout is a compatible superset, so its unused sampler slot
-        // receives the ordinary point/wrap sampler; the verified modules
-        // cannot access it. No sampled data or shader result is substituted.
         self.draw_prepared_graphics_modules(&modules.vs,&modules.ps,&state,args,&modules.banks,
-            &BTreeMap::new(),[0,0,(1<<26)|(1<<29),0],&targets,depth,
+            &fallbacks,sampler_fallback,&targets,depth,
             &draw.vertices,draw.index,draw.base_vertex,draw.count,draw.instances,draw.first,draw.first_instance,Some(dynamic))?;
-        println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only={} proven_physical_reads={}",u32::from(logical_only),physical_reads);
+        println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only={} proven_physical_reads={} proven_descriptor_reads={}",u32::from(logical_only),physical_reads,descriptor_reads);
         Ok(true)
     }
     /// Resolve registered native views to the exact sampled bank used by
@@ -7202,6 +7210,43 @@ void main(){
             assert_eq!(s.prepared_graphics_variants.len(),2);
             drop(cached);drop(different);
             println!("V07 PREPARED_GRAPHICS_EXECUTION PASS draws=2 cache_reuse=1 distinct_state=1 failure_preserves_cache=1");
+            // A real shader reads the exact immutable lookup word and
+            // samples the retained image/sampler. It must not be able to
+            // select the layout-only fallback or an out-of-range index.
+            let table_words=plan.lookup.words();
+            let image_word=table_words[1..].chunks_exact(10).position(|slot|slot[..8]==key[..]).unwrap()*10+9;
+            let sampler_key=crate::descriptor::sampler_key(sampler);
+            let sampler_word=table_words[1..].chunks_exact(10).position(|slot|slot[..8]==sampler_key[..]).unwrap()*10+9;
+            let proven_source=format!(r#"#version 450
+layout(set=0,binding=16) uniform texture2D images[2];
+layout(set=0,binding=1) uniform sampler samplers[2];
+layout(set=0,binding=2,std430) readonly buffer Lookup {{uint words[];}} table;
+layout(location=0) flat in float alpha;
+layout(location=0) out vec4 color;
+void main(){{
+    color=textureLod(sampler2D(images[table.words[{image_word}]],samplers[table.words[{sampler_word}]]),vec2(0.5),0.0);
+    color.a=alpha;
+}}
+"#);
+            let proven=compile("fragment",&proven_source);
+            crate::programs::validate_runtime_graphics_spirv(&proven).unwrap();
+            // The original VS argument block is unavailable here after
+            // lowering. Exercise the exact fragment verifier and draw path.
+            let proof_args=snapshot(s,64)?;
+            let empty_regions=[];
+            let verify=|module:&[u32]|crate::physical_read_proof::verify_with_heap(module,4,
+                &proof_args.payloads.fragment,&empty_regions,Some(&plan));
+            assert_eq!(verify(&proven).unwrap(),(0,2));
+            let bad_zero=compile("fragment",&proven_source.replace(&format!("table.words[{image_word}]"),"0"));
+            assert!(verify(&bad_zero).is_err());
+            let bad_lookup=compile("fragment",&proven_source.replace(&format!("table.words[{image_word}]"),
+                &format!("table.words[{}]",table_words.len())));
+            assert!(verify(&bad_lookup).is_err());
+            s.draw_prepared_graphics_modules(&vs,&proven,&state,proof_args,&[bank],
+                &BTreeMap::from([(bank,key)]),sampler,&[target],None,&[],None,0,3,1,0,0,None)?;
+            s.image_batch(&[[2,target,readback,0,16,0]])?;
+            assert_eq!(s.read(readback,0,64)?,[255,0,0,255].repeat(16));
+            println!("V07 PROVEN_SAMPLED_READ PASS draws=1 pixels=16 lookup=2 descriptor_loads=2 negatives=2");
             // An independently linked vertex-input pipeline uses real
             // indexed arena geometry, including signed base-vertex handling.
             let indexed_vs=compile("vertex",r#"#version 450
