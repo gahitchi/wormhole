@@ -343,12 +343,34 @@ pub(crate) fn graphics_argument_reads(words:&[u32],model:u32)->Result<GraphicsAr
 pub(crate) fn lower_split_vertex_arguments(words:&[u32])->Result<Vec<u32>>{
     let mut vars=BTreeMap::new();
     let inv=reflect_impl(words,0,true,Some(&mut vars))?;
-    if words[1]<0x00010300||!inv.push_constants||vars.len()!=1{
+    if words[1]<0x00010300||vars.len()>1{
         return Err("unsupported split vertex module profile".into());
     }
-    let (&tail,b)=vars.iter().next().ok_or("missing vertex tail")?;
-    if (b.set,b.binding,b.kind,b.count)!=(1,0,DescriptorKind::ConstantBuffer,1){
-        return Err("unexpected vertex tail descriptor".into());
+    let tail=match vars.iter().next(){
+        Some((&id,b)) if (b.set,b.binding,b.kind,b.count)==(1,0,DescriptorKind::ConstantBuffer,1)=>Some(id),
+        Some(_)=>return Err("unexpected vertex tail descriptor".into()),
+        None=>None,
+    };
+    // Optimized modules may have dropped the entire argument block or
+    // the tail. Only rewrite resources actually present; preserve all
+    // existing type, extent and binding checks on the remaining ones.
+    if !inv.push_constants{
+        if tail.is_none(){return Ok(words.to_vec());}
+        let mut out=words.to_vec();let mut rebound=false;let mut at=5;
+        while at<out.len(){
+            let n=(out[at]>>16) as usize;
+            if out[at]&65535==71&&n==4&&Some(out[at+1])==tail&&out[at+2]==33{
+                if rebound||out[at+3]!=0{return Err("vertex tail binding mismatch".into());}
+                out[at+3]=2;rebound=true;
+            }
+            at+=n;
+        }
+        let actual=reflect_graphics(&out,0)?;
+        if !rebound||actual.push_constants||actual.bindings.len()!=1||
+            !actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1)){
+            return Err("split vertex tail-only reflection mismatch".into());
+        }
+        return Ok(out);
     }
     let mut ptrs=BTreeMap::new();let mut structs=BTreeMap::new();
     let mut arrays=BTreeMap::new();let mut ints=BTreeSet::new();
@@ -407,7 +429,7 @@ pub(crate) fn lower_split_vertex_arguments(words:&[u32])->Result<Vec<u32>>{
         match op{
             32 if n==4&&a[2]==9=>{a[2]=12;},
             59 if n==4&&a[2]==var=>{a[3]=12;},
-            71 if n==4&&a[1]==tail&&a[2]==33=>{
+            71 if n==4&&Some(a[1])==tail&&a[2]==33=>{
                 if a[3]!=0||rebound{return Err("vertex tail binding mismatch".into());}
                 a[3]=2;rebound=true;
             },
@@ -420,11 +442,11 @@ pub(crate) fn lower_split_vertex_arguments(words:&[u32])->Result<Vec<u32>>{
         }
         out.extend(a);i+=n;
     }
-    if !rebound{return Err("missing vertex tail binding".into());}
+    if rebound!=tail.is_some(){return Err("missing vertex tail binding".into());}
     let actual=reflect_graphics(&out,0)?;
-    if actual.push_constants||actual.bindings.len()!=2||
+    if actual.push_constants||actual.bindings.len()!=1+usize::from(tail.is_some())||
         !actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,1,DescriptorKind::ReadBuffer,1))||
-        !actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1)){
+        actual.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1))!=tail.is_some(){
         return Err("split vertex reflection mismatch".into());
     }
     Ok(out)
@@ -486,6 +508,25 @@ mod tests{
         let mut bad=w.clone();op(&mut bad,72,&[7,0,35,4]);assert!(graphics_argument_reads(&bad,4).is_err());
         let mut alias=w.clone();op(&mut alias,59,&[13,16,2]);op(&mut alias,71,&[16,34,1]);op(&mut alias,71,&[16,33,0]);
         assert!(graphics_argument_reads(&alias,4).is_err());
+    }
+    #[test]fn split_vertex_optional_argument_blocks(){
+        let mut w=vec![0x07230203,0x00010500,0,100,0];
+        op(&mut w,14,&[0,1]);op(&mut w,15,&[0,90,u32::from_le_bytes(*b"main"),0]);
+        assert_eq!(lower_split_vertex_arguments(&w).unwrap(),w);
+        let mut push=w.clone();
+        op(&mut push,21,&[1,32,0]);op(&mut push,43,&[1,2,32]);
+        op(&mut push,28,&[6,1,2]);op(&mut push,71,&[6,6,4]);
+        op(&mut push,30,&[7,6]);op(&mut push,71,&[7,2]);op(&mut push,72,&[7,0,35,0]);
+        op(&mut push,32,&[8,9,7]);op(&mut push,59,&[8,10,9]);
+        let actual=reflect_graphics(&lower_split_vertex_arguments(&push).unwrap(),0).unwrap();
+        assert!(!actual.push_constants);assert_eq!(actual.bindings.len(),1);
+        assert_eq!((actual.bindings[0].set,actual.bindings[0].binding),(1,1));
+        op(&mut w,21,&[1,32,0]);op(&mut w,30,&[12,1,1,1,1]);op(&mut w,71,&[12,2]);
+        for i in 0..4{op(&mut w,72,&[12,i,35,4*i]);}
+        op(&mut w,32,&[13,2,12]);op(&mut w,59,&[13,15,2]);
+        op(&mut w,71,&[15,34,1]);op(&mut w,71,&[15,33,0]);
+        let actual=reflect_graphics(&lower_split_vertex_arguments(&w).unwrap(),0).unwrap();
+        assert_eq!(actual.bindings.len(),1);assert_eq!((actual.bindings[0].set,actual.bindings[0].binding),(1,2));
     }
     #[test]fn graphics_argument_inventory_translator_flat_tail(){
         // The pinned translator uses OpTypeStruct %uint %uint %uint %uint

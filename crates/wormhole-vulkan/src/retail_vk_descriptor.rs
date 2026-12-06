@@ -262,7 +262,7 @@ fn heap_slots_mode(plan:&GraphicsHeapPlan,limits:&vk::PhysicalDeviceLimits,split
     use crate::rootsig::DescriptorKind::*;
     let n=plan.image_count.checked_mul(plan.banks.len() as u32).ok_or("graphics heap count overflow")?;
     let total=n.checked_add(plan.sampler_count).and_then(|v|v.checked_add(if split{4}else{2})).ok_or("graphics heap count overflow")?;
-    if plan.banks.is_empty()||plan.banks.len()>6||plan.image_count==0||plan.sampler_count==0||
+    if (!split&&plan.banks.is_empty())||plan.banks.len()>6||plan.image_count==0||plan.sampler_count==0||
         plan.image_count as usize!=plan.images.len()+1||plan.sampler_count as usize!=plan.samplers.len()+1||
         total>16384||limits.max_bound_descriptor_sets<2||limits.max_push_constants_size<128||
         n>limits.max_descriptor_set_sampled_images||n>limits.max_per_stage_descriptor_sampled_images||
@@ -475,6 +475,12 @@ mod graphics_heap_native_tests{
         assert_eq!(split.len(),10);
         assert!(split.iter().any(|s|s.set==1&&s.binding==1&&s.source==HeapSource::VertexWords));
         assert!(split.iter().any(|s|s.set==1&&s.binding==2&&s.source==HeapSource::VertexTail));
+        let empty=GraphicsHeapPlan::new(&[],&[],&[],
+            GraphicsHeapLimits{per_bank:2,total_sampled:4,samplers:2}).unwrap();
+        assert!(heap_slots(&empty,&limits).is_err());
+        let slots=heap_slots_mode(&empty,&limits,true).unwrap();
+        assert_eq!(slots.len(),5);
+        assert!(!slots.iter().any(|s|matches!(s.source,HeapSource::Image{..})));
     }
 }
 

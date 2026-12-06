@@ -2596,18 +2596,17 @@ impl BindlessRetailRaster{
         use crate::rootsig::DescriptorKind;
         let vi=crate::shader_reflection::reflect_graphics(vs,0)?;
         let fi=crate::shader_reflection::reflect_graphics(ps,4)?;
-        if vi.push_constants||!fi.push_constants||vi.bindings.len()!=2||
-            !vi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,1,DescriptorKind::ReadBuffer,1))||
-            !vi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)==(1,2,DescriptorKind::ConstantBuffer,1)){
+        if vi.push_constants||vi.bindings.len()>2||
+            vi.bindings.iter().any(|b|!matches!((b.set,b.binding,b.kind,b.count),
+                (1,1,DescriptorKind::ReadBuffer,1)|(1,2,DescriptorKind::ConstantBuffer,1))){
             return Err("split graphics vertex descriptor contract".into());
         }
         let mut banks=std::collections::BTreeSet::new();
-        let mut mandatory=0;
         for b in &fi.bindings{
             match (b.set,b.binding,b.kind,b.count){
-                (0,1,DescriptorKind::Sampler,n) if n==0||n==heap.sampler_count=>mandatory|=1,
-                (0,2,DescriptorKind::ReadBuffer,1)=>mandatory|=2,
-                (1,0,DescriptorKind::ConstantBuffer,1)=>mandatory|=4,
+                (0,1,DescriptorKind::Sampler,n) if n==0||n==heap.sampler_count=>{},
+                (0,2,DescriptorKind::ReadBuffer,1)=>{},
+                (1,0,DescriptorKind::ConstantBuffer,1)=>{},
                 (0,16..=21,DescriptorKind::SampledImage,n) if n==0||n==heap.image_count=>{
                     let shape=b.image.ok_or("missing bindless image shape")?;
                     let bank=crate::shader_reflection::SampledBank{binding:b.binding,arrayed:shape.arrayed,scalar:shape.sampled_type};
@@ -2617,7 +2616,11 @@ impl BindlessRetailRaster{
                 _=>return Err("unexpected split graphics fragment resource".into()),
             }
         }
-        if mandatory!=7||banks.len()!=heap.banks.len(){return Err("incomplete bindless graphics heap contract".into());}
+        // Fragment argument resources may be absent after normalization
+        // or in the original resource-free stage. The layout remains a
+        // compatible superset. Every declared sampled bank must still
+        // match the actual typed heap exactly.
+        if banks.len()!=heap.banks.len(){return Err("incomplete bindless graphics heap contract".into());}
         // Validate the transformed modules, including pointer storage class
         // changes, before letting any driver parse them.
         crate::programs::validate_runtime_graphics_spirv(vs)?;
