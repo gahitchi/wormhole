@@ -4645,7 +4645,7 @@ static HRESULT submit_raw_graphics(ImageOp *op,uint64_t resource,uint64_t sample
     memcpy(at,p->root->bytes,p->root->len);at+=p->root->len;
     memcpy(at,p->raw_pair,p->raw_vs_bytes+p->raw_ps_bytes);at+=p->raw_vs_bytes+p->raw_ps_bytes;
     memcpy(at,spec,spec_bytes);memcpy(at+spec_bytes,draw,draw_bytes);
-    HRESULT hr=status(wh_rpc_call(&s->device->rpc,122,wire,total,reply,sizeof(reply)));free(wire);
+    HRESULT hr=status(wh_rpc_call(&s->device->rpc,123,wire,total,reply,sizeof(reply)));free(wire);
     if(SUCCEEDED(hr)){*executed=wh_get32(reply);if(*executed>1)return E_FAIL;}
     return hr;
 }
