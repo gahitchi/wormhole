@@ -5004,10 +5004,10 @@ impl Store{
         let cleanup=self.destroy(staging);
         let value=result?;cleanup?;Ok(value)
     }
-    fn xg_upload_mapped(&mut self,id:u64,sub:Option<u32>,pitch:u64,tiled:&[u8],plan:&crate::xg::CopyPlan)->Result<()>{
-        if tiled.len()!=plan.source_bytes as usize{return Err(Error::Invalid);}
-        self.with_xg_staging(plan.linear_bytes,|s,staging|{
-            let n=plan.linear_bytes as usize;
+    fn xg_upload_mapped(&mut self,id:u64,sub:Option<u32>,pitch:u64,tiled:&[u8],plan:&impl crate::xg::MappedCopy)->Result<()>{
+        if tiled.len()!=plan.source_bytes() as usize{return Err(Error::Invalid);}
+        self.with_xg_staging(plan.linear_bytes(),|s,staging|{
+            let n=plan.linear_bytes() as usize;
             s.host_access(staging,0,n as u64,true)?;
             if !s.direct_host_buffer(staging){return Err(Error::Backend);}
             {
@@ -5021,10 +5021,10 @@ impl Store{
         })
     }
     fn xg_download_mapped(&mut self,id:u64,sub:Option<u32>,pitch:u64,original:&[u8],
-        plan:&crate::xg::CopyPlan,zero_padding:bool)->Result<Vec<u8>>{
-        let bytes=plan.source_bytes as usize;
+        plan:&impl crate::xg::MappedCopy,zero_padding:bool)->Result<Vec<u8>>{
+        let bytes=plan.source_bytes() as usize;
         if !(original.len()==bytes||(zero_padding&&original.is_empty())){return Err(Error::Invalid);}
-        self.with_xg_staging(plan.linear_bytes,|s,staging|{
+        self.with_xg_staging(plan.linear_bytes(),|s,staging|{
             // Charge the additional output allocation against current RAM
             // headroom; staging has already passed physical admission.
             if !crate::host_pressure::allows(s.host_reserve,bytes as u64){return Err(Error::Limit);}
@@ -5032,7 +5032,7 @@ impl Store{
             tiled.try_reserve_exact(bytes).map_err(|_|Error::Limit)?;
             if original.is_empty(){tiled.resize(bytes,0);}else{tiled.extend_from_slice(original);}
             s.image_batch(&[[if sub.is_some(){13}else{2},id,staging,0,pitch,u64::from(sub.unwrap_or(0))]])?;
-            let n=plan.linear_bytes as usize;
+            let n=plan.linear_bytes() as usize;
             s.host_access(staging,0,n as u64,false)?;
             if !s.direct_host_buffer(staging){return Err(Error::Backend);}
             {

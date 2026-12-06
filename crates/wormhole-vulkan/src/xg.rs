@@ -2,7 +2,7 @@
 //! Checked adapter to the pinned TuxBox XG address tables. No new swizzle math.
 //! Bounded transfer runs; no GPU/CPU mapping assumptions about the guest.
 use crate::{Result,runtime::BUDGET,texture::{ImageDesc,Format}};
-use tuxbox_xg_layout::{Desc,Plane};
+use tuxbox_xg_layout::{Desc,Plane,MipAddresses};
 pub const MAX_TOTAL_RUNS:usize=262144;
 const MAX_RUNS:usize=65536;
 pub fn plane(desc:ImageDesc,layout:u32)->Result<Plane>{
@@ -82,22 +82,23 @@ impl TypedLayout {
     // 256-page XMem lease, including an unaligned first page.
     pub(crate) fn projected_span(self,mip:u32,layer:u32)->Result<std::ops::Range<u64>>{
         let p=self.plane()?;
+        Self::projected_span_in_plane(&p,mip,layer)
+    }
+    fn projected_span_in_plane(p:&Plane,mip:u32,layer:u32)->Result<std::ops::Range<u64>>{
         let span=p.mip_range_in_slice(layer,mip).ok_or("invalid projected subresource")?;
         if span.end>p.size||span.end<=span.start||span.end-span.start>16*1024*1024-65536{
             return Err("projected subresource exceeds transfer budget".into());
         }
         Ok(span)
     }
-    pub(crate) fn projected_plan(self,mip:u32,layer:u32)->Result<(u64,CopyPlan)>{
-        let span=self.projected_span(mip,layer)?;
+    pub(crate) fn projected_plan(self,mip:u32,layer:u32)->Result<(u64,ProjectedPlan)>{
         let p=self.plane()?;
+        let span=Self::projected_span_in_plane(&p,mip,layer)?;
         if p.size>u64::from(u32::MAX){return Err("projected allocation address space".into());}
         let f=crate::retail_format::xg_format(self.format).ok_or("typed format")?;
         let w=(self.width>>mip).max(1);let h=(self.height>>mip).max(1);
         let linear=w.checked_mul(h).and_then(|n|n.checked_mul(f.bytes)).ok_or("projected transfer size")?;
-        let mut plan=CopyPlan::from_plane_limit(p,self.layout,mip,layer,w,h,f.bytes,linear,1048576)?;
-        for run in &mut plan.runs{run.source=run.source.checked_sub(span.start).ok_or("invalid projected offset")?;}
-        plan.source_bytes=u32::try_from(span.end-span.start).map_err(|_|"projected span size")?;
+        let plan=ProjectedPlan::checked(&p,mip,layer,w,h,f.bytes,linear,span.clone())?;
         Ok((span.start,plan))
     }
     pub fn subresource_plan(self,mip:u32,layer:u32)->Result<CopyPlan>{
@@ -238,6 +239,113 @@ pub fn backing_requirements(desc:ImageDesc,layout:u32,requested_alignment:u64)->
     }
     Ok((p.size,p.alignment))
 }
+/// A transfer contract shared by the existing explicit-run reference and
+/// the compact, checked projected-mip path.
+pub(crate) trait MappedCopy {
+    fn source_bytes(&self)->u32;
+    fn linear_bytes(&self)->u32;
+    fn copy(&self,source:&[u8],dest:&mut [u8])->Result<()>;
+    fn retile(&self,linear:&[u8],tiled:&mut [u8])->Result<()>;
+}
+/// One bit per source byte, restricted to the actual projected span, not
+/// the full guest allocation. Released before staging is allocated.
+struct SourceCoverage { words:Vec<u64>,bytes:u64 }
+impl SourceCoverage {
+    fn new(bytes:u64)->Result<Self>{
+        if bytes==0||bytes>16*1024*1024-65536{return Err("projected coverage extent".into());}
+        let n=bytes.div_ceil(64) as usize;
+        let mut words=Vec::new();
+        words.try_reserve_exact(n).map_err(|_|"projected coverage allocation")?;
+        words.resize(n,0);
+        Ok(Self{words,bytes})
+    }
+    fn mark(&mut self,start:u64,bytes:u64)->Result<()>{
+        let end=start.checked_add(bytes).ok_or("XG coverage overflow")?;
+        if bytes==0||end>self.bytes{return Err("XG coverage bounds".into());}
+        let mut at=start;
+        while at<end{
+            let bit=(at%64) as u32;
+            let count=(end-at).min(u64::from(64-bit)) as u32;
+            let mask=if count==64{u64::MAX}else{((1u64<<count)-1)<<bit};
+            let word=&mut self.words[(at/64) as usize];
+            if *word&mask!=0{return Err("XG source runs overlap".into());}
+            *word|=mask;at+=u64::from(count);
+        }
+        Ok(())
+    }
+}
+/// The exact vendored TuxBox row/column address table is retained instead
+/// of expanding every contiguous run into an owned vector. The immutable
+/// table is independently checked before any caller memory is modified.
+pub(crate) struct ProjectedPlan {
+    pub source_bytes:u32,pub linear_bytes:u32,
+    origin:u64,row:u64,element:u32,table:MipAddresses,
+}
+impl ProjectedPlan {
+    fn checked(p:&Plane,mip:u32,layer:u32,cols:u32,rows:u32,elem:u32,
+        linear_bytes:u32,span:std::ops::Range<u64>)->Result<Self>{
+        let row=u64::from(cols)*u64::from(elem);
+        let (pw,ph,_,_)=p.mip_extent(mip).ok_or("XG mip out of range")?;
+        if elem==0||cols!=pw||rows!=ph||span.end>p.size||span.end<=span.start{
+            return Err("projected XG geometry mismatch".into());
+        }
+        let source_bytes=u32::try_from(span.end-span.start).map_err(|_|"projected span size")?;
+        let table=p.mip_addresses(layer,mip,cols,rows).ok_or("XG address table unavailable")?;
+        let mut coverage=SourceCoverage::new(u64::from(source_bytes))?;
+        let mut end=0u64;let mut previous_source_end=None;let mut runs=0usize;
+        table.try_for_each_run(|source,y,x,n|->Result<()>{
+            let bytes=n as u64;
+            let dest=u64::from(y)*row+u64::from(x)*u64::from(elem);
+            let source_end=source.checked_add(bytes).ok_or("XG source overflow")?;
+            let dest_end=dest.checked_add(bytes).ok_or("XG destination overflow")?;
+            if bytes==0||source%u64::from(elem)!=0||bytes%u64::from(elem)!=0||
+                source<span.start||source_end>span.end||dest!=end||dest_end>u64::from(linear_bytes){
+                return Err("XG address run out of range or incomplete".into());
+            }
+            // Same merged-run admission limit as the old projected plan.
+            if previous_source_end!=Some(source){runs+=1;}
+            if runs>1048576{return Err("XG per-mip run budget exceeded".into());}
+            coverage.mark(source-span.start,bytes)?;
+            previous_source_end=Some(source_end);end=dest_end;Ok(())
+        })?;
+        if end!=u64::from(linear_bytes){return Err("XG destination coverage mismatch".into());}
+        Ok(Self{source_bytes,linear_bytes,origin:span.start,row,element:elem,table})
+    }
+    pub fn copy(&self,source:&[u8],dest:&mut [u8])->Result<()>{
+        if source.len()!=self.source_bytes as usize||dest.len()!=self.linear_bytes as usize{
+            return Err("XG copy buffer length mismatch".into());
+        }
+        if !self.table.detile(source,self.origin,dest,self.row as usize){
+            return Err("validated XG table copy failed".into());
+        }
+        Ok(())
+    }
+    pub fn retile(&self,linear:&[u8],tiled:&mut [u8])->Result<()>{
+        if linear.len()!=self.linear_bytes as usize||tiled.len()!=self.source_bytes as usize{
+            return Err("XG copy buffer length mismatch".into());
+        }
+        self.table.try_for_each_run(|source,y,x,n|->Result<()>{
+            let at=usize::try_from(source.checked_sub(self.origin).ok_or("XG offset")?)?;
+            let dest=usize::try_from(u64::from(y)*self.row+u64::from(x)*u64::from(self.element))?;
+            let src=linear.get(dest..dest.checked_add(n).ok_or("XG linear overflow")?).ok_or("XG linear bounds")?;
+            let dst=tiled.get_mut(at..at.checked_add(n).ok_or("XG tiled overflow")?).ok_or("XG tiled bounds")?;
+            dst.copy_from_slice(src);Ok(())
+        })
+    }
+}
+impl MappedCopy for ProjectedPlan {
+    fn source_bytes(&self)->u32{self.source_bytes}
+    fn linear_bytes(&self)->u32{self.linear_bytes}
+    fn copy(&self,source:&[u8],dest:&mut [u8])->Result<()>{ProjectedPlan::copy(self,source,dest)}
+    fn retile(&self,linear:&[u8],tiled:&mut [u8])->Result<()>{ProjectedPlan::retile(self,linear,tiled)}
+}
+impl MappedCopy for CopyPlan {
+    fn source_bytes(&self)->u32{self.source_bytes}
+    fn linear_bytes(&self)->u32{self.linear_bytes}
+    fn copy(&self,source:&[u8],dest:&mut [u8])->Result<()>{CopyPlan::copy(self,source,dest)}
+    fn retile(&self,linear:&[u8],tiled:&mut [u8])->Result<()>{CopyPlan::retile(self,linear,tiled)}
+}
+
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub struct Run{pub source:u64,pub dest:u64,pub bytes:u64}
 #[derive(Debug)]
@@ -349,6 +457,46 @@ impl CopyPlan{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn compact_coverage_matches_byte_oracle(){
+        for size in [1u64,63,64,65,129,257]{
+            let mut proof=SourceCoverage::new(size).unwrap();
+            let mut oracle=vec![false;size as usize];let mut seed=17u32;
+            for _ in 0..1024{
+                seed=seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let start=u64::from(seed)%size;
+                let n=(u64::from(seed>>16)%80+1).min(size-start);
+                let wanted=oracle[start as usize..(start+n) as usize].iter().all(|v|!*v);
+                // Failed validation abandons the proof; use a fresh copy
+                // for each candidate so a partial mark cannot affect it.
+                let mut candidate=SourceCoverage{words:proof.words.clone(),bytes:size};
+                assert_eq!(candidate.mark(start,n).is_ok(),wanted);
+                if wanted{oracle[start as usize..(start+n) as usize].fill(true);proof=candidate;}
+            }
+            assert!(proof.mark(size,1).is_err());
+            assert!(proof.mark(0,0).is_err());
+            assert!(proof.mark(u64::MAX,2).is_err());
+        }
+        assert!(SourceCoverage::new(16*1024*1024).is_err());
+    }
+    #[test]fn compact_projected_matches_previous_run_plan(){
+        for (format,w,h,layers,mips) in [(42,33u32,19u32,2,6),(67,33,19,2,6),(26,2560,1440,1,1)]{
+            let d=TypedLayout{width:w,height:h,layers,mips,format,layout:258,flags:0x00300000,alignment:0};
+            let p=d.plane().unwrap();let elem=crate::retail_format::xg_format(format).unwrap().bytes;
+            for layer in 0..layers{for mip in 0..mips{
+                let (off,plan)=d.projected_plan(mip,layer).unwrap();
+                let mw=(w>>mip).max(1);let mh=(h>>mip).max(1);
+                let mut old=CopyPlan::from_plane_limit(p,d.layout,mip,layer,mw,mh,elem,mw*mh*elem,1048576).unwrap();
+                for r in &mut old.runs{r.source-=off;}
+                old.source_bytes=plan.source_bytes;
+                let input=(0..plan.linear_bytes).map(|i|(i%251) as u8).collect::<Vec<_>>();
+                let mut expected=vec![0xa7;plan.source_bytes as usize];let mut actual=expected.clone();
+                old.retile(&input,&mut expected).unwrap();plan.retile(&input,&mut actual).unwrap();
+                assert_eq!(actual,expected);
+                let mut out=vec![0;input.len()];plan.copy(&actual,&mut out).unwrap();assert_eq!(out,input);
+                assert!(plan.copy(&actual[..actual.len()-1],&mut out).is_err());
+            }}
+        }
+    }
     #[test]fn alpha_linear_1d_geometry(){
         for width in [1u32,37,128,256,1024]{
             for layers in 1..=3{
