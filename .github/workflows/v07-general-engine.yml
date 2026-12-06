@@ -35,6 +35,7 @@ on:
       - v07/native-sparse-image-backing
       - v07/native-sparse-image-restoration
       - v07/native-sparse-tail-restoration
+      - v07/native-sparse-pressure
   workflow_dispatch:
 permissions:
   contents: read

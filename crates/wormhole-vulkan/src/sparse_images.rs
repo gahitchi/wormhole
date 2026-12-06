@@ -128,7 +128,7 @@ impl Store {
         self.progress.issued(next);Ok(next)
     }
     pub(super) fn sparse_image_set(&mut self,id:u64,k:Tile,resident:bool)->Result<()>{
-        if self.sparse_images.get(&id).ok_or(Error::Invalid)?.snapshots.contains_key(&k){return Err(Error::Invalid);}
+        if self.managed_sparse.contains_key(&(id,k))||self.sparse_images.get(&id).ok_or(Error::Invalid)?.snapshots.contains_key(&k){return Err(Error::Invalid);}
         self.sparse_image_set_raw(id,k,resident)
     }
     fn sparse_image_set_raw(&mut self,id:u64,k:Tile,resident:bool)->Result<()>{
@@ -272,6 +272,78 @@ impl Store {
             Ok(())
         })
     }
+    // Only private transfer-only tiles can be enrolled. Reserve scratch
+    // before enabling pressure eviction, so the reclaim path never calls
+    // allocation admission recursively. UMA is excluded: moving VRAM
+    // contents to host snapshots cannot reclaim independent device RAM.
+    pub(super) fn manage_sparse_tile(&mut self,id:u64,k:Tile,enabled:bool)->Result<()>{
+        if self.shared_device_memory{return Err(Error::Invalid);}
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let (_,_,bytes)=img.geometry.tile(k)?;
+        if enabled{
+            if !img.pages.get(&k).is_some_and(|p|p.initialized)||bytes>65536{return Err(Error::Invalid);}
+            if self.managed_sparse.len()>=4096&&!self.managed_sparse.contains_key(&(id,k)){return Err(Error::Limit);}
+            if self.sparse_staging.is_none(){
+                let staging=self.create(65536)?;
+                let b=self.live.get(&staging).ok_or(Error::Backend)?;
+                if !self.direct_host_buffer(staging)||self.props.memory_heaps[b.heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL){
+                    self.destroy(staging)?;return Err(Error::Invalid);
+                }
+                self.sparse_staging=Some(staging);
+            }
+            self.managed_sparse.insert((id,k),0);self.touch_sparse_tile(id,k);
+        }else{
+            if !self.managed_sparse.contains_key(&(id,k)){return Err(Error::Invalid);}
+            if self.sparse_images[&id].snapshots.contains_key(&k){self.sparse_image_restore(id,k)?;}
+            self.managed_sparse.remove(&(id,k));
+            self.release_sparse_staging_if_idle()?;
+        }
+        Ok(())
+    }
+    fn release_sparse_staging_if_idle(&mut self)->Result<()>{
+        if self.managed_sparse.is_empty(){
+            if let Some(id)=self.sparse_staging.take(){self.destroy(id)?;}
+        }
+        Ok(())
+    }
+    fn touch_sparse_tile(&mut self,id:u64,k:Tile){
+        if let Some(age)=self.managed_sparse.get_mut(&(id,k)){
+            self.sparse_clock=self.sparse_clock.saturating_add(1);*age=self.sparse_clock;
+        }
+    }
+    pub(super) fn evict_sparse_managed(&mut self,heap:usize)->Result<bool>{
+        let Some(staging)=self.sparse_staging else{return Ok(false);};
+        if self.shared_device_memory||!self.props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL){return Ok(false);}
+        let candidate=self.managed_sparse.iter().filter_map(|(&(id,k),&age)|{
+            let img=self.sparse_images.get(&id)?;
+            if img.heap!=heap||!img.pages.get(&k)?.initialized{return None;}
+            let (_,_,n)=img.geometry.tile(k).ok()?;
+            if self.evicted_bytes.checked_add(n)?>self.snapshot_limit||
+                !crate::host_pressure::allows(self.host_reserve,n){return None;}
+            Some((age,id,k))
+        }).min();
+        let Some((_,id,k))=candidate else{return Ok(false);};
+        match self.sparse_image_evict_staged(id,k,staging){
+            Ok(())=>{println!("CORE SPARSE_PRESSURE_EVICT id={id} mip={} layer={} x={} y={}",k.mip,k.layer,k.x,k.y);Ok(true)},
+            Err(Error::Limit)=>Ok(false),
+            Err(_)=>Err(Error::Backend),
+        }
+    }
+    fn sparse_image_evict_staged(&mut self,id:u64,k:Tile,staging:u64)->Result<()>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let (_,_,bytes)=img.geometry.tile(k)?;
+        if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
+        if self.evicted_bytes.checked_add(bytes).is_none_or(|n|n>self.snapshot_limit)||
+            !crate::host_pressure::allows(self.host_reserve,bytes){return Err(Error::Limit);}
+        self.sparse_image_transfer_raw(id,k,staging,0,false)?;
+        self.host_access(staging,0,bytes,false)?;
+        let data=self.read(staging,0,usize::try_from(bytes).map_err(|_|Error::Limit)?)?;
+        self.sparse_image_set_raw(id,k,false)?;
+        self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.snapshots.insert(k,data);
+        self.evicted_bytes+=bytes;
+        println!("CORE SPARSE_TILE_EVICT id={id} mip={} layer={} x={} y={} bytes={bytes}",k.mip,k.layer,k.x,k.y);
+        Ok(())
+    }
     // Snapshot only initialized ordinary tiles. The original allocation
     // remains live until a complete byte-exact readback has retired.
     pub(super) fn sparse_image_evict(&mut self,id:u64,k:Tile)->Result<()>{
@@ -281,6 +353,7 @@ impl Store {
         let fits=|s:&Store|s.evicted_bytes.checked_add(bytes).is_some_and(|n|n<=s.snapshot_limit)
             &&crate::host_pressure::allows(s.host_reserve,bytes);
         if !fits(self){return Err(Error::Limit);}
+        if let Some(staging)=self.sparse_staging.filter(|_|bytes<=65536){return self.sparse_image_evict_staged(id,k,staging);}
         let data=self.with_xg_staging(u32::try_from(bytes).map_err(|_|Error::Limit)?,|s,staging|{
             if !fits(s){return Err(Error::Limit);}
             s.sparse_image_transfer_raw(id,k,staging,0,false)?;
@@ -299,28 +372,32 @@ impl Store {
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
         if img.pages.contains_key(&k)||img.snapshots.get(&k).map(|v|v.len() as u64)!=Some(bytes){return Err(Error::Invalid);}
-        self.with_xg_staging(u32::try_from(bytes).map_err(|_|Error::Limit)?,|s,staging|{
-            s.host_access(staging,0,bytes,true)?;
-            {
-                let data=s.sparse_images.get(&id).and_then(|i|i.snapshots.get(&k)).ok_or(Error::Backend)?;
-                let ptr=s.range(staging,0,bytes)?.mapping()?;
-                unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),ptr,data.len());}
-            }
+        let restore=|s:&mut Store,staging:u64|->Result<()>{
+            // Admission may evict another tile using the same reserved
+            // scratch. Bind first, then populate scratch from the snapshot.
             s.sparse_image_set_raw(id,k,true)?;
-            if let Err(e)=s.sparse_image_transfer_raw(id,k,staging,0,true){
-                // Failed submission or retirement poisons the session;
-                // keep both owners until teardown. Otherwise undo the
-                // new binding, leaving the snapshot authoritative.
+            let result=(||->Result<()>{
+                s.host_access(staging,0,bytes,true)?;
+                {
+                    let data=s.sparse_images.get(&id).and_then(|i|i.snapshots.get(&k)).ok_or(Error::Backend)?;
+                    let ptr=s.range(staging,0,bytes)?.mapping()?;
+                    unsafe{std::ptr::copy_nonoverlapping(data.as_ptr(),ptr,data.len());}
+                }
+                s.sparse_image_transfer_raw(id,k,staging,0,true)
+            })();
+            if let Err(e)=result{
                 if !matches!(e,Error::Backend){
                     s.sparse_image_set_raw(id,k,false).map_err(|_|Error::Backend)?;
                 }
                 return Err(e);
             }
             s.sparse_images.get_mut(&id).ok_or(Error::Backend)?.snapshots.remove(&k).ok_or(Error::Backend)?;
-            s.evicted_bytes-=bytes;
+            s.evicted_bytes-=bytes;s.touch_sparse_tile(id,k);
             println!("CORE SPARSE_TILE_RESTORE id={id} bytes={bytes}");
             Ok(())
-        })
+        };
+        if let Some(staging)=self.sparse_staging.filter(|_|bytes<=65536){restore(self,staging)}
+        else{self.with_xg_staging(u32::try_from(bytes).map_err(|_|Error::Limit)?,restore)}
     }
     // Explicit, synchronous tile transfer. Unbound and uninitialized data
     // are never read, even when strict nonresident reads would return zero.
@@ -343,7 +420,9 @@ impl Store {
             self.range(staging,at,bytes)?;
             self.sparse_image_restore(id,k)?;
         }
-        self.sparse_image_transfer_raw(id,k,staging,at,upload)
+        if self.sparse_staging==Some(staging){return Err(Error::Invalid);}
+        self.sparse_image_transfer_raw(id,k,staging,at,upload)?;
+        self.touch_sparse_tile(id,k);Ok(())
     }
     fn sparse_image_transfer_raw(&mut self,id:u64,k:Tile,staging:u64,at:u64,upload:bool)->Result<()>{
         self.drain()?;
@@ -403,7 +482,9 @@ impl Store {
             self.sparse_pages-=1;self.allocated-=backing.bytes;self.heap_usage[img.heap]-=backing.bytes;
         }
         for data in img.snapshots.values().chain(img.tail_snapshots.values().flat_map(|m|m.values())){self.evicted_bytes-=data.len() as u64;}
-        self.logical-=img.logical;Ok(())
+        self.logical-=img.logical;
+        self.managed_sparse.retain(|&(owner,_),_|owner!=id);
+        self.release_sparse_staging_if_idle()?;Ok(())
     }
 }
 
@@ -498,6 +579,47 @@ mod tests{
         }).unwrap();
         ctx.close().unwrap();
         println!("CORE SPARSE_TAIL_RESTORE PASS layers=2 subresources=3 rollback=2 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires discrete physical sparse image support"]
+    fn native_sparse_pressure_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes);
+            let id=s.sparse_image_create(1024,1024,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let block=s.sparse_images[&id].block_bytes;assert_eq!(block,65536);
+            let a=Tile{mip:0,layer:0,x:0,y:0};let b=Tile{x:1,..a};let c=Tile{x:2,..a};
+            let buf=s.create(block)?;
+            for (k,byte) in [(a,0x31),(b,0x72)]{
+                s.sparse_image_set(id,k,true)?;
+                s.write(buf,0,&vec![byte;block as usize])?;s.sparse_image_transfer(id,k,buf,0,true)?;
+                s.manage_sparse_tile(id,k,true)?;
+            }
+            s.sparse_image_transfer(id,a,buf,0,false)?;
+            let physical=s.allocated;let cap=s.allocation_limit;let snapshots=s.snapshot_limit;
+            s.allocation_limit=physical;s.snapshot_limit=0;
+            assert!(matches!(s.sparse_image_set(id,c,true),Err(Error::Limit)));
+            assert_eq!(s.allocated,physical);assert!(s.sparse_images[&id].snapshots.is_empty());
+            s.snapshot_limit=snapshots;
+            s.sparse_image_set(id,c,true)?;
+            assert_eq!(s.allocated,physical);
+            assert!(s.sparse_images[&id].snapshots.contains_key(&b));
+            assert!(s.sparse_images[&id].pages.contains_key(&a));
+            s.write(buf,0,&vec![0xa7;block as usize])?;s.sparse_image_transfer(id,c,buf,0,true)?;
+            s.sparse_image_transfer(id,b,buf,0,false)?;
+            assert_eq!(s.read(buf,0,block as usize)?,vec![0x72;block as usize]);
+            assert!(s.sparse_images[&id].snapshots.contains_key(&a));
+            s.sparse_image_transfer(id,a,buf,0,false)?;
+            assert_eq!(s.read(buf,0,block as usize)?,vec![0x31;block as usize]);
+            s.sparse_image_transfer(id,c,buf,0,false)?;
+            assert_eq!(s.read(buf,0,block as usize)?,vec![0xa7;block as usize]);
+            assert_eq!(s.allocated,physical);s.audit_memory_accounting()?;
+            s.allocation_limit=cap;s.sparse_image_destroy(id)?;s.destroy(buf)?;
+            assert!(s.sparse_staging.is_none());assert!(s.managed_sparse.is_empty());
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes),base);s.audit_memory_accounting()
+        }).unwrap();
+        ctx.close().unwrap();
+        println!("CORE SPARSE_PRESSURE PASS lru=1 rollback=1 restored=2 protected=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

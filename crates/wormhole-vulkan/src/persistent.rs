@@ -853,6 +853,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
+    sparse_staging:Option<u64>,sparse_clock:u64,managed_sparse:BTreeMap<(u64,sparse_images::Tile),u64>,
     host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,deferred_image_heaps:bool,independent_image_heaps:bool,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_images_enabled:bool,sparse_images:BTreeMap<u64,sparse_images::SparseImage>,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
@@ -968,7 +969,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,sparse_staging:None,sparse_clock:0,managed_sparse:BTreeMap::new(),host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1175,6 +1176,7 @@ impl Store{
                     if self.trim_idle_arena()?{continue;}
                     if self.trim_idle_image_heap(heap,false)?{continue;}
                     if self.evict_managed(heap)?{continue;}
+                    if self.evict_sparse_managed(heap)?{continue;}
                     self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
                     return Err(Error::Limit);
                 },
@@ -1196,6 +1198,7 @@ impl Store{
     // Explicit enrollment only: no guest addresses, heaps, ray-tracing
     // storage, aliased resources or manually pinned residency records.
     pub(crate) fn manage_buffer(&mut self,id:u64,enabled:bool)->Result<()>{
+        if self.sparse_staging==Some(id){return Err(Error::Invalid);}
         if self.bda||self.raytrace.is_some()||self.residency_refs.contains_key(&id){return Err(Error::Invalid);}
         if enabled{
             if !self.direct_host_buffer(id)||self.evicted.contains_key(&id){return Err(Error::Invalid);}
@@ -1269,6 +1272,7 @@ impl Store{
          self.evicted_bytes,self.managed_evictions,self.managed_restores]
     }
     pub(crate) fn buffer_residency(&mut self,ids:&[u64],make:bool)->Result<()>{
+        if ids.iter().any(|&id|self.sparse_staging==Some(id)){return Err(Error::Invalid);}
         if ids.is_empty(){return Ok(());}
         if self.bda||std::env::var("WORMHOLE_NATIVE_RESIDENCY").as_deref()!=Ok("1")||ids.len()>64{return Err(Error::Invalid);}
         self.drain()?;
@@ -5921,6 +5925,7 @@ impl Store{
         self.destroy(id)
     }
     pub(crate) fn destroy(&mut self,id:u64)->Result<()>{
+        if self.sparse_staging==Some(id){return Err(Error::Invalid);}
         if self.depth_storage_pairs.values().any(|r|r.backing==id){return Err(Error::Invalid);}
         if self.pending_graphics_heap.as_ref().is_some_and(|draw|draw.backing==id){return Err(Error::Invalid);}
         if self.blas.contains_key(&id){return Err(Error::Invalid);}

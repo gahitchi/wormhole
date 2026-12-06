@@ -69,3 +69,18 @@ budget rollback, byte-exact transfer-driven restoration, and destruction with
 saved data. The tile and tail paths remain private; shader residency admission
 and automatic pressure selection are separate work. Hosted and physical tests
 of the preservation changes are required.
+
+## Automatic pressure-driven ordinary tile residency
+
+Explicitly enrolled initialized ordinary tiles on discrete memory heaps use
+LRU selection after existing reclaimers fail physical admission. The Store
+reserves one accounted 64 KiB coherent system-memory staging buffer before
+enrollment; the pressure path never allocates Vulkan staging or re-enters
+allocation admission. Snapshots obey the common RAM reserve and capacity.
+Restoration binds first, since binding can evict another tile into that same
+scratch buffer; only then does it copy the saved bytes to staging. Raw destructive
+unbind of enrolled tiles is rejected. Unenrolled tiles and tail groups are not
+pressure candidates; UMA and VRAM-backed scratch are rejected. The last enrolled
+image release frees scratch. The private control tests full-budget LRU eviction,
+snapshot-limit rejection, two transparent restores, non-enrolled contents and
+complete cleanup. No descriptor/shader admission yet; no title use enabled.
