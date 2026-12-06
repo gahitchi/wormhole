@@ -307,6 +307,17 @@ def command(python,source,package,proton,prefix,log,prepare,capabilities):
     elif "--overlay" in capabilities:
         argv.append("--overlay")
     return argv+[str(package/EXE)]
+def verified_compiler(path,expected):
+    require((path is None)==(expected is None),
+            "--xshader and --xshader-sha256 must be supplied together")
+    if path is None:return None
+    require(len(expected)==64 and all(c in "0123456789abcdef" for c in expected),
+            "invalid compiler SHA-256")
+    path=path.expanduser().resolve(strict=True)
+    require(regular(path) and os.access(path,os.X_OK),"compiler is not a regular executable")
+    require(sha(path)==expected,"compiler identity mismatch")
+    return dict(path=str(path),sha256=expected,selection="explicit",runtime_use_verified=False)
+
 def environment(home):
     # Never carry native Vulkan provider configuration into a D3D12 session.
     env={k:v for k,v in os.environ.items() if not k.startswith("WORMHOLE_NATIVE_")
@@ -332,12 +343,16 @@ def main():
         p.add_argument("--"+name,type=Path)
     p.add_argument("--recover",action="store_true",help="stage providers in an isolated copy-on-write view")
     p.add_argument("--original-view",action="store_true",help="use explicit original local package as copy-on-write lower layer")
+    p.add_argument("--xshader",type=Path,help="explicit previously qualified local reference compiler")
+    p.add_argument("--xshader-sha256",help="required SHA-256 of selected compiler")
     p.add_argument("--expected-revision")
     p.add_argument("--expected-exe-sha256",default=EXE_SHA)
     mode=p.add_mutually_exclusive_group()
     mode.add_argument("--launch",action="store_true")
     mode.add_argument("--prepare-only",action="store_true")
     a=p.parse_args()
+    compiler=verified_compiler(a.xshader,a.xshader_sha256)
+    require(compiler is None or a.launch or a.prepare_only,"compiler override requires a launch mode")
     root=a.root.expanduser().resolve(strict=True)
     original=a.original.expanduser().resolve()
     get=lambda n:getattr(a,n).expanduser().resolve(strict=True) if getattr(a,n) else None
@@ -378,6 +393,9 @@ def main():
     require(subprocess.run(["unshare","-Urn","true"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0,
             "offline namespace unavailable")
     env=environment(home)
+    if compiler is not None:
+        env["TUXBOX_XSHADER"]=compiler["path"]
+        print("REFERENCE_COMPILER",json.dumps(compiler),flush=True)
     capabilities=launcher_capabilities(python,source,env)
     # Validate the full command before allocating or mounting a recovery view.
     command(python,source,package,proton,prefix,Path("runtime.log"),a.prepare_only,capabilities)
@@ -389,7 +407,7 @@ def main():
         providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
         source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),python=str(python),
         recovery=a.recover,original_view=a.original_view,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
-        resource_preflight=resources,
+        resource_preflight=resources,compiler_override=compiler,
         launcher_capabilities=sorted(capabilities),
         launcher_provider_guard="--require-current-provider" in capabilities,
         wrapper_provider_inventory_verified=False)
@@ -406,6 +424,9 @@ def main():
             require(sha(stage/EXE)==a.expected_exe_sha256,"executable changed before launch")
             require(resource_inventory(stage)==resources,"resource inventory changed before launch")
             require(matching(source,stage),"provider inventory changed before launch")
+            if compiler is not None:
+                require(verified_compiler(Path(compiler["path"]),compiler["sha256"])==compiler,
+                        "compiler changed before launch")
             report["stage"]=str(stage)
             report["wrapper_provider_inventory_verified"]=True
             save()

@@ -143,6 +143,25 @@ class ReferencePlay(unittest.TestCase):
             (view/"resource.rpf").unlink()
             (view/"other.rpf").write_bytes(b"data")
             self.assertNotEqual(r.resource_inventory(view),r.resource_inventory(original))
+    def test_compiler_override_requires_explicit_identity(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);binary=root/"xshader"
+            binary.write_bytes(b"synthetic executable");binary.chmod(0o700)
+            digest=r.sha(binary)
+            self.assertIsNone(r.verified_compiler(None,None))
+            self.assertEqual(r.verified_compiler(binary,digest),
+                dict(path=str(binary.resolve()),sha256=digest,selection="explicit",runtime_use_verified=False))
+            with self.assertRaisesRegex(ValueError,"supplied together"):
+                r.verified_compiler(binary,None)
+            with self.assertRaisesRegex(ValueError,"invalid compiler"):
+                r.verified_compiler(binary,"bad")
+            with self.assertRaisesRegex(ValueError,"identity mismatch"):
+                r.verified_compiler(binary,"a"*64)
+            binary.chmod(0o600)
+            with self.assertRaisesRegex(ValueError,"regular executable"):
+                r.verified_compiler(binary,digest)
+        with patch.dict("os.environ",{"TUXBOX_XSHADER":"/untrusted"},clear=True):
+            self.assertNotIn("TUXBOX_XSHADER",r.environment(Path("/nonexistent")))
     def test_default_logging_is_bounded_by_channel_selection(self):
         with patch.dict("os.environ",{},clear=True):
             self.assertEqual(r.environment(Path("/nonexistent"))["WINEDEBUG"],
