@@ -61,7 +61,10 @@ def pinned_candidate_keys(path):
                 "original_local_shader_corpus_analysis",PIN,TREE,TRANSLATOR):return set()
         return {(s["role"],s["container_sha256"],a["wave"],t["module_sha256"],t["private_candidate"])
             for s in r["shaders"] for a in s["attempts"] for t in [a.get("translation",{})]
-            if a.get("exact") and t.get("candidate_validated") and t.get("spirv_valid") and
+            if (a.get("exact") or
+                (a.get("listing_path_kind")=="independent_exact" and a.get("independent_decode",{}).get("status")=="exact_agreement") or
+                (a.get("listing_path_kind")=="literal_nop_prefix" and a.get("nop_prefix_recovery",{}).get("status")=="exact_prefix_recovery")) and
+               t.get("candidate_validated") and t.get("spirv_valid") and
                t.get("private_candidate") and t.get("module_sha256") and "wave" in a}
     except (OSError,ValueError,RuntimeError,KeyError,TypeError):return set()
 
@@ -369,16 +372,29 @@ def main():
             rawlog=(e.stdout or b"").decode(errors="replace");rawcode=-1
         (private/(package.stem+".raw-arguments.log")).write_text(rawlog)
         raw_argument_rows.append(dict(package_sha256=package.stem,
-            structural_pass=rawcode==0 and "V07 RAW_GRAPHICS_ARGUMENT_PLAN PASS" in rawlog,exit=rawcode))
+            structural_pass=rawcode==0 and "V07 RAW_GRAPHICS_ARGUMENT_PLAN PASS" in rawlog,exit=rawcode,
+            reason=next((line[:512] for line in reversed(rawlog.splitlines()) if "HOST FAIL:" in line),"")))
+    split_library=out/"split-library"/"pso-library"
+    split_library.mkdir(parents=True,mode=0o700)
+    qualified_raw={r["package_sha256"] for r in raw_argument_rows if r["structural_pass"]}
+    qualified_pipelines={r["package_sha256"] for r in split_rows if r["outcome"]=="split_pipeline_created" and r["physical_identity_verified"] and r["validation_errors"]==0}
+    split_packages=0
+    for ids,(_,_,wire,package) in split.items():
+        if wire is None or package.stem not in qualified_raw & qualified_pipelines:continue
+        require(split_packages<128,"active split library count")
+        os.link(package,split_library/package.name)
+        status[ids]["selected_split_package"]=package.stem
+        split_packages+=1
     for row in results:print(json.dumps(row,separators=(",",":")),flush=True)
     summary=dict(scope="private_exact_graphics_candidate_library",captured_graphics_requests=len(records),unique_pairs=len(pairs),unique_stages=len(originals),
-        stage_selection=dict(Counter(reason for _,reason in selection.values())),packages=len(packages),
+        stage_selection=dict(Counter(reason for _,reason in selection.values())),packages=len(packages),split_packages=split_packages,
         outcomes=dict(Counter(r["outcome"] for r in results)),guest_complete_profiles=len(guest_records),guest_only_replayed_requests=guest_only_requests,
         existing_packages_scanned=scanned,split_profiles=dict(Counter(r["outcome"] for r in split_rows)),
         semantic_outcomes=dict(Counter(r.get("semantic_map","not_prepared") for r in status.values())),
         split_rejections=dict(Counter(r.get("reason") or r["outcome"] for r in split_rows if r["outcome"]!="split_pipeline_created")),
         split_arguments=dict(Counter(str(r["structural_pass"]) for r in argument_rows)),
         raw_split_arguments=dict(Counter(str(r["structural_pass"]) for r in raw_argument_rows)),
+        raw_argument_rejections=dict(Counter(r["reason"] or "unclassified" for r in raw_argument_rows if not r["structural_pass"])),
         host_sha256=a.host_sha256,device=a.require_device,
         retail_draw_admitted=False,gameplay_verified=False)
     (out/"receipt.json").write_text(json.dumps(dict(summary, pairs=list(status.values()),results=results,split_results=split_rows,argument_results=argument_rows,raw_argument_results=raw_argument_rows),indent=2)+"\n")

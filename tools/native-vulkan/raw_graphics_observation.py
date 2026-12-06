@@ -24,7 +24,7 @@ def validate_native_graphics_control(log):
         raise RuntimeError("incomplete prepared graphics hardware qualification")
 
 def summarize(execution):
-    draw=[];psos=0;host_records=[];stops=0;errors=0;identities=set();hashes={}
+    draw=[];psos=0;host_records=[];stops=0;errors=0;identities=set();hashes={};live_prepared=0;live_executed=0;live_result=[]
     for name in ("guest.log","host.log"):
         p=execution/name
         if not p.is_file() or p.is_symlink():
@@ -43,8 +43,11 @@ def summarize(execution):
                         if len(draw)<2:
                             draw.append(dict(resources=bool(int(m[1])),resource_hr=m[2],
                                 samplers=bool(int(m[3])),sampler_hr=m[4],initialized=int(m[5])))
+                    if line.startswith("V07 LIVE_RAW_DRAW_RESULT ") and len(live_result)<2:live_result.append(line[:256])
                     stops+=line==STOP
                 else:
+                    live_prepared+=line.startswith("V07 LIVE_RAW_PIPELINE PASS ")
+                    live_executed+=line.startswith("V07 LIVE_RAW_DRAW_COMPLETED ")
                     m=HOST.fullmatch(line)
                     if m and len(host_records)<2:host_records.append(int(m[1]))
                     identities.update(re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)",line))
@@ -63,7 +66,7 @@ def summarize(execution):
     return dict(scope="private_ordered_raw_first_draw",observation_psos=psos,
         boundary_reached=boundary,markers_consistent=coherent,physical_adapter_verified=adapter,
         validation_errors=errors,observations=draw,physical_records=host_records,
-        capture_verified=capture_verified,log_sha256=hashes,
+        capture_verified=capture_verified,live_raw_pipeline_prepared=live_prepared,live_raw_draw_completed=live_executed,live_raw_guest_result=live_result,log_sha256=hashes,
         runtime_admitted=False,gpu_execution_verified=False,gameplay_verified=False,
         production_authorized=False)
 
