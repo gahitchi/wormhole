@@ -65,3 +65,16 @@ of two, places at disjoint logical offsets, rejects overlap and failed
 admission without publishing state, verifies bytes in two live images,
 reclaims an independently backed image after async transfer retirement,
 reuses the logical offset and verifies final accounting. CI pending.
+
+## Shared-heap asynchronous retirement
+
+Placed images in every heap mode now revoke their guest-visible identity at
+destruction without blocking on pending GPU work. Their native handles,
+heap ranges and physical backing stay retained until the last recorded
+hazard retires. A disjoint placement proceeds without waiting. An overlapping
+live range is rejected before any wait; overlapping retired ranges wait
+through the greatest relevant ticket, then revalidate the range index.
+Closing the heap retains it while retired images still own ranges.
+The regression uses actual async image readback, unrelated placement,
+retired-range reuse, and heap close while a transfer is pending. This does
+not implement eviction of images still logically alive. Qualification pending.

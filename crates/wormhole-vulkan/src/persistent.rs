@@ -3463,6 +3463,25 @@ impl Store{
     fn image_create_dim(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64)->Result<u64>{
         self.image_create_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,place,small,samples,msaa_alignment,false)
     }
+    // Wait only on retired images occupying the requested logical range.
+    // Live overlapping placements are invalid, even if another overlapping
+    // extent could be reclaimed. Validate the entire interval before waiting.
+    fn await_image_placement(&mut self,pool:u64,offset:u64,end:u64)->Result<()>{
+        let heap=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Invalid)?;
+        if end<=offset||end>heap.bytes{return Err(Error::Invalid);}
+        let mut last=None;
+        for (&base,&(limit,id)) in heap.ranges.range(..end).rev(){
+            if limit<=offset{break;}
+            if self.images.contains_key(&id){return Err(Error::Invalid);}
+            let ticket=self.retired_images.iter().find_map(|(ticket,image)|
+                (image.placement==Some((pool,base,limit-base))).then_some(*ticket)).ok_or(Error::Backend)?;
+            last=Some(last.map_or(ticket,|old:u64|old.max(ticket)));
+        }
+        if let Some(ticket)=last{self.wait_through(ticket)?;}
+        let heap=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Backend)?;
+        if placement_conflicts(&heap.ranges,offset,end){return Err(Error::Backend);}
+        Ok(())
+    }
     fn image_create_dim_with_depth_transfer(&mut self,width:u32,height:u32,depth:u32,dimension:ImageDimension,dxgi:u32,flags:Option<u32>,place:Option<(u64,u64)>,small:bool,samples:u32,msaa_alignment:u64,depth_transfer:bool)->Result<u64>{
         let volume=dimension==Volume;
         let (info,texel)=self.image_spec_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,false,samples,depth_transfer)?;
@@ -3485,8 +3504,9 @@ impl Store{
                 let (size,align)=match small_extent{Some(v)=>v,None=>Self::image_extent(req)?};
                 let p=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Invalid)?;
                 let end=offset.checked_add(size).ok_or(Error::Invalid)?;
-                if dedicated||offset%align!=0||end>p.bytes||req.memory_type_bits&(1<<p.ty)==0||
-                    placement_conflicts(&p.ranges,offset,end){return Err(Error::Invalid);}
+                if dedicated||offset%align!=0||end>p.bytes||req.memory_type_bits&(1<<p.ty)==0{return Err(Error::Invalid);}
+                self.await_image_placement(pool,offset,end)?;
+                let p=self.image_heaps.get(&pool).filter(|p|p.open).ok_or(Error::Backend)?;
                 let (previous,ty,heap,bytes,independent)=(p.memory,p.ty,p.heap,p.bytes,p.independent);
                 if independent{
                     // The non-aliasing logical placement is preserved, but
@@ -5718,17 +5738,17 @@ impl Store{
         let access=crate::hazards::Access::new(img.memory.as_raw(),offset,bytes,true).ok_or(Error::Backend)?;
         let last=self.pending_access.conflict(access);
         if let Some(ticket)=last{
-            if img.allocated!=0{
-                self.retired_images.try_reserve(1).map_err(|_|Error::Limit)?;
-                let img=self.images.remove(&id).ok_or(Error::Backend)?;
-                let at=self.retired_images.partition_point(|(n,_)|*n<=ticket);
-                self.retired_images.insert(at,(ticket,img));
-                self.core_stats.retire_requests=self.core_stats.retire_requests.saturating_add(1);
-                println!("CORE IMAGE_DEFERRED_RETIRE id={id} ticket={ticket}");
-                return Ok(());
-            }
-            // Placed resources keep their backing/range index until completion.
-            self.wait_through(ticket)?;
+            // Shared and independent placed images keep their heap range
+            // until the last GPU access retires, just like committed images
+            // keep their physical allocation. Destruction revokes the ID
+            // immediately; a later overlapping placement waits precisely.
+            self.retired_images.try_reserve(1).map_err(|_|Error::Limit)?;
+            let img=self.images.remove(&id).ok_or(Error::Backend)?;
+            let at=self.retired_images.partition_point(|(n,_)|*n<=ticket);
+            self.retired_images.insert(at,(ticket,img));
+            self.core_stats.retire_requests=self.core_stats.retire_requests.saturating_add(1);
+            println!("CORE IMAGE_DEFERRED_RETIRE id={id} ticket={ticket}");
+            return Ok(());
         }
         let img=self.images.remove(&id).ok_or(Error::Backend)?;
         self.free_image(img)
@@ -6009,6 +6029,7 @@ mod retail_msaa_tests{
 
 #[cfg(test)]
 mod retail_microtile_controls {
+    use super::Error;
     #[test]
     #[ignore="requires Vulkan and validation layer"]
     fn generic_projected_mip_vulkan(){
@@ -6946,6 +6967,68 @@ mod deferred_image_heap_controls{
         }).unwrap();
         context.close().unwrap();
         println!("CORE DEFERRED_IMAGE_HEAP PASS unused=1 rollback=1 retained=1 cleanup=1");
+    }
+
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn shared_image_heap_async_reuse_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        let (heap,first,second,staging,extent)=context.buffer_op(|s|{
+            let (extent,_)=s.image_requirements_with_usage(16,16,28,None)?;
+            let heap=s.image_heap_create(extent*3)?;
+            let first=s.image_placed_create(heap,0,16,16,28)?;
+            let second=s.image_placed_create(heap,extent,16,16,28)?;
+            let staging=s.create(4096)?;
+            s.write(staging,0,&[0x35;1024])?;
+            s.write(staging,1024,&[0x79;1024])?;
+            s.image_batch(&[[4,first,staging,0,64,0],[4,second,staging,1024,64,0]])?;
+            Ok((heap,first,second,staging,extent))
+        }).unwrap();
+        let ticket=context.compute_async_op(&[[21,2,first,staging,2048,64,0]]).unwrap();
+        let (replacement,third)=context.coherent_buffer_op(|s|{
+            let physical=s.allocated;
+            s.image_destroy(first)?;
+            assert!(!s.images.contains_key(&first));
+            assert_eq!(s.progress.pending,Some(ticket));
+            assert_eq!(s.retired_images.front().map(|(n,_)|*n),Some(ticket));
+            assert_eq!(s.image_heaps[&heap].ranges.len(),2);
+            let third=s.image_placed_create(heap,extent*2,16,16,28)?;
+            assert_eq!(s.progress.pending,Some(ticket));
+            assert!(matches!(s.image_placed_create(heap,extent,16,16,28),Err(Error::Invalid)));
+            assert_eq!(s.progress.pending,Some(ticket));
+            let replacement=s.image_placed_create(heap,0,16,16,28)?;
+            assert_ne!(replacement,first);
+            assert!(s.retired_images.is_empty());
+            assert!(s.progress.completed.is_some_and(|n|n>=ticket));
+            assert_eq!(s.allocated,physical);
+            assert_eq!(s.read(staging,2048,1024)?,vec![0x35;1024]);
+            s.audit_memory_accounting()?;
+            Ok((replacement,third))
+        }).unwrap();
+        context.buffer_op(|s|{
+            s.image_batch(&[[2,second,staging,3072,64,0]])?;
+            assert_eq!(s.read(staging,3072,1024)?,vec![0x79;1024]);
+            s.image_destroy(replacement)?;s.image_destroy(third)?;
+            Ok(())
+        }).unwrap();
+        let ticket=context.compute_async_op(&[[21,2,second,staging,3072,64,0]]).unwrap();
+        context.coherent_buffer_op(|s|{
+            s.image_heap_destroy(heap)?;
+            s.image_destroy(second)?;
+            assert!(s.image_heaps.contains_key(&heap));
+            assert_eq!(s.retired_images.front().map(|(n,_)|*n),Some(ticket));
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.wait_ticket(ticket).unwrap();
+        context.buffer_op(|s|{
+            assert!(!s.image_heaps.contains_key(&heap));
+            assert_eq!(s.read(staging,3072,1024)?,vec![0x79;1024]);
+            s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated),(0,0));
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE SHARED_IMAGE_ASYNC_REUSE PASS unrelated_placement=1 live_overlap=1 retired_reuse=1 close_retained=1 bytes=2048");
     }
 
     #[test]
