@@ -83,7 +83,8 @@ class ReferencePlay(unittest.TestCase):
                 r.resource_inventory(root)
             (root/"appdata.rpf").write_bytes(b"fixture")
             self.assertEqual(r.resource_inventory(root),dict(archive_count=2,
-                archive_bytes=14,empty_archives=0,completeness_verified=False))
+                archive_bytes=14,empty_archives=0,completeness_verified=False,
+                archive_sizes={"appdata.rpf":7,"pack/world.RPF":7}))
             (root/"linked.rpf").symlink_to(root/"appdata.rpf")
             with self.assertRaisesRegex(ValueError,"non-regular resource archive"):
                 r.resource_inventory(root)
@@ -115,6 +116,33 @@ class ReferencePlay(unittest.TestCase):
                 r.recovery_inputs(source,lower,lower,None)
             with self.assertRaisesRegex(ValueError,"explicit"):
                 r.recovery_inputs(None,lower,root/"original",None)
+    def test_original_view_allows_missing_providers_without_touching_lower(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);source=root/"source";original=root/"original";view=root/"view"
+            original.mkdir();view.mkdir()
+            (original/r.EXE).write_bytes(b"fixture")
+            (original/"resource.rpf").write_bytes(b"data")
+            (view/"resource.rpf").hardlink_to(original/"resource.rpf")
+            for name,rel in r.PROVIDERS.items():
+                p=source/"build"/rel
+                p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_bytes(name.encode())
+            with patch.object(r,"source_revision",return_value=r.PIN):
+                self.assertEqual(r.original_view_inputs(source,original,r.PIN),
+                                 (source,original,r.PIN))
+                with self.assertRaisesRegex(ValueError,"separate"):
+                    r.original_view_inputs(original,original,r.PIN)
+            with self.assertRaisesRegex(ValueError,"missing provider"):
+                r.recover_providers(source,view)
+            self.assertEqual(r.recover_providers(source,view,allow_missing=True),
+                             list(r.PROVIDERS))
+            self.assertTrue(r.matching(source,view))
+            self.assertEqual(r.resource_inventory(view),r.resource_inventory(original))
+            self.assertEqual(sorted(p.name for p in original.iterdir()),
+                             sorted([r.EXE,"resource.rpf"]))
+            (view/"resource.rpf").unlink()
+            (view/"other.rpf").write_bytes(b"data")
+            self.assertNotEqual(r.resource_inventory(view),r.resource_inventory(original))
     def test_real_launcher_capability_negotiation(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)

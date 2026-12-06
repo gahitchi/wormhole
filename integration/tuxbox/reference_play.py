@@ -66,6 +66,7 @@ def resource_inventory(package):
     count=0
     size=0
     empty=[]
+    entries={}
     for base,dirs,files in os.walk(package,followlinks=False,
                                    onerror=lambda exc: (_ for _ in ()).throw(exc)):
         dirs.sort()
@@ -78,6 +79,7 @@ def resource_inventory(package):
             length=path.stat().st_size
             count+=1
             size+=length
+            entries[relative]=length
             if length==0:
                 empty.append(relative)
                 continue
@@ -86,7 +88,7 @@ def resource_inventory(package):
     require(count>0,"no resource archives found")
     require(not empty,f"empty resource archives ({len(empty)}/{count}): "+", ".join(empty[:12]))
     return dict(archive_count=count,archive_bytes=size,empty_archives=0,
-                completeness_verified=False)
+                completeness_verified=False,archive_sizes=entries)
 
 def matching(source, package):
     return inventory(source/"build",PROVIDERS)==inventory(package,{n:n for n in PROVIDERS})
@@ -185,13 +187,32 @@ def recovery_inputs(source, package, original, expected_revision):
     inventory(package,{n:n for n in PROVIDERS})
     return source,package,revision
 
-def recover_providers(source, view):
+def original_view_inputs(source, original, expected_revision):
+    require(source is not None,"--original-view requires explicit --source")
+    require(original.is_dir(),"original package directory missing")
+    require(not source.is_relative_to(original) and not original.is_relative_to(source),
+            "source and original package must be separate")
+    revision=source_revision(source)
+    require(not expected_revision or revision==expected_revision,
+            "source revision differs from requested revision")
+    inventory(source/"build",PROVIDERS)
+    require(regular(original/EXE),"original executable missing")
+    resource_inventory(original)
+    return source,original,revision
+
+def recover_providers(source, view, allow_missing=False):
     # Replace directory entries rather than modifying lower files or hardlinks.
     expected=inventory(source/"build",PROVIDERS)
-    before=inventory(view,{n:n for n in PROVIDERS})
+    before={}
+    for name in PROVIDERS:
+        path=view/name
+        if allow_missing and not path.exists() and not path.is_symlink():
+            continue
+        require(regular(path),"non-regular or missing provider: "+str(path))
+        before[name]=sha(path)
     changed=[]
     for name,relative in PROVIDERS.items():
-        if before[name]==expected[name]:
+        if before.get(name)==expected[name]:
             continue
         fd,tmp=tempfile.mkstemp(prefix=".wormhole-provider-",dir=view)
         os.close(fd)
@@ -295,6 +316,7 @@ def main():
     for name in ("source","package","proton","prefix","python"):
         p.add_argument("--"+name,type=Path)
     p.add_argument("--recover",action="store_true",help="stage providers in an isolated copy-on-write view")
+    p.add_argument("--original-view",action="store_true",help="use explicit original local package as copy-on-write lower layer")
     p.add_argument("--expected-revision")
     p.add_argument("--expected-exe-sha256",default=EXE_SHA)
     mode=p.add_mutually_exclusive_group()
@@ -304,7 +326,14 @@ def main():
     root=a.root.expanduser().resolve(strict=True)
     original=a.original.expanduser().resolve()
     get=lambda n:getattr(a,n).expanduser().resolve(strict=True) if getattr(a,n) else None
-    if a.recover:
+    if a.original_view:
+        require(a.recover and (a.launch or a.prepare_only),
+                "--original-view requires --recover and a launch mode")
+        require(a.package is None,"--original-view cannot be combined with --package")
+        require(not root.is_relative_to(original) and not original.is_relative_to(root),
+                "run root and original package must be separate")
+        source,package,revision=original_view_inputs(get("source"),original,a.expected_revision)
+    elif a.recover:
         require(a.launch or a.prepare_only,"--recover requires --launch or --prepare-only")
         source,package,revision=recovery_inputs(get("source"),get("package"),original,a.expected_revision)
     else:
@@ -345,7 +374,7 @@ def main():
     report=dict(backend="tuxbox_d3d12_vkd3d",reference_revision=revision,documented_pin=revision==PIN,
         providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
         source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),
-        recovery=a.recover,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
+        recovery=a.recover,original_view=a.original_view,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
         resource_preflight=resources,
         launcher_capabilities=sorted(capabilities),
         launcher_provider_guard="--require-current-provider" in capabilities,
@@ -358,8 +387,9 @@ def main():
     try:
         with (recovery_view(package,run) if a.recover else nullcontext(package)) as stage:
             if a.recover:
-                report["recovered_providers"]=recover_providers(source,stage)
+                report["recovered_providers"]=recover_providers(source,stage,allow_missing=a.original_view)
                 print("REFERENCE_RECOVERED",json.dumps(report["recovered_providers"]),flush=True)
+            require(sha(stage/EXE)==a.expected_exe_sha256,"executable changed before launch")
             require(resource_inventory(stage)==resources,"resource inventory changed before launch")
             require(matching(source,stage),"provider inventory changed before launch")
             report["stage"]=str(stage)
