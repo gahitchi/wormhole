@@ -183,3 +183,24 @@ The physical control binds 96 tiles in six slabs, reads independent contents,
 restores an evicted tile without growing physical allocation, destroys one of
 two sharing images, and verifies complete final cleanup. Queue binding remains
 synchronous; guest reserved texture mapping is not yet exposed.
+
+## Transactional multi-image sparse binding batches
+
+The Store accepts a bounded list of raw ordinary-tile and opaque-tail binding
+changes, validates geometry, current ownership, duplicate aliases and saved
+content restrictions before staging, and groups the native bindings by image.
+A single timeline-signaled queue-bind operation applies the complete batch.
+New backing is charged while staged; failure before submission releases only
+new backing. Old backing is not reused or freed until completion. This is a
+conservative admission contract: mixed batches must fit additions before crediting
+removals, and unrelated managed pressure eviction can survive a rejected batch.
+It works with dedicated or pooled ordinary backing. Content-preserving restoration
+still uses the existing transfer path; this raw batch API is not yet a guest RPC.
+
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_binding_batches_vulkan -- --ignored --nocapture
+```
+
+The physical control verifies a 16-tile single-ticket bind, duplicate/invalid
+range rejection, late allocation failure without issuing the batch, mixed
+cross-image ordinary/tail changes, exact readback and final accounting.

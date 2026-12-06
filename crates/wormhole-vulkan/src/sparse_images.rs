@@ -6,6 +6,21 @@ use super::*;
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) struct Tile { pub mip:u32,pub layer:u32,pub x:u32,pub y:u32 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
+pub(super) enum SparseBinding {
+    Tile{image:u64,tile:Tile},
+    Tail{image:u64,layer:u32},
+}
+#[derive(Clone,Copy)]
+enum PreparedSparseBind {
+    Tile{image:u64,tile:Tile,bind:vk::SparseImageMemoryBind,resident:bool},
+    Tail{image:u64,group:u32,bind:vk::SparseMemoryBind,resident:bool},
+}
+impl PreparedSparseBind {
+    fn resident(self)->bool{match self{Self::Tile{resident,..}|Self::Tail{resident,..}=>resident}}
+    fn image(self)->u64{match self{Self::Tile{image,..}|Self::Tail{image,..}=>image}}
+}
+
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
 pub(super) struct SparseViewRange {
     pub first_mip:u32,pub mips:u32,pub first_layer:u32,pub layers:u32,pub arrayed:bool,
 }
@@ -165,6 +180,149 @@ impl Store {
         })();
         let img=match result{Ok(img)=>img,Err(e)=>{unsafe{d.destroy_image(handle,None);}return Err(e);}};
         self.logical+=img.logical;self.next=next;self.sparse_images.insert(id,img);Ok(id)
+    }
+    // Submit complete groups in one queue-bind operation. Keep every native
+    // bind array alive until vkQueueBindSparse has consumed the pointers.
+    fn enqueue_sparse_groups(&mut self,tiles:&BTreeMap<u64,Vec<vk::SparseImageMemoryBind>>,
+        tails:&BTreeMap<u64,Vec<vk::SparseMemoryBind>>)->Result<u64>{
+        self.drain()?;self.completed_timeline()?;
+        let (current,next)=self.progress.next()?;
+        let mut images=Vec::with_capacity(tiles.len());
+        let mut opaque=Vec::with_capacity(tails.len());
+        for (&id,binds) in tiles{
+            let image=self.sparse_images.get(&id).ok_or(Error::Backend)?.handle;
+            images.push(vk::SparseImageMemoryBindInfo::default().image(image).binds(binds));
+        }
+        for (&id,binds) in tails{
+            let image=self.sparse_images.get(&id).ok_or(Error::Backend)?.handle;
+            opaque.push(vk::SparseImageOpaqueMemoryBindInfo::default().image(image).binds(binds));
+        }
+        let sem=[self.timeline];let waits=[current];let signals=[next];
+        let mut timeline=vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&waits).signal_semaphore_values(&signals);
+        let info=vk::BindSparseInfo::default().wait_semaphores(&sem).signal_semaphores(&sem)
+            .image_binds(&images).image_opaque_binds(&opaque).push_next(&mut timeline);
+        unsafe{self.device.queue_bind_sparse(self.queue,&[info],vk::Fence::null())?;}
+        self.progress.issued(next);Ok(next)
+    }
+    // Normalize single-tail aliases and validate the entire raw mapping
+    // request before changing any backing. A saved or managed tile may not
+    // be destructively rebound through this path.
+    fn prepare_sparse_bindings(&self,changes:&[(SparseBinding,bool)])->Result<Vec<PreparedSparseBind>>{
+        if changes.is_empty()||changes.len()>4096||!self.sparse_protected.is_empty(){return Err(Error::Invalid);}
+        let mut seen=BTreeSet::new();
+        let mut result=Vec::new();result.try_reserve_exact(changes.len()).map_err(|_|Error::Limit)?;
+        for &(change,resident) in changes{
+            let prepared=match change{
+                SparseBinding::Tile{image,tile}=>{
+                    let img=self.sparse_images.get(&image).ok_or(Error::Invalid)?;
+                    let (offset,extent,_)=img.geometry.tile(tile)?;
+                    if resident==img.pages.contains_key(&tile)||img.snapshots.contains_key(&tile)||
+                        self.managed_sparse.contains_key(&(image,tile))||!seen.insert(change){return Err(Error::Invalid);}
+                    let sub=vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(tile.mip).array_layer(tile.layer);
+                    PreparedSparseBind::Tile{image,tile,resident,bind:vk::SparseImageMemoryBind::default()
+                        .subresource(sub).offset(offset).extent(extent)}
+                },
+                SparseBinding::Tail{image,layer}=>{
+                    let img=self.sparse_images.get(&image).ok_or(Error::Invalid)?;
+                    let (group,offset,bytes)=img.tail.ok_or(Error::Invalid)?.range(layer,img.geometry.layers)?;
+                    if resident==img.tails.contains_key(&group)||img.tail_snapshots.contains_key(&group)||
+                        !seen.insert(SparseBinding::Tail{image,layer:group}){return Err(Error::Invalid);}
+                    PreparedSparseBind::Tail{image,group,resident,bind:vk::SparseMemoryBind::default().resource_offset(offset).size(bytes)}
+                },
+            };
+            result.push(prepared);
+        }
+        Ok(result)
+    }
+    fn release_prepared_sparse_backing(&mut self,plan:PreparedSparseBind,discard_contents:bool)->Result<()>{
+        match plan{
+            PreparedSparseBind::Tile{image,tile,..}=>{
+                let img=self.sparse_images.get_mut(&image).ok_or(Error::Backend)?;
+                let page=img.pages.remove(&tile).ok_or(Error::Backend)?;
+                let (heap,block)=(img.heap,img.block_bytes);
+                self.release_sparse_page_backing(page,heap,block)?;
+            },
+            PreparedSparseBind::Tail{image,group,..}=>{
+                let img=self.sparse_images.get_mut(&image).ok_or(Error::Backend)?;
+                let backing=img.tails.remove(&group).ok_or(Error::Backend)?;
+                if discard_contents{
+                    let tail=img.tail.ok_or(Error::Backend)?;
+                    img.tail_initialized.retain(|&(_,layer)|!tail.single&&layer!=group);
+                }
+                unsafe{self.device.free_memory(backing.memory,None);}
+                self.allocated-=backing.bytes;self.heap_usage[img.heap]-=backing.bytes;
+            },
+        }
+        self.sparse_pages-=1;Ok(())
+    }
+    fn stage_sparse_binding(&mut self,plan:PreparedSparseBind)->Result<PreparedSparseBind>{
+        let id=plan.image();
+        let img=self.sparse_images.get(&id).ok_or(Error::Backend)?;
+        let (ty,heap,block)=(img.ty,img.heap,img.block_bytes);
+        let plan=match plan{
+            PreparedSparseBind::Tile{image,tile,bind,resident:true}=>{
+                let page=self.allocate_sparse_page(ty,block)?;
+                let bind=bind.memory(page.memory).memory_offset(page.offset);
+                self.sparse_images.get_mut(&image).ok_or(Error::Backend)?.pages.insert(tile,page);
+                PreparedSparseBind::Tile{image,tile,bind,resident:true}
+            },
+            PreparedSparseBind::Tail{image,group,bind,resident:true}=>{
+                if self.sparse_dedicated_pages()>=64||!slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+                let bytes=bind.size;
+                self.admit_allocation(bytes,ty)?;
+                if !slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+                let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
+                self.allocated+=bytes;self.heap_usage[heap]+=bytes;
+                self.sparse_images.get_mut(&image).ok_or(Error::Backend)?.tails.insert(group,TailBacking{memory,bytes});
+                PreparedSparseBind::Tail{image,group,bind:bind.memory(memory),resident:true}
+            },
+            _=>return Err(Error::Backend),
+        };
+        // Account staged ownership immediately, so subsequent admissions
+        // see all allocations and the correct dedicated-page ceiling.
+        self.sparse_pages+=1;Ok(plan)
+    }
+    // Raw, destructive mapping changes only. No implicit content restore.
+    // Stage all additions before unbinding anything; the old memory cannot
+    // be counted as free or reused until the binding ticket completes.
+    // Pressure admission may evict other managed tiles, preserving snapshots.
+    // A recoverable failure leaves every requested binding unchanged.
+    pub(super) fn sparse_image_set_batch(&mut self,changes:&[(SparseBinding,bool)])->Result<u64>{
+        let prepared=self.prepare_sparse_bindings(changes)?;
+        self.drain()?;
+        self.sparse_protected=prepared.iter().filter_map(|p|match *p{
+            PreparedSparseBind::Tile{image,tile,..}=>Some((image,tile)),_=>None,
+        }).collect();
+        let mut staged=Vec::new();
+        let mut tiles=BTreeMap::<u64,Vec<vk::SparseImageMemoryBind>>::new();
+        let mut tails=BTreeMap::<u64,Vec<vk::SparseMemoryBind>>::new();
+        let issued=(||->Result<u64>{
+            for &p in &prepared{
+                let p=if p.resident(){let p=self.stage_sparse_binding(p)?;staged.push(p);p}else{p};
+                match p{
+                    PreparedSparseBind::Tile{image,bind,..}=>tiles.entry(image).or_default().push(bind),
+                    PreparedSparseBind::Tail{image,bind,..}=>tails.entry(image).or_default().push(bind),
+                }
+            }
+            self.enqueue_sparse_groups(&tiles,&tails)
+        })();
+        let ticket=match issued{
+            Ok(t)=>t,
+            Err(e)=>{
+                // None of these staged pages has been submitted. Release
+                // only the additions, preserving every old binding.
+                for p in staged.into_iter().rev(){self.release_prepared_sparse_backing(p,false)?;}
+                self.sparse_protected.clear();return Err(e);
+            },
+        };
+        // On failed completion the session is poisoned. Retain all backing
+        // (including old unbinds) for safe teardown after device idle.
+        self.drain().map_err(|_|Error::Backend)?;
+        for &p in &prepared{if !p.resident(){self.release_prepared_sparse_backing(p,true)?;}}
+        self.sparse_protected.clear();
+        println!("CORE SPARSE_BIND_BATCH ticket={ticket} tiles={} tails={} additions={} removals={}",
+            tiles.values().map(Vec::len).sum::<usize>(),tails.values().map(Vec::len).sum::<usize>(),staged.len(),prepared.len()-staged.len());
+        Ok(ticket)
     }
     fn enqueue_sparse_image(&mut self,handle:vk::Image,bind:vk::SparseImageMemoryBind)->Result<u64>{
         self.drain()?;self.completed_timeline()?;
@@ -1199,6 +1357,67 @@ mod tests{
             s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("CORE SPARSE_IMAGE_POOLS PASS tiles=96 slabs=6 shared=1 reuse=1 readback=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires physical sparse image support; opt-in pools recommended"]
+    fn native_sparse_binding_batches_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            let a=s.sparse_image_create(512,512,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let b=s.sparse_image_create(512,512,2,10,vk::Format::R8G8B8A8_UNORM)?;
+            let g=s.sparse_images[&a].geometry;assert_eq!((g.gran.width,g.gran.height),(128,128));
+            let tail=s.sparse_images[&b].tail.ok_or(Error::Invalid)?;
+            let bg=s.sparse_images[&b].geometry;
+            let block=s.sparse_images[&a].block_bytes;
+            let staging=s.create(block)?;
+            let tile=|image,x,y|SparseBinding::Tile{image,tile:Tile{mip:0,layer:0,x,y}};
+            let t=SparseBinding::Tail{image:b,layer:0};
+            let first=tile(a,0,0);
+            let initial=(0..4).flat_map(|y|(0..4).map(move|x|(tile(a,x,y),true))).collect::<Vec<_>>();
+            let before=s.completed_timeline()?;
+            assert!(s.sparse_image_set_batch(&[(first,true),(first,true)]).is_err());
+            assert!(s.sparse_image_set_batch(&[(first,true),(tile(a,4,0),true)]).is_err());
+            assert_eq!(s.completed_timeline()?,before);assert!(s.sparse_images[&a].pages.is_empty());
+            let ticket=s.sparse_image_set_batch(&initial)?;
+            assert_eq!(ticket,before+1);
+            let k=Tile{mip:0,layer:0,x:0,y:0};
+            s.write(staging,0,&vec![0x6d;block as usize])?;s.sparse_image_transfer(a,k,staging,0,true)?;
+            if tail.single{
+                assert!(s.sparse_image_set_batch(&[(t,true),(SparseBinding::Tail{image:b,layer:1},true)]).is_err());
+            }
+            let physical=s.allocated;let slots=s.allocation_slots();let pages=s.sparse_pages;
+            let cap=s.allocation_limit;s.allocation_limit=physical+block;
+            let prior=s.completed_timeline()?;
+            assert!(matches!(s.sparse_image_set_batch(&[(tile(b,0,0),true),(tile(b,1,0),true),(first,false)]),Err(Error::Limit)));
+            assert_eq!(s.completed_timeline()?,prior);
+            assert!(s.sparse_protected.is_empty());assert!(s.sparse_images[&b].pages.is_empty());
+            assert!(s.sparse_images[&a].pages.contains_key(&k));
+            assert_eq!((s.allocated,s.allocation_slots(),s.sparse_pages),(physical,slots,pages));
+            s.audit_memory_accounting()?;
+            s.allocation_limit=cap;
+            let before=s.completed_timeline()?;
+            let ticket=s.sparse_image_set_batch(&[(tile(b,0,0),true),(t,true),(tile(a,3,3),false)])?;
+            assert_eq!(ticket,before+1);
+            assert!(s.sparse_images[&b].tails.contains_key(&0));
+            let tk=Tile{mip:bg.mips-1,layer:0,x:0,y:0};
+            let (_,_,n)=bg.tail_mip(tk)?;
+            s.write(staging,0,&vec![0x93;n as usize])?;s.sparse_image_transfer(b,tk,staging,0,true)?;
+            s.sparse_image_transfer(a,k,staging,0,false)?;
+            assert_eq!(s.read(staging,0,block as usize)?,vec![0x6d;block as usize]);
+            s.sparse_image_transfer(b,tk,staging,0,false)?;
+            assert_eq!(s.read(staging,0,n as usize)?,vec![0x93;n as usize]);
+            let before=s.completed_timeline()?;
+            let ticket=s.sparse_image_set_batch(&[(tile(b,0,0),false),(t,false)])?;
+            assert_eq!(ticket,before+1);
+            assert!(s.sparse_images[&b].tails.is_empty());
+            assert!(s.sparse_images[&b].tail_initialized.is_empty());
+            assert!(s.sparse_protected.is_empty());s.audit_memory_accounting()?;
+            s.sparse_image_destroy(a)?;s.sparse_image_destroy(b)?;s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);
+            s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("CORE SPARSE_BIND_BATCH PASS ordinary=16 mixed=1 opaque=1 rollback=1 duplicate=1 readback=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};
