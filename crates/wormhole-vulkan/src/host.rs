@@ -1006,11 +1006,20 @@ pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,sema
     }
     let parts=crate::programs::request(&bytes[end..])?;
     let signature=crate::containers::root_signature(parts[0])?;
-    let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature)?;
-    let physical=pair.shared_resources()?;
-    let logical=pair.logical_slots(&signature);
-    println!("V07 ORIGINAL_PIPELINE_PHYSICAL slots={} logical_resolved={}",physical.resources.len(),u32::from(logical.is_ok()));
-    if let Err(why)=logical{println!("V07 ORIGINAL_PIPELINE_LOGICAL_UNRESOLVED {why}");}
+    crate::containers::validate_dxbc(parts[1])?;
+    crate::containers::validate_dxbc(parts[2])?;
+    // This constructor tests physical VkPipeline creation only. A
+    // metadata/argument failure does not invalidate this independent
+    // driver control, and must never authorize a draw on its own.
+    match crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&signature){
+        Ok(pair)=>{
+            let physical=pair.shared_resources()?;
+            let logical=pair.logical_slots(&signature);
+            println!("V07 ORIGINAL_PIPELINE_PHYSICAL slots={} logical_resolved={}",physical.resources.len(),u32::from(logical.is_ok()));
+            if let Err(why)=logical{println!("V07 ORIGINAL_PIPELINE_LOGICAL_UNRESOLVED {why}");}
+        },
+        Err(why)=>println!("V07 ORIGINAL_PIPELINE_METADATA_UNRESOLVED {why}"),
+    }
     let original_v=ash::util::read_spv(&mut Cursor::new(read(vspv,1024*1024)?))?;
     let original_p=ash::util::read_spv(&mut Cursor::new(read(pspv,1024*1024)?))?;
     crate::programs::validate_runtime_graphics_spirv(&original_v)?;

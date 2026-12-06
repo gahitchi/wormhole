@@ -206,6 +206,28 @@ fn native_program(dxil:&[u8],stage:usize)->Result<Vec<u8>,String>{
     if status!=TINFLStatus::Done||read!=compressed||written!=expected{return Err("XBCH exact decompression failed".into());}
     output.truncate(expected);Ok(output)
 }
+/// PSV0 omits the resource stride and table entirely when count is zero.
+/// Graphics stages may have no resources. Compute's existing admission
+/// contract still requires at least one independently described resource.
+fn psv_resources(psv:&[u8],stage:u8)->Result<Vec<[u32;4]>,String>{
+    let runtime=word(psv,0)?;
+    let at=end(4,runtime,psv.len())?;
+    if runtime<48||psv.get(28)!=Some(&stage){return Err("invalid stage PSV runtime".into());}
+    let n=word(psv,at)?;
+    if n>128||(n==0&&stage==5){return Err(format!("PSV resource budget stage={stage} count={n}"));}
+    if n==0{return Ok(Vec::new());}
+    let stride=word(psv,at+4)?;
+    if !(16..=64).contains(&stride)||stride%4!=0{return Err("PSV resource stride".into());}
+    let start=end(at,8,psv.len())?;
+    let rows=&psv[start..end(start,n*stride,psv.len())?];
+    let mut resources=Vec::with_capacity(n);
+    for row in rows.chunks_exact(stride){
+        let mut v=[0;4];for (i,d) in v.iter_mut().enumerate(){*d=word(row,i*4)? as u32;}
+        if v[2]>v[3]{return Err("invalid PSV register span".into());}
+        resources.push(v);
+    }
+    Ok(resources)
+}
 impl PhysicalComputeBindings{
     pub(crate) fn parse(shader:&[u8])->Result<Self,String>{
         Self::parse_stage(shader,5,11)
@@ -215,22 +237,7 @@ impl PhysicalComputeBindings{
         if p.iter().any(|v|matches!(&v.tag,b"RTS0"|b"ACCC"|b"FSPX")){
             return Err("ambiguous compute metadata container".into());
         }
-        let psv=single(&p,*b"PSV0")?;
-        let runtime=word(psv,0)?;
-        let at=end(4,runtime,psv.len())?;
-        if runtime<48||psv.get(28)!=Some(&stage){return Err("invalid stage PSV runtime".into());}
-        let n=word(psv,at)?;
-        if !(1..=128).contains(&n){return Err("PSV resource budget".into());}
-        let stride=word(psv,at+4)?;
-        if !(16..=64).contains(&stride)||stride%4!=0{return Err("PSV resource stride".into());}
-        let start=end(at,8,psv.len())?;
-        let rows=&psv[start..end(start,n*stride,psv.len())?];
-        let mut resources=Vec::with_capacity(n);
-        for row in rows.chunks_exact(stride){
-            let mut v=[0;4];for (i,d) in v.iter_mut().enumerate(){*d=word(row,i*4)? as u32;}
-            if v[2]>v[3]{return Err("invalid PSV register span".into());}
-            resources.push(v);
-        }
+        let resources=psv_resources(single(&p,*b"PSV0")?,stage)?;
         let program=native_program(single(&p,*b"DXIL")?,stage as usize)?;
         if program.get(..8)!=Some(b"FSSM\x01\x01\0\0")||quad(&program,8)?!=program.len()-16||
             quad(&program,16)?!=6{return Err("unsupported FSSM binding envelope".into());}
@@ -250,8 +257,16 @@ impl PhysicalComputeBindings{
         if code<desc+112+16||code_size==0||code_size%4!=0{return Err("invalid FSSM executable region".into());}
         let (ua,users)=physical_rows(&program,0xe8,0xf8)?;
         let (ra,used)=physical_rows(&program,0xf0,0xfc)?;
-        if users.is_empty()||used.is_empty(){return Err("missing FSSM resource evidence".into());}
-        let mut occupied=[(desc,desc+112),(code-16,code_end),(ua,ua+users.len()*20),(ra,ra+used.len()*20)];
+        // Empty PSV and used-resource tables must independently agree.
+        // An empty user-data list is allowed only for a resource-free
+        // graphics stage. Retain all nonempty user rows for pair checks.
+        if (stage==5&&(users.is_empty()||used.is_empty()))||
+            resources.is_empty()!=used.is_empty()||(!used.is_empty()&&users.is_empty()){
+            return Err(format!("inconsistent FSSM resource evidence stage={stage} psv={} users={} used={}",resources.len(),users.len(),used.len()));
+        }
+        let mut occupied=vec![(desc,desc+112),(code-16,code_end)];
+        if !users.is_empty(){occupied.push((ua,ua+users.len()*20));}
+        if !used.is_empty(){occupied.push((ra,ra+used.len()*20));}
         disjoint(&mut occupied)?;
         Ok(Self{users,used,psv:resources})
     }
@@ -366,7 +381,7 @@ impl GraphicsPhysicalBindings{
         ->Result<Vec<GraphicsSourceRequirement>,String>{
         use crate::rootsig::RegisterClass;
         crate::rootsig::retained_root_cost(sig)?;
-        if !matches!(stage,1|5)||!sig.stage_allowed(stage)||self.resources.is_empty(){
+        if !matches!(stage,1|5)||!sig.stage_allowed(stage){
             return Err("invalid graphics table stage".into());
         }
         let mut result=Vec::with_capacity(self.resources.len());
@@ -435,7 +450,7 @@ impl GraphicsPhysicalBindings{
             }
             resources.push(GraphicsPhysicalResource{class:kind,space:1,register,byte_offset:offset*4});
         }
-        if seen.len()!=m.psv.len()||resources.is_empty(){return Err("incomplete graphics physical resource evidence".into());}
+        if seen.len()!=m.psv.len(){return Err("incomplete graphics physical resource evidence".into());}
         resources.sort_unstable_by_key(|r|r.byte_offset);
         Ok(Self{resources,inline})
     }
@@ -538,6 +553,43 @@ pub(crate) fn validate_if_container(data:&[u8])->Result<(),String>{
 mod tests{
     use super::*;
     fn bytes(words:&[u32])->Vec<u8>{words.iter().flat_map(|x|x.to_le_bytes()).collect()}
+    #[test]fn graphics_psv_zero_count_has_no_stride(){
+        let mut psv=vec![0u8;56];
+        psv[..4].copy_from_slice(&48u32.to_le_bytes());
+        psv[28]=1;
+        assert!(psv_resources(&psv,1).unwrap().is_empty());
+        psv[28]=0;
+        assert!(psv_resources(&psv,0).unwrap().is_empty());
+        assert!(psv_resources(&psv[..55],0).is_err());
+        psv[28]=5;
+        assert!(psv_resources(&psv,5).is_err());
+        psv[28]=1;
+        psv[52..56].copy_from_slice(&129u32.to_le_bytes());
+        assert!(psv_resources(&psv,1).unwrap_err().contains("count=129"));
+        psv[52..56].copy_from_slice(&1u32.to_le_bytes());
+        assert!(psv_resources(&psv,1).is_err());
+        psv.extend(16u32.to_le_bytes());
+        psv.extend(bytes(&[3,1,7,7]));
+        assert_eq!(psv_resources(&psv,1).unwrap(),[[3,1,7,7]]);
+    }
+    #[test]fn graphics_resource_free_stage_preserves_pair_requirements(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature};
+        let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![Range{kind:0,count:1,register:2,space:1,flags:1,offset:0}])}]};
+        let users=vec![[3,0,1,2,8]];
+        let v=PhysicalComputeBindings{users:users.clone(),used:vec![],psv:vec![]};
+        let p=PhysicalComputeBindings{users,used:vec![[0x300,0,2,4,0x808]],psv:vec![[3,1,2,2]]};
+        let pair=GraphicsPairBindings::from_rows(&v,&p,&sig).unwrap();
+        assert_eq!(pair.raw_table_stages(),32);
+        assert_eq!(pair.logical_slots(&sig).unwrap().len(),1);
+        assert_eq!(pair.raw_capture_slots(&sig).unwrap().len(),1);
+        let mut bad=PhysicalComputeBindings{users:v.users.clone(),used:vec![],psv:p.psv.clone()};
+        assert!(GraphicsPairBindings::from_rows(&bad,&p,&sig).is_err());
+        bad.psv.clear();bad.users.clear();
+        // An absent user-data layout is not evidence that the two stages
+        // share the same physical layout.
+        assert!(GraphicsPairBindings::from_rows(&bad,&p,&sig).is_err());
+    }
     #[test]fn inline_constant_is_not_table_slot_zero(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};
         let register=37;let space=0;
