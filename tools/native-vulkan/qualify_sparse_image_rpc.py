@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+"""Qualify normalized native sparse transport; no game assets or Xbox aliases."""
+import argparse
+import os
+from pathlib import Path
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+from qualify_depth_storage_rpc import rpc, response
+
+def control(sock, cmd, payload=b"", expected=0, size=0, version=1):
+    return rpc(sock, 125, struct.pack("<II", version, cmd)+payload, expected, size)
+
+def run(host, disabled, device):
+    with tempfile.TemporaryDirectory(prefix="wh-sparse-rpc.") as tmp:
+        root=Path(tmp); ready=root/"ready"; log=root/"host.log"
+        env={k:v for k,v in os.environ.items() if not k.startswith("WORMHOLE_")}
+        env["WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING"]="1"
+        if disabled:
+            env["WORMHOLE_REQUIRE_CPU"]="1"
+        else:
+            env.update(WORMHOLE_REQUIRE_DEVICE_ID=device, WORMHOLE_NATIVE_SPARSE_IMAGES="1",
+                       WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS="1", WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL="1",
+                       WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="128")
+        with log.open("w") as stream:
+            proc=subprocess.Popen([str(host),str(ready),str(root)],env=env,stdout=stream,stderr=subprocess.STDOUT)
+            try:
+                deadline=time.monotonic()+20
+                while not ready.exists() or not ready.read_text().endswith("\n"):
+                    if proc.poll() is not None or time.monotonic()>deadline:
+                        raise RuntimeError("native host startup failed")
+                    time.sleep(.025)
+                port,token=ready.read_text().split()
+                with socket.create_connection(("127.0.0.1",int(port)),timeout=30) as sock:
+                    sock.sendall(b"WHR2"+bytes.fromhex(token));response(sock)
+                    rpc(sock,1,struct.pack("<I",0))
+                    desc=struct.pack("<5I",512,512,1,1,28)
+                    if disabled:
+                        control(sock,1,desc,expected=-1)
+                    else:
+                        control(sock,1,desc,expected=-1,version=2)
+                        control(sock,1,desc+b"\0",expected=-1)
+                        image=struct.unpack("<Q",control(sock,1,desc,size=8))[0]
+                        geometry=struct.unpack("<13Q",control(sock,2,struct.pack("<Q",image),size=104))
+                        assert geometry[:5]==(512,512,1,1,1)
+                        assert geometry[5]*2<=512 and geometry[6]<=512
+                        block=geometry[7]
+                        assert block==geometry[5]*geometry[6]*4
+                        staging=struct.unpack("<Q",rpc(sock,10,struct.pack("<Q",4*block),size=8))[0]
+                        a=bytes([0x19])*block; b=bytes([0x73])*block
+                        rpc(sock,11,struct.pack("<QQ",staging,0)+a+b)
+                        def bind(x,resident):
+                            return struct.pack("<Q6I",image,0,0,0,x,0,resident)
+                        def transfer(x,offset,upload):
+                            return struct.pack("<3Q6I",image,staging,offset,0,0,x,0,upload,0)
+                        control(sock,3,bind(0,1)*2,expected=-1)
+                        first=struct.unpack("<Q",control(sock,3,bind(0,1)+bind(1,1),size=8))[0]
+                        control(sock,4,transfer(0,0,1)+transfer(1,4*block,0),expected=-1)
+                        second=struct.unpack("<Q",control(sock,4,transfer(0,0,1)+transfer(1,block,1)+
+                            transfer(0,2*block,0)+transfer(1,3*block,0),size=8))[0]
+                        assert second==first+1
+                        assert rpc(sock,12,struct.pack("<QQI",staging,2*block,2*block),size=2*block)==a+b
+                        third=struct.unpack("<Q",control(sock,3,bind(0,0)+bind(1,0),size=8))[0]
+                        assert third==second+1
+                        rpc(sock,33,struct.pack("<Q",third))
+                        control(sock,5,struct.pack("<Q",image))
+                        control(sock,2,struct.pack("<Q",image),expected=-1)
+                        rpc(sock,15,struct.pack("<Q",staging))
+                    rpc(sock,2)
+                if proc.wait(timeout=30)!=0:
+                    raise RuntimeError("native host returned failure")
+            except Exception:
+                print(log.read_text(errors="replace"))
+                raise
+            finally:
+                if proc.poll() is None:
+                    proc.kill();proc.wait()
+        print("CORE SPARSE_IMAGE_RPC_DISABLED PASS" if disabled else
+              "CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1")
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--host",required=True,type=Path)
+    parser.add_argument("--device")
+    parser.add_argument("--disabled",action="store_true")
+    args=parser.parse_args()
+    if args.disabled==bool(args.device):
+        parser.error("select either --disabled or --device")
+    run(args.host.resolve(),args.disabled,args.device)
+
+if __name__=="__main__":
+    main()

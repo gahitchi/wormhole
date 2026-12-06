@@ -347,6 +347,32 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             result(code,out.to_le_bytes().to_vec())
         },
         124 if b.is_empty()=>result(p::drain_for_page_mapping(id),vec![]),
+        125 if std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL").as_deref()==Ok("1")=>{
+            if b.len()<8||u32_at(b,0)!=1{return Err(INVALID);}
+            let command=u32_at(b,4);let b=&b[8..];
+            match command{
+                1 if b.len()==20=>{
+                    let mut out=0;
+                    let code=p::sparse_image_control_create(id,u32_at(b,0),u32_at(b,4),u32_at(b,8),u32_at(b,12),u32_at(b,16),&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
+                2 if b.len()==8=>{
+                    let mut out=[0u64;13];
+                    let code=p::sparse_image_control_geometry(id,u64_at(b,0),&mut out);
+                    result(code,out.into_iter().flat_map(u64::to_le_bytes).collect())
+                },
+                3 if !b.is_empty()&&b.len()%32==0&&b.len()<=4096*32=>{
+                    let mut out=0;let code=p::sparse_image_control_bind(id,b,&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
+                4 if !b.is_empty()&&b.len()%48==0&&b.len()<=4096*48=>{
+                    let mut out=0;let code=p::sparse_image_control_transfer(id,b,&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
+                5 if b.len()==8=>result(p::sparse_image_control_destroy(id,u64_at(b,0)),vec![]),
+                _=>Err(INVALID),
+            }
+        },
         115 if b.len()==8=>{
             let mut out=[0;5];let code=p::retail_dispatch_profile(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())

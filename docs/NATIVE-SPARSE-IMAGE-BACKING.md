@@ -262,3 +262,26 @@ sampled-view callbacks remain synchronous; this is not yet a guest RPC.
 ```sh
 WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_restore_batches_vulkan -- --ignored --nocapture
 ```
+
+## Normalized native sparse image RPC (experimental)
+
+Opcode 125, version 1, is explicitly enabled by both
+`WORMHOLE_NATIVE_SPARSE_IMAGES=1` and `WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL=1`.
+Commands: 1 create (five LE u32 width,height,layers,mips,DXGI; returns u64 id),
+2 query (u64 id; returns 13 u64 width,height,layers,mips,first tail mip,
+granularity width,height,block bytes,logical bytes,tail offset,size,stride,
+single-tail flag), 3 mapping (32-byte rows: u64 id, u32 kind,mip,layer,x,y,resident;
+kind 0 ordinary, 1 opaque group with mip/x/y zero), 4 transfer (48-byte rows:
+u64 image,staging,offset; u32 mip,layer,x,y,upload,reserved zero), 5 destroy
+(u64 id). Commands 3/4 return the primary timeline ticket. Existing coherent
+staging operations and wait-ticket RPC remain the synchronization contract.
+
+This transports real native allocations and geometry, not D3D12
+GetResourceTiling semantics. It deliberately does not implement guest heap
+aliasing, explicit tile-pool offsets, or the Xbox reserved-texture COM adapter.
+The MVP rejects these experimental flags in both guest and host. CI checks the
+disabled control; physical qualification uses:
+
+```sh
+python3 tools/native-vulkan/qualify_sparse_image_rpc.py --host crates/wormhole-vulkan/target/release/native-host --device 10de:28e1
+```

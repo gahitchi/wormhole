@@ -1069,6 +1069,28 @@ pub unsafe extern "C" fn wh_native_table_snapshot_v2(id:u64,backing:u64,offset:u
     status(||{let table=buffer_call(id,|s|s.table_snapshot(backing,offset,size))?;unsafe{out.write_unaligned(table)};Ok(())})
 }
 
+// Experimental native-owned sparse image transport. It is intentionally
+// separate from guest reserved-buffer and explicit heap-alias semantics.
+fn sparse_image_control_enabled()->std::result::Result<(),i32>{
+    if std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL").as_deref()!=Ok("1")||
+        std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGES").as_deref()!=Ok("1"){return Err(INVALID);}
+    Ok(())
+}
+pub fn sparse_image_control_create(id:u64,width:u32,height:u32,layers:u32,mips:u32,dxgi:u32,out:&mut u64)->i32{
+    status(||{sparse_image_control_enabled()?;*out=buffer_call(id,|s|s.sparse_wire_create(width,height,layers,mips,dxgi))?;Ok(())})
+}
+pub fn sparse_image_control_geometry(id:u64,image:u64,out:&mut [u64;13])->i32{
+    status(||{sparse_image_control_enabled()?;*out=metadata_call(id,|s|s.sparse_wire_geometry(image))?;Ok(())})
+}
+pub fn sparse_image_control_bind(id:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{sparse_image_control_enabled()?;*out=coherent_call(id,|s|s.sparse_wire_bind(data))?;Ok(())})
+}
+pub fn sparse_image_control_transfer(id:u64,data:&[u8],out:&mut u64)->i32{
+    status(||{sparse_image_control_enabled()?;*out=coherent_call(id,|s|s.sparse_wire_transfer(data))?;Ok(())})
+}
+pub fn sparse_image_control_destroy(id:u64,image:u64)->i32{
+    status(||{sparse_image_control_enabled()?;buffer_call(id,|s|s.sparse_wire_destroy(image))})
+}
 // Explicit host-side reserved-buffer profile. No Xbox slot mapping yet.
 /// # Safety
 /// out points to writable storage for one u64.

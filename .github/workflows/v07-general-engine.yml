@@ -45,6 +45,7 @@ on:
       - v07/native-sparse-async-bindings
       - v07/native-sparse-transfer-batches
       - v07/native-sparse-batch-restoration
+      - v07/native-sparse-image-transport
   workflow_dispatch:
 permissions:
   contents: read
@@ -80,6 +81,9 @@ jobs:
       - name: Native host
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 build --locked --release --bin native-host
+      - name: Sparse image transport disabled control
+        run: |
+          WORMHOLE_REQUIRE_CPU=1 python3 tools/native-vulkan/qualify_sparse_image_rpc.py --host crates/wormhole-vulkan/target/release/native-host --disabled
       - name: Graphics argument reduction validated binary control
         run: |
           python3 tools/native-vulkan/graphics_argument_optimizer.py

@@ -149,6 +149,36 @@ pub(super) struct SparseImage {
     pub handle:vk::Image,pub logical:u64,pub block_bytes:u64,pub heap:usize,
     ty:u32,format:vk::Format,geometry:Geometry,tail:Option<Tail>,pub sampled_views:BTreeMap<SparseViewRange,vk::ImageView>,registered_views:BTreeMap<crate::descriptor::Key,std::sync::Arc<RegisteredView>>,pub tails:BTreeMap<u32,TailBacking>,tail_initialized:BTreeSet<(u32,u32)>,pub pages:BTreeMap<Tile,SparsePage>,pub snapshots:BTreeMap<Tile,Vec<u8>>,pub tail_snapshots:BTreeMap<u32,BTreeMap<Tile,Vec<u8>>>,layouts:BTreeSet<(u32,u32)>,
 }
+fn wire_u32(row:&[u8],at:usize)->u32{u32::from_le_bytes(row[at..at+4].try_into().unwrap())}
+fn wire_u64(row:&[u8],at:usize)->u64{u64::from_le_bytes(row[at..at+8].try_into().unwrap())}
+fn decode_sparse_wire_bindings(data:&[u8])->Result<Vec<(SparseBinding,bool)>>{
+    if data.is_empty()||data.len()%32!=0||data.len()>4096*32{return Err(Error::Invalid);}
+    let mut out=Vec::new();out.try_reserve_exact(data.len()/32).map_err(|_|Error::Limit)?;
+    for r in data.chunks_exact(32){
+        let image=wire_u64(r,0);let kind=wire_u32(r,8);let mip=wire_u32(r,12);
+        let layer=wire_u32(r,16);let x=wire_u32(r,20);let y=wire_u32(r,24);let resident=wire_u32(r,28);
+        if image==0||resident>1{return Err(Error::Invalid);}
+        let key=match kind{
+            0=>SparseBinding::Tile{image,tile:Tile{mip,layer,x,y}},
+            1 if mip==0&&x==0&&y==0=>SparseBinding::Tail{image,layer},
+            _=>return Err(Error::Invalid),
+        };
+        out.push((key,resident==1));
+    }
+    Ok(out)
+}
+fn decode_sparse_wire_transfers(data:&[u8])->Result<Vec<SparseTransfer>>{
+    if data.is_empty()||data.len()%48!=0||data.len()>4096*48{return Err(Error::Invalid);}
+    let mut out=Vec::new();out.try_reserve_exact(data.len()/48).map_err(|_|Error::Limit)?;
+    for r in data.chunks_exact(48){
+        let image=wire_u64(r,0);let staging=wire_u64(r,8);let offset=wire_u64(r,16);
+        let tile=Tile{mip:wire_u32(r,24),layer:wire_u32(r,28),x:wire_u32(r,32),y:wire_u32(r,36)};
+        let upload=wire_u32(r,40);
+        if image==0||staging==0||upload>1||wire_u32(r,44)!=0{return Err(Error::Invalid);}
+        out.push(SparseTransfer{image,tile,staging,offset,upload:upload==1});
+    }
+    Ok(out)
+}
 fn format_geometry(format:vk::Format)->Result<(u32,u32)>{
     match format{
         vk::Format::R8_UNORM=>Ok((1,1)),
@@ -160,6 +190,32 @@ fn format_geometry(format:vk::Format)->Result<(u32,u32)>{
     }
 }
 impl Store {
+    // Versioned normalized native transport, not Xbox tile-pool mapping.
+    // The guest must not infer its own layout from these driver properties.
+    pub(crate) fn sparse_wire_create(&mut self,width:u32,height:u32,layers:u32,mips:u32,dxgi:u32)->Result<u64>{
+        let format=match dxgi{
+            61=>vk::Format::R8_UNORM,28=>vk::Format::R8G8B8A8_UNORM,87=>vk::Format::B8G8R8A8_UNORM,
+            10=>vk::Format::R16G16B16A16_SFLOAT,71=>vk::Format::BC1_RGBA_UNORM_BLOCK,
+            77=>vk::Format::BC3_UNORM_BLOCK,98=>vk::Format::BC7_UNORM_BLOCK,_=>return Err(Error::Invalid),
+        };
+        self.sparse_image_create(width,height,layers,mips,format)
+    }
+    pub(crate) fn sparse_wire_geometry(&self,id:u64)->Result<[u64;13]>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let g=img.geometry;
+        let (offset,size,stride,single)=img.tail.map(|t|(t.offset,t.size,t.stride,u64::from(t.single))).unwrap_or((0,0,0,0));
+        Ok([u64::from(g.width),u64::from(g.height),u64::from(g.layers),u64::from(g.mips),u64::from(g.tail),
+            u64::from(g.gran.width),u64::from(g.gran.height),img.block_bytes,img.logical,offset,size,stride,single])
+    }
+    pub(crate) fn sparse_wire_bind(&mut self,data:&[u8])->Result<u64>{
+        let rows=decode_sparse_wire_bindings(data)?;
+        self.sparse_image_set_batch_async(&rows)
+    }
+    pub(crate) fn sparse_wire_transfer(&mut self,data:&[u8])->Result<u64>{
+        let rows=decode_sparse_wire_transfers(data)?;
+        self.sparse_transfer_batch_async(&rows)
+    }
+    pub(crate) fn sparse_wire_destroy(&mut self,id:u64)->Result<()>{self.sparse_image_destroy(id)}
     pub(super) fn sparse_image_create(&mut self,width:u32,height:u32,layers:u32,mips:u32,format:vk::Format)->Result<u64>{
         if !self.sparse_images_enabled||width==0||height==0||width>self.max_image_dimension||
             height>self.max_image_dimension||layers==0||mips==0||mips>32-width.max(height).leading_zeros(){
@@ -1837,6 +1893,20 @@ mod tests{
             assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("CORE SPARSE_RESTORE_BATCH PASS ordinary=2 tail_subresources=2 submissions=2 rollback=1 readback=1 staging_retired=1 cleanup=1");
+    }
+    #[test]
+    fn sparse_wire_packet_validation(){
+        let mut b=vec![0u8;32];b[..8].copy_from_slice(&7u64.to_le_bytes());b[28]=1;
+        assert_eq!(decode_sparse_wire_bindings(&b).unwrap(),vec![(SparseBinding::Tile{image:7,tile:Tile{mip:0,layer:0,x:0,y:0}},true)]);
+        b[8]=1;assert_eq!(decode_sparse_wire_bindings(&b).unwrap(),vec![(SparseBinding::Tail{image:7,layer:0},true)]);
+        b[20]=1;assert!(decode_sparse_wire_bindings(&b).is_err());b[20]=0;b[28]=2;
+        assert!(decode_sparse_wire_bindings(&b).is_err());
+        assert!(decode_sparse_wire_bindings(&b[..31]).is_err());assert!(decode_sparse_wire_bindings(&[]).is_err());
+        let mut t=vec![0u8;48];t[0]=7;t[8]=8;t[40]=1;
+        let row=decode_sparse_wire_transfers(&t).unwrap()[0];assert_eq!((row.image,row.staging,row.offset,row.upload),(7,8,0,true));
+        t[44]=1;assert!(decode_sparse_wire_transfers(&t).is_err());t[44]=0;t[40]=2;
+        assert!(decode_sparse_wire_transfers(&t).is_err());
+        assert!(decode_sparse_wire_transfers(&t[..47]).is_err());assert!(decode_sparse_wire_transfers(&[]).is_err());
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};
