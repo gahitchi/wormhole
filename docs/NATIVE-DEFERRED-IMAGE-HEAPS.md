@@ -40,3 +40,28 @@ The new Vulkan test forces two reclaim/rematerialization cycles under a
 static physical cap, rejects allocation when all heaps are live, and checks
 byte-exact transfer results for both a retained image and a newly initialized
 image. Test and title performance evidence pending.
+
+## Per-resource physical commitment (separate opt-in)
+
+WORMHOLE_NATIVE_SPLIT_IMAGE_HEAPS=1 creates non-aliasing logical image heaps
+with independent per-image Vulkan allocations. The first placement does not
+materialize the full heap. Its physical offset is zero while its logical
+placement offset and reserved extent remain in the heap range index.
+Each successful placement charges VkMemoryRequirements::size; destruction
+releases that allocation independently, including retirement after a
+pending submission. A closed heap is retained until its last range retires.
+Accounting independently verifies range ownership and counts each physical
+allocation once. Both previous heap modes remain unchanged by default.
+
+This mode is valid only for the existing nonoverlapping, non-aliasing
+image heap contract, where fresh images have undefined contents. It does
+not implement sparse mip mapping, memory alias coherence, or automatic
+live image eviction. Per-image allocations can increase driver allocation
+counts and fragmentation; existing record/allocation bounds remain active.
+No title admission without qualification and comparable memory measurements.
+
+The Vulkan regression reserves eight placement extents with a physical cap
+of two, places at disjoint logical offsets, rejects overlap and failed
+admission without publishing state, verifies bytes in two live images,
+reclaims an independently backed image after async transfer retirement,
+reuses the logical offset and verifies final accounting. CI pending.
