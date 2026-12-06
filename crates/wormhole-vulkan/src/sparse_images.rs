@@ -537,6 +537,25 @@ impl Store {
         range.read_tiles(img.geometry)?;
         Ok(Some((resource.id,range)))
     }
+    pub(super) fn sparse_sample_source(&self,id:u64)->Option<(vk::Image,vk::Format)>{
+        self.sparse_images.get(&id).map(|img|(img.handle,img.format))
+    }
+    #[cfg(test)]
+    pub(super) fn sparse_graphics_fixture_upload(&mut self,id:u64,staging:u64)->Result<Tile>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let range=SparseViewRange{first_mip:0,mips:1,first_layer:0,layers:1,arrayed:false};
+        let keys=range.read_tiles(img.geometry)?;
+        if keys.len()!=4{return Err(Error::Invalid);}
+        let last=keys[3];
+        for k in keys{
+            let (_,_,bytes)=self.sparse_images[&id].geometry.tile(k)?;
+            self.sparse_image_set(id,k,true)?;
+            self.write(staging,0,&[255,0,0,255].repeat(bytes as usize/4))?;
+            self.sparse_image_transfer(id,k,staging,0,true)?;
+            self.manage_sparse_tile(id,k,true)?;
+        }
+        Ok(last)
+    }
     pub(super) fn sparse_descriptor_protected(&self,id:u64,range:SparseViewRange)->Result<bool>{
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         Ok(range.read_tiles(img.geometry)?.iter().all(|&k|self.sparse_protected.contains(&(id,k))))

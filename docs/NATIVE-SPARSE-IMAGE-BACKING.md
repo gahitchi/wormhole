@@ -143,3 +143,18 @@ including async-call synchronous fallback, budget rejection and data readback.
 glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/sparse_descriptor.comp -o /tmp/wh-sparse-descriptor.spv
 WORMHOLE_SPARSE_DESCRIPTOR_SPV=/tmp/wh-sparse-descriptor.spv WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_compute_descriptors_vulkan -- --ignored --nocapture
 ```
+
+## Retained bindless graphics descriptors
+
+The existing physical graphics table and typed heap now resolve registered sparse
+SRVs. Planning is independent of residency; execution derives the protected
+working set from every retained image key AND explicit typed fallback. The
+complete set is restored before descriptor creation/draw, and protected until
+retirement. Dense attachment feedback and format/filter checks remain active.
+Sparse storage images, render targets, non-bindless graphics and guest reserved
+resource transport are not admitted by this change.
+
+The physical regression shares the existing split-ABI raster fixture, verifies
+two draws with eviction between them, failed-budget admission, retained table
+lifetime and readback. Run using the existing graphics heap control environment
+with sparse images enabled and the filter `native_sparse_graphics_descriptors_vulkan`.

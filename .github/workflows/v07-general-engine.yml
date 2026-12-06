@@ -39,6 +39,7 @@ on:
       - v07/native-sparse-residency-set
       - v07/native-sparse-sampled-views
       - v07/native-sparse-compute-descriptors
+      - v07/native-sparse-graphics-descriptors
   workflow_dispatch:
 permissions:
   contents: read

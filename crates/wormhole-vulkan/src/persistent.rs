@@ -2010,6 +2010,16 @@ impl Store{
         crate::retail_vk_descriptor::GraphicsView,std::sync::Arc<RegisteredView>)>{
         use crate::retail_descriptor::{View,Dimension};
         use crate::retail_vk_descriptor::{GraphicsView,NativeView};
+        if let Some(resolved)=self.resolve_sparse_sampled_view(key){
+            let View::Image{dimension:Dimension::D2,arrayed,format,writable:false,..}=resolved.view else{return Err(Error::Invalid);};
+            // Layout-only planning may occur before restoration; execution
+            // independently checks every tile is protected.
+            self.sparse_descriptor_range(resolved.view)?.ok_or(Error::Invalid)?;
+            let scalar=crate::retail_format::graphics_sampled_class(vk::Format::from_raw(format as i32)).ok_or(Error::Invalid)?;
+            let NativeView::Image(view)=resolved.native else{return Err(Error::Invalid);};
+            let bank=crate::shader_reflection::SampledBank{binding:16+3*u32::from(arrayed)+scalar-1,arrayed,scalar};
+            return Ok((bank,GraphicsView::Image{view,layout:vk::ImageLayout::GENERAL,usage:vk::ImageUsageFlags::SAMPLED},resolved.pin));
+        }
         let image=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
         if image.samples!=1||image.microtile||
             image.typed_backing.is_some()||image.linear_backing.is_some()||
@@ -2159,6 +2169,32 @@ impl Store{
         fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
         sampler_fallback:[u32;4],vertices:&[crate::vertex_input::ResourceView],index_view:Option<crate::vertex_input::IndexView>,
         base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
+        let mut keys=args.image_keys.clone();keys.extend(fallbacks.values().copied());
+        let mut views=BTreeSet::new();
+        for key in keys{
+            if self.sparse_images.contains_key(&u64::from(key[0])){
+                let resolved=self.resolve_sparse_sampled_view(&key).ok_or(Error::Invalid)?;
+                let (id,range)=self.sparse_descriptor_range(resolved.view)?.ok_or(Error::Invalid)?;
+                views.insert((id,range,false));if views.len()>64{return Err(Error::Limit);}
+            }
+        }
+        if views.is_empty(){
+            return self.bindless_graphics_draw_resident(raster,targets,depth,args,banks,fallbacks,sampler_fallback,
+                vertices,index_view,base_vertex,count,instances,first,first_instance,dynamic);
+        }
+        let views=views.into_iter().collect::<Vec<_>>();
+        self.with_sparse_sampled_views(&views,|s,_|{
+            s.bindless_graphics_draw_resident(raster,targets,depth,args,banks,fallbacks,sampler_fallback,
+                vertices,index_view,base_vertex,count,instances,first,first_instance,dynamic)
+        })?;
+        println!("CORE SPARSE_GRAPHICS_DRAW_COMPLETED views={}",views.len());
+        Ok(())
+    }
+    fn bindless_graphics_draw_resident(&mut self,raster:&std::sync::Arc<crate::gpu::BindlessRetailRaster>,
+        targets:&[u64],depth:Option<(u64,u32)>,args:GraphicsArgumentSnapshot,banks:&[crate::shader_reflection::SampledBank],
+        fallbacks:&BTreeMap<crate::shader_reflection::SampledBank,crate::descriptor::Key>,
+        sampler_fallback:[u32;4],vertices:&[crate::vertex_input::ResourceView],index_view:Option<crate::vertex_input::IndexView>,
+        base_vertex:i32,count:u32,instances:u32,first:u32,first_instance:u32,dynamic:Option<crate::graphics_state::DrawState>)->Result<()>{
         use crate::retail_vk_descriptor::{GraphicsView,HeapResolved,HeapSource};
         use crate::vertex_input::{View,Draw,index_bounds};
         use std::sync::Arc;
@@ -2249,9 +2285,15 @@ impl Store{
             sampler_views.insert(key,(GraphicsView::Sampler(sampler.handle),Arc::new(GraphicsHeapPin::Sampler{_sampler:sampler})));
         }
         for key in keys{
-            let source=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
-            if attachment_handles.contains(&source.handle.as_raw()){return Err(Error::Invalid);}
-            let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,source.format)}.optimal_tiling_features;
+            let id=u64::from(key[0]);
+            let (handle,format)=if let Some(source)=self.images.get(&id){(source.handle,source.format)}else{
+                let resolved=self.resolve_sparse_sampled_view(&key).ok_or(Error::Invalid)?;
+                let (id,range)=self.sparse_descriptor_range(resolved.view)?.ok_or(Error::Invalid)?;
+                if !self.sparse_descriptor_protected(id,range)?{return Err(Error::Invalid);}
+                self.sparse_sample_source(id).ok_or(Error::Invalid)?
+            };
+            if attachment_handles.contains(&handle.as_raw()){return Err(Error::Invalid);}
+            let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.optimal_tiling_features;
             if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
                 (linear&&!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)){return Err(Error::Invalid);}
             let (bank,native,pin)=self.graphics_heap_image(&key)?;
@@ -5772,6 +5814,7 @@ impl Store{
     }
 
     fn resolve_graphics_sampled_view(&self,key:&crate::descriptor::Key)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>> {
+        if self.sparse_images.contains_key(&u64::from(key[0])){return self.resolve_sparse_sampled_view(key);}
         let image=self.images.get(&u64::from(key[0]))?;
         if image.dimension.is_mip_plane(){
             if image.microtile||image.typed_backing.is_some()||image.linear_backing.is_some(){return None;}
@@ -7733,7 +7776,11 @@ void main(){
     }
     #[test]
     #[ignore="requires Vulkan, physical buffer addresses, glslc and configured arena"]
-    fn graphics_store_heap_draw_vulkan(){
+    fn graphics_store_heap_draw_vulkan(){graphics_store_heap_draw_impl(false);}
+    #[test]
+    #[ignore="requires discrete Vulkan sparse images, physical buffer addresses, glslc and configured arena"]
+    fn native_sparse_graphics_descriptors_vulkan(){graphics_store_heap_draw_impl(true);}
+    fn graphics_store_heap_draw_impl(sparse:bool){
         use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
         use crate::rootsig::{Binding,Parameter,Range,Signature,GraphicsArgumentPlan,GraphicsWordMapping,GraphicsWordSource};
         use crate::shader_reflection::SampledBank;
@@ -7787,10 +7834,19 @@ void main(){
         let ps=compile("fragment",ps_source);
         let mut context=crate::host::Context::session(34).unwrap();
         context.buffer_op(|s|{
-            let source=s.image_create_with_usage(4,4,28,1,None).expect("sampled render source");
+            let source=if sparse{s.sparse_image_create(256,256,1,1,vk::Format::R8G8B8A8_UNORM)?}
+                else{s.image_create_with_usage(4,4,28,1,None).expect("sampled render source")};
             let target=s.image_create(4,4,28).expect("draw target");
             let readback=s.create(64).expect("readback buffer");
-            s.image_batch(&[[1,source,0x3f800000,0,0,0x3f800000]])?;
+            let evicted=if sparse{
+                let upload=s.create(65536)?;
+                let tile=s.sparse_graphics_fixture_upload(source,upload)?;
+                s.destroy(upload)?;
+                s.sparse_image_evict(source,tile)?;
+                Some(tile)
+            }else{
+                s.image_batch(&[[1,source,0x3f800000,0,0,0x3f800000]])?;None
+            };
             let key=s.retail_native_view(source,1,28,5768,9,None,(0,1)).expect("sampled source view");
             let sampler=[146,0,(1<<26)|(1<<29),0];
             let sig=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
@@ -7833,6 +7889,18 @@ void main(){
                 &[target],None,&[],None,0,3,1,0,0,None).is_err());
             assert_eq!(s.logical,baseline);
             assert!(s.prepared_graphics_variants.is_empty());
+            if let Some(tile)=evicted{
+                assert!(s.sparse_image_destroy(source).is_err());
+                // Set a budget below the complete protected source working
+                // set; the first draw must not execute. Restore the limit
+                // before creating transient graphics argument buffers.
+                let cap=s.allocation_limit;s.allocation_limit=s.allocated;
+                let failed=s.draw_prepared_graphics_modules(&vs,&ps,&state,snapshot(s,64)?,&[bank],
+                    &BTreeMap::from([(bank,key)]),sampler,&[target],None,&[],None,0,3,1,0,0,None);
+                s.allocation_limit=cap;
+                assert!(matches!(failed,Err(Error::Limit)));assert!(s.sparse_protected.is_empty());
+                assert!(s.sparse_images[&source].snapshots.contains_key(&tile));
+            }
             for green in [64u32,192]{
                 let args=snapshot(s,green)?;
                 s.draw_prepared_graphics_modules(&vs,&ps,&state,args,&[bank],&BTreeMap::from([(bank,key)]),sampler,
@@ -7841,6 +7909,17 @@ void main(){
                 assert_eq!(s.read(readback,0,64)?,[255,green as u8,32,255].repeat(16));
                 assert_eq!(s.logical,baseline);
                 assert!(s.pending_graphics_heap.is_none());
+                if sparse&&green==64{s.sparse_image_evict(source,evicted.unwrap())?;}
+            }
+            if sparse{
+                assert!(s.sparse_protected.is_empty());
+                s.release_graphics_physical_table(st)?;s.release_graphics_physical_table(table)?;
+                assert_eq!(s.logical,before);
+                s.prepared_graphics_variants.clear();
+                s.sparse_image_destroy(source)?;s.image_destroy(target)?;s.destroy(readback)?;
+                s.audit_memory_accounting()?;
+                println!("CORE SPARSE_GRAPHICS_DESCRIPTOR PASS draws=2 pixels=32 restored=2 budget=1 lifetime=1 cleanup=1");
+                return Ok(());
             }
             assert_eq!(s.prepared_graphics_variants.len(),1);
             let cached=s.prepared_graphics_variants[0].raster.clone();
