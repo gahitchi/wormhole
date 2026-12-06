@@ -311,6 +311,9 @@ def main():
     mode.add_argument("--qualify-only",action="store_true",help="run synthetic hardware and guest qualification without starting the title")
     parser.add_argument("--original-resources",type=Path,
         help="bind intact original archive roots read-only instead of historical staging placeholders")
+    import native_memory_profile as memory_profile
+    parser.add_argument("--memory-profile",choices=memory_profile.PROFILES,default="baseline",
+        help="explicit candidate memory mode; non-baseline modes require fresh physical residency controls")
     parser.add_argument("--timeout",type=int,default=120)
     parser.add_argument("--capture-pipelines",action="store_true",help="retain exact title PSO requests privately for local replay")
     parser.add_argument("--graphics-library",type=Path,help="private ordinary PSO library from exact captured pipeline replay")
@@ -364,6 +367,8 @@ def main():
         for p in entries:verified(p,p.stem)
         require(all(any(r.get("package_sha256")==sha and r.get("outcome")=="split_pipeline_created" and r.get("physical_identity_verified") is True and r.get("validation_errors")==0 for r in receipt["split_results"]) and any(r.get("package_sha256")==sha and r.get("structural_pass") is True for r in receipt["raw_argument_results"]) for sha in wanted),"split library missing qualification evidence")
     require(10<=a.timeout<=300,"invalid timeout")
+    require(a.memory_profile=="baseline" or (a.core_hardware and a.integer_candidate and a.depth_candidate_revision),
+            "candidate memory profiles require a newly built matching host and guest")
     require(not a.original_resources or a.authorize_initialization,"original resources require title observation")
     import native_resource_view as resource_view
     original_inventory=None
@@ -411,6 +416,7 @@ def main():
     subprocess.run(argv+["--check-inputs"],check=True)
     out.mkdir(mode=0o700)
     host_revision=revision
+    memory_evidence={}
     if a.integer_candidate:
         require(a.core_hardware and a.depth_candidate_revision,"integer candidate needs pinned candidate checkout")
         # A new host is NOT covered by the old hardware receipt. Build and
@@ -456,6 +462,10 @@ def main():
             evidence[str(physical_control)]=digest(physical_control)
             print("V07 PREPARED_GRAPHICS PHYSICAL CONTROL PASS",flush=True)
             print("V07 PROVEN_READ_AND_SAMPLE HARDWARE CONTROL PASS",flush=True)
+        if a.memory_profile!="baseline":
+            memory_evidence=memory_profile.qualify(guest_checkout,out,cargo,manifest,env,
+                a.memory_profile,validate_gpu_log,digest)
+            evidence.update(memory_evidence)
         print(match[0],flush=True)
         print("CORE CANDIDATE_HOST sha256="+evidence[str(host)],flush=True)
     if a.core_hardware:
@@ -507,7 +517,9 @@ def main():
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence,
         original_resources=str(a.original_resources) if a.original_resources else None,
-        original_resource_inventory=original_inventory),indent=2)+"\n")
+        original_resource_inventory=original_inventory,
+        memory_profile=a.memory_profile,memory_environment=memory_profile.flags(a.memory_profile),
+        memory_qualification_sha256=memory_evidence),indent=2)+"\n")
     receipt_sha=digest(receipt)
     if a.qualify_only:
         print("G08 QUALIFICATION_ONLY PASS receipt="+receipt_sha,flush=True)
@@ -549,6 +561,7 @@ def main():
     if a.capture_pipelines:
         script=capture_environment(script,a.raw_first_draw,a.graphics_library,a.split_graphics_library,
                                    jit_env,a.execute_logical_raw)
+    script=memory_profile.wrap_environment(script,a.memory_profile)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]
@@ -596,7 +609,7 @@ def main():
     result=dict(scope="bounded_general_engine_title_observation",revision=revision,
                 host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),
                 integration_receipt_sha256=receipt_sha,exit=proc.returncode,
-                gameplay_verified=False,production_authorized=False,markers=counts)
+                gameplay_verified=False,production_authorized=False,memory_profile=a.memory_profile,markers=counts)
     if a.raw_first_draw:
         from raw_graphics_observation import summarize
         raw=summarize(title/"execution",execute_proven=a.execute_logical_raw)

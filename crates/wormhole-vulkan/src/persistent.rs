@@ -931,6 +931,10 @@ impl Store{
             Err(std::env::VarError::NotPresent)=>false,
             _=>return Err(Error::Invalid),
         };
+        if runtime.is_some(){
+            println!("CORE IMAGE_HEAP_PROFILE mode={}",if independent_image_heaps{"split"}
+                else if deferred_image_heaps{"deferred"}else{"baseline"});
+        }
         let shared_device_memory=matches!(physical_props.device_type,
             vk::PhysicalDeviceType::INTEGRATED_GPU|vk::PhysicalDeviceType::CPU);
         if runtime.is_some(){println!("CORE HOST_PRESSURE reserve={} snapshot_limit={snapshot_limit} shared_device_memory={shared_device_memory}",host_reserve.unwrap_or(0));}
