@@ -96,7 +96,12 @@ jobs:
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
           x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -static-libgcc crates/wormhole-vulkan/fixtures/xbox-shared-fence-guest.c crates/wormhole-vulkan/fixtures/rpc-client.c crates/wormhole-vulkan/fixtures/xmem-backing.c -lws2_32 -luuid -o /tmp/wh-build/fence-address.exe
-          WINEPREFIX=/tmp/wh-fence-prefix WINEARCH=win64 WINEDEBUG=-all timeout 90s wine /tmp/wh-build/fence-address.exe --controls-only | tee /tmp/wh-fence-address.log
+          export WINEPREFIX="$(mktemp -d "$RUNNER_TEMP/wh-fence-prefix.XXXXXXXX")" WINEARCH=win64 WINEDEBUG=-all
+          test -O "$WINEPREFIX"
+          timeout 120s wineboot --init
+          timeout 60s wineserver -w
+          timeout 90s wine /tmp/wh-build/fence-address.exe --controls-only 2>&1 | tee /tmp/wh-fence-address.log
+          timeout 60s wineserver -w
           grep -Fx "V07 FENCE_ADDRESS_CONTROL PASS stable=1 aliases=1 pending=1 rewind=1 failure=1" /tmp/wh-fence-address.log
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs-depth-candidate.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/depth-candidate.exe
@@ -240,6 +245,7 @@ jobs:
             /tmp/wh-graphics-physical-table.log
             /tmp/wh-graphics-store-heap.log
             /tmp/wh-proven-physical-read.log
+            /tmp/wh-fence-address.log
             /tmp/wh-core-mixed-lane.log
             /tmp/wh-guest-async-policy.log
             /tmp/wh-resource-policy.log
