@@ -1712,6 +1712,26 @@ impl Store{
         constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
         self.snapshot_graphics_arguments_impl(prepared.signature(),prepared.plan(),resources,samplers,constants,prepared.raw_identity())
     }
+    /// Collect only the ranges actually pinned by this draw. The same
+    /// proof is used by live admission and the executable Vulkan control.
+    fn prove_graphics_physical_reads(&self,vs:&[u32],ps:&[u32],args:&GraphicsArgumentSnapshot)->Result<usize>{
+        let mut regions=Vec::new();
+        for table in self.graphics_physical_tables.values(){
+            if !args._tables.iter().any(|pin|std::sync::Arc::ptr_eq(pin,&table.pointer._pin)){continue;}
+            let address=table.pointer.base.checked_add(u64::from(table.pointer.offset)).ok_or(Error::Invalid)?;
+            regions.push(crate::physical_read_proof::ReadRegion{address,bytes:table.pointer.bytes,
+                known:(!table.sampler_table&&table.data.len() as u64==table.pointer.bytes).then_some(table.data.as_slice())});
+            for p in &table._buffers{
+                let address=p.base.checked_add(u64::from(p.offset)).ok_or(Error::Invalid)?;
+                regions.push(crate::physical_read_proof::ReadRegion{address,bytes:p.bytes,known:None});
+            }
+        }
+        match (crate::physical_read_proof::verify(vs,0,&args.payloads.vertex,&regions),
+               crate::physical_read_proof::verify(ps,4,&args.payloads.fragment,&regions)){
+            (Ok(v),Ok(p)) if v+p>0=>Ok(v+p),
+            (v,p)=>{eprintln!("V07 LIVE_RAW_PHYSICAL_READ_REJECT vertex={v:?} fragment={p:?}");Err(Error::Invalid)}
+        }
+    }
     /// Ordered live split transport. The host resolves its own exact
     /// private package; guest supplies only original PSO bytes and live
     /// state. Raw capture IDs cannot be substituted by a logical table.
@@ -1831,25 +1851,9 @@ impl Store{
         }
         let logical_only=prepared.plan().logical_constant_only()&&logical(&modules.vs)&&logical(&modules.ps);
         let physical_reads=if logical_only{0}else{
-            // The snapshot holds exact table pins. No unrelated live arena
-            // allocation may authorize a pointer. Immutable table contents
-            // can be folded, but mutable CBV payload bytes cannot.
-            let mut regions=Vec::new();
-            for table in self.graphics_physical_tables.values(){
-                if !args._tables.iter().any(|pin|std::sync::Arc::ptr_eq(pin,&table.pointer._pin)){continue;}
-                let Some(address)=table.pointer.base.checked_add(u64::from(table.pointer.offset))else{return Err(Error::Invalid);};
-                regions.push(crate::physical_read_proof::ReadRegion{address,bytes:table.pointer.bytes,
-                    known:(!table.sampler_table&&table.data.len() as u64==table.pointer.bytes).then_some(table.data.as_slice())});
-                for p in &table._buffers{
-                    let Some(address)=p.base.checked_add(u64::from(p.offset))else{return Err(Error::Invalid);};
-                    regions.push(crate::physical_read_proof::ReadRegion{address,bytes:p.bytes,known:None});
-                }
-            }
             let (vs,ps)=prepared.argument_modules();
-            match (crate::physical_read_proof::verify(vs,0,&args.payloads.vertex,&regions),
-                   crate::physical_read_proof::verify(ps,4,&args.payloads.fragment,&regions)){
-                (Ok(v),Ok(p)) if v+p>0=>v+p,
-                (v,p)=>{eprintln!("V07 LIVE_RAW_PHYSICAL_READ_REJECT vertex={v:?} fragment={p:?}");return Ok(false);}
+            match self.prove_graphics_physical_reads(vs,ps,&args){
+                Ok(reads)=>reads,Err(_)=>return Ok(false),
             }
         };
         let mut targets=vec![draw.image];targets.extend_from_slice(extra);
@@ -6926,6 +6930,128 @@ mod aperture_pointer_tests{
             s.placed_destroy(buffer)?;s.image_destroy(image)?;s.destroy(readback)?;
             s.audit_memory_accounting()?;
             println!("V07 GRAPHICS_PHYSICAL_TABLE PASS bytes=96 image=1 relocated_buffer=1 holes=1 pins=1 accounting=1");
+            Ok(())
+        }).unwrap();
+        context.close().unwrap();
+    }
+    #[test]
+    #[ignore="requires Vulkan, physical buffer addresses, glslc, spirv-as and configured arena"]
+    fn graphics_proven_physical_read_vulkan(){
+        use crate::containers::{GraphicsPhysicalBindings,GraphicsPhysicalResource};
+        use crate::rootsig::{Binding,Parameter,Range,Signature,GraphicsArgumentPlan,GraphicsWordMapping,GraphicsWordSource};
+        use std::{io::Write,process::{Command,Stdio}};
+        fn module(program:&str,assembly:bool)->Vec<u32>{
+            let mut command=if assembly{
+                let mut c=Command::new("spirv-as");
+                c.args(["--target-env","vulkan1.2","--preserve-numeric-ids","-o","-","-"]);c
+            }else{
+                let mut c=Command::new("glslc");
+                c.args(["-fshader-stage=vertex","--target-env=vulkan1.2","-o","-","-"]);c
+            };
+            let mut child=command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(program.as_bytes()).unwrap();
+            let output=child.wait_with_output().unwrap();
+            assert!(output.status.success());
+            let words=ash::util::read_spv(&mut std::io::Cursor::new(output.stdout)).unwrap();
+            crate::programs::validate_runtime_graphics_spirv(&words).unwrap();
+            words
+        }
+        fn fragment(address:u64)->Vec<u32>{
+            // Independently assembled validated SPIR-V, not a hand-built
+            // structural fixture. The real GPU reads a retained buffer.
+            let source=format!(r#"OpCapability Shader
+OpCapability Int64
+OpCapability PhysicalStorageBufferAddresses
+OpExtension "SPV_KHR_physical_storage_buffer"
+OpMemoryModel PhysicalStorageBuffer64 GLSL450
+OpEntryPoint Fragment %20 "main" %21
+OpExecutionMode %20 OriginUpperLeft
+OpDecorate %21 Location 0
+OpDecorate %6 Block
+OpMemberDecorate %6 0 Offset 0
+%1 = OpTypeVoid
+%2 = OpTypeFunction %1
+%3 = OpTypeInt 32 0
+%4 = OpTypeInt 64 0
+%5 = OpTypeFloat 32
+%6 = OpTypeStruct %3
+%7 = OpTypeVector %5 4
+%8 = OpTypePointer Output %7
+%100 = OpTypePointer PhysicalStorageBuffer %6
+%101 = OpTypePointer PhysicalStorageBuffer %3
+%9 = OpConstant %3 0
+%10 = OpConstant %4 {address}
+%11 = OpConstant %5 0
+%12 = OpConstant %5 1
+%21 = OpVariable %8 Output
+%20 = OpFunction %1 None %2
+%22 = OpLabel
+%102 = OpConvertUToPtr %100 %10
+%103 = OpAccessChain %101 %102 %9
+%23 = OpLoad %3 %103 Aligned 4
+%24 = OpBitcast %5 %23
+%25 = OpCompositeConstruct %7 %11 %24 %11 %12
+OpStore %21 %25
+OpReturn
+OpFunctionEnd
+"#);
+            module(&source,true)
+        }
+        let vs=module(r#"#version 450
+void main(){
+    vec2 p=vec2((gl_VertexIndex<<1)&2,gl_VertexIndex&2);
+    gl_Position=vec4(p*2.0-1.0,0.0,1.0);
+}
+"#,false);
+        let mut context=crate::host::Context::session(34).unwrap();
+        context.buffer_op(|s|{
+            let buffer=s.committed_create(16)?;
+            let unrelated=s.committed_create(16)?;
+            let target=s.image_create(4,4,28)?;
+            let staging=s.create(4)?;
+            let readback=s.create(64)?;
+            let pointer=s.resolve_arena_pointer(buffer,0,4,4)?;
+            let address=pointer.base+u64::from(pointer.offset);
+            drop(pointer);
+            let foreign=s.resolve_arena_pointer(unrelated,0,4,4)?;
+            let foreign_address=foreign.base+u64::from(foreign.offset);
+            drop(foreign);
+            let signature=Signature{version:2,flags:0x801,static_samplers:vec![],parameters:vec![
+                Parameter{visibility:5,binding:Binding::Table(vec![Range{kind:2,count:1,register:4,space:1,flags:1,offset:0}])}]};
+            let physical=GraphicsPhysicalBindings{resources:vec![GraphicsPhysicalResource{class:2,space:1,register:4,byte_offset:0}],inline:None};
+            let (table,_)=s.capture_graphics_root_table(&signature,5,0,&physical,
+                &BTreeMap::from([((0,0),GraphicsPhysicalSource::RawBuffer{resource:buffer,offset:0,bytes:4})]),true)?;
+            let plan=GraphicsArgumentPlan::new(&signature,0,1<<8,&[
+                GraphicsWordMapping{destination:8,stages:32,source:GraphicsWordSource::PhysicalTablePointer{parameter:0}}]).unwrap();
+            let snapshot=|s:&Store|s.snapshot_graphics_arguments(&signature,&plan,&BTreeMap::from([((5,0),table)]),
+                &BTreeMap::new(),&BTreeMap::new());
+            let state=BindlessPipelineState{key:crate::gpu::RetailRasterKey{depth_clip:true,..crate::gpu::RetailRasterKey::legacy(28,0)},
+                input:None,depth:None,extra:vec![],profile:Default::default()};
+            let sampler=[0,0,(1<<26)|(1<<29),0];
+            let ps=fragment(address);
+            let args=snapshot(s)?;
+            assert_eq!(s.prove_graphics_physical_reads(&vs,&ps,&args)?,1);
+            // The backing allocation is 16 bytes, but only four bytes
+            // were retained by this exact draw's captured descriptor.
+            assert!(s.prove_graphics_physical_reads(&vs,&fragment(address+4),&args).is_err());
+            assert!(s.prove_graphics_physical_reads(&vs,&fragment(foreign_address),&args).is_err());
+            assert!(s.release_graphics_physical_table(table).is_err());
+            drop(args);
+            for (value,expected) in [(0.0f32,0u8),(1.0f32,255u8)]{
+                s.write(staging,0,&value.to_le_bytes())?;
+                s.copy(staging,0,buffer,0,4)?;
+                let args=snapshot(s)?;
+                assert_eq!(s.prove_graphics_physical_reads(&vs,&ps,&args)?,1);
+                s.draw_prepared_graphics_modules(&vs,&ps,&state,args,&[],&BTreeMap::new(),sampler,
+                    &[target],None,&[],None,0,3,1,0,0,None)?;
+                s.image_batch(&[[2,target,readback,0,16,0]])?;
+                assert_eq!(s.read(readback,0,64)?,[0,expected,0,255].repeat(16));
+            }
+            s.release_graphics_physical_table(table)?;
+            s.placed_destroy(buffer)?;s.placed_destroy(unrelated)?;
+            s.destroy(staging)?;s.destroy(readback)?;s.image_destroy(target)?;
+            s.audit_memory_accounting()?;
+            println!("V07 PROVEN_PHYSICAL_READ PASS draws=2 pixels=32 retained_range=1 foreign_reject=1 mutable_read=1");
             Ok(())
         }).unwrap();
         context.close().unwrap();
