@@ -590,6 +590,11 @@ impl GraphicsArgumentPlan{
         Self::metadata_plan(signature,pair,vertex_reads,fragment_reads,true)
     }
     pub(crate) fn raw_physical(&self)->bool{self.raw_physical}
+    /// The first executable split subset has no relocated pointers or
+    /// runtime scalars at all. It may read only corroborated inline roots.
+    pub(crate) fn logical_constant_only(&self)->bool{
+        self.mappings.iter().all(|m|matches!(m.source,GraphicsWordSource::Constant{..}))
+    }
     fn metadata_plan(signature:&Signature,pair:&crate::containers::GraphicsPairBindings,
         vertex_reads:u64,fragment_reads:u64,raw:bool)->Result<Self,String>{
         let requirements=if raw{

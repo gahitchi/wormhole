@@ -963,21 +963,35 @@ pub fn graphics_pair_preflight(root:&Path,vs:&Path,ps:&Path,vspv:&Path,pspv:&Pat
     println!("V07 GRAPHICS_PAIR_PREFLIGHT PASS runtime_admitted=0 gpu_execution=0");
     Ok(())
 }
-/// Replay an exact guest-normalized opcode 112 request with the independently
-/// translated original modules. This creates a real native pipeline only:
-/// no descriptor allocation, draw, resource-source inference or admission.
-/// Descriptor capacities are deliberately minimal for runtime-sized arrays.
-pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,semantics:Option<&Path>)->Result<()>{
-    use std::io::{Cursor,Read};
-    use crate::{graphics_state::{DepthStencil,RasterProfile},gpu::RetailRasterKey,
-        vertex_input::{NamedSpec,SemanticMap},descriptor::{GraphicsHeapPlan,GraphicsHeapLimits}};
-    let read=|path:&Path,limit:usize|->Result<Vec<u8>>{
-        let mut bytes=Vec::new();
-        std::fs::File::open(path)?.take(limit as u64+1).read_to_end(&mut bytes)?;
-        if bytes.is_empty()||bytes.len()>limit{return Err("graphics pipeline preflight blob extent".into());}
-        Ok(bytes)
-    };
-    let bytes=read(request,3*1024*1024+3492)?;
+/// Common normalized raster request decoder. The original constructor and
+/// ordered split draw use exactly the same state and original pair bytes.
+pub(crate) struct GraphicsProfileRequest<'a>{
+    pub original:[&'a [u8];3],
+    pub state:crate::persistent::BindlessPipelineState,
+    pub named:Option<crate::vertex_input::NamedSpec>,
+}
+impl GraphicsProfileRequest<'_>{
+    pub(crate) fn resolve(mut self,map:Option<&crate::vertex_input::SemanticMap>,specialization:Option<&[u8]>)
+        ->Result<crate::persistent::BindlessPipelineState>{
+        self.state.input=match self.named{
+            Some(named)=>{
+                let spec=named.resolve(map.ok_or("original named input requires exact translator semantic map")?)?;
+                Some(if let Some(s)=specialization{spec.specialize(s)?}else{spec})
+            },
+            None=>{
+                if map.is_some(){return Err("unexpected vertex semantic map".into());}
+                if let Some(s)=specialization{
+                    if s!=[4,0,0,0,0,0,0,0]{return Err("invalid descriptor-free topology specialization".into());}
+                }
+                None
+            },
+        };
+        Ok(self.state)
+    }
+}
+pub(crate) fn decode_graphics_profile(bytes:&[u8])->Result<GraphicsProfileRequest<'_>>{
+    use crate::{graphics_state::{DepthStencil,RasterProfile},gpu::RetailRasterKey,vertex_input::NamedSpec};
+    if bytes.len()>3*1024*1024+3492{return Err("graphics profile extent".into());}
     if bytes.len()<159{return Err("truncated graphics profile request".into());}
     let at=|i:usize|u32::from_le_bytes(bytes[i..i+4].try_into().unwrap());
     let profile=RasterProfile::decode(std::array::from_fn(|i|at(4*i)))?;
@@ -1005,6 +1019,26 @@ pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,sema
         k.formats()?;extra.push(k);
     }
     let parts=crate::programs::request(&bytes[end..])?;
+    let named=if spec_size==0{None}else{Some(NamedSpec::decode(&bytes[spec_start..end])?)};
+    Ok(GraphicsProfileRequest{original:parts,state:crate::persistent::BindlessPipelineState{
+        key,input:None,depth,extra,profile},named})
+}
+/// Replay an exact guest-normalized opcode 112 request with the independently
+/// translated original modules. This creates a real native pipeline only:
+/// no descriptor allocation, draw, resource-source inference or admission.
+/// Descriptor capacities are deliberately minimal for runtime-sized arrays.
+pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,semantics:Option<&Path>)->Result<()>{
+    use std::io::{Cursor,Read};
+    use crate::{vertex_input::SemanticMap,descriptor::{GraphicsHeapPlan,GraphicsHeapLimits}};
+    let read=|path:&Path,limit:usize|->Result<Vec<u8>>{
+        let mut bytes=Vec::new();
+        std::fs::File::open(path)?.take(limit as u64+1).read_to_end(&mut bytes)?;
+        if bytes.is_empty()||bytes.len()>limit{return Err("graphics pipeline preflight blob extent".into());}
+        Ok(bytes)
+    };
+    let bytes=read(request,3*1024*1024+3492)?;
+    let request=decode_graphics_profile(&bytes)?;
+    let parts=request.original;
     let signature=crate::containers::root_signature(parts[0])?;
     crate::containers::validate_dxbc(parts[1])?;
     crate::containers::validate_dxbc(parts[2])?;
@@ -1024,14 +1058,9 @@ pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,sema
     let original_p=ash::util::read_spv(&mut Cursor::new(read(pspv,1024*1024)?))?;
     crate::programs::validate_runtime_graphics_spirv(&original_v)?;
     crate::programs::validate_runtime_graphics_spirv(&original_p)?;
-    let input=if spec_size==0{
-        if semantics.is_some(){return Err("unexpected vertex semantic map".into());}None
-    }else{
-        let path=semantics.ok_or("original named input requires exact translator semantic map")?;
-        let map=SemanticMap::decode(&read(path,4+76*32)?)?;
-        crate::stage_interface::validate_semantic_locations(&original_v,&map)?;
-        Some(NamedSpec::decode(&bytes[spec_start..end])?.resolve(&map)?)
-    };
+    let map=semantics.map(|p|->Result<SemanticMap>{Ok(SemanticMap::decode(&read(p,4+76*32)?)?)}).transpose()?;
+    if let Some(map)=&map{crate::stage_interface::validate_semantic_locations(&original_v,map)?;}
+    let state=request.resolve(map.as_ref(),None)?;
     let vs=crate::shader_reflection::lower_split_vertex_arguments(&original_v)?;
     let (ps,banks)=crate::shader_reflection::lower_graphics_sampled_banks(&original_p,4)?;
     let context=Context::new_profile_retail(Requirements{graphics:true,bda:true,..Requirements::default()},false,false,true)?;
@@ -1041,14 +1070,14 @@ pub fn graphics_pair_pipeline_preflight(request:&Path,vspv:&Path,pspv:&Path,sema
         let samplers=limits.max_descriptor_set_samplers.min(limits.max_per_stage_descriptor_samplers);
         let heap=GraphicsHeapPlan::new(&banks,&[],&[],GraphicsHeapLimits{per_bank:sampled,total_sampled:sampled,samplers})?;
         let raster=crate::gpu::BindlessRetailRaster::new(&context.guard.instance,context.physical,
-            &context.device_guard.device,None,&vs,&ps,&heap,key,input.as_ref(),depth,&extra,profile)?;
+            &context.device_guard.device,None,&vs,&ps,&heap,state.key,state.input.as_ref(),state.depth,&state.extra,state.profile)?;
         drop(raster);
         Ok(())
     })();
     context.close()?;
     result?;
     println!("V07 ORIGINAL_PIPELINE_CREATE PASS targets={} samples={} banks={} named_input={} draw=0 runtime_admitted=0 validation_errors=0",
-        count,profile.samples(),banks.len(),u32::from(input.is_some()));
+        state.extra.len()+1,state.profile.samples(),banks.len(),u32::from(state.input.is_some()));
     Ok(())
 }
 

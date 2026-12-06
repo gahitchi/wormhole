@@ -77,6 +77,7 @@ typedef struct { Obj obj; uint64_t id; Root *root; int compute; DXGI_FORMAT form
     /* Private observation PSOs own the exact original pair but have no
        host executable pipeline ID. They may never enter the draw RPC. */
     const uint8_t *raw_pair; size_t raw_vs_bytes,raw_ps_bytes; WhRawPair *raw_owner;
+    uint8_t *raw_profile;size_t raw_profile_bytes;
 } Pipeline;
 static SRWLOCK raw_pair_lock=SRWLOCK_INIT;
 static WhRawPairPool raw_pair_pool;
@@ -89,7 +90,7 @@ typedef struct { Resource *views[32]; uint64_t offsets[32];
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT stride; } InputBinding;
 typedef struct { InputBinding vertices[32],index; UINT index_format; } InputState;
 typedef struct { Resource *resource; uint64_t offset,bytes; UINT parameter,descriptor,kind,stages; uint64_t sampler; } GraphicsTableRow;
-typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; UINT table_count,static_table_count; GraphicsTableRow *table;
+typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDraw draw; InputState bindings; Resource *depth; UINT topology,stencil_ref,extra_count; Resource *extra[7]; D3D12_VIEWPORT viewport; RECT scissor; UINT table_count,static_table_count; GraphicsTableRow *table;
     /* Volatile descriptors retain the bound heap/handle, not its contents.
        Rows are acquired per actual execution, including after a queue wait. */
     Heap *table_heaps[2]; uint64_t table_handles[32];
@@ -496,7 +497,7 @@ static ULONG WINAPI release(Obj *o){
             ReleaseSRWLockExclusive(&raw_pair_lock);
             if(!retired)fatal("invalid raw observation pair ownership");
         }else{uint8_t b[8];wh_put64(b,p->id);if(wh_rpc_call(&parent->rpc,p->compute?37:24,b,8,NULL,0))fatal("pipeline destruction failed");}
-        free(p->input);free(p->table_plan);release(&p->root->obj);break;}
+        free(p->raw_profile);free(p->input);free(p->table_plan);release(&p->root->obj);break;}
     case LIST:{List *l=(List *)o;if(l->phase==OPEN)l->allocator->recording=0;clear_list(l);free(l->dispatches);release(&l->allocator->obj);break;}
     default:break;
     }
@@ -2191,13 +2192,17 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
         /* The host validated this exact root+pair before interning.
            Share only immutable shader bytes, never root state or PSOs.
            Hashes accelerate lookup; byte equality decides identity. */
+        o->raw_profile_bytes=36+header-12;
+        o->raw_profile=malloc(o->raw_profile_bytes);
+        if(!o->raw_profile){free(o->input);free(o);free(packet);return E_OUTOFMEMORY;}
+        memcpy(o->raw_profile,packet,o->raw_profile_bytes);
         const uint8_t *code=b+header+r->len;
         AcquireSRWLockExclusive(&raw_pair_lock);
         o->raw_owner=wh_raw_pair_retain(&raw_pair_pool,code,v,code+v,f,WH_RAW_PAIR_BUDGET);
         ReleaseSRWLockExclusive(&raw_pair_lock);
         if(!o->raw_owner){
             fprintf(stderr,"V07 RAW_OBSERVATION_PSO_REJECT reason=retained_pair_budget_or_allocation\n");
-            free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
+            free(o->raw_profile);free(o->input);free(o);free(packet);return E_OUTOFMEMORY;
         }
         o->raw_pair=o->raw_owner->bytes;o->raw_vs_bytes=v;o->raw_ps_bytes=f;free(packet);
         init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;
@@ -3894,7 +3899,7 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
         if(!barrier_image_owned(t)||t->desc.Format!=p->extra_formats[i]){l->error=E_INVALIDARG;return;}
     }
     InputSnapshot *s=calloc(1,sizeof(*s));if(!s){l->error=E_OUTOFMEMORY;return;}
-    s->refs=1;s->device=l->obj.parent;s->viewport=v;s->scissor=r;
+    s->refs=1;s->device=l->obj.parent;s->viewport=v;s->scissor=r;s->topology=l->topology;
     s->extra_count=l->extra_count;for(UINT i=0;i<s->extra_count;i++){s->extra[i]=l->extra_targets[i];addref(&s->extra[i]->obj);}
     s->depth=l->depth_target;s->stencil_ref=l->stencil_ref;if(s->depth)addref(&s->depth->obj);
     WhInputDraw *d=&s->draw;d->image=target->id;d->pipeline=p->id;d->count=count;d->instances=instances;d->first=first;d->base_vertex=base;d->first_instance=start_instance;
@@ -4607,9 +4612,45 @@ static void execute_timestamp_copy_segments(Queue *queue,UINT count,List *const 
     printf("V07 EXTERNAL_TIMESTAMP_DEPENDENCIES PASS queries=%u copies=%u\n",writes,external_copies);
     if(dwords)printf("V07 EXTERNAL_DWORD_DEPENDENCIES PASS writes=%u\n",dwords);
 }
+/* Send immutable PSO state, actual strides, root initialization mask and
+   the complete recorded draw. No native address or executable module is
+   supplied by the guest. The host decides whether execution is qualified. */
+static HRESULT submit_raw_graphics(ImageOp *op,uint64_t resource,uint64_t sampler,UINT *executed){
+    Pipeline *p=op->pipeline;InputSnapshot *s=op->input;
+    uint8_t draw[WH_INPUT_DRAW_MAX],spec[264]={0},reply[4]={0};
+    size_t draw_bytes=wh_ia_draw_observation(&s->draw,draw,sizeof(draw));
+    if(!draw_bytes||!p->raw_profile||p->raw_profile_bytes<144||p->raw_profile_bytes>3480)return E_INVALIDARG;
+    wh_put32(spec,s->topology);wh_put32(spec+4,s->draw.view_count);
+    for(UINT i=0;i<s->draw.view_count;i++){
+        UINT slot=s->draw.views[i].slot;
+        wh_put32(spec+8+8*i,slot);wh_put32(spec+12+8*i,s->bindings.vertices[slot].stride);
+    }
+    size_t spec_bytes=8+8*s->draw.view_count;
+    size_t profile_bytes=p->raw_profile_bytes+12+p->root->len+p->raw_vs_bytes+p->raw_ps_bytes;
+    size_t profile_at=360+8*s->extra_count,total=profile_at+profile_bytes+spec_bytes+draw_bytes;
+    uint8_t *wire=calloc(1,total);if(!wire)return E_OUTOFMEMORY;
+    memcpy(wire,"WHGDR1\0\0",8);wh_put32(wire+8,(UINT)profile_bytes);wh_put32(wire+12,(UINT)spec_bytes);
+    wh_put32(wire+16,(UINT)draw_bytes);wh_put32(wire+20,s->extra_count);
+    wh_put64(wire+24,resource);wh_put64(wire+32,sampler);wh_put64(wire+40,op->graphics.initialized);
+    if(s->depth){wh_put64(wire+48,s->depth->id);wh_put32(wire+56,s->stencil_ref);}
+    FLOAT viewport[6]={s->viewport.TopLeftX,s->viewport.TopLeftY,s->viewport.Width,s->viewport.Height,s->viewport.MinDepth,s->viewport.MaxDepth};
+    for(UINT i=0;i<6;i++){uint32_t bits;memcpy(&bits,&viewport[i],4);wh_put32(wire+64+4*i,bits);}
+    LONG scissor[4]={s->scissor.left,s->scissor.top,s->scissor.right,s->scissor.bottom};
+    for(UINT i=0;i<4;i++)wh_put32(wire+88+4*i,(UINT)scissor[i]);
+    for(UINT i=0;i<64;i++)wh_put32(wire+104+4*i,op->graphics.values[i]);
+    for(UINT i=0;i<s->extra_count;i++)wh_put64(wire+360+8*i,s->extra[i]->id);
+    uint8_t *at=wire+profile_at;
+    memcpy(at,p->raw_profile,p->raw_profile_bytes);at+=p->raw_profile_bytes;
+    wh_put32(at,(UINT)p->root->len);wh_put32(at+4,(UINT)p->raw_vs_bytes);wh_put32(at+8,(UINT)p->raw_ps_bytes);at+=12;
+    memcpy(at,p->root->bytes,p->root->len);at+=p->root->len;
+    memcpy(at,p->raw_pair,p->raw_vs_bytes+p->raw_ps_bytes);at+=p->raw_vs_bytes+p->raw_ps_bytes;
+    memcpy(at,spec,spec_bytes);memcpy(at+spec_bytes,draw,draw_bytes);
+    HRESULT hr=status(wh_rpc_call(&s->device->rpc,122,wire,total,reply,sizeof(reply)));free(wire);
+    if(SUCCEEDED(hr)){*executed=wh_get32(reply);if(*executed>1)return E_FAIL;}
+    return hr;
+}
 /* Called only at the ordered input boundary after prior work has
-   retired. Retain the recorded heaps, not the list's current bindings.
-   No shader is dispatched and no draw completion is reported. */
+   retired. Retain the recorded heaps, not the list's current bindings. */
 static void execute_raw_graphics_observation(ImageOp *op){
     Pipeline *p=op->pipeline;InputSnapshot *s=op->input;Device *d=s->device;
     WhGuestGraphicsCapture resources={0},samplers={0};
@@ -4618,8 +4659,17 @@ static void execute_raw_graphics_observation(ImageOp *op){
         &resources,s->table_handles,1);
     HRESULT sampler_hr=wh_guest_graphics_sampler_capture(d,s->table_heaps[1],&samplers);
     int resource_ok=SUCCEEDED(resource_hr),sampler_ok=SUCCEEDED(sampler_hr);
+    UINT executed=0;HRESULT prepare_hr=E_NOTIMPL;
+    if(getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY"))
+        prepare_hr=submit_raw_graphics(op,resource_ok?resources.table:0,sampler_ok?samplers.table:0,&executed);
     if(resource_ok&&FAILED(wh_guest_graphics_retire(&resources)))fatal("raw resource observation retirement failed");
     if(sampler_ok&&FAILED(wh_guest_graphics_retire(&samplers)))fatal("raw sampler observation retirement failed");
+    fprintf(stderr,"V07 LIVE_RAW_DRAW_RESULT hr=%08lx executed=%u\n",(unsigned long)(uint32_t)prepare_hr,executed);
+    if(SUCCEEDED(prepare_hr)&&executed==1){
+        const char *enabled=getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION");
+        if(!enabled||strcmp(enabled,"1"))fatal("unexpected raw execution");
+        return;
+    }
     fprintf(stderr,"V07 RAW_OBSERVATION_DRAW resources=%u resource_hr=%08lx samplers=%u sampler_hr=%08lx initialized=%u executed=0\n",
         (unsigned)resource_ok,(unsigned long)(uint32_t)resource_hr,
         (unsigned)sampler_ok,(unsigned long)(uint32_t)sampler_hr,
@@ -4820,8 +4870,10 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                     uint8_t clear_wire[16];wh_put64(clear_wire,image_op->image->id);wh_put32(clear_wire+8,(UINT)image_op->words[2]);wh_put32(clear_wire+12,(UINT)image_op->words[3]);
                     if(wh_rpc_call(&d->rpc,105,clear_wire,16,NULL,0))fatal("native depth clear failed");
                 }else{
-                    if(image_op->pipeline&&image_op->pipeline->raw_pair)
+                    if(image_op->pipeline&&image_op->pipeline->raw_pair){
                         execute_raw_graphics_observation(image_op);
+                        continue;
+                    }
                     uint8_t draw_wire[116+5120+WH_INPUT_DRAW_MAX]={0};size_t prefix=60+8*input->extra_count+40*input->table_count;
                     if(input->depth){wh_put64(draw_wire,input->depth->id);wh_put32(draw_wire+8,input->stencil_ref);}
                     wh_put32(draw_wire+12,input->extra_count);

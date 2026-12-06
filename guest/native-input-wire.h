@@ -128,8 +128,8 @@ static inline int wh_ia_draw_valid(const WhInputDraw *d,int allow_empty,int exec
     }
     return 1;
 }
-static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty){
-    if(!out||!wh_ia_draw_valid(d,allow_empty,1))return 0;
+static inline size_t wh_ia_draw_wire(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty,int executable){
+    if(!out||!wh_ia_draw_valid(d,allow_empty,executable))return 0;
     const WhInputIndex *idx=&d->index;
     size_t bytes=72u+32u*d->view_count+24u*d->root_count;if(cap<bytes)return 0;
     memset(out,0,bytes);wh_ia_u64(out,d->image);wh_ia_u64(out+8,d->pipeline);
@@ -146,6 +146,12 @@ static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t
         wh_ia_u64(out+at+8,r->resource);wh_ia_u64(out+at+16,r->offset);at+=24;
     }
     return at;
+}
+static inline size_t wh_ia_draw_profile(const WhInputDraw *d,uint8_t *out,size_t cap,int allow_empty){
+    return wh_ia_draw_wire(d,out,cap,allow_empty,1);
+}
+static inline size_t wh_ia_draw_observation(const WhInputDraw *d,uint8_t *out,size_t cap){
+    return wh_ia_draw_wire(d,out,cap,1,0);
 }
 static inline size_t wh_ia_draw(const WhInputDraw *d,uint8_t *out,size_t cap){return wh_ia_draw_profile(d,out,cap,0);}
 #endif

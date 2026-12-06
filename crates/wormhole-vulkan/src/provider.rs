@@ -322,9 +322,59 @@ pub fn graphics_record_release(id:u64,table:u64)->i32{
         buffer_call(id,|s|s.release_graphics_physical_table(table))
     })
 }
+// Ordered raw split draw: no host addresses, shader module bytes or
+// fabricated pipeline IDs. The exact original profile is reconstructed
+// from the retained guest PSO; the host selects its own private package.
+const RAW_DRAW_HEADER:usize=360;
+struct RawDrawRequest<'a>{
+    profile:&'a [u8],specialization:&'a [u8],resource:u64,sampler:u64,
+    initialized:u64,words:[u32;64],draw:crate::vertex_input::DrawRequest,
+    extra:Vec<u64>,depth:Option<(u64,u32)>,dynamic:crate::graphics_state::DrawState,
+}
+fn raw_draw_request(data:&[u8])->std::result::Result<RawDrawRequest<'_>,i32>{
+    if data.len()<RAW_DRAW_HEADER||&data[..8]!=b"WHGDR1\0\0"{return Err(INVALID);}
+    let u32at=|i:usize|u32::from_le_bytes(data[i..i+4].try_into().unwrap());
+    let u64at=|i:usize|u64::from_le_bytes(data[i..i+8].try_into().unwrap());
+    let plen=u32at(8) as usize;let slen=u32at(12) as usize;let dlen=u32at(16) as usize;let count=u32at(20) as usize;
+    if !(159..=3*1024*1024+3492).contains(&plen)||!(8..=264).contains(&slen)||slen%8!=0||
+        !(72..=1096).contains(&dlen)||count>7||u32at(60)!=0{return Err(INVALID);}
+    let start=RAW_DRAW_HEADER+8*count;let spec=start+plen;let draw=spec+slen;
+    if data.len()!=draw+dlen{return Err(INVALID);}
+    let depth=match (u64at(48),u32at(56)){(0,0)=>None,(id,r) if id!=0&&r<=255=>Some((id,r)),_=>return Err(INVALID)};
+    let draw=crate::vertex_input::DrawRequest::decode_profile(&data[draw..],true).map_err(|_|INVALID)?;
+    if draw.image==0||draw.pipeline!=0||!draw.roots.is_empty(){return Err(INVALID);}
+    let extra=(0..count).map(|i|u64at(RAW_DRAW_HEADER+8*i)).collect::<Vec<_>>();
+    if extra.contains(&0){return Err(INVALID);}
+    Ok(RawDrawRequest{profile:&data[start..spec],specialization:&data[spec..spec+slen],
+        resource:u64at(24),sampler:u64at(32),initialized:u64at(40),words:std::array::from_fn(|i|u32at(104+4*i)),
+        draw,extra,depth,dynamic:crate::graphics_state::DrawState::decode(&data[64..104]).map_err(|_|INVALID)?})
+}
+pub fn graphics_raw_live_draw(id:u64,data:&[u8],out:&mut u32)->i32{
+    status(||{
+        if !graphics_record_mode(|k|std::env::var(k).ok())||
+            std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").as_deref()!=Ok("1")||
+            std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY").is_none(){return Err(UNSUPPORTED);}
+        let r=raw_draw_request(data)?;
+        let execute=std::env::var("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION").as_deref()==Ok("1");
+        let done=buffer_call(id,|s|s.live_raw_graphics(r.profile,r.specialization,r.resource,r.sampler,r.initialized,r.words,
+            &r.draw,&r.extra,r.depth,r.dynamic,execute))?;
+        *out=u32::from(done);Ok(())
+    })
+}
 #[cfg(test)]
 mod graphics_record_wire_tests{
     use super::*;
+    #[test]fn raw_draw_wire_has_exact_extent_and_no_executable_id(){
+        let mut b=vec![0u8;RAW_DRAW_HEADER+159+8+72];b[..8].copy_from_slice(b"WHGDR1\0\0");
+        for (at,value) in [(8,159u32),(12,8),(16,72)]{b[at..at+4].copy_from_slice(&value.to_le_bytes());}
+        let at=RAW_DRAW_HEADER+159+8;
+        b[at..at+8].copy_from_slice(&1u64.to_le_bytes());
+        b[at+16..at+20].copy_from_slice(&3u32.to_le_bytes());b[at+20..at+24].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(raw_draw_request(&b).unwrap().draw.count,3);
+        b[at+8]=1;assert!(raw_draw_request(&b).is_err());b[at+8]=0;
+        b[60]=1;assert!(raw_draw_request(&b).is_err());b[60]=0;
+        assert!(raw_draw_request(&b[..b.len()-1]).is_err());
+    }
     #[test]fn graphics_sampler_wire(){
         let mut b=b"WHGSS1\0\0".to_vec();
         for v in [2u32,0,146,0,(1<<26)|(1<<29),0,146,1,(1<<26)|(1<<29),0]{b.extend(v.to_le_bytes());}

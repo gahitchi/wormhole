@@ -206,6 +206,21 @@ pub(crate) fn validate_semantic_locations(vs:&[u32],map:&crate::vertex_input::Se
     if mapped.len()!=map.0.len()||mapped!=locations{return Err("translator semantic map differs from reflected inputs".into());}
     Ok(())
 }
+/// Retain the guest's complete slot/stride declaration but remove only
+/// locations independently proved absent from the normalized module.
+pub(crate) fn restrict_vertex_spec(original:&[u32],candidate:&[u32],spec:&mut crate::vertex_input::Spec)->Result<()>{
+    validate_normalized_interface(original,candidate,0)?;
+    let interface=reflect(candidate,0)?;
+    let mut locations=BTreeSet::new();
+    for (&(location,component),input) in &interface.inputs{
+        if component!=0||input.shape.aggregate()||!locations.insert(location){
+            return Err("unsupported normalized vertex input shape".into());
+        }
+    }
+    spec.attributes.retain(|a|locations.contains(&a.location));
+    if spec.attributes.len()!=locations.len(){return Err("missing normalized vertex location".into());}
+    Ok(())
+}
 /// A compiler normalization may drop unused input locations; surviving
 /// locations and all declared user outputs must retain their exact shape.
 pub(crate) fn validate_normalized_interface(original:&[u32],candidate:&[u32],model:u32)->Result<()>{

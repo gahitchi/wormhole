@@ -822,6 +822,7 @@ pub(crate) struct Store{
     // Each translated shader pair owns its pipelines and descriptor pool.
     // Index zero is not special; handles identify both the pair and state.
     retail_library:Option<crate::programs::Library>,
+    raw_graphics_library:Option<crate::programs::Library>,
     retail_rasters:BTreeMap<usize,(crate::programs::Package,crate::gpu::RetailRaster)>,
     retail_idle:VecDeque<usize>,retail_next_family:usize,retail_bytes:usize,
     // Bounded per-device cache; pending GPU tickets independently pin
@@ -925,7 +926,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1709,6 +1710,114 @@ impl Store{
         resources:&BTreeMap<(u32,usize),u64>,samplers:&BTreeMap<u32,u64>,
         constants:&BTreeMap<(usize,u32),u32>)->Result<GraphicsArgumentSnapshot>{
         self.snapshot_graphics_arguments_impl(prepared.signature(),prepared.plan(),resources,samplers,constants,prepared.raw_identity())
+    }
+    /// Ordered live split transport. The host resolves its own exact
+    /// private package; guest supplies only original PSO bytes and live
+    /// state. Raw capture IDs cannot be substituted by a logical table.
+    pub(crate) fn live_raw_graphics(&mut self,profile:&[u8],specialization:&[u8],
+        resource:u64,sampler:u64,initialized:u64,words:[u32;64],
+        draw:&crate::vertex_input::DrawRequest,extra:&[u64],depth:Option<(u64,u32)>,
+        dynamic:crate::graphics_state::DrawState,execute:bool)->Result<bool>{
+        let request=crate::host::decode_graphics_profile(profile).map_err(|why|{
+            eprintln!("V07 LIVE_RAW_PROFILE_REJECT {why}");Error::Invalid
+        })?;
+        let original=request.original;
+        if draw.pipeline!=0||draw.image==0||!draw.roots.is_empty()||extra.len()!=request.state.extra.len()||
+            depth.is_some()!=request.state.depth.is_some(){return Err(Error::Invalid);}
+        if self.raw_graphics_library.is_none(){
+            let dir=std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY").ok_or(Error::Invalid)?;
+            let dir=std::path::Path::new(&dir);
+            if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
+            self.raw_graphics_library=Some(crate::programs::Library::load(dir).map_err(|why|{
+                eprintln!("V07 LIVE_RAW_LIBRARY_REJECT {why}");Error::Invalid
+            })?);
+        }
+        let package=self.raw_graphics_library.as_ref().and_then(|lib|lib.resolve_parts(original[0],original[1],original[2]))
+            .map(|(_,p)|p.clone()).ok_or(Error::Invalid)?;
+        let map=if request.named.is_some(){
+            crate::stage_interface::validate_semantic_locations(&package.vs,&package.semantics).map_err(|_|Error::Invalid)?;
+            Some(&package.semantics)
+        }else{None};
+        let mut state=request.resolve(map,Some(specialization)).map_err(|why|{
+            eprintln!("V07 LIVE_RAW_INPUT_REJECT {why}");Error::Invalid
+        })?;
+        if state.input.as_ref().map(|s|s.bindings.len()).unwrap_or(0)!=draw.vertices.len(){return Err(Error::Invalid);}
+        let mut slots=BTreeSet::new();
+        for v in &draw.vertices{
+            if !slots.insert(v.slot)||!state.input.as_ref().is_some_and(|s|s.bindings.iter().any(|b|b.slot==v.slot)){
+                return Err(Error::Invalid);
+            }
+        }
+        let prepared=package.prepare_graphics_arguments_from_raw_metadata(original).map_err(|why|{
+            eprintln!("V07 LIVE_RAW_ARGUMENT_PLAN_REJECT {why}");Error::Invalid
+        })?;
+        // Guest packs constants in root-parameter order. Decode from the
+        // independently parsed original signature, never an assumed ordinal.
+        let mut constants=BTreeMap::new();let mut offset=0usize;
+        for (parameter,p) in prepared.signature().parameters.iter().enumerate(){
+            if let crate::rootsig::Binding::Constants{words:count,..}=&p.binding{
+                for word in 0..*count{
+                    if offset>=64{return Err(Error::Invalid);}
+                    if initialized&(1u64<<offset)!=0{constants.insert((parameter,word),words[offset]);}
+                    offset+=1;
+                }
+            }
+        }
+        if offset<64&&initialized>>offset!=0{return Err(Error::Invalid);}
+        let resources=if resource==0{BTreeMap::new()}else{BTreeMap::from([((1,0),resource),((5,0),resource)])};
+        let samplers=if sampler==0{BTreeMap::new()}else{BTreeMap::from([(1,sampler),(5,sampler)])};
+        let args=self.snapshot_prepared_graphics_arguments(&prepared,&resources,&samplers,&constants).map_err(|e|{
+            eprintln!("V07 LIVE_RAW_ARGUMENT_SNAPSHOT_REJECT {e:?}");e
+        })?;
+        let modules=prepared.bindless_modules().map_err(|why|{
+            eprintln!("V07 LIVE_RAW_MODULE_REJECT {why}");Error::Invalid
+        })?;
+        if let Some(spec)=state.input.as_mut(){
+            crate::stage_interface::restrict_vertex_spec(&package.vs,&modules.vs,spec).map_err(|why|{
+                eprintln!("V07 LIVE_RAW_NORMALIZED_INPUT_REJECT {why}");Error::Invalid
+            })?;
+        }
+        let plan=self.graphics_heap_plan(&args,&modules.banks)?;
+        // Native driver construction uses actual heap capacity and strides,
+        // not an empty preflight layout. It remains separate from execution.
+        let _raster=self.prepared_graphics_variant(&modules.vs,&modules.ps,&state,&plan)?;
+        println!("V07 LIVE_RAW_PIPELINE PASS images={} samplers={} inputs={} constants={} draw_admitted=0",
+            plan.images.len(),plan.samplers.len(),draw.vertices.len(),constants.len());
+        if !execute{return Ok(false);}
+        // A genuine executable subset with no arbitrary physical address
+        // operations or image/sampler lookups. Until the complete BDA and
+        // index provenance verifier exists, do not silently admit those.
+        fn logical(words:&[u32])->bool{
+            let mut at=5;let mut found=false;
+            while at<words.len(){
+                let n=(words[at]>>16) as usize;
+                if n==0||n>words.len()-at{return false;}
+                match words[at]&65535{
+                    14 if n==3=>{if found||words[at+1]!=0{return false;}found=true;},
+                    17 if n==2&&words[at+1]==5347=>return false,
+                    _=>{},
+                }
+                at+=n;
+            }
+            found
+        }
+        let fi=crate::shader_reflection::reflect_graphics(&modules.ps,4).map_err(|_|Error::Invalid)?;
+        if !prepared.plan().logical_constant_only()||!modules.banks.is_empty()||
+            !args.image_keys.is_empty()||!args.sampler_keys.is_empty()||
+            !logical(&modules.vs)||!logical(&modules.ps)||
+            fi.bindings.iter().any(|b|(b.set,b.binding,b.kind,b.count)!=(1,0,crate::rootsig::DescriptorKind::ConstantBuffer,1)){
+            println!("V07 LIVE_RAW_EXECUTION_REJECT reason=unqualified_physical_or_sampled_access");
+            return Ok(false);
+        }
+        let mut targets=vec![draw.image];targets.extend_from_slice(extra);
+        // The layout is a compatible superset, so its unused sampler slot
+        // receives the ordinary point/wrap sampler; the verified modules
+        // cannot access it. No sampled data or shader result is substituted.
+        self.draw_prepared_graphics_modules(&modules.vs,&modules.ps,&state,args,&modules.banks,
+            &BTreeMap::new(),[0,0,(1<<26)|(1<<29),0],&targets,depth,
+            &draw.vertices,draw.index,draw.base_vertex,draw.count,draw.instances,draw.first,draw.first_instance,Some(dynamic))?;
+        println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only=1");
+        Ok(true)
     }
     /// Resolve registered native views to the exact sampled bank used by
     /// the compiler. This subset deliberately excludes incoherent addressed
