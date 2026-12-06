@@ -143,6 +143,12 @@ class ReferencePlay(unittest.TestCase):
             (view/"resource.rpf").unlink()
             (view/"other.rpf").write_bytes(b"data")
             self.assertNotEqual(r.resource_inventory(view),r.resource_inventory(original))
+    def test_default_logging_is_bounded_by_channel_selection(self):
+        with patch.dict("os.environ",{},clear=True):
+            self.assertEqual(r.environment(Path("/nonexistent"))["WINEDEBUG"],
+                             "-all,err+all,warn+debugstr")
+        with patch.dict("os.environ",{"WINEDEBUG":"-all,+seh"},clear=True):
+            self.assertEqual(r.environment(Path("/nonexistent"))["WINEDEBUG"],"-all,+seh")
     def test_python_selection_preserves_virtual_environment(self):
         import venv
         with tempfile.TemporaryDirectory() as d:

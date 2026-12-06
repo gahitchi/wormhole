@@ -311,6 +311,9 @@ def environment(home):
     # Never carry native Vulkan provider configuration into a D3D12 session.
     env={k:v for k,v in os.environ.items() if not k.startswith("WORMHOLE_NATIVE_")
          and k not in ("TUXBOX_XSHADER","WINEPREFIX","WINEDLLOVERRIDES","PROTONPATH","VKD3D_CONFIG","VK_INSTANCE_LAYERS","VK_LAYER_PATH")}
+    # Handled illegal instructions can emit millions of SEH warnings. Keep
+    # provider milestones and errors, and allow explicit diagnostic overrides.
+    env.setdefault("WINEDEBUG","-all,err+all,warn+debugstr")
     env["TUXBOX_LARGE_COMPILES"]="1"
     env["TUXBOX_RUNTIME_SHADER_JOBS"]="2"
     env["TUXBOX_SHADER_PREP_JOBS"]="2"
