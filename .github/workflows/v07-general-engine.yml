@@ -53,6 +53,7 @@ jobs:
           python3 tools/native-vulkan/core_hardware_receipt_test.py
           python3 tools/native-vulkan/raw_graphics_observation.py
           python3 tools/native-vulkan/qualify_title_shader_corpus.py --self-test
+          python3 -I -B tools/native-vulkan/compile_runtime_graphics.py --self-test
           python3 tools/native-vulkan/reconcile_title_compute.py --self-test
       - name: Native host
         working-directory: crates/wormhole-vulkan
