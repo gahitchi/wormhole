@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import tempfile
 import subprocess
+import sys
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -20,7 +21,7 @@ class ReferencePlay(unittest.TestCase):
                 self.assertEqual(r.locate(root,package,source,package),[])
                 (package/"d3d12_xs.dll").write_bytes(b"native")
                 self.assertEqual(r.locate(root,original,source,package),[])
-            args=r.command(Path("/python"),source,package,Path("/proton"),Path("/prefix"),root/"log",False)
+            args=r.command(Path("/python"),source,package,Path("/proton"),Path("/prefix"),root/"log",False,r.REQUIRED_RUN_OPTIONS|r.OPTIONAL_RUN_OPTIONS)
             self.assertIn("--offline",args);self.assertIn("--require-current-provider",args)
             self.assertEqual(args[-1],str(package/r.EXE))
             self.assertNotIn("--prepare-only",args)
@@ -96,4 +97,37 @@ class ReferencePlay(unittest.TestCase):
                 r.recovery_inputs(source,lower,lower,None)
             with self.assertRaisesRegex(ValueError,"explicit"):
                 r.recovery_inputs(None,lower,root/"original",None)
+    def test_real_launcher_capability_negotiation(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            script=root/"tuxbox.py"
+            script.write_text(
+                "import argparse\n"
+                "p=argparse.ArgumentParser()\n"
+                "r=p.add_subparsers(dest='cmd',required=True).add_parser('run')\n"
+                "r.add_argument('--backend')\n"
+                "r.add_argument('--proton')\n"
+                "r.add_argument('--prefix')\n"
+                "r.add_argument('--offline',action='store_true',help='offline; no --overlay option')\n"
+                "r.add_argument('--log-file')\n"
+                "r.add_argument('exe')\n"
+                "a=p.parse_args()\n"
+                "assert a.offline and a.backend=='proton'\n"
+            )
+            python=Path(sys.executable)
+            caps=r.launcher_capabilities(python,root,r.environment(root))
+            self.assertEqual(caps,r.REQUIRED_RUN_OPTIONS|{"--help"})
+            args=r.command(python,root,root,root,root,root/"log",False,caps)
+            self.assertNotIn("--overlay",args)
+            self.assertNotIn("--require-current-provider",args)
+            self.assertIn("--offline",args)
+            self.assertEqual(subprocess.run(args,capture_output=True).returncode,0)
+            with self.assertRaisesRegex(ValueError,"missing required options: --offline"):
+                r.command(python,root,root,root,root,root/"log",False,caps-{"--offline"})
+            with self.assertRaisesRegex(ValueError,"no prepare-only operation"):
+                r.command(python,root,root,root,root,root/"log",True,caps)
+            args=r.command(python,root,root,root,root,root/"log",True,caps|r.OPTIONAL_RUN_OPTIONS)
+            self.assertIn("--prepare-only",args)
+            self.assertIn("--require-current-provider",args)
+            self.assertNotIn("--overlay",args)
 if __name__=="__main__":unittest.main()

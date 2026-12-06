@@ -12,6 +12,7 @@ from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -212,11 +213,37 @@ def recovery_view(package, run):
                     proc.kill()
                     proc.wait()
 
-def command(python,source,package,proton,prefix,log,prepare):
+REQUIRED_RUN_OPTIONS = frozenset({"--backend","--proton","--prefix","--offline","--log-file"})
+OPTIONAL_RUN_OPTIONS = frozenset({"--require-current-provider","--overlay","--prepare-only"})
+
+def parse_run_help(help_text):
+    # Read declared argparse option rows, not prose mentioning flags.
+    options=set()
+    for line in help_text.splitlines():
+        if not re.match(r"^\s+-(?:-|[A-Za-z](?:,|\s))",line):
+            continue
+        declaration=re.split(r"\s{2,}",line.strip(),maxsplit=1)[0]
+        options.update(re.findall(r"(?<![\w-])--[A-Za-z0-9][A-Za-z0-9-]*(?=[\s=,]|$)",declaration))
+    return options
+
+def launcher_capabilities(python,source,env):
+    result=subprocess.run([str(python),str(source/"tuxbox.py"),"run","--help"],
+                          cwd=source,env=env,capture_output=True,text=True,timeout=30)
+    require(result.returncode==0,"launcher capability probe failed: "+result.stderr[-2000:])
+    return parse_run_help(result.stdout)
+
+def command(python,source,package,proton,prefix,log,prepare,capabilities):
+    missing=REQUIRED_RUN_OPTIONS-capabilities
+    require(not missing,"launcher missing required options: "+", ".join(sorted(missing)))
     argv=[str(python),str(source/"tuxbox.py"),"run","--backend","proton",
-          "--proton",str(proton),"--prefix",str(prefix),"--offline",
-          "--require-current-provider","--log-file",str(log)]
-    argv+=["--prepare-only"] if prepare else ["--overlay"]
+          "--proton",str(proton),"--prefix",str(prefix),"--offline","--log-file",str(log)]
+    if "--require-current-provider" in capabilities:
+        argv.append("--require-current-provider")
+    if prepare:
+        require("--prepare-only" in capabilities,"launcher has no prepare-only operation")
+        argv.append("--prepare-only")
+    elif "--overlay" in capabilities:
+        argv.append("--overlay")
     return argv+[str(package/EXE)]
 def environment(home):
     # Never carry native Vulkan provider configuration into a D3D12 session.
@@ -276,12 +303,21 @@ def main():
     require(shutil.disk_usage(prefix).free>=8*1024**3,"less than 8 GiB free in reference prefix filesystem")
     require(subprocess.run(["unshare","-Urn","true"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0,
             "offline namespace unavailable")
+    env=environment(home)
+    capabilities=launcher_capabilities(python,source,env)
+    # Validate the full command before allocating or mounting a recovery view.
+    command(python,source,package,proton,prefix,Path("runtime.log"),a.prepare_only,capabilities)
+    print("REFERENCE_LAUNCHER_CAPABILITIES",json.dumps(dict(
+        supported=sorted(capabilities),optional_missing=sorted(OPTIONAL_RUN_OPTIONS-capabilities))),flush=True)
     os.umask(0o077)
     run=Path(tempfile.mkdtemp(prefix="wormhole-reference.",dir=root))
     report=dict(backend="tuxbox_d3d12_vkd3d",reference_revision=revision,documented_pin=revision==PIN,
         providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
         source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),
-        recovery=a.recover,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False)
+        recovery=a.recover,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
+        launcher_capabilities=sorted(capabilities),
+        launcher_provider_guard="--require-current-provider" in capabilities,
+        wrapper_provider_inventory_verified=False)
     receipt=run/"reference-receipt.json"
     def save():
         receipt.write_text(json.dumps(report,indent=2)+"\n")
@@ -294,9 +330,10 @@ def main():
                 print("REFERENCE_RECOVERED",json.dumps(report["recovered_providers"]),flush=True)
             require(matching(source,stage),"provider inventory changed before launch")
             report["stage"]=str(stage)
+            report["wrapper_provider_inventory_verified"]=True
             save()
-            result=subprocess.run(command(python,source,stage,proton,prefix,run/"runtime.log",a.prepare_only),
-                                  cwd=source,env=environment(home))
+            result=subprocess.run(command(python,source,stage,proton,prefix,run/"runtime.log",a.prepare_only,capabilities),
+                                  cwd=source,env=env)
             report["exit"]=result.returncode
     except BaseException as exc:
         report["error"]=str(exc)
