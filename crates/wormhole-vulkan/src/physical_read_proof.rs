@@ -17,6 +17,27 @@ pub(crate) struct ReadRegion<'a>{
 enum Value{Scalar(u64),Words(Vec<u32>)}
 #[derive(Clone,Copy)]
 struct ArgRegion{first:usize,count:usize,level:u8}
+/// Inclusive unsigned interval and guaranteed zero low bits. This is a
+/// conservative over-approximation, never a guess at invocation inputs.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Bounds{lo:u64,hi:u64,zeros:u32}
+impl Bounds{
+    fn exact(v:u64)->Self{Self{lo:v,hi:v,zeros:v.trailing_zeros()}}
+    fn add(self,other:Self)->Option<Self>{
+        Some(Self{lo:self.lo.checked_add(other.lo)?,hi:self.hi.checked_add(other.hi)?,
+            zeros:self.zeros.min(other.zeros)})
+    }
+    fn mul(self,n:u64)->Option<Self>{
+        Some(Self{lo:self.lo.checked_mul(n)?,hi:self.hi.checked_mul(n)?,
+            zeros:self.zeros.saturating_add(n.trailing_zeros()).min(64)})
+    }
+    fn fits(self,width:u32)->bool{mask(width).is_some_and(|m|self.hi<=m)}
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct Address{range:Bounds,ty:u32,origin:u64}
+fn bounded(values:&BTreeMap<u32,Value>,ranges:&BTreeMap<u32,Bounds>,id:u32)->Option<Bounds>{
+    scalar(values,id).map(Bounds::exact).or_else(||ranges.get(&id).copied())
+}
 fn scalar(values:&BTreeMap<u32,Value>,id:u32)->Option<u64>{
     match values.get(&id)?{Value::Scalar(v)=>Some(*v),_=>None}
 }
@@ -125,7 +146,8 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     for w in payload.push.iter().chain(payload.tail.iter()){args.extend(w.to_le_bytes());}
     let mut arg_regions=BTreeMap::<u32,ArgRegion>::new();
     let mut values=BTreeMap::<u32,Value>::new();
-    let mut addresses=BTreeMap::<u32,(u64,u32,u64)>::new();
+    let mut addresses=BTreeMap::<u32,Address>::new();
+    let mut ranges=BTreeMap::<u32,Bounds>::new();
     let mut bools=BTreeMap::<u32,bool>::new();
     let mut loads=0usize;
     for &(op,a) in &instructions{
@@ -172,17 +194,18 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             },
             83 if n==4&&physical.contains_key(&a[1])=>{
                 let p=*addresses.get(&a[3]).ok_or("unresolved physical pointer copy")?;
-                if p.1!=physical[&a[1]]{return Err("physical pointer copy type".into());}
+                if p.ty!=physical[&a[1]]{return Err("physical pointer copy type".into());}
                 addresses.insert(a[2],p);
             },
             83 if n==4=>{
                 if let Some(v)=values.get(&a[3]).cloned(){values.insert(a[2],v);}
                 if let Some(v)=bools.get(&a[3]).copied(){bools.insert(a[2],v);}
+                if let Some(v)=ranges.get(&a[3]).copied(){ranges.insert(a[2],v);}
             },
             169 if n==6&&physical.contains_key(&a[1])=>{
                 let p=*addresses.get(&a[4]).ok_or("unresolved physical select true pointer")?;
                 let q=*addresses.get(&a[5]).ok_or("unresolved physical select false pointer")?;
-                if p.1!=physical[&a[1]]||q.1!=p.1{return Err("physical select type".into());}
+                if p.ty!=physical[&a[1]]||q.ty!=p.ty{return Err("physical select type".into());}
                 let selected=match bools.get(&a[3]){
                     Some(true)=>p,Some(false)=>q,None if p==q=>p,
                     _=>return Err("dynamic physical select has unequal origins".into()),
@@ -196,7 +219,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
                 let mut incoming=a[3..].chunks_exact(2);
                 let first=incoming.next().ok_or("missing physical phi inputs")?;
                 let p=*addresses.get(&first[0]).ok_or("unresolved physical phi input")?;
-                if p.1!=physical[&a[1]]||incoming.any(|pair|addresses.get(&pair[0])!=Some(&p)){
+                if p.ty!=physical[&a[1]]||incoming.any(|pair|addresses.get(&pair[0])!=Some(&p)){
                     return Err("physical phi has unequal or unresolved origins".into());
                 }
                 addresses.insert(a[2],p);
@@ -204,6 +227,8 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
             113 if n==4=>{
                 if let (Some(v),Some(m))=(scalar(&values,a[3]),ints.get(&a[1]).and_then(|w|mask(*w))){
                     values.insert(a[2],Value::Scalar(v&m));
+                }else if let (Some(b),Some(&w))=(ranges.get(&a[3]).copied(),ints.get(&a[1])){
+                    if b.fits(w){ranges.insert(a[2],b);}
                 }
             },
             124 if n==4=>{
@@ -215,58 +240,90 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
                 };
                 if let Some(v)=v{values.insert(a[2],v);}
             },
-            128|130|132|194|196|197|198|199 if n==5=>{
+            128|130|132|137|194|196|197|198|199 if n==5=>{
                 if let (Some(x),Some(y),Some(&w))=(scalar(&values,a[3]),scalar(&values,a[4]),ints.get(&a[1])){
                     if let Some(m)=mask(w){
                         let v=match op{
                             128=>x.wrapping_add(y),130=>x.wrapping_sub(y),132=>x.wrapping_mul(y),
+                            137 if y&m!=0=>(x&m)%(y&m),
                             194 if y<w as u64=>(x&m)>>y,196 if y<w as u64=>x<<y,
                             197=>x|y,198=>x^y,199=>x&y,_=>continue,
                         };
                         values.insert(a[2],Value::Scalar(v&m));
                     }
+                }else if let Some(&w)=ints.get(&a[1]){
+                    let x=bounded(&values,&ranges,a[3]);let y=bounded(&values,&ranges,a[4]);
+                    let cx=scalar(&values,a[3]);let cy=scalar(&values,a[4]);
+                    let result=match op{
+                        // Unknown invocation data becomes bounded only
+                        // through operations with an unconditional range.
+                        199=>cx.or(cy).map(|m|Bounds{lo:0,hi:m,zeros:m.trailing_zeros()}),
+                        137=>cy.filter(|n|*n>0).map(|n|Bounds{lo:0,hi:n-1,zeros:0}),
+                        194=>cy.filter(|n|*n<u64::from(w)).and_then(|n|Some(Bounds{
+                            lo:0,hi:mask(w)?>>n,zeros:0})),
+                        128=>x.and_then(|x|x.add(y?)),
+                        132=>match (x,y,cx,cy){
+                            (Some(x),_,_,Some(n))=>x.mul(n),
+                            (_,Some(y),Some(n),_)=>y.mul(n),
+                            _=>None,
+                        },
+                        196=>x.and_then(|x|cy.filter(|n|*n<u64::from(w)).and_then(|n|x.mul(1u64<<n))),
+                        _=>None,
+                    };
+                    if let Some(b)=result.filter(|b|b.fits(w)){ranges.insert(a[2],b);}
                 }
             },
             120 if n==4&&physical.contains_key(&a[1])=>{
                 let address=scalar(&values,a[3]).ok_or("dynamic physical pointer")?;
-                addresses.insert(a[2],(address,physical[&a[1]],address));
+                addresses.insert(a[2],Address{range:Bounds::exact(address),ty:physical[&a[1]],origin:address});
             },
             65|66 if n>=5&&physical.contains_key(&a[1])=>{
-                let (mut address,mut ty,origin)=*addresses.get(&a[3]).ok_or("unresolved physical access chain base")?;
+                let mut p=*addresses.get(&a[3]).ok_or("unresolved physical access chain base")?;
                 for &index in &a[4..]{
-                    let i=scalar(&values,index).ok_or("dynamic physical access chain index")?;
-                    let (next,offset)=if let Some(members)=structs.get(&ty){
-                        let member=u32::try_from(i).map_err(|_|"physical struct index")?;
+                    let i=bounded(&values,&ranges,index).ok_or("unbounded physical access chain index")?;
+                    // Exclude negative interpretations for both signed
+                    // and unsigned 32/64-bit index operands.
+                    if i.hi>i32::MAX as u64{return Err("physical index signed range".into());}
+                    let (next,offset)=if let Some(members)=structs.get(&p.ty){
+                        if i.lo!=i.hi{return Err("dynamic physical struct member".into());}
+                        let member=i.lo as u32;
                         let next=*members.get(member as usize).ok_or("physical struct member extent")?;
-                        (next,u64::from(*offsets.get(&(ty,member)).ok_or("missing physical member offset")?))
-                    }else if let Some(&(element,length))=arrays.get(&ty){
+                        (next,Bounds::exact(u64::from(*offsets.get(&(p.ty,member)).ok_or("missing physical member offset")?)))
+                    }else if let Some(&(element,length))=arrays.get(&p.ty){
                         if let Some(length)=length{
-                            if i>=scalar(&values,length).ok_or("nonliteral physical array length")?{return Err("physical fixed array index".into());}
+                            if i.hi>=scalar(&values,length).ok_or("nonliteral physical array length")?{return Err("physical fixed array index".into());}
                         }
-                        let stride=u64::from(*strides.get(&ty).filter(|s|**s>0).ok_or("missing physical array stride")?);
-                        (element,i.checked_mul(stride).ok_or("physical array offset overflow")?)
+                        let stride=u64::from(*strides.get(&p.ty).filter(|s|**s>0).ok_or("missing physical array stride")?);
+                        (element,i.mul(stride).ok_or("physical array offset overflow")?)
                     }else{return Err("unsupported physical access chain type".into());};
-                    address=address.checked_add(offset).ok_or("physical access chain overflow")?;ty=next;
+                    p.range=p.range.add(offset).ok_or("physical access chain overflow")?;p.ty=next;
                 }
-                if ty!=physical[&a[1]]{return Err("physical access chain result type".into());}
-                addresses.insert(a[2],(address,ty,origin));
+                if p.ty!=physical[&a[1]]{return Err("physical access chain result type".into());}
+                addresses.insert(a[2],p);
             },
             61 if n>=4&&converted.contains(&a[3])=>{
-                let (address,ty,origin)=*addresses.get(&a[3]).ok_or("unresolved physical pointer")?;
-                let (w,count)=shape(ty).ok_or("unsupported physical load type")?;
-                if ty!=a[1]||n!=6||a[4]!=2{return Err("physical load requires explicit alignment".into());}
+                let p=*addresses.get(&a[3]).ok_or("unresolved physical pointer")?;
+                let (w,count)=shape(p.ty).ok_or("unsupported physical load type")?;
+                if p.ty!=a[1]||n!=6||a[4]!=2{return Err("physical load requires explicit alignment".into());}
                 let bytes=u64::from(w*count/8);
                 let alignment=u64::from(a[5]);
                 if alignment<u64::from(w/8){return Err("physical load scalar alignment".into());}
                 // An access chain cannot cross from one retained allocation
                 // into another even if the final pointer lands in a live range.
-                let end=address.checked_add(bytes).ok_or("physical read overflow")?;
-                if !regions.iter().any(|r|r.address<=origin&&origin<=address&&
+                if !alignment.is_power_of_two()||p.range.zeros<alignment.trailing_zeros(){
+                    return Err("physical load range alignment".into());
+                }
+                let end=p.range.hi.checked_add(bytes).ok_or("physical read overflow")?;
+                if !regions.iter().any(|r|r.address<=p.origin&&p.origin<=p.range.lo&&
                     r.address.checked_add(r.bytes).is_some_and(|e|end<=e)){
                     return Err("physical access chain crossed allocation".into());
                 }
-                if let Some(data)=read_region(regions,address,bytes,alignment)?{
-                    if let Some(v)=decode(ty,data){values.insert(a[2],v);}
+                // A range can be safe without being a known value. Never
+                // fold a dynamic load even when the backing is immutable.
+                if p.range.lo==p.range.hi{
+                    if let Some(data)=read_region(regions,p.range.lo,bytes,alignment)?{
+                        if let Some(v)=decode(p.ty,data){values.insert(a[2],v);}
+                    }
                 }
                 loads+=1;if loads>4096{return Err("physical read proof budget".into());}
             },
@@ -314,6 +371,29 @@ mod tests{
         assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
         let adjacent=[ReadRegion{address:4096,bytes:8,known:None},ReadRegion{address:4104,bytes:4,known:None}];
         assert!(verify(&w,4,&p,&adjacent).is_err());
+    }
+    #[test]fn dynamic_index_range_and_alignment(){
+        let mut w=vec![0x07230203,0x00010300,0,256,0];
+        let mut add=|op:u32,a:&[u32]|{w.push(((a.len() as u32+1)<<16)|op);w.extend(a);};
+        add(14,&[5348,1]);add(15,&[4,100,u32::from_le_bytes(*b"main"),0]);
+        add(21,&[10,32,0]);add(21,&[11,64,0]);add(39,&[40,5349]);
+        add(29,&[30,10]);add(71,&[30,6,4]);add(30,&[31,30]);add(72,&[31,0,35,0]);
+        add(32,&[40,5349,31]);add(32,&[41,5349,10]);
+        add(43,&[11,13,4096,0]);add(43,&[10,16,0]);add(43,&[10,17,3]);
+        add(199,&[10,18,99,17]); // unknown invocation input & 3
+        add(120,&[40,42,13]);add(65,&[41,43,42,16,18]);add(61,&[10,44,43,2,4]);
+        let p=GraphicsAbiPayload{push:[0;32],tail:[0;4]};
+        let r=[ReadRegion{address:4096,bytes:16,known:None}];
+        assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
+        let short=[ReadRegion{address:4096,bytes:12,known:None}];
+        assert!(verify(&w,4,&p,&short).is_err());
+        let load=w.iter().position(|v|*v==(6<<16)|61).unwrap();
+        w[load+5]=8; // alternating indices are only 4-byte aligned
+        assert!(verify(&w,4,&p,&r).is_err());
+        w[load+5]=4;
+        let chain=w.iter().position(|v|*v==(6<<16)|65).unwrap();
+        w[chain+5]=99;
+        assert!(verify(&w,4,&p,&r).is_err());
     }
     #[test]fn exact_pointer_aliases_only(){
         let r=[ReadRegion{address:0x1000,bytes:16,known:None}];
