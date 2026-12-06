@@ -42,6 +42,7 @@ on:
       - v07/native-sparse-graphics-descriptors
       - v07/native-sparse-image-pools
       - v07/native-sparse-binding-batches
+      - v07/native-sparse-async-bindings
   workflow_dispatch:
 permissions:
   contents: read

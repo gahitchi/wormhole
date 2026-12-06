@@ -95,6 +95,27 @@ impl Tail {
 }
 pub(super) struct TailBacking {pub memory:vk::DeviceMemory,pub bytes:u64}
 pub(super) struct SparsePage {pub memory:vk::DeviceMemory,pub offset:u64,pub pooled:bool,initialized:bool}
+pub(super) enum RetiredSparseBacking{
+    Tile{page:SparsePage,heap:usize,ty:u32,block:u64},
+    Tail{backing:TailBacking,heap:usize},
+}
+impl RetiredSparseBacking{
+    pub(super) fn dedicated_charge(&self)->Option<(usize,u64)>{
+        match self{
+            Self::Tile{page,heap,block,..} if !page.pooled=>Some((*heap,*block)),
+            Self::Tail{backing,heap}=>Some((*heap,backing.bytes)),
+            _=>None,
+        }
+    }
+    // Called only after device-idle teardown; shared slabs are freed separately.
+    pub(super) unsafe fn free_dedicated(&self,device:&Device){
+        match self{
+            Self::Tile{page,..} if !page.pooled=>unsafe{device.free_memory(page.memory,None);},
+            Self::Tail{backing,..}=>unsafe{device.free_memory(backing.memory,None);},
+            _=>{},
+        }
+    }
+}
 const POOL_PAGES:u32=16;
 const POOLED_PAGE_LIMIT:usize=4096;
 pub(super) struct SparseImagePool{
@@ -185,8 +206,11 @@ impl Store {
     // bind array alive until vkQueueBindSparse has consumed the pointers.
     fn enqueue_sparse_groups(&mut self,tiles:&BTreeMap<u64,Vec<vk::SparseImageMemoryBind>>,
         tails:&BTreeMap<u64,Vec<vk::SparseMemoryBind>>)->Result<u64>{
-        self.drain()?;self.completed_timeline()?;
+        self.completed_timeline()?;
         let (current,next)=self.progress.next()?;
+        // Bound the outstanding timeline window, including queue-bind
+        // submissions which do not themselves use a command buffer.
+        if let Some(old)=self.progress.slot_wait(next)?{self.wait_through(old)?;}
         let mut images=Vec::with_capacity(tiles.len());
         let mut opaque=Vec::with_capacity(tails.len());
         for (&id,binds) in tiles{
@@ -288,8 +312,16 @@ impl Store {
     // Pressure admission may evict other managed tiles, preserving snapshots.
     // A recoverable failure leaves every requested binding unchanged.
     pub(super) fn sparse_image_set_batch(&mut self,changes:&[(SparseBinding,bool)])->Result<u64>{
+        let ticket=self.sparse_image_set_batch_async(changes)?;
+        self.drain().map_err(|_|Error::Backend)?;
+        Ok(ticket)
+    }
+    pub(super) fn sparse_image_set_batch_async(&mut self,changes:&[(SparseBinding,bool)])->Result<u64>{
         let prepared=self.prepare_sparse_bindings(changes)?;
-        self.drain()?;
+        let removals=prepared.iter().filter(|p|!p.resident()).count();
+        // Allocate retirement bookkeeping before issuing GPU work.
+        if self.retired_sparse.len().checked_add(removals).is_none_or(|n|n>4096){return Err(Error::Limit);}
+        self.retired_sparse.try_reserve(removals).map_err(|_|Error::Limit)?;
         self.sparse_protected=prepared.iter().filter_map(|p|match *p{
             PreparedSparseBind::Tile{image,tile,..}=>Some((image,tile)),_=>None,
         }).collect();
@@ -315,14 +347,47 @@ impl Store {
                 self.sparse_protected.clear();return Err(e);
             },
         };
-        // On failed completion the session is poisoned. Retain all backing
-        // (including old unbinds) for safe teardown after device idle.
-        self.drain().map_err(|_|Error::Backend)?;
-        for &p in &prepared{if !p.resident(){self.release_prepared_sparse_backing(p,true)?;}}
+        // Remove the logical mapping immediately; physical backing remains
+        // charged, with its pool offset unavailable until actual retirement.
+        for &p in &prepared{if !p.resident(){self.defer_sparse_unbind(ticket,p)?;}}
         self.sparse_protected.clear();
         println!("CORE SPARSE_BIND_BATCH ticket={ticket} tiles={} tails={} additions={} removals={}",
             tiles.values().map(Vec::len).sum::<usize>(),tails.values().map(Vec::len).sum::<usize>(),staged.len(),prepared.len()-staged.len());
         Ok(ticket)
+    }
+    fn defer_sparse_unbind(&mut self,ticket:u64,plan:PreparedSparseBind)->Result<()>{
+        let backing=match plan{
+            PreparedSparseBind::Tile{image,tile,resident:false,..}=>{
+                let img=self.sparse_images.get_mut(&image).ok_or(Error::Backend)?;
+                RetiredSparseBacking::Tile{page:img.pages.remove(&tile).ok_or(Error::Backend)?,
+                    heap:img.heap,ty:img.ty,block:img.block_bytes}
+            },
+            PreparedSparseBind::Tail{image,group,resident:false,..}=>{
+                let img=self.sparse_images.get_mut(&image).ok_or(Error::Backend)?;
+                let tail=img.tail.ok_or(Error::Backend)?;
+                let backing=img.tails.remove(&group).ok_or(Error::Backend)?;
+                img.tail_initialized.retain(|&(_,layer)|!tail.single&&layer!=group);
+                RetiredSparseBacking::Tail{backing,heap:img.heap}
+            },
+            _=>return Err(Error::Backend),
+        };
+        self.retired_sparse.push_back((ticket,backing));
+        Ok(())
+    }
+    pub(super) fn collect_retired_sparse(&mut self,done:u64)->Result<()>{
+        while self.retired_sparse.front().is_some_and(|(ticket,_)|*ticket<=done){
+            let (ticket,backing)=self.retired_sparse.pop_front().ok_or(Error::Backend)?;
+            match backing{
+                RetiredSparseBacking::Tile{page,heap,block,..}=>self.release_sparse_page_backing(page,heap,block)?,
+                RetiredSparseBacking::Tail{backing,heap}=>{
+                    unsafe{self.device.free_memory(backing.memory,None);}
+                    self.allocated-=backing.bytes;self.heap_usage[heap]-=backing.bytes;
+                },
+            }
+            self.sparse_pages-=1;
+            println!("CORE SPARSE_UNBIND_RETIRED ticket={ticket}");
+        }
+        Ok(())
     }
     fn enqueue_sparse_image(&mut self,handle:vk::Image,bind:vk::SparseImageMemoryBind)->Result<u64>{
         self.drain()?;self.completed_timeline()?;
@@ -409,17 +474,31 @@ impl Store {
     }
     pub(super) fn audit_sparse_image_pools(&self)->Result<()>{
         let mut seen=BTreeMap::<u64,u32>::new();
+        let mut observe=|page:&SparsePage,heap:usize,ty:u32,block:u64|->Result<()>{
+            if page.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
+            if !page.pooled{return if page.offset==0{Ok(())}else{Err(Error::Backend)};}
+            let key=page.memory.as_raw();
+            let p=self.sparse_image_pools.get(&key).ok_or(Error::Backend)?;
+            if p.block!=block||p.heap!=heap||p.ty!=ty||p.block==0||page.offset%p.block!=0{return Err(Error::Backend);}
+            let index=page.offset/p.block;
+            if index>=u64::from(p.capacity)||index>=32{return Err(Error::Backend);}
+            let bit=1u32<<index;
+            let mask=seen.entry(key).or_default();
+            if *mask&bit!=0{return Err(Error::Backend);}*mask|=bit;
+            Ok(())
+        };
         for img in self.sparse_images.values(){
-            for page in img.pages.values(){
-                if !page.pooled{if page.offset!=0{return Err(Error::Backend);}continue;}
-                let key=page.memory.as_raw();
-                let p=self.sparse_image_pools.get(&key).ok_or(Error::Backend)?;
-                if p.block!=img.block_bytes||p.heap!=img.heap||p.ty!=img.ty||p.block==0||page.offset%p.block!=0{return Err(Error::Backend);}
-                let index=page.offset/p.block;
-                if index>=u64::from(p.capacity)||index>=32{return Err(Error::Backend);}
-                let bit=1u32<<index;
-                let mask=seen.entry(key).or_default();
-                if *mask&bit!=0{return Err(Error::Backend);}*mask|=bit;
+            for page in img.pages.values(){observe(page,img.heap,img.ty,img.block_bytes)?;}
+        }
+        let mut prior=self.progress.completed.unwrap_or(0);
+        for (ticket,backing) in &self.retired_sparse{
+            if *ticket<prior||*ticket<=self.progress.completed.unwrap_or(0)||
+                self.progress.pending.is_none_or(|last|*ticket>last){return Err(Error::Backend);}
+            prior=*ticket;
+            match backing{
+                RetiredSparseBacking::Tile{page,heap,ty,block}=>observe(page,*heap,*ty,*block)?,
+                RetiredSparseBacking::Tail{backing,..} if backing.memory==vk::DeviceMemory::null()=>return Err(Error::Backend),
+                _=>{},
             }
         }
         for (&key,p) in &self.sparse_image_pools{
@@ -1418,6 +1497,50 @@ mod tests{
             s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("CORE SPARSE_BIND_BATCH PASS ordinary=16 mixed=1 opaque=1 rollback=1 duplicate=1 readback=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires physical sparse image support and pooled backing"]
+    fn native_sparse_async_bindings_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            assert!(s.sparse_image_pool_enabled);
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            let id=s.sparse_image_create(512,512,1,10,vk::Format::R8G8B8A8_UNORM)?;
+            let a=Tile{mip:0,layer:0,x:0,y:0};
+            let b=Tile{x:1,..a};
+            let sa=SparseBinding::Tile{image:id,tile:a};
+            let sb=SparseBinding::Tile{image:id,tile:b};
+            let tail=SparseBinding::Tail{image:id,layer:0};
+            let block=s.sparse_images[&id].block_bytes;
+            let staging=s.create(block)?;
+            let before=s.completed_timeline()?;
+            let first=s.sparse_image_set_batch_async(&[(sa,true),(sb,true),(tail,true)])?;
+            assert_eq!(first,before+1);
+            assert_eq!(s.progress.completed,Some(before));assert_eq!(s.progress.pending,Some(first));
+            let old=&s.sparse_images[&id].pages[&a];let old_slot=(old.memory,old.offset);
+            let physical=s.allocated;
+            let second=s.sparse_image_set_batch_async(&[(sa,false),(tail,false)])?;
+            assert_eq!(second,first+1);assert_eq!(s.progress.pending,Some(second));
+            assert!(!s.sparse_images[&id].pages.contains_key(&a));assert!(s.sparse_images[&id].tails.is_empty());
+            assert_eq!(s.retired_sparse.len(),2);assert_eq!(s.allocated,physical);
+            assert_eq!(s.sparse_pages,3);s.audit_memory_accounting()?;
+            let third=s.sparse_image_set_batch_async(&[(sa,true)])?;
+            assert_eq!(third,second+1);
+            let new=&s.sparse_images[&id].pages[&a];assert_ne!((new.memory,new.offset),old_slot);
+            assert_eq!(s.retired_sparse.len(),2);s.audit_memory_accounting()?;
+            s.wait_ticket(third)?;
+            assert!(s.retired_sparse.is_empty());assert_eq!(s.sparse_pages,2);s.audit_memory_accounting()?;
+            s.write(staging,0,&vec![0x75;block as usize])?;s.sparse_image_transfer(id,a,staging,0,true)?;
+            s.sparse_image_transfer(id,a,staging,0,false)?;
+            assert_eq!(s.read(staging,0,block as usize)?,vec![0x75;block as usize]);
+            let t=s.sparse_image_set_batch_async(&[(sa,false),(sb,false)])?;
+            assert_eq!(s.retired_sparse.len(),2);
+            s.audit_memory_accounting()?;s.wait_ticket(t)?;
+            assert!(s.sparse_image_pools.is_empty());assert_eq!(s.sparse_pages,0);
+            s.sparse_image_destroy(id)?;s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("CORE SPARSE_ASYNC_BIND PASS queued=3 deferred=2 no_early_reuse=1 readback=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

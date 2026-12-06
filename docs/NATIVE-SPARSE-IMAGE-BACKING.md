@@ -204,3 +204,23 @@ WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NA
 The physical control verifies a 16-tile single-ticket bind, duplicate/invalid
 range rejection, late allocation failure without issuing the batch, mixed
 cross-image ordinary/tail changes, exact readback and final accounting.
+
+## Timeline-retired asynchronous sparse binding batches
+
+The host batch API now has an asynchronous entry point returning the exact
+primary timeline ticket. Submissions chain on that timeline rather than draining
+before and after each batch, except for pressure reclamation or the bounded
+submission window. Logical unbind removes the mapping immediately; a separate
+retirement queue holds the original physical backing and its memory charge until
+actual completion. Rebinding may use another free slot, never a retiring slot.
+Retirement is integrated with existing timeline waits, allocation pressure,
+accounting audits and device-idle teardown. The synchronous wrapper still drains.
+
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_async_bindings_vulkan -- --ignored --nocapture
+```
+
+The regression chains bind, unbind and rebind tickets, checks no premature slot
+reuse, tail retirement, readback and final reclamation. This does not yet make
+content-restoring uploads or descriptor consumption fully asynchronous, and
+no guest-facing reserved image RPC is added by this change.
