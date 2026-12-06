@@ -3786,6 +3786,18 @@ impl Store{
                 return Some(vd::Resolved{view:rd::View::Uniform{resource:rd::Resource{id:buffer_id,generation:1},
                     offset,bytes,resource_bytes:p.size},native:vd::NativeView::Uniform{buffer:b.handle,base,buffer_bytes},pin:p.pin.clone()});
             }
+            if self.sparse_images.contains_key(&u64::from(key[0])){
+                if write{return None;}
+                let view=self.resolve_sparse_sampled_view(key)?;
+                let resource=view.view.resource().id;
+                if owners.insert(resource,false).is_some_and(|prior|prior){return None;}
+                if linear{
+                    let rd::View::Image{format,..}=view.view else{return None};
+                    let features=self.instance.get_physical_device_format_properties(self.physical,vk::Format::from_raw(format as i32));
+                    if !features.optimal_tiling_features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){return None;}
+                }
+                return Some(vd::Resolved{view:view.view,native:view.native,pin:view.pin});
+            }
             let view=self.resolve_descriptor_view(key,if write{2}else{1})?;
             let resource=view.view.resource().id;
             let image=self.images.get(&resource)?;
@@ -5266,7 +5278,26 @@ impl Store{
     }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
         self.prepare_ordered_managed(items)?;
-        self.ordered_batch_inner(items,false).map(|_|())
+        self.ordered_batch_sparse_safe(items).map(|_|())
+    }
+    fn ordered_sparse_views(&self,items:&[[u64;7]])->Result<Vec<(u64,sparse_images::SparseViewRange,bool)>>{
+        let mut views=BTreeSet::new();
+        for row in items.iter().filter(|r|r[0]==79){
+            let batch=self.image_batches.get(&row[1]).ok_or(Error::Invalid)?;
+            for w in batch.batch.snapshot().writes(){
+                if let Some((id,range))=self.sparse_descriptor_range(w.view)?{
+                    // Filtering was verified during immutable table capture.
+                    views.insert((id,range,false));
+                    if views.len()>64{return Err(Error::Limit);}
+                }
+            }
+        }
+        Ok(views.into_iter().collect())
+    }
+    fn ordered_batch_sparse_safe(&mut self,items:&[[u64;7]])->Result<u64>{
+        let views=self.ordered_sparse_views(items)?;
+        if views.is_empty(){return self.ordered_batch_inner(items,false);}
+        self.with_sparse_sampled_views(&views,|s,_|s.ordered_batch_inner(items,false))
     }
     fn image_physical_access(&self,id:u64,write:bool,out:&mut Vec<crate::hazards::Access>)->Result<bool>{
         // Optimal tiling does not expose a portable byte offset for each
@@ -5362,6 +5393,15 @@ impl Store{
             _=>false,
         }){return Err(Error::Invalid);}
         self.prepare_ordered_managed(items)?;
+        let views=self.ordered_sparse_views(items)?;
+        if !views.is_empty(){
+            // Safe compatibility fallback: the public ticket is already
+            // completed. Do not feed sparse aliases into dense hazard tracking
+            // or release residency before a primary/copy-lane join.
+            let ticket=self.with_sparse_sampled_views(&views,|s,_|s.ordered_batch_inner(items,false))?;
+            println!("CORE SPARSE_DESCRIPTOR_SYNC_FALLBACK ticket={ticket} views={}",views.len());
+            return Ok(ticket);
+        }
         self.pending_access.reserve().map_err(|_|Error::Limit)?;
         let accesses=self.ordered_accesses(items)?;
         let ticket=self.ordered_batch_inner(items,true)?;
@@ -5451,6 +5491,10 @@ impl Store{
                                 }
                                 let placed=self.placed.get(&resource.id).ok_or(Error::Invalid)?;
                                 if offset.checked_add(bytes).is_none_or(|end|end>placed.size)||std::sync::Arc::strong_count(&placed.pin)<2{return Err(Error::Backend);}
+                                continue;
+                            }
+                            if let Some((id,range))=self.sparse_descriptor_range(w.view)?{
+                                if asynchronous||!self.sparse_descriptor_protected(id,range)?{return Err(Error::Invalid);}
                                 continue;
                             }
                             let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
@@ -5658,6 +5702,7 @@ impl Store{
     // Vulkan views until the image is destroyed; no descriptor is executed yet.
     pub(crate) fn retail_native_view(&mut self,id:u64,access:u32,dxgi:u32,mapping:u32,kind:u32,range:Option<(u32,u32)>,mip:(u32,u32))->Result<crate::descriptor::Key>{
         use crate::descriptor::{retail_color_encoding,retail_native_view_range_key,retail_view_selectors};
+        if self.sparse_images.contains_key(&id){return self.register_sparse_sampled_view(id,access,dxgi,mapping,kind,range,mip);}
         let image=self.images.get(&id).ok_or(Error::Invalid)?;
         let required=match access{1=>vk::ImageUsageFlags::SAMPLED,2=>vk::ImageUsageFlags::STORAGE,_=>return Err(Error::Invalid)};
         let (base,count)=range.unwrap_or((0,image.depth));

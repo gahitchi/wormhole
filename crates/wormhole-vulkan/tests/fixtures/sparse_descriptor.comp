@@ -1,0 +1,11 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+layout(local_size_x=4,local_size_y=1,local_size_z=1) in;
+layout(set=0,binding=0) uniform texture2D source_image;
+layout(set=0,binding=3072) uniform sampler source_sampler;
+layout(set=0,binding=1024,rgba8) uniform writeonly image2D destination;
+void main(){
+    uint i=gl_LocalInvocationID.x;
+    ivec2 p=ivec2(int(i%2u),int(i/2u))*(textureSize(sampler2D(source_image,source_sampler),0)/2);
+    imageStore(destination,ivec2(int(i),0),texelFetch(sampler2D(source_image,source_sampler),p,0));
+}

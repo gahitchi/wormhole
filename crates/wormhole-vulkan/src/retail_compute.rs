@@ -426,6 +426,26 @@ impl Library{
             Binding{set:1,binding:1029,kind:1}],plan:Some(plan),samplers:BTreeMap::new()};
         Ok((Self{entries:vec![entry],pipelines:BTreeMap::new()},request))
     }
+    #[cfg(test)]
+    pub(crate) fn sparse_sample_control(words:Vec<u32>)->Result<(Self,Vec<u8>),String>{
+        let root=b"synthetic sparse sample root".to_vec();let shader=b"synthetic sparse sample shader".to_vec();
+        let mut request=Vec::new();
+        request.extend((root.len() as u32).to_le_bytes());request.extend((shader.len() as u32).to_le_bytes());
+        request.extend(&root);request.extend(&shader);
+        let source=|byte_offset|rd::Source::Table{root_parameter:0,byte_offset};
+        let plan=rd::Plan::new(vec![
+            rd::Requirement{binding:rd::Binding{set:0,register:0,kind:rd::Kind::SampledImage},source:source(0),
+                shape:rd::Shape::Image{dimension:rd::Dimension::D2,arrayed:false,storage_format:None}},
+            rd::Requirement{binding:rd::Binding{set:0,register:0,kind:rd::Kind::Sampler},
+                source:rd::Source::StaticSampler{space:0,register:0},shape:rd::Shape::Sampler},
+            rd::Requirement{binding:rd::Binding{set:0,register:0,kind:rd::Kind::StorageImage},source:source(32),
+                shape:rd::Shape::Image{dimension:rd::Dimension::D2,arrayed:false,storage_format:Some(vk::Format::R8G8B8A8_UNORM.as_raw() as u32)}},
+        ]).map_err(|_|"synthetic sparse sample plan")?;
+        let entry=Entry{root,shader,words,bindings:vec![Binding{set:0,binding:0,kind:0},
+            Binding{set:0,binding:1024,kind:1},Binding{set:0,binding:3072,kind:3}],plan:Some(plan),
+            samplers:BTreeMap::from([((0,0),[0,3,3,3,0,1,1,0,0,0,0,0,0])])};
+        Ok((Self{entries:vec![entry],pipelines:BTreeMap::new()},request))
+    }
     pub(crate) fn load(path:&Path)->Result<Self,String>{
         if !path.is_absolute()||!fs::symlink_metadata(path).map_err(|e|e.to_string())?.file_type().is_file(){return Err("invalid compute package path".into());}
         let mut bytes=Vec::new();fs::File::open(path).map_err(|e|e.to_string())?.take((MAX_PACKAGE+1) as u64).read_to_end(&mut bytes).map_err(|e|e.to_string())?;

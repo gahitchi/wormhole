@@ -38,6 +38,7 @@ on:
       - v07/native-sparse-pressure
       - v07/native-sparse-residency-set
       - v07/native-sparse-sampled-views
+      - v07/native-sparse-compute-descriptors
   workflow_dispatch:
 permissions:
   contents: read
@@ -82,6 +83,8 @@ jobs:
         run: |
           glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/sparse_sample.comp -o /tmp/wh-sparse-sample.spv
           spirv-val --target-env vulkan1.1 /tmp/wh-sparse-sample.spv
+          glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/sparse_descriptor.comp -o /tmp/wh-sparse-descriptor.spv
+          spirv-val --target-env vulkan1.1 /tmp/wh-sparse-descriptor.spv
       - name: Rust unit tests
         working-directory: crates/wormhole-vulkan
         run: cargo +1.85.1 test --locked --release --lib

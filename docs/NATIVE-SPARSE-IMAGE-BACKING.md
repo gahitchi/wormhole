@@ -121,3 +121,25 @@ The fixture samples four tile contents through a real Vulkan compute descriptor,
 with an eviction/restore, insufficient-budget rejection, and view deduplication.
 The ordinary CI builds and validates the fixture and runs CPU range tests; physical
 sampling remains hardware-dependent.
+
+## Retained compute descriptors
+
+The existing immutable compute descriptor table now accepts registered native
+sparse SRVs, mixed with dense storage outputs and existing uniform/sampler
+bindings. A captured table owns a reference to each registered view; destruction
+is rejected until those references retire. Ordered dispatch derives the complete
+read set from the immutable snapshot, restores it, and holds all required tiles
+through retirement. The async entry point returns a completed ticket for sparse
+batches, without passing sparse resources through dense alias/copy-lane analysis.
+Dense-only batches retain their existing asynchronous path. Unsupported sparse
+UAVs, nonidentity swizzles and uninitialized subresources are rejected.
+
+This path requires native sparse resource creation; guest reserved texture
+creation, tile mapping RPC transport, and retail graphics remain separate work.
+The physical regression uses actual retained table capture and ordered dispatch,
+including async-call synchronous fallback, budget rejection and data readback.
+
+```sh
+glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/sparse_descriptor.comp -o /tmp/wh-sparse-descriptor.spv
+WORMHOLE_SPARSE_DESCRIPTOR_SPV=/tmp/wh-sparse-descriptor.spv WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_compute_descriptors_vulkan -- --ignored --nocapture
+```

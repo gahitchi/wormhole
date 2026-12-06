@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Native sparse 2D color backing and protected synchronous sampled views.
-//! Retail descriptor transport is not yet admitted.
+//! Retained sampled compute descriptors use protected full-view residency.
 use super::*;
 
 #[derive(Clone,Copy,Debug,Eq,PartialEq,Ord,PartialOrd)]
@@ -82,7 +82,7 @@ pub(super) struct TailBacking {pub memory:vk::DeviceMemory,pub bytes:u64}
 pub(super) struct SparsePage {pub memory:vk::DeviceMemory,initialized:bool}
 pub(super) struct SparseImage {
     pub handle:vk::Image,pub logical:u64,pub block_bytes:u64,pub heap:usize,
-    ty:u32,format:vk::Format,geometry:Geometry,tail:Option<Tail>,pub sampled_views:BTreeMap<SparseViewRange,vk::ImageView>,pub tails:BTreeMap<u32,TailBacking>,tail_initialized:BTreeSet<(u32,u32)>,pub pages:BTreeMap<Tile,SparsePage>,pub snapshots:BTreeMap<Tile,Vec<u8>>,pub tail_snapshots:BTreeMap<u32,BTreeMap<Tile,Vec<u8>>>,layouts:BTreeSet<(u32,u32)>,
+    ty:u32,format:vk::Format,geometry:Geometry,tail:Option<Tail>,pub sampled_views:BTreeMap<SparseViewRange,vk::ImageView>,registered_views:BTreeMap<crate::descriptor::Key,std::sync::Arc<RegisteredView>>,pub tails:BTreeMap<u32,TailBacking>,tail_initialized:BTreeSet<(u32,u32)>,pub pages:BTreeMap<Tile,SparsePage>,pub snapshots:BTreeMap<Tile,Vec<u8>>,pub tail_snapshots:BTreeMap<u32,BTreeMap<Tile,Vec<u8>>>,layouts:BTreeSet<(u32,u32)>,
 }
 fn format_geometry(format:vk::Format)->Result<(u32,u32)>{
     match format{
@@ -141,7 +141,7 @@ impl Store {
             println!("CORE SPARSE_IMAGE_RESERVED id={id} logical={} block={} gran={}x{} tail={}",
                 req.size,req.alignment,geometry.gran.width,geometry.gran.height,geometry.tail);
             Ok(SparseImage{handle,logical:req.size,block_bytes:req.alignment,heap:heap_for_type(&self.props,ty),
-                ty,format,geometry,tail,sampled_views:BTreeMap::new(),tails:BTreeMap::new(),tail_initialized:BTreeSet::new(),pages:BTreeMap::new(),snapshots:BTreeMap::new(),tail_snapshots:BTreeMap::new(),layouts:BTreeSet::new()})
+                ty,format,geometry,tail,sampled_views:BTreeMap::new(),registered_views:BTreeMap::new(),tails:BTreeMap::new(),tail_initialized:BTreeSet::new(),pages:BTreeMap::new(),snapshots:BTreeMap::new(),tail_snapshots:BTreeMap::new(),layouts:BTreeSet::new()})
         })();
         let img=match result{Ok(img)=>img,Err(e)=>{unsafe{d.destroy_image(handle,None);}return Err(e);}};
         self.logical+=img.logical;self.next=next;self.sparse_images.insert(id,img);Ok(id)
@@ -475,6 +475,72 @@ impl Store {
         self.sparse_protected.clear();
         result
     }
+    fn sparse_sample_view_handle(&mut self,id:u64,range:SparseViewRange)->Result<vk::ImageView>{
+        let img=self.sparse_images.get_mut(&id).ok_or(Error::Invalid)?;
+        if let Some(&v)=img.sampled_views.get(&range){return Ok(v);}
+        if img.sampled_views.len()>=64{return Err(Error::Limit);}
+        let v=unsafe{self.device.create_image_view(&vk::ImageViewCreateInfo::default()
+            .image(img.handle).format(img.format)
+            .view_type(if range.arrayed{vk::ImageViewType::TYPE_2D_ARRAY}else{vk::ImageViewType::TYPE_2D})
+            .subresource_range(range.native()),None)?};
+        img.sampled_views.insert(range,v);Ok(v)
+    }
+    // Register a native-owned sparse SRV. This identity is not a GPU address.
+    // Only the native identity component mapping and 2D/2D-array views are
+    // admitted; all view ranges are checked without requiring residency yet.
+    pub(super) fn register_sparse_sampled_view(&mut self,id:u64,access:u32,dxgi:u32,mapping:u32,kind:u32,
+        layers:Option<(u32,u32)>,mip:(u32,u32))->Result<crate::descriptor::Key>{
+        use crate::descriptor::{retail_color_encoding,retail_native_view_range_key,retail_view_selectors};
+        use crate::retail_descriptor::{View,Resource,Dimension};
+        if access!=1||mapping!=5768||!matches!(kind,9|13){return Err(Error::Invalid);}
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let g=img.geometry;let format=img.format;
+        if self.image_format(dxgi,vk::FormatFeatureFlags::SAMPLED_IMAGE)?.0!=format{return Err(Error::Invalid);}
+        let (first_layer,layers)=layers.unwrap_or((0,g.layers));
+        let range=SparseViewRange{first_mip:mip.0,mips:mip.1,first_layer,layers,arrayed:kind==13};
+        range.read_tiles(g)?;
+        let (code,n)=retail_color_encoding(dxgi).ok_or(Error::Invalid)?;
+        let channels=match n{1=>[4,0,0,1],2=>[4,5,0,1],3=>[4,5,6,1],4=>[4,5,6,7],_=>return Err(Error::Invalid)};
+        let mut encoded=retail_view_selectors(mapping,channels).map_err(|_|Error::Invalid)?;
+        if matches!(dxgi,87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
+        let mut key=retail_native_view_range_key(id,g.width,g.height,g.layers,1,kind,code,encoded,first_layer,layers).map_err(|_|Error::Invalid)?;
+        key[6]=mip.0|((mip.1-1)<<16);
+        if img.registered_views.contains_key(&key){return Ok(key);}
+        if img.registered_views.len()>=64{return Err(Error::Limit);}
+        let view=self.sparse_sample_view_handle(id,range)?;
+        let descriptor=View::Image{resource:Resource{id,generation:id},dimension:Dimension::D2,writable:false,arrayed:range.arrayed,
+            format:format.as_raw() as u32,first_mip:range.first_mip,mips:range.mips,total_mips:g.mips,
+            first_layer:range.first_layer,layers:range.layers,total_layers:g.layers};
+        self.sparse_images.get_mut(&id).ok_or(Error::Backend)?.registered_views.insert(key,
+            std::sync::Arc::new(RegisteredView{handle:view,descriptor:Some(descriptor)}));
+        Ok(key)
+    }
+    pub(super) fn resolve_sparse_sampled_view(&self,key:&crate::descriptor::Key)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>>{
+        let img=self.sparse_images.get(&u64::from(key[0]))?;
+        let pin=img.registered_views.get(key)?;
+        Some(crate::retail_vk_descriptor::Resolved{view:pin.descriptor?,
+            native:crate::retail_vk_descriptor::NativeView::Image(pin.handle),pin:pin.clone()})
+    }
+    // Recover the exact protected range from a retained descriptor, rather
+    // than from guest-provided tile lists or shader-coordinate predictions.
+    pub(super) fn sparse_descriptor_range(&self,view:crate::retail_descriptor::View)->Result<Option<(u64,SparseViewRange)>>{
+        use crate::retail_descriptor::{View,Dimension};
+        let View::Image{resource,dimension,writable,arrayed,format,first_mip,mips,total_mips,
+            first_layer,layers,total_layers}=view else{return Ok(None);};
+        let Some(img)=self.sparse_images.get(&resource.id)else{return Ok(None);};
+        if writable||dimension!=Dimension::D2||resource.generation!=resource.id||format!=img.format.as_raw() as u32||
+            total_mips!=img.geometry.mips||total_layers!=img.geometry.layers||
+            !img.registered_views.values().any(|v|v.descriptor==Some(view)&&std::sync::Arc::strong_count(v)>1){
+            return Err(Error::Invalid);
+        }
+        let range=SparseViewRange{first_mip,mips,first_layer,layers,arrayed};
+        range.read_tiles(img.geometry)?;
+        Ok(Some((resource.id,range)))
+    }
+    pub(super) fn sparse_descriptor_protected(&self,id:u64,range:SparseViewRange)->Result<bool>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        Ok(range.read_tiles(img.geometry)?.iter().all(|&k|self.sparse_protected.contains(&(id,k))))
+    }
     // Conservative sampling: every tile reachable through each view must be
     // initialized and resident. No assumptions about shader coordinates, LOD,
     // filtering, anisotropy, array indexing, or sparse nonresident reads.
@@ -504,15 +570,8 @@ impl Store {
             let mut barriers=Vec::with_capacity(requested.len());
             let mut transitioned=BTreeSet::new();
             for &(id,range,_) in requested{
-                let img=s.sparse_images.get_mut(&id).ok_or(Error::Backend)?;
-                let view=if let Some(&v)=img.sampled_views.get(&range){v}else{
-                    let v=unsafe{s.device.create_image_view(&vk::ImageViewCreateInfo::default()
-                        .image(img.handle).format(img.format)
-                        .view_type(if range.arrayed{vk::ImageViewType::TYPE_2D_ARRAY}else{vk::ImageViewType::TYPE_2D})
-                        .subresource_range(range.native()),None)?};
-                    img.sampled_views.insert(range,v);v
-                };
-                views.push(view);
+                views.push(s.sparse_sample_view_handle(id,range)?);
+                let img=s.sparse_images.get(&id).ok_or(Error::Backend)?;
                 // Deduplicate at subresource granularity, including overlapping views.
                 for mip in range.first_mip..range.first_mip+range.mips{
                     for layer in range.first_layer..range.first_layer+range.layers{
@@ -606,7 +665,8 @@ impl Store {
     }
     pub(super) fn sparse_image_destroy(&mut self,id:u64)->Result<()>{
         if self.sparse_protected.iter().any(|&(owner,_)|owner==id){return Err(Error::Invalid);}
-        if !self.sparse_images.contains_key(&id){return Err(Error::Invalid);}
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        if img.registered_views.values().any(|v|std::sync::Arc::strong_count(v)>1){return Err(Error::Invalid);}
         self.drain()?;
         let img=self.sparse_images.remove(&id).ok_or(Error::Backend)?;
         unsafe{for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}self.device.destroy_image(img.handle,None);}
@@ -899,6 +959,61 @@ mod tests{
         }).unwrap();
         ctx.close().unwrap();
         println!("CORE SPARSE_SAMPLED_VIEW PASS shader=1 restored=1 tiles=4 budget_reject=1 dedup=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires physical sparse image support and compiled retained descriptor shader"]
+    fn native_sparse_compute_descriptors_vulkan(){
+        let path=std::env::var("WORMHOLE_SPARSE_DESCRIPTOR_SPV").expect("compiled sparse descriptor shader");
+        let words=ash::util::read_spv(&mut std::fs::File::open(path).unwrap()).unwrap();
+        let (library,request)=crate::retail_compute::Library::sparse_sample_control(words).unwrap();
+        let mut ctx=crate::host::Context::session(32).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes);
+            let id=s.sparse_image_create(256,256,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let g=s.sparse_images[&id].geometry;
+            assert_eq!((g.gran.width,g.gran.height,g.tail),(128,128,1));
+            let range=SparseViewRange{first_mip:0,mips:1,first_layer:0,layers:1,arrayed:false};
+            let tiles=range.read_tiles(g)?;
+            let block=s.sparse_images[&id].block_bytes;let staging=s.create(block)?;
+            let dst=s.image_create_with_usage(4,1,28,5,None)?;
+            s.image_batch(&[[1,dst,0,0,0,0]])?;
+            let read=s.retail_native_view(id,1,28,5768,9,None,(0,1))?;
+            let write=s.retail_native_view(dst,2,28,5768,9,None,(0,1))?;
+            assert!(s.retail_native_view(id,2,28,5768,9,None,(0,1)).is_err());
+            assert!(s.retail_native_view(id,1,28,5768,9,None,(0,2)).is_err());
+            s.retail_compute=Some(library);
+            let pipe=s.retail_compute_create(&request)?;
+            assert_eq!(s.typed_binding_masks(pipe)?,[1,2,0]);
+            assert!(s.capture_image_table(pipe,&[read,read]).is_err());
+            let batch=s.capture_image_table(pipe,&[read,write])?;
+            assert!(s.sparse_image_destroy(id).is_err());
+            let records=[[79,batch,1,1,1,0,0],[21,2,dst,staging,0,16,0]];
+            assert!(s.ordered_batch(&records).is_err()); // no fabricated contents
+            let mut expected=Vec::new();
+            for (i,&k) in tiles.iter().enumerate(){
+                let v=0x31+0x20*i as u8;expected.extend([v;4]);
+                s.sparse_image_set(id,k,true)?;s.write(staging,0,&vec![v;block as usize])?;
+                s.sparse_image_transfer(id,k,staging,0,true)?;s.manage_sparse_tile(id,k,true)?;
+            }
+            s.sparse_image_evict(id,tiles[0])?;
+            let cap=s.allocation_limit;s.allocation_limit=s.allocated;
+            assert!(matches!(s.ordered_batch(&records),Err(Error::Limit)));
+            assert!(s.sparse_protected.is_empty());
+            s.allocation_limit=cap;
+            s.ordered_batch(&records)?;
+            assert_eq!(s.read(staging,0,16)?,expected);
+            assert!(s.sparse_protected.is_empty());
+            s.sparse_image_evict(id,tiles[1])?;
+            let ticket=s.ordered_compute_async(&records)?;
+            assert!(s.progress.completed.is_some_and(|t|t>=ticket));
+            assert_eq!(s.read(staging,0,16)?,expected);
+            assert!(s.sparse_protected.is_empty());
+            s.release_image_table(batch)?;s.compute_destroy(pipe)?;
+            s.sparse_image_destroy(id)?;s.image_destroy(dst)?;s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes),base);s.audit_memory_accounting()
+        }).unwrap();
+        ctx.close().unwrap();
+        println!("CORE SPARSE_COMPUTE_DESCRIPTOR PASS retained=1 dispatches=2 restored=2 invalid=1 budget=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};
