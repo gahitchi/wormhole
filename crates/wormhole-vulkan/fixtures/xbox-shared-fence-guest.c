@@ -214,6 +214,28 @@ static HRESULT open_alias(Device *d,HANDLE handle,Fence **out){
     *out=f;
     return S_OK;
 }
+static int address_controls(void){
+    WhFence a,b;WhFenceDomain d={0};MockTimeline m={0};HANDLE h=NULL;
+    const volatile uint64_t *p=NULL,*q=NULL;
+    CHECK(wh_fence_create(&a,&d,7,1)==S_OK);
+    CHECK(wh_fence_export(&a,&h)==S_OK);
+    CHECK(wh_fence_open(&b,&d,h)==S_OK);CHECK(CloseHandle(h));
+    CHECK(wh_fence_signal_addressable(&a,mock_poll,mock_wait,&m,10,100)==S_OK);
+    CHECK(m.done==0); /* unexposed fences keep asynchronous behavior */
+    CHECK(wh_fence_get_address(&b,mock_wait,&m,&p)==S_OK&&p&&*p==100&&m.done==10);
+    CHECK(((uintptr_t)p&7)==0);
+    CHECK(wh_fence_get_address(&b,mock_wait,&m,&q)==S_OK&&q==p);
+    CHECK(wh_fence_signal_addressable(&a,mock_poll,mock_wait,&m,11,UINT64_C(0x100000005))==S_OK);
+    CHECK(*p==UINT64_C(0x100000005)&&m.done==11);
+    CHECK(wh_fence_signal_addressable(&a,mock_poll,mock_wait,&m,0,3)==S_OK&&*p==3);
+    m.fail_wait=1;
+    CHECK(wh_fence_signal_addressable(&a,mock_poll,mock_wait,&m,12,9)==E_FAIL&&*p==3);
+    m.fail_wait=0;
+    CHECK(wh_fence_flush_address(&a,mock_wait,&m,0)==S_OK&&*p==9);
+    wh_fence_destroy(&a);CHECK(*p==9);wh_fence_destroy(&b);
+    puts("V07 FENCE_ADDRESS_CONTROL PASS stable=1 aliases=1 pending=1 rewind=1 failure=1");
+    return 0;
+}
 static int native_roundtrip(void){
     uint32_t params[16]={0x20002,0,UINT32_MAX,0,0,0,UINT32_MAX,UINT32_MAX};
     Device *d=NULL;
@@ -222,11 +244,15 @@ static int native_roundtrip(void){
     CHECK(create_fence(d,0,(D3D12_FENCE_FLAGS)2,&IID_ID3D12Fence,(void **)&f)==E_NOTIMPL&&!f);
     CHECK(create_fence(d,7,D3D12_FENCE_FLAG_SHARED,&IID_ID3D12Fence,(void **)&f)==S_OK);
     CHECK(completed(f)==7);
+    typedef const volatile uint64_t *(WINAPI *AddressFn)(Fence *);
+    AddressFn address_fn=(AddressFn)f->obj.vt[12];
+    const volatile uint64_t *address=address_fn(f);
+    CHECK(address&&*address==7&&address_fn(f)==address);
     HANDLE handle=NULL;
     CHECK(wh_fence_export(&f->backing,&handle)==S_OK);
     CHECK(open_alias(d,handle,&alias)==S_OK);
     CHECK(CloseHandle(handle));
-    CHECK(signal_fence(alias,0)==S_OK&&completed(f)==0);
+    CHECK(signal_fence(alias,0)==S_OK&&completed(f)==0&&*address==0);
     D3D12_RESOURCE_DESC desc={0};desc.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;desc.Width=1048576;desc.Height=1;desc.DepthOrArraySize=desc.MipLevels=1;desc.SampleDesc.Count=1;desc.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     D3D12_HEAP_PROPERTIES heap={0};heap.Type=D3D12_HEAP_TYPE_UPLOAD;heap.CreationNodeMask=heap.VisibleNodeMask=1;
     Resource *src=NULL,*dst=NULL;
@@ -271,6 +297,7 @@ static int native_roundtrip(void){
     CHECK(queue_signal(writer,f,target-1)==S_OK);
     CHECK(queue_signal(writer,alias,target)==S_OK);
     uint64_t before=completed(alias);CHECK(before==0||before==target-1||before==target);
+    CHECK(*address==target); /* direct load, without a completion RPC */
     release(&f->obj); /* alias must retain shared state and device */
     CHECK(WaitForSingleObject(event,10000)==WAIT_OBJECT_0);
     CHECK(CloseHandle(event));
@@ -315,7 +342,7 @@ static int native_roundtrip(void){
     return 0;
 }
 int main(int argc,char **argv){
-    if(controls()||ordered_controls()||event_controls()||future_event_controls())return 1;
+    if(controls()||ordered_controls()||event_controls()||future_event_controls()||address_controls())return 1;
     if(argc==2&&!strcmp(argv[1],"--controls-only"))return 0;
     if(argc!=1)return 2;
     return native_roundtrip();

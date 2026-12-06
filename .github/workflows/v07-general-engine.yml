@@ -43,7 +43,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools glslc
+          sudo apt-get install -y gcc-mingw-w64-x86-64 libvulkan-dev mesa-vulkan-drivers vulkan-validationlayers glslang-tools spirv-tools glslc wine wine64
           rustup toolchain install 1.85.1 --profile minimal
       - name: Hardware runner syntax
         run: |
@@ -95,6 +95,9 @@ jobs:
           grep -Fx "CORE GUEST_ASYNC_POLICY PASS image_ops=128 combinations=256" /tmp/wh-guest-async-policy.log
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/control.exe
+          x86_64-w64-mingw32-gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -static-libgcc crates/wormhole-vulkan/fixtures/xbox-shared-fence-guest.c crates/wormhole-vulkan/fixtures/rpc-client.c crates/wormhole-vulkan/fixtures/xmem-backing.c -lws2_32 -luuid -o /tmp/wh-build/fence-address.exe
+          WINEPREFIX=/tmp/wh-fence-prefix WINEARCH=win64 WINEDEBUG=-all timeout 90s wine /tmp/wh-build/fence-address.exe --controls-only | tee /tmp/wh-fence-address.log
+          grep -Fx "V07 FENCE_ADDRESS_CONTROL PASS stable=1 aliases=1 pending=1 rewind=1 failure=1" /tmp/wh-fence-address.log
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs-depth-candidate.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/depth-candidate.exe
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1 -DWH_ENABLE_FLOAT_ATTACHMENT_CONTROL=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/integer-candidate.exe

@@ -5159,9 +5159,22 @@ static uint64_t WINAPI completed(Fence *f){
     return value;
 }
 static HRESULT scheduler_drain(Device *d);
+/* Xbox slot 12 returns an aligned CPU address. It is valid while this
+ * fence wrapper is retained. The value is published only on real GPU
+ * completion or CPU signal, including signals through shared aliases. */
+static const volatile uint64_t *WINAPI completed_address(Fence *f){
+    const volatile uint64_t *address=NULL;
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=wh_fence_get_address(&f->backing,fence_wait_ticket,f->obj.parent,&address);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    if(FAILED(hr)||!address)fatal("native fence completion address failed");
+    if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
+        fprintf(stderr,"V07 FENCE_COMPLETION_ADDRESS PASS aligned=1\n");
+    return address;
+}
 static HRESULT WINAPI signal_fence(Fence *f,uint64_t n){
     AcquireSRWLockExclusive(&scheduler_lock);
-    HRESULT hr=wh_fence_signal(&f->backing,fence_poll_ticket,f->obj.parent,0,n);
+    HRESULT hr=wh_fence_signal_addressable(&f->backing,fence_poll_ticket,fence_wait_ticket,f->obj.parent,0,n);
     if(SUCCEEDED(hr))hr=scheduler_drain(f->obj.parent);
     ReleaseSRWLockExclusive(&scheduler_lock);
     return hr;
@@ -5346,7 +5359,7 @@ static HRESULT scheduler_drain(Device *d){
                 if(hr==E_NOTIMPL){link=&q->blocked_next;continue;}
                 if(SUCCEEDED(hr))hr=wh_fence_finish_wait(&op->fence->backing,fence_wait_ticket,d,ticket);
             }else if(op->kind==DEFER_SIGNAL){
-                hr=wh_fence_signal(&op->fence->backing,fence_poll_ticket,d,q->ticket,op->value);
+                hr=wh_fence_signal_addressable(&op->fence->backing,fence_poll_ticket,fence_wait_ticket,d,q->ticket,op->value);
             }else{
                 execute_now(q,op->count,op->lists);
                 if(q->ticket)hr=fence_wait_ticket(d,q->ticket);
@@ -5380,7 +5393,7 @@ static HRESULT WINAPI queue_signal(Queue *q,Fence *f,uint64_t n){
     Device *d=q->obj.parent;
     AcquireSRWLockExclusive(&scheduler_lock);
     HRESULT hr=q->head?enqueue_fence(q,f,n,DEFER_SIGNAL):
-        wh_fence_signal(&f->backing,fence_poll_ticket,d,q->ticket,n);
+        wh_fence_signal_addressable(&f->backing,fence_poll_ticket,fence_wait_ticket,d,q->ticket,n);
     if(SUCCEEDED(hr))hr=scheduler_drain(d);
     ReleaseSRWLockExclusive(&scheduler_lock);
     return hr;
@@ -6574,7 +6587,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,bind_graphics_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,38,graphics_constant);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
-    SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);
+    SLOT(fence_vt,8,completed);SLOT(fence_vt,9,on_completion);SLOT(fence_vt,10,signal_fence);SLOT(fence_vt,12,completed_address);
     SLOT(list_vt,28,begin_query);SLOT(list_vt,29,end_query);SLOT(list_vt,30,resolve_query);SLOT(list_vt,71,dword_at);SLOT(list_vt,72,timestamp_at);SLOT(list_vt,74,wait64_at);SLOT(list_vt,146,barrier146);SLOT(list_vt,139,retail_pool_reset_139);
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */

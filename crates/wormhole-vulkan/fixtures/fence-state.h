@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <string.h>
+#include <stddef.h>
 
 /* A single native device/session owns the Vulkan ticket namespace.
  * Shared fences use a real, unnamed Win32 section. Duplicated handles
@@ -29,8 +30,10 @@ typedef struct {
     DWORD pid, version;
     uint64_t value,identity;
     uint32_t head,count;
+    uint32_t address_exposed,reserved;
     WhFenceSignal pending[WH_FENCE_PENDING_LIMIT];
 } WhFenceState;
+_Static_assert(offsetof(WhFenceState,value)%8==0,"fence value alignment");
 typedef struct {
     HANDLE section;
     WhFenceState *state;
@@ -112,7 +115,7 @@ static inline HRESULT wh_fence_create(WhFence *f,WhFenceDomain *d,
     }
     *f->state=(WhFenceState){
         .magic=WH_FENCE_MAGIC,.domain=domain.id,.started=domain.started,
-        .pid=domain.pid,.version=3,.value=initial,.identity=identity
+        .pid=domain.pid,.version=4,.value=initial,.identity=identity
     };
     return S_OK;
 }
@@ -145,7 +148,7 @@ static inline HRESULT wh_fence_open(WhFence *f,const WhFenceDomain *d,HANDLE han
     const WhFenceState *s=f->state;
     /* This is an ownership/domain check, not an authentication boundary
        against a malicious caller already controlling this process. */
-    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==3&&s->identity&&
+    int valid=d->id&&s->magic==WH_FENCE_MAGIC&&s->version==4&&s->identity&&
         s->head<WH_FENCE_PENDING_LIMIT&&s->count<=WH_FENCE_PENDING_LIMIT&&
         s->domain==d->id&&s->pid==d->pid&&s->started==d->started;
     ReleaseSRWLockShared(&wh_fence_lock);
@@ -161,7 +164,7 @@ static inline void wh_fence_retire(WhFenceState *s,uint64_t done){
     while(s->count){
         WhFenceSignal *p=wh_fence_pending(s,0);
         if(p->ticket>done)break;
-        s->value=p->value;
+        InterlockedExchange64((volatile LONG64 *)&s->value,(LONG64)p->value);
         wh_fence_match_waiters(s,p->value,0);
         *p=(WhFenceSignal){0};
         s->head=(s->head+1)%WH_FENCE_PENDING_LIMIT;
@@ -193,7 +196,7 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
         /* CPU versus pending GPU ordering is a separate scheduling gate. */
         if(SUCCEEDED(hr)){
             if(s->count)hr=E_NOTIMPL;
-            else{s->value=value;wh_fence_match_waiters(s,value,0);}
+            else{InterlockedExchange64((volatile LONG64 *)&s->value,(LONG64)value);wh_fence_match_waiters(s,value,0);}
         }
     }else{
         uint64_t done=0;
@@ -203,7 +206,7 @@ static inline HRESULT wh_fence_signal(WhFence *f,WhFencePoll poll,void *ctx,
             /* This host exposes one ordered native timeline. Reject
              * retrograde ticket insertion instead of inventing an order. */
             if(s->count&&ticket<wh_fence_pending(s,s->count-1)->ticket)hr=E_NOTIMPL;
-            else if(ticket<=done){s->value=value;wh_fence_match_waiters(s,value,0);}
+            else if(ticket<=done){InterlockedExchange64((volatile LONG64 *)&s->value,(LONG64)value);wh_fence_match_waiters(s,value,0);}
             else if(s->count==WH_FENCE_PENDING_LIMIT)hr=E_OUTOFMEMORY;
             else{
                 *wh_fence_pending(s,s->count)=(WhFenceSignal){ticket,value};
@@ -292,6 +295,34 @@ static inline HRESULT wh_fence_finish_wait(WhFence *f,WhFenceWait wait,
     wh_fence_retire(s,ticket);
     ReleaseSRWLockExclusive(&wh_fence_lock);
     return S_OK;
+}
+/* Exposing the completion address makes lazy-only retirement insufficient.
+ * For this compatibility candidate, publish real completed tickets before
+ * returning from a signal on an exposed backing. All provider signal and
+ * address operations serialize through the scheduler lock. Shared aliases
+ * carry this requirement in their common section. Never wait under the
+ * backing lock, and never wait for an unsubmitted future value. */
+static inline HRESULT wh_fence_flush_address(WhFence *f,WhFenceWait wait,void *ctx,int expose){
+    AcquireSRWLockExclusive(&wh_fence_lock);
+    WhFenceState *s=f->state;
+    if(expose)s->address_exposed=1;
+    uint64_t ticket=s->address_exposed&&s->count?wh_fence_pending(s,s->count-1)->ticket:0;
+    ReleaseSRWLockExclusive(&wh_fence_lock);
+    return wh_fence_finish_wait(f,wait,ctx,ticket);
+}
+static inline HRESULT wh_fence_signal_addressable(WhFence *f,WhFencePoll poll,WhFenceWait wait,
+                                                  void *ctx,uint64_t ticket,uint64_t value){
+    HRESULT hr=wh_fence_signal(f,poll,ctx,ticket,value);
+    if(SUCCEEDED(hr))hr=wh_fence_flush_address(f,wait,ctx,0);
+    return hr;
+}
+static inline HRESULT wh_fence_get_address(WhFence *f,WhFenceWait wait,void *ctx,
+                                            const volatile uint64_t **address){
+    if(!address)return E_POINTER;
+    *address=NULL;
+    HRESULT hr=wh_fence_flush_address(f,wait,ctx,1);
+    if(SUCCEEDED(hr))*address=&f->state->value;
+    return hr;
 }
 static inline HRESULT wh_fence_on_completion(WhFence *f,WhFencePoll poll,
                     WhFenceWait wait,void *ctx,uint64_t target,HANDLE event){
