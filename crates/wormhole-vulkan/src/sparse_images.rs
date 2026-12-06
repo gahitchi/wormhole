@@ -103,7 +103,13 @@ impl Tail {
     }
 }
 pub(super) struct TailBacking {pub memory:vk::DeviceMemory,pub bytes:u64}
-pub(super) struct SparsePage {pub memory:vk::DeviceMemory,pub offset:u64,pub pooled:bool,initialized:bool}
+pub(super) struct SparsePage {pub memory:vk::DeviceMemory,pub offset:u64,pub pooled:bool,pub explicit:Option<u64>,initialized:bool}
+pub(super) struct ExplicitSparseHeap{
+    pub memory:vk::DeviceMemory,pub ty:u32,pub heap:usize,pub block:u64,pub bytes:u64,
+    pub mapped:BTreeMap<u64,(u64,Tile)>,
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct ExplicitMap{image:u64,tile:Tile,heap:u64,offset:u64}
 pub(super) enum RetiredSparseBacking{
     Tile{page:SparsePage,heap:usize,ty:u32,block:u64},
     Tail{backing:TailBacking,heap:usize},
@@ -111,7 +117,7 @@ pub(super) enum RetiredSparseBacking{
 impl RetiredSparseBacking{
     pub(super) fn dedicated_charge(&self)->Option<(usize,u64)>{
         match self{
-            Self::Tile{page,heap,block,..} if !page.pooled=>Some((*heap,*block)),
+            Self::Tile{page,heap,block,..} if !page.pooled&&page.explicit.is_none()=>Some((*heap,*block)),
             Self::Tail{backing,heap}=>Some((*heap,backing.bytes)),
             _=>None,
         }
@@ -119,7 +125,7 @@ impl RetiredSparseBacking{
     // Called only after device-idle teardown; shared slabs are freed separately.
     pub(super) unsafe fn free_dedicated(&self,device:&Device){
         match self{
-            Self::Tile{page,..} if !page.pooled=>unsafe{device.free_memory(page.memory,None);},
+            Self::Tile{page,..} if !page.pooled&&page.explicit.is_none()=>unsafe{device.free_memory(page.memory,None);},
             Self::Tail{backing,..}=>unsafe{device.free_memory(backing.memory,None);},
             _=>{},
         }
@@ -151,6 +157,17 @@ pub(super) struct SparseImage {
 }
 fn wire_u32(row:&[u8],at:usize)->u32{u32::from_le_bytes(row[at..at+4].try_into().unwrap())}
 fn wire_u64(row:&[u8],at:usize)->u64{u64::from_le_bytes(row[at..at+8].try_into().unwrap())}
+fn decode_explicit_sparse_maps(data:&[u8])->Result<Vec<ExplicitMap>>{
+    if data.is_empty()||data.len()%40!=0||data.len()>4096*40{return Err(Error::Invalid);}
+    let mut out=Vec::new();out.try_reserve_exact(data.len()/40).map_err(|_|Error::Limit)?;
+    for r in data.chunks_exact(40){
+        let image=wire_u64(r,0);let heap=wire_u64(r,8);let offset=wire_u64(r,16);
+        let tile=Tile{mip:wire_u32(r,24),layer:wire_u32(r,28),x:wire_u32(r,32),y:wire_u32(r,36)};
+        if image==0||(heap==0&&offset!=0){return Err(Error::Invalid);}
+        out.push(ExplicitMap{image,tile,heap,offset});
+    }
+    Ok(out)
+}
 fn decode_sparse_wire_bindings(data:&[u8])->Result<Vec<(SparseBinding,bool)>>{
     if data.is_empty()||data.len()%32!=0||data.len()>4096*32{return Err(Error::Invalid);}
     let mut out=Vec::new();out.try_reserve_exact(data.len()/32).map_err(|_|Error::Limit)?;
@@ -216,6 +233,100 @@ impl Store {
         self.sparse_transfer_batch_async(&rows)
     }
     pub(crate) fn sparse_wire_destroy(&mut self,id:u64)->Result<()>{self.sparse_image_destroy(id)}
+    pub(crate) fn sparse_explicit_heap_create(&mut self,image:u64,bytes:u64)->Result<u64>{
+        let img=self.sparse_images.get(&image).ok_or(Error::Invalid)?;
+        let (ty,block)=(img.ty,img.block_bytes);
+        if bytes==0||bytes%block!=0||bytes>self.resource_limit{return Err(Error::Invalid);}
+        if self.explicit_sparse_heaps.len()>=256||!slots_fit(self.allocation_slots(),1,self.max_count)||
+            self.logical.checked_add(bytes).is_none_or(|n|n>self.logical_limit){return Err(Error::Limit);}
+        let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
+        let heap=self.admit_allocation(bytes,ty)?;
+        if !slots_fit(self.allocation_slots(),1,self.max_count){return Err(Error::Limit);}
+        let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(bytes).memory_type_index(ty),None)?};
+        self.explicit_sparse_heaps.insert(id,ExplicitSparseHeap{memory,ty,heap,block,bytes,mapped:BTreeMap::new()});
+        self.next=next;self.logical+=bytes;self.allocated+=bytes;self.heap_usage[heap]+=bytes;
+        Ok(id)
+    }
+    pub(crate) fn sparse_explicit_heap_destroy(&mut self,id:u64)->Result<()>{
+        if !self.explicit_sparse_heaps.get(&id).ok_or(Error::Invalid)?.mapped.is_empty(){return Err(Error::Invalid);}
+        self.drain()?;
+        let p=self.explicit_sparse_heaps.remove(&id).ok_or(Error::Backend)?;
+        unsafe{self.device.free_memory(p.memory,None);}
+        self.logical-=p.bytes;self.allocated-=p.bytes;self.heap_usage[p.heap]-=p.bytes;
+        Ok(())
+    }
+    pub(crate) fn sparse_wire_explicit_maps(&mut self,data:&[u8])->Result<u64>{
+        self.sparse_explicit_maps(&decode_explicit_sparse_maps(data)?)
+    }
+    // Exclusive explicit image heaps are separate from private managed
+    // slabs and buffer heaps. No simultaneous aliases or implicit data
+    // preservation are admitted on physical offset reassignment.
+    fn sparse_explicit_maps(&mut self,rows:&[ExplicitMap])->Result<u64>{
+        if rows.is_empty()||rows.len()>4096||!self.sparse_protected.is_empty(){return Err(Error::Invalid);}
+        let mut virtuals=BTreeSet::new();let mut physicals=BTreeSet::new();
+        let mut groups=BTreeMap::<u64,Vec<vk::SparseImageMemoryBind>>::new();
+        let mut changes=Vec::new();changes.try_reserve_exact(rows.len()).map_err(|_|Error::Limit)?;
+        let mut additions=0usize;let mut removals=0usize;
+        for &r in rows{
+            if !virtuals.insert((r.image,r.tile)){return Err(Error::Invalid);}
+            let img=self.sparse_images.get(&r.image).ok_or(Error::Invalid)?;
+            let (offset,extent,_)=img.geometry.tile(r.tile)?;
+            if img.snapshots.contains_key(&r.tile)||self.managed_sparse.contains_key(&(r.image,r.tile)){return Err(Error::Invalid);}
+            let old=img.pages.get(&r.tile);
+            if old.is_some_and(|p|p.explicit.is_none()){return Err(Error::Invalid);}
+            let sub=vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(r.tile.mip).array_layer(r.tile.layer);
+            let mut bind=vk::SparseImageMemoryBind::default().subresource(sub).offset(offset).extent(extent);
+            if r.heap==0{
+                if r.offset!=0||old.is_none(){return Err(Error::Invalid);}
+                removals+=1;
+            }else{
+                let p=self.explicit_sparse_heaps.get(&r.heap).ok_or(Error::Invalid)?;
+                if p.ty!=img.ty||p.block!=img.block_bytes||r.offset%p.block!=0||
+                    r.offset.checked_add(p.block).is_none_or(|end|end>p.bytes)||
+                    !physicals.insert((r.heap,r.offset)){return Err(Error::Invalid);}
+                let owner=p.mapped.get(&r.offset).copied();
+                if old.is_some_and(|old|old.explicit==Some(r.heap)&&old.offset==r.offset){
+                    if owner!=Some((r.image,r.tile)){return Err(Error::Backend);}
+                    continue;
+                }
+                // Refuse taking an occupied physical page even if its old
+                // owner is being removed elsewhere in this same batch.
+                if owner.is_some(){return Err(Error::Invalid);}
+                if old.is_none(){additions+=1;}
+                bind=bind.memory(p.memory).memory_offset(r.offset);
+            }
+            groups.entry(r.image).or_default().push(bind);changes.push(r);
+        }
+        let mapped=self.explicit_sparse_heaps.values().map(|p|p.mapped.len()).sum::<usize>();
+        if mapped.checked_add(additions).and_then(|n|n.checked_sub(removals)).is_none_or(|n|n>4096){return Err(Error::Limit);}
+        if changes.is_empty(){
+            self.completed_timeline()?;
+            return self.progress.pending.or(self.progress.completed).ok_or(Error::Backend);
+        }
+        // Synchronous until the explicit heap ownership index supports
+        // deferred reassignment. Both allocations remain live on failure.
+        self.drain()?;
+        let ticket=self.enqueue_sparse_groups(&groups,&BTreeMap::new())?;
+        self.drain().map_err(|_|Error::Backend)?;
+        for r in changes{
+            let img=self.sparse_images.get_mut(&r.image).ok_or(Error::Backend)?;
+            if let Some(old)=img.pages.remove(&r.tile){
+                let heap=old.explicit.ok_or(Error::Backend)?;
+                if self.explicit_sparse_heaps.get_mut(&heap).ok_or(Error::Backend)?.mapped.remove(&old.offset)!=Some((r.image,r.tile)){
+                    return Err(Error::Backend);
+                }
+                self.sparse_pages-=1;
+            }
+            if r.heap!=0{
+                let p=self.explicit_sparse_heaps.get_mut(&r.heap).ok_or(Error::Backend)?;
+                if p.mapped.insert(r.offset,(r.image,r.tile)).is_some(){return Err(Error::Backend);}
+                img.pages.insert(r.tile,SparsePage{memory:p.memory,offset:r.offset,pooled:false,explicit:Some(r.heap),initialized:false});
+                self.sparse_pages+=1;
+            }
+        }
+        println!("CORE SPARSE_EXPLICIT_MAP ticket={ticket} changes={} additions={additions} removals={removals}",groups.values().map(Vec::len).sum::<usize>());
+        Ok(ticket)
+    }
     pub(super) fn sparse_image_create(&mut self,width:u32,height:u32,layers:u32,mips:u32,format:vk::Format)->Result<u64>{
         if !self.sparse_images_enabled||width==0||height==0||width>self.max_image_dimension||
             height>self.max_image_dimension||layers==0||mips==0||mips>32-width.max(height).leading_zeros(){
@@ -308,7 +419,7 @@ impl Store {
                     let saved=img.snapshots.contains_key(&tile);
                     if resident==img.pages.contains_key(&tile)||!seen.insert(change)||
                         (if restore{!resident||!saved||!self.sparse_protected.contains(&(image,tile))}
-                         else{saved||self.managed_sparse.contains_key(&(image,tile))}){return Err(Error::Invalid);}
+                         else{saved||self.managed_sparse.contains_key(&(image,tile))||img.pages.get(&tile).is_some_and(|p|p.explicit.is_some())}){return Err(Error::Invalid);}
                     let sub=vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(tile.mip).array_layer(tile.layer);
                     PreparedSparseBind::Tile{image,tile,resident,bind:vk::SparseImageMemoryBind::default()
                         .subresource(sub).offset(offset).extent(extent)}
@@ -481,7 +592,7 @@ impl Store {
         let key=self.sparse_image_pools.iter().filter(|(_,p)|p.ty==ty&&p.block==block&&p.used.count_ones()<p.capacity)
             .max_by_key(|(&k,p)|(p.used.count_ones(),std::cmp::Reverse(k))).map(|(&k,_)|k)?;
         let p=self.sparse_image_pools.get_mut(&key)?;
-        Some(SparsePage{memory:p.memory,offset:p.take()?,pooled:true,initialized:false})
+        Some(SparsePage{memory:p.memory,offset:p.take()?,pooled:true,explicit:None,initialized:false})
     }
     fn allocate_sparse_page(&mut self,ty:u32,block:u64)->Result<SparsePage>{
         let heap=heap_for_type(&self.props,ty);
@@ -490,7 +601,7 @@ impl Store {
             self.admit_allocation(block,ty)?;
             let memory=unsafe{self.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(block).memory_type_index(ty),None)?};
             self.allocated+=block;self.heap_usage[heap]+=block;
-            return Ok(SparsePage{memory,offset:0,pooled:false,initialized:false});
+            return Ok(SparsePage{memory,offset:0,pooled:false,explicit:None,initialized:false});
         }
         let pooled=self.sparse_image_pools.values().map(|p|p.used.count_ones() as usize).sum::<usize>();
         if pooled>=POOLED_PAGE_LIMIT{return Err(Error::Limit);}
@@ -519,9 +630,10 @@ impl Store {
         self.sparse_image_pools.insert(memory.as_raw(),pool);
         self.allocated+=bytes;self.heap_usage[heap]+=bytes;
         println!("CORE SPARSE_POOL_ALLOC bytes={bytes} pages={capacity} heap={heap}");
-        Ok(SparsePage{memory,offset,pooled:true,initialized:false})
+        Ok(SparsePage{memory,offset,pooled:true,explicit:None,initialized:false})
     }
     fn release_sparse_page_backing(&mut self,page:SparsePage,heap:usize,block:u64)->Result<()>{
+        if page.explicit.is_some(){return Err(Error::Backend);}
         if !page.pooled{
             unsafe{self.device.free_memory(page.memory,None);}
             self.allocated-=block;self.heap_usage[heap]-=block;
@@ -542,13 +654,14 @@ impl Store {
     }
     fn sparse_snapshot_slot_available(&self,id:u64,k:Tile)->bool{
         let Some(page)=self.sparse_images.get(&id).and_then(|i|i.pages.get(&k))else{return false;};
-        !page.pooled||self.sparse_image_pools.get(&page.memory.as_raw()).is_some_and(|p|p.used.count_ones()==1)
-            ||slots_fit(self.allocation_slots(),1,self.max_count)
+        page.explicit.is_none()&&(!page.pooled||self.sparse_image_pools.get(&page.memory.as_raw()).is_some_and(|p|p.used.count_ones()==1)
+            ||slots_fit(self.allocation_slots(),1,self.max_count))
     }
     pub(super) fn audit_sparse_image_pools(&self)->Result<()>{
         let mut seen=BTreeMap::<u64,u32>::new();
         let mut observe=|page:&SparsePage,heap:usize,ty:u32,block:u64|->Result<()>{
             if page.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
+            if page.explicit.is_some(){return Err(Error::Backend);}
             if !page.pooled{return if page.offset==0{Ok(())}else{Err(Error::Backend)};}
             let key=page.memory.as_raw();
             let p=self.sparse_image_pools.get(&key).ok_or(Error::Backend)?;
@@ -560,9 +673,26 @@ impl Store {
             if *mask&bit!=0{return Err(Error::Backend);}*mask|=bit;
             Ok(())
         };
-        for img in self.sparse_images.values(){
-            for page in img.pages.values(){observe(page,img.heap,img.ty,img.block_bytes)?;}
+        let mut explicit=BTreeMap::new();
+        for (&id,img) in &self.sparse_images{
+            for (&tile,page) in &img.pages{
+                if let Some(heap)=page.explicit{
+                    let p=self.explicit_sparse_heaps.get(&heap).ok_or(Error::Backend)?;
+                    if page.pooled||p.memory!=page.memory||p.ty!=img.ty||p.heap!=img.heap||p.block!=img.block_bytes||
+                        p.block==0||page.offset%p.block!=0||page.offset.checked_add(p.block).is_none_or(|n|n>p.bytes)||
+                        explicit.insert((heap,page.offset),(id,tile)).is_some(){return Err(Error::Backend);}
+                }else{observe(page,img.heap,img.ty,img.block_bytes)?;}
+            }
         }
+        let mut count=0usize;
+        for (&id,p) in &self.explicit_sparse_heaps{
+            if p.memory==vk::DeviceMemory::null()||p.block==0||p.bytes==0||p.bytes%p.block!=0{return Err(Error::Backend);}
+            for (&offset,owner) in &p.mapped{
+                if explicit.get(&(id,offset))!=Some(owner){return Err(Error::Backend);}
+                count+=1;
+            }
+        }
+        if count!=explicit.len()||count>4096{return Err(Error::Backend);}
         let mut prior=self.progress.completed.unwrap_or(0);
         for (ticket,backing) in &self.retired_sparse{
             if *ticket<prior||*ticket<=self.progress.completed.unwrap_or(0)||
@@ -584,6 +714,7 @@ impl Store {
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (offset,extent,_)=img.geometry.tile(k)?;
         let (handle,ty,heap,bytes)=(img.handle,img.ty,img.heap,img.block_bytes);
+        if img.pages.get(&k).is_some_and(|p|p.explicit.is_some()){return Err(Error::Invalid);}
         let old=img.pages.get(&k).map(|p|p.memory);
         if resident==old.is_some(){return Err(Error::Invalid);}
         let sub=vk::ImageSubresource::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(k.mip).array_layer(k.layer);
@@ -734,7 +865,7 @@ impl Store {
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
         if enabled{
-            if !img.pages.get(&k).is_some_and(|p|p.initialized)||bytes>65536{return Err(Error::Invalid);}
+            if !img.pages.get(&k).is_some_and(|p|p.initialized&&p.explicit.is_none())||bytes>65536{return Err(Error::Invalid);}
             if self.managed_sparse.len()>=4096&&!self.managed_sparse.contains_key(&(id,k)){return Err(Error::Limit);}
             if self.sparse_staging.is_none(){
                 let staging=self.create(65536)?;
@@ -786,7 +917,7 @@ impl Store {
         if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
-        if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
+        if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized&&p.explicit.is_none()){return Err(Error::Invalid);}
         if !self.sparse_snapshot_slot_available(id,k){return Err(Error::Limit);}
         if self.evicted_bytes.checked_add(bytes).is_none_or(|n|n>self.snapshot_limit)||
             !crate::host_pressure::allows(self.host_reserve,bytes){return Err(Error::Limit);}
@@ -805,7 +936,7 @@ impl Store {
         if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
-        if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
+        if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized&&p.explicit.is_none()){return Err(Error::Invalid);}
         let fits=|s:&Store|s.evicted_bytes.checked_add(bytes).is_some_and(|n|n<=s.snapshot_limit)
             &&crate::host_pressure::allows(s.host_reserve,bytes)&&s.sparse_snapshot_slot_available(id,k);
         if !fits(self){return Err(Error::Limit);}
@@ -1290,8 +1421,10 @@ impl Store {
         self.drain()?;
         let img=self.sparse_images.remove(&id).ok_or(Error::Backend)?;
         unsafe{for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}self.device.destroy_image(img.handle,None);}
-        for page in img.pages.into_values(){
-            self.release_sparse_page_backing(page,img.heap,img.block_bytes)?;
+        for (tile,page) in img.pages{
+            if let Some(heap)=page.explicit{
+                if self.explicit_sparse_heaps.get_mut(&heap).ok_or(Error::Backend)?.mapped.remove(&page.offset)!=Some((id,tile)){return Err(Error::Backend);}
+            }else{self.release_sparse_page_backing(page,img.heap,img.block_bytes)?;}
             self.sparse_pages-=1;
         }
         for backing in img.tails.values(){
@@ -1907,6 +2040,57 @@ mod tests{
         t[44]=1;assert!(decode_sparse_wire_transfers(&t).is_err());t[44]=0;t[40]=2;
         assert!(decode_sparse_wire_transfers(&t).is_err());
         assert!(decode_sparse_wire_transfers(&t[..47]).is_err());assert!(decode_sparse_wire_transfers(&[]).is_err());
+    }
+    #[test]
+    fn explicit_sparse_wire_checks(){
+        let mut r=vec![0u8;40];r[0]=1;r[8]=2;r[16..24].copy_from_slice(&65536u64.to_le_bytes());
+        assert_eq!(decode_explicit_sparse_maps(&r).unwrap()[0],ExplicitMap{image:1,heap:2,offset:65536,tile:Tile{mip:0,layer:0,x:0,y:0}});
+        r[8]=0;assert!(decode_explicit_sparse_maps(&r).is_err());
+        assert!(decode_explicit_sparse_maps(&r[..39]).is_err());assert!(decode_explicit_sparse_maps(&[]).is_err());
+    }
+    #[test]
+    #[ignore="requires physical sparse image support"]
+    fn native_sparse_explicit_heaps_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            let a=s.sparse_image_create(512,512,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let b=s.sparse_image_create(512,512,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let block=s.sparse_images[&a].block_bytes;
+            let h=s.sparse_explicit_heap_create(a,block*4)?;
+            let other=s.sparse_explicit_heap_create(b,block*2)?;
+            let staging=s.create(block)?;
+            let k=Tile{mip:0,layer:0,x:0,y:0};let k2=Tile{x:1,..k};
+            let map=|image,tile,heap,offset|ExplicitMap{image,tile,heap,offset};
+            let before=s.allocated;
+            s.sparse_explicit_maps(&[map(a,k,h,0),map(b,k,h,block)])?;
+            assert_eq!(s.allocated,before);s.audit_memory_accounting()?;
+            for (id,v) in [(a,0x33),(b,0x77)]{
+                s.write(staging,0,&vec![v;block as usize])?;s.sparse_image_transfer(id,k,staging,0,true)?;
+            }
+            let ticket=s.completed_timeline()?;
+            assert!(s.sparse_explicit_maps(&[map(a,k2,h,block)]).is_err());
+            assert!(s.sparse_explicit_maps(&[map(a,k2,h,1)]).is_err());
+            assert!(s.sparse_explicit_maps(&[map(a,k2,h,2*block),map(b,k2,h,2*block)]).is_err());
+            assert!(s.sparse_explicit_heap_destroy(h).is_err());
+            assert!(s.sparse_image_set(a,k,false).is_err());
+            assert!(s.sparse_image_set_batch(&[(SparseBinding::Tile{image:a,tile:k},false)]).is_err());
+            assert!(s.sparse_image_evict(a,k).is_err());
+            assert_eq!(s.completed_timeline()?,ticket);
+            assert_eq!(s.sparse_explicit_maps(&[map(a,k,h,0)])?,ticket);
+            assert!(s.sparse_images[&a].pages[&k].initialized);
+            s.sparse_explicit_maps(&[map(a,k,other,0)])?;
+            assert!(!s.sparse_images[&a].pages[&k].initialized);
+            assert!(s.sparse_image_transfer(a,k,staging,0,false).is_err());
+            s.sparse_image_transfer(b,k,staging,0,false)?;
+            assert_eq!(s.read(staging,0,block as usize)?,vec![0x77;block as usize]);
+            s.sparse_explicit_maps(&[map(b,k2,h,0),map(b,k,0,0)])?;
+            s.sparse_image_destroy(b)?;s.sparse_explicit_heap_destroy(h)?;
+            assert!(s.sparse_explicit_heap_destroy(other).is_err());
+            s.sparse_image_destroy(a)?;s.sparse_explicit_heap_destroy(other)?;s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("CORE SPARSE_EXPLICIT_HEAPS PASS shared=1 replacement=1 alias_reject=1 no_op=1 lifetime=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

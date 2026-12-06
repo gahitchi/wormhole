@@ -285,3 +285,23 @@ disabled control; physical qualification uses:
 ```sh
 python3 tools/native-vulkan/qualify_sparse_image_rpc.py --host crates/wormhole-vulkan/target/release/native-host --device 10de:28e1
 ```
+
+## Explicit native sparse texture heaps
+
+Opcode 125 commands 6 (u64 compatible image, u64 bytes -> u64 heap), 7 (u64
+heap -> empty), and 8 (40-byte rows of u64 image,heap,byte offset; u32
+mip,layer,x,y -> u64 ticket) expose image-only explicit physical heap offsets.
+Heap 0 with offset 0 unmaps. The whole batch is validated before queue bind;
+exclusive ownership, exact memory type/block alignment, range limits and live
+heap lifetime are independently audited. An exact unchanged map is a no-op;
+replacement discards logical initialization, never invents preserved data.
+Private managed eviction is rejected for explicit pages. The explicit mapping
+operation currently waits for retirement before publishing changes. It does not
+support opaque tail offsets, overlapping aliases, mixed buffer/image heaps,
+heap-before-image creation or Xbox COM slot mapping. These distinctions are
+required before claiming compatibility with D3D12 UpdateTileMappings.
+
+Physical test:
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_explicit_heaps_vulkan -- --ignored --nocapture
+```

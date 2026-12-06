@@ -370,6 +370,15 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                     result(code,out.to_le_bytes().to_vec())
                 },
                 5 if b.len()==8=>result(p::sparse_image_control_destroy(id,u64_at(b,0)),vec![]),
+                6 if b.len()==16=>{
+                    let mut out=0;let code=p::sparse_image_control_heap_create(id,u64_at(b,0),u64_at(b,8),&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
+                7 if b.len()==8=>result(p::sparse_image_control_heap_destroy(id,u64_at(b,0)),vec![]),
+                8 if !b.is_empty()&&b.len()%40==0&&b.len()<=4096*40=>{
+                    let mut out=0;let code=p::sparse_image_control_explicit_maps(id,b,&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
                 _=>Err(INVALID),
             }
         },
