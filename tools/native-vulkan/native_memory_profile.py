@@ -24,7 +24,8 @@ def flags(profile):
     return {"WORMHOLE_NATIVE_DEFER_IMAGE_HEAPS":"1" if profile=="deferred" else "0",
             "WORMHOLE_NATIVE_SPLIT_IMAGE_HEAPS":"1" if profile=="split" else "0",
             "WORMHOLE_NATIVE_HOST_RESERVE_MIB":"1536",
-            "WORMHOLE_NATIVE_SNAPSHOT_LIMIT_MIB":"16"}
+            "WORMHOLE_NATIVE_SNAPSHOT_LIMIT_MIB":"16",
+            "WORMHOLE_NATIVE_COMPILER_RAM_MIB":"512"}
 
 def wrap_environment(source,profile):
     settings=flags(profile)

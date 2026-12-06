@@ -28,6 +28,7 @@ on:
       - v07/real-title-runtime-descriptor-arrays
       - integration/shared-frontend-v07
       - v07/general-native-bgra-candidate
+      - v07/native-compiler-memory-admission
   workflow_dispatch:
 permissions:
   contents: read
