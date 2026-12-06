@@ -128,6 +128,7 @@ impl Store {
         self.progress.issued(next);Ok(next)
     }
     pub(super) fn sparse_image_set(&mut self,id:u64,k:Tile,resident:bool)->Result<()>{
+        if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
         if self.managed_sparse.contains_key(&(id,k))||self.sparse_images.get(&id).ok_or(Error::Invalid)?.snapshots.contains_key(&k){return Err(Error::Invalid);}
         self.sparse_image_set_raw(id,k,resident)
     }
@@ -170,6 +171,9 @@ impl Store {
     }
     pub(super) fn sparse_tail_set(&mut self,id:u64,layer:u32,resident:bool)->Result<()>{
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let t=img.tail.ok_or(Error::Invalid)?;
+        if self.sparse_protected.iter().any(|&(owner,k)|owner==id&&k.mip>=img.geometry.tail&&(t.single||k.layer==layer)){return Err(Error::Invalid);}
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (key,_,_)=img.tail.ok_or(Error::Invalid)?.range(layer,img.geometry.layers)?;
         if img.tail_snapshots.contains_key(&key){return Err(Error::Invalid);}
         self.sparse_tail_set_raw(id,layer,resident)
@@ -203,6 +207,9 @@ impl Store {
     }
     // Preserve all initialized subresources in a driver-defined tail group.
     pub(super) fn sparse_tail_evict(&mut self,id:u64,layer:u32)->Result<()>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let t=img.tail.ok_or(Error::Invalid)?;
+        if self.sparse_protected.iter().any(|&(owner,k)|owner==id&&k.mip>=img.geometry.tail&&(t.single||k.layer==layer)){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let t=img.tail.ok_or(Error::Invalid)?;let g=img.geometry;
         let (key,_,_)=t.range(layer,g.layers)?;
@@ -316,7 +323,7 @@ impl Store {
         if self.shared_device_memory||!self.props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL){return Ok(false);}
         let candidate=self.managed_sparse.iter().filter_map(|(&(id,k),&age)|{
             let img=self.sparse_images.get(&id)?;
-            if img.heap!=heap||!img.pages.get(&k)?.initialized{return None;}
+            if img.heap!=heap||self.sparse_protected.contains(&(id,k))||!img.pages.get(&k)?.initialized{return None;}
             let (_,_,n)=img.geometry.tile(k).ok()?;
             if self.evicted_bytes.checked_add(n)?>self.snapshot_limit||
                 !crate::host_pressure::allows(self.host_reserve,n){return None;}
@@ -330,6 +337,7 @@ impl Store {
         }
     }
     fn sparse_image_evict_staged(&mut self,id:u64,k:Tile,staging:u64)->Result<()>{
+        if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
         if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
@@ -347,6 +355,7 @@ impl Store {
     // Snapshot only initialized ordinary tiles. The original allocation
     // remains live until a complete byte-exact readback has retired.
     pub(super) fn sparse_image_evict(&mut self,id:u64,k:Tile)->Result<()>{
+        if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let (_,_,bytes)=img.geometry.tile(k)?;
         if img.snapshots.contains_key(&k)||!img.pages.get(&k).is_some_and(|p|p.initialized){return Err(Error::Invalid);}
@@ -399,9 +408,48 @@ impl Store {
         if let Some(staging)=self.sparse_staging.filter(|_|bytes<=65536){restore(self,staging)}
         else{self.with_xg_staging(u32::try_from(bytes).map_err(|_|Error::Limit)?,restore)}
     }
+    // Validate the entire read set before any residency mutation. Scope
+    // pins over preparation AND synchronous execution. This is not yet a
+    // descriptor binding API: callers must provide the complete read set.
+    pub(super) fn with_sparse_read_set<T>(&mut self,requested:&[(u64,Tile)],
+        run:impl FnOnce(&mut Store)->Result<T>)->Result<T>{
+        if !self.sparse_protected.is_empty()||requested.is_empty()||requested.len()>4096{return Err(Error::Invalid);}
+        self.drain()?;
+        let keys=requested.iter().copied().collect::<BTreeSet<_>>();
+        for &(id,k) in &keys{
+            let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+            if k.mip>=img.geometry.tail{
+                img.geometry.tail_mip(k)?;
+                let (group,_,_)=img.tail.ok_or(Error::Invalid)?.range(k.layer,img.geometry.layers)?;
+                if !(img.tails.contains_key(&group)&&img.tail_initialized.contains(&(k.mip,k.layer)))&&
+                    !img.tail_snapshots.get(&group).is_some_and(|saved|saved.contains_key(&k)){return Err(Error::Invalid);}
+            }else{
+                img.geometry.tile(k)?;
+                if !img.pages.get(&k).is_some_and(|p|p.initialized)&&!img.snapshots.contains_key(&k){return Err(Error::Invalid);}
+            }
+        }
+        self.sparse_protected=keys.clone();
+        let result=(||->Result<T>{
+            for &(id,k) in &keys{
+                let img=self.sparse_images.get(&id).ok_or(Error::Backend)?;
+                if k.mip>=img.geometry.tail{
+                    let (group,_,_)=img.tail.ok_or(Error::Backend)?.range(k.layer,img.geometry.layers)?;
+                    if img.tail_snapshots.contains_key(&group){self.sparse_tail_restore(id,k.layer)?;}
+                }else if img.snapshots.contains_key(&k){self.sparse_image_restore(id,k)?;}
+                self.touch_sparse_tile(id,k);
+            }
+            run(self)
+        })();
+        // Keep pins through completion, including errors from callbacks.
+        // On failed drain, poison the session and retain protection.
+        self.drain().map_err(|_|Error::Backend)?;
+        self.sparse_protected.clear();
+        result
+    }
     // Explicit, synchronous tile transfer. Unbound and uninitialized data
     // are never read, even when strict nonresident reads would return zero.
     pub(super) fn sparse_image_transfer(&mut self,id:u64,k:Tile,staging:u64,at:u64,upload:bool)->Result<()>{
+        if self.sparse_staging==Some(staging){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         if k.mip>=img.geometry.tail{
             let (_,_,bytes)=img.geometry.tail_mip(k)?;
@@ -469,6 +517,7 @@ impl Store {
         Ok(())
     }
     pub(super) fn sparse_image_destroy(&mut self,id:u64)->Result<()>{
+        if self.sparse_protected.iter().any(|&(owner,_)|owner==id){return Err(Error::Invalid);}
         if !self.sparse_images.contains_key(&id){return Err(Error::Invalid);}
         self.drain()?;
         let img=self.sparse_images.remove(&id).ok_or(Error::Backend)?;
@@ -620,6 +669,48 @@ mod tests{
         }).unwrap();
         ctx.close().unwrap();
         println!("CORE SPARSE_PRESSURE PASS lru=1 rollback=1 restored=2 protected=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires discrete physical sparse image support"]
+    fn native_sparse_read_set_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes);
+            let id=s.sparse_image_create(1024,1024,1,1,vk::Format::R8G8B8A8_UNORM)?;
+            let n=s.sparse_images[&id].block_bytes;
+            let a=Tile{mip:0,layer:0,x:0,y:0};let b=Tile{x:1,..a};let c=Tile{x:2,..a};
+            let buf=s.create(n)?;
+            for (k,v) in [(a,0x33),(b,0x75),(c,0xa9)]{
+                s.sparse_image_set(id,k,true)?;s.write(buf,0,&vec![v;n as usize])?;
+                s.sparse_image_transfer(id,k,buf,0,true)?;s.manage_sparse_tile(id,k,true)?;
+            }
+            s.sparse_image_evict(id,a)?;s.sparse_image_evict(id,b)?;
+            let cap=s.allocation_limit;let physical=s.allocated;
+            s.allocation_limit=physical;
+            let mut called=false;
+            assert!(matches!(s.with_sparse_read_set(&[(id,a),(id,b)],|_|{called=true;Ok(())}),Err(Error::Limit)));
+            assert!(!called);assert!(s.sparse_protected.is_empty());
+            s.allocation_limit=physical+n;
+            s.with_sparse_read_set(&[(id,a),(id,b),(id,a)],|s|{
+                assert_eq!(s.sparse_protected.len(),2);
+                for (k,v) in [(a,0x33),(b,0x75)]{
+                    assert!(s.sparse_images[&id].pages.contains_key(&k));
+                    s.sparse_image_transfer(id,k,buf,0,false)?;
+                    assert_eq!(s.read(buf,0,n as usize)?,vec![v;n as usize]);
+                }
+                assert!(s.sparse_images[&id].snapshots.contains_key(&c));
+                assert!(s.sparse_image_evict(id,a).is_err());
+                assert!(s.sparse_image_destroy(id).is_err());
+                Ok(())
+            })?;
+            assert!(s.sparse_protected.is_empty());
+            assert!(matches!(s.with_sparse_read_set(&[(id,a)],|_|Err::<(),_>(Error::Invalid)),Err(Error::Invalid)));
+            assert!(s.sparse_protected.is_empty());
+            s.allocation_limit=cap;s.sparse_image_destroy(id)?;s.destroy(buf)?;
+            assert_eq!((s.logical,s.allocated,s.evicted_bytes),base);s.audit_memory_accounting()
+        }).unwrap();
+        ctx.close().unwrap();
+        println!("CORE SPARSE_READ_SET PASS simultaneous=2 dedup=1 budget_reject=1 cleanup=1");
     }
     #[test]fn opaque_tail_ranges_checked(){
         let req=vk::MemoryRequirements{size:1024,alignment:64,memory_type_bits:1};

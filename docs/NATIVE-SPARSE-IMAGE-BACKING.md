@@ -84,3 +84,16 @@ pressure candidates; UMA and VRAM-backed scratch are rejected. The last enrolled
 image release frees scratch. The private control tests full-budget LRU eviction,
 snapshot-limit rejection, two transparent restores, non-enrolled contents and
 complete cleanup. No descriptor/shader admission yet; no title use enabled.
+
+## Protected synchronous sparse read sets
+
+The Store validates every requested initialized tile or tail mip before changing
+residency, deduplicates the complete set, and protects ordinary requested tiles
+from pressure eviction while restoring all operands. The callback executes only
+if every operand is available; pins are retained until GPU work drains, including
+on callback errors. Destructive unbind, explicit eviction and image destruction
+are rejected for protected operands. Failed admission can leave successful
+restorations resident but never executes the callback or loses logical data.
+A physical regression checks simultaneous residency under pressure, duplicate
+requests, insufficient capacity rejection and cleanup. This private synchronous
+contract is groundwork for descriptor admission, not yet shader integration.
