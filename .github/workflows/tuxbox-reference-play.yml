@@ -1,0 +1,16 @@
+name: TuxBox reference launch contracts
+on:
+  push:
+    branches: ['v07/general-native-bgra-candidate']
+    paths: ['integration/tuxbox/reference_play.py', 'integration/tuxbox/test_reference_play.py', '.github/workflows/tuxbox-reference-play.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  contracts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s integration/tuxbox -p test_reference_play.py
