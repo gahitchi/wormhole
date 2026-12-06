@@ -87,9 +87,10 @@ def directories(root, original, max_depth=7, max_dirs=30000):
 def locate(root, original, source=None, package=None, diagnostics=None):
     counts=Counter()
     details=[]
+    mismatches=[]
     def reject(kind,p,exc):
         counts[kind+"_rejected"]+=1
-        if len(details)<40:
+        if sum(row[0]==kind for row in details)<40:
             message=str(exc)
             if isinstance(exc,subprocess.CalledProcessError):
                 message=(exc.stderr or message).strip()
@@ -127,9 +128,12 @@ def locate(root, original, source=None, package=None, diagnostics=None):
                 pairs.append((s,p,rev))
             else:
                 counts["provider_mismatch_pairs"]+=1
+                if len(mismatches)<100:
+                    mismatches.append(dict(source=str(s),package=str(p),revision=rev,
+                        differing_providers=sorted(n for n in PROVIDERS if providers[n]!=staged[n])))
     counts["matched_pairs"]=len(pairs)
     if diagnostics is not None:
-        diagnostics.update(counts=counts,details=details,
+        diagnostics.update(counts=counts,details=details,provider_mismatches=mismatches,
             sources=[(str(p),rev) for p,rev,_ in src],
             packages=[str(p) for p,_ in pkgs])
     return sorted(pairs,key=lambda row:(row[2]!=PIN,str(row[0]),str(row[1])))

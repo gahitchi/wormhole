@@ -65,6 +65,8 @@ class ReferencePlay(unittest.TestCase):
             diagnostics={}
             self.assertEqual(r.locate(root,original,diagnostics=diagnostics),[])
             self.assertEqual(diagnostics["counts"]["provider_mismatch_pairs"],1)
+            self.assertEqual(diagnostics["provider_mismatches"],[dict(source=str(source),
+                package=str(package),revision=revision,differing_providers=["d3d12_xs.dll"])])
             self.assertEqual(r.locate(root,original,source,original),[])
     def test_bounded_discovery(self):
         with tempfile.TemporaryDirectory() as d:
