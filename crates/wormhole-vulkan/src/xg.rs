@@ -66,7 +66,7 @@ impl TypedLayout {
         Ok(p)
     }
     fn small_aligned_envelope(self)->bool{
-        self.alignment==4096&&matches!(self.layout,257|258)
+        self.alignment==4096&&matches!(self.layout,256|257|258)
     }
     pub fn requirements(self)->Result<(u64,u64)>{
         let p=self.plane()?;
@@ -373,14 +373,21 @@ mod tests{
                             for flags in [0,4,0x00300000,0x00300004,0x80300004]{
                                 for alignment in [0,256,4096]{
                                     let d=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment};
-                                    let envelope=matches!(layout,257|258)&&alignment==4096;
+                                    let envelope=matches!(layout,256|257|258)&&alignment==4096;
                                     let expected_alignment=if layout==261||envelope{4096}else{256};
                                     let microtile_bytes=if matches!(layout,257|258)&&mips<=32-width.max(height).leading_zeros(){
                                         let (tw,th)=match f.typed.bytes{1=>(16u32,16u32),2=>(16,8),4=>(8,8),8=>(8,4),16=>(4,4),_=>unreachable!()};
                                         (0..mips).map(|m|u64::from(width.div_ceil((1<<m)*tw))*u64::from(height.div_ceil((1<<m)*th))*256*u64::from(layers)).sum::<u64>()
                                     }else{0};
+                                    let linear_bytes=if layout==256&&mips<=32-width.max(height).leading_zeros(){
+                                        (0..mips).map(|m|{
+                                            let pitch=(width.div_ceil(1<<m)*f.typed.bytes).next_multiple_of(256);
+                                            u64::from(pitch)*u64::from(height.div_ceil(1<<m))*u64::from(layers)
+                                        }).sum::<u64>()
+                                    }else{0};
+                                    let backing_bytes=if layout==256{linear_bytes}else{microtile_bytes};
                                     let valid=f.xg&&mips<=32-width.max(height).leading_zeros()&&
-                                        (alignment==0||alignment==expected_alignment)&&(!envelope||microtile_bytes<=65536)&&
+                                        (alignment==0||alignment==expected_alignment)&&(!envelope||backing_bytes<=65536)&&
                                         (if layout==261{matches!(flags,0|0x00300000)}
                                         else{flags&!0x00300004==0&&(flags&4==0||f.xg_storage)});
                                     let got=d.requirements();
@@ -389,9 +396,9 @@ mod tests{
                                     assert_eq!(align,expected_alignment);
                                     let minimum=(0..mips).map(|m|u64::from((width>>m).max(1))*u64::from((height>>m).max(1))*u64::from(f.typed.bytes)*u64::from(layers)).sum::<u64>();
                                     assert!(bytes>=minimum&&bytes%align==0,"{d:?}");
-                                    if matches!(layout,257|258){
-                                        // Independent reverse-order padded mip geometry oracle.
-                                        let expected=if envelope{microtile_bytes.next_multiple_of(4096)}else{microtile_bytes};
+                                    if matches!(layout,256|257|258){
+                                        // Independent pitch/tile geometry oracle.
+                                        let expected=if envelope{backing_bytes.next_multiple_of(4096)}else{backing_bytes};
                                         assert_eq!(bytes,expected,"{d:?}");
                                     }
                                     accepted+=1;
@@ -421,7 +428,7 @@ mod tests{
     #[test]fn aligned_reservation_preserves_projection_matrix(){
         let mut cases=0;
         for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg){
-            for layout in [257,258]{
+            for layout in [256,257,258]{
                 for flags in [0x00300000,0x00300004]{
                     if flags&4!=0&&!f.xg_storage{continue;}
                     for (width,height,layers,mips) in [(17,9,1,4),(33,19,2,5),(160,90,1,5),(160,90,1,1)]{
@@ -451,6 +458,15 @@ mod tests{
         assert!(TypedLayout{width:1024,..exact}.requirements().is_err());
         assert_eq!(TypedLayout{mips:1,..exact}.requirements().unwrap(),(32768,4096));
         assert!(TypedLayout{alignment:8192,..exact}.requirements().is_err());
+        let linear=TypedLayout{width:128,height:72,layers:1,mips:7,format:41,layout:256,flags:0x00300000,alignment:4096};
+        let (reserved,align)=linear.requirements().unwrap();
+        assert_eq!(align,4096);
+        let (payload,_)=TypedLayout{alignment:0,..linear}.requirements().unwrap();
+        assert_eq!(reserved,payload.next_multiple_of(4096));
+        assert!(payload<=65536);
+        for m in 0..7{
+            assert_eq!(linear.projected_span(m,0).unwrap(),TypedLayout{alignment:0,..linear}.projected_span(m,0).unwrap());
+        }
         assert!(cases>100);
         println!("P0 XG_RESERVATION_MATRIX PASS cases={cases}");
     }

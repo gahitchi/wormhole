@@ -732,7 +732,7 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
     if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
     if(layout<256||layout>258)return 0;
     return (!d->Alignment||d->Alignment==256||
-        (d->Alignment==4096&&(layout==257||layout==258)))&&!(flags&~0x00300004u)&&
+        d->Alignment==4096)&&!(flags&~0x00300004u)&&
         (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
 /* The generalized projected XG plane is not inherently multi-mip.
@@ -848,9 +848,11 @@ static int texture_line_desc(const D3D12_RESOURCE_DESC *d){
     if(!d||d->Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D||!d->Width||d->Width>16384||d->Height!=1||
        !d->DepthOrArraySize||d->DepthOrArraySize>64||!d->MipLevels||d->MipLevels>15||(d->Width>>(d->MipLevels-1))==0||
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||d->Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN||
-       !retail_typed_format(d->Format,&bytes,&channels))return 0;
+       !(d->Format==DXGI_FORMAT_A8_UNORM?retail_format_lookup(d->Format,&bytes,&channels,0):
+           retail_typed_format(d->Format,&bytes,&channels)))return 0;
     const UINT flags=(UINT)d->Flags;
     if(flags!=0&&flags!=0x00300000u&&flags!=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)return 0;
+    if(d->Format==DXGI_FORMAT_A8_UNORM&&(flags&4u))return 0;
     if((flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP))return 0;
     return !d->Alignment||d->Alignment==65536||(d->Alignment==4096&&d->Width*bytes*d->DepthOrArraySize<=65536);
 }

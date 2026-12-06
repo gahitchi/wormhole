@@ -12,6 +12,11 @@ pub(crate) fn xg_format(dxgi:u32)->Option<Typed>{info(dxgi).filter(|f|f.xg).map(
 pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_storage)}
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.binary_search_by_key(&dxgi,|f|f.dxgi).ok().map(|i|FORMATS[i])}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
+// Native alpha-only line textures use the actual maintenance5 format;
+// this does not enable alpha in the legacy tiled format whitelist.
+pub(crate) fn line_format(dxgi:u32)->Option<Typed>{
+    if dxgi==65{info(dxgi).map(|f|f.typed)}else{by_dxgi(dxgi)}
+}
 /// Native typed colors whose Vulkan clear union uses float32 components.
 pub(crate) fn float_color(dxgi:u32)->bool{
     info(dxgi).is_some_and(|f|f.float_clear)

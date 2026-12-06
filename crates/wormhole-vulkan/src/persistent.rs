@@ -2972,8 +2972,8 @@ impl Store{
         let line=dimension.is_line();
         let mips=dimension.mips();
         if line && (height!=1 || samples!=1 || mips==0 || mips>u32::BITS-width.leading_zeros()
-            || !matches!(flags,Some(0|4)) || crate::retail_format::by_dxgi(dxgi).is_none()
-            || (matches!(dxgi,29|67) && flags==Some(4))) { return Err(Error::Invalid); }
+            || !matches!(flags,Some(0|4)) || crate::retail_format::line_format(dxgi).is_none()
+            || (matches!(dxgi,29|65|67) && flags==Some(4))) { return Err(Error::Invalid); }
         let mip_plane=dimension.is_mip_plane();
         if mip_plane&&(samples!=1||mips==0||mips>32-width.max(height).leading_zeros()||
             depth==0||depth>64||!matches!(flags,Some(0|4))||
@@ -3011,7 +3011,8 @@ impl Store{
         if dxgi==67&&flags!=0{return Err(Error::Invalid);}
         // Do not let the legacy image fallback bypass typed sRGB usage policy.
         if matches!(dxgi,29|91)&&flags&4!=0{return Err(Error::Invalid);}
-        if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
+        if dxgi==65&&(!self.maintenance5||samples!=1||
+            !(line&&flags==0 || dimension==Plane&&layers==1&&flags==1)){return Err(Error::Invalid);}
         let general_plane=if dimension==Plane&&layers==1&&samples==1{
             crate::retail_format::native_plane_usage(dxgi,flags,width,height)
         }else{None};
@@ -3129,7 +3130,7 @@ impl Store{
         } else {Self::image_extent(req)}
     }
     fn line_alignment(width:u32,layers:u32,format:u32,alignment:u64)->Result<()> {
-        let f=crate::retail_format::by_dxgi(format).ok_or(Error::Invalid)?;
+        let f=crate::retail_format::line_format(format).ok_or(Error::Invalid)?;
         let top=u64::from(width).checked_mul(u64::from(layers)).and_then(|n|n.checked_mul(u64::from(f.bytes))).ok_or(Error::Invalid)?;
         if !matches!(alignment,0|4096|65536) || (alignment==4096 && top>65536) {return Err(Error::Invalid);}
         Ok(())
@@ -4743,7 +4744,9 @@ impl Store{
         for [op,id,a,_,_,_] in items {
             if op==8{
                 let image=self.images.get(&id).ok_or(Error::Backend)?;
-                let f=crate::retail_format::by_vk(image.format).ok_or(Error::Backend)?;
+                let f=if image.dimension.is_line()&&image.format==vk::Format::A8_UNORM_KHR{
+                    crate::retail_format::line_format(65)
+                }else{crate::retail_format::by_vk(image.format)}.ok_or(Error::Backend)?;
                 println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
             }
             let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6|12=>true,_=>continue};
@@ -6017,6 +6020,8 @@ mod retail_line_controls {
         assert!(Store::line_alignment(256,1,29,512).is_err());
         assert!(Store::line_alignment(u32::MAX,u32::MAX,2,4096).is_err());
         assert!(Store::line_alignment(16384,2,29,4096).is_err());
+        assert!(Store::line_alignment(128,1,65,4096).is_ok());
+        assert!(Store::line_alignment(128,1,65,0).is_ok());
     }
     #[test]
     #[ignore="requires a Vulkan 1.3 adapter and validation layer"]
@@ -6083,6 +6088,26 @@ mod retail_line_controls {
                 assert!(s.resolve_retail_image(&key,1).is_err());
             }
             assert!(storage>0);println!("V07 LINE_STORAGE_CONTROL supported={storage} tested=37");
+            // Do not assume every adapter exposes maintenance5 alpha lines.
+            match s.line_requirements(128,1,1,1,65,0,4096){
+                Ok((size,align))=>{
+                    assert!(size>=128&&align==4096);
+                    for requested in [0,4096]{
+                        let id=s.line_create(128,1,1,1,65,0,requested,None)?;
+                        let key=s.retail_native_view(id,1,65,5768,8,None,(0,1))?;
+                        assert_eq!(key[3]>>28,8);
+                        let data=(0..128).map(|i|(i*17) as u8).collect::<Vec<_>>();
+                        s.write(buf,0,&data)?;
+                        s.image_batch(&[[9,id,buf,0,128,0],[8,id,buf,4096,128,0]])?;
+                        assert_eq!(s.read(buf,4096,128)?,data);
+                        s.image_destroy(id)?;
+                    }
+                    assert!(s.line_requirements(128,1,1,1,65,4,0).is_err());
+                    println!("V07 ALPHA_LINE_CONTROL PASS exact_bytes=256 alignments=2");
+                },
+                Err(Error::Invalid)=>println!("V07 ALPHA_LINE_CONTROL UNSUPPORTED physical_format_or_alignment"),
+                Err(other)=>return Err(other),
+            }
             // Independent linear layout control: three 256-byte mip rows, smallest
             // first, repeated for each slice. Native optimal placement is separate.
             for requested in [0,4096] {

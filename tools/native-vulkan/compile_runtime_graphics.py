@@ -75,7 +75,7 @@ def graphics_package(parts, modules, *, split=False):
     vi, fi = stage_info(vm), stage_info(fm)
     require(vi["model"] == 0 and fi["model"] == 4, "graphics stage mismatch")
     require(bool(vi["push"] or fi["push"]) == split,
-            "compiled argument ABI does not match the requested route")
+            "split_argument_abi_required" if not split else "ordinary_argument_abi_required")
     try:
         wire = semantic_map(vs, vm)
     except RuntimeError:
@@ -109,7 +109,17 @@ def compile_exact(parts, *, split=False, inputs=None):
         # Leave headroom under the host's outer 180-second process deadline.
         status = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 timeout=150, check=False).returncode
-        require(status == 0, "exact local graphics translation did not qualify both stages")
+        if status:
+            receipt_path=out/"receipt.json"
+            if receipt_path.is_file():
+                report=json.loads(bounded(receipt_path,16*MAX))
+                # Print counts only: the report contains private original shader identities.
+                census=report.get("corpus_census",{})
+                print("V07 GRAPHICS_JIT_TRANSLATION_SUMMARY "
+                      f"exit={status} processed={int(report.get('processed',0))} "
+                      f"validated={int(census.get('validated_original_stage_shaders',0))}",
+                      file=sys.stderr)
+            raise RuntimeError("translation_not_qualified")
         modules = exact_modules(parts[1], parts[2], out / "candidates" / "manifest.json")
         return graphics_package(parts, modules, split=split)
 
@@ -349,5 +359,15 @@ if __name__ == "__main__":
         # Do not echo original program bytes or local private paths.
         # Emit errno, not private filenames or game inputs.
         detail=f" errno={exc.errno}" if isinstance(exc,OSError) else ""
+        if isinstance(exc,RuntimeError):
+            message=str(exc)
+            # Fixed diagnostics only; never print paths, command arguments, or input data.
+            known=("translation_not_qualified","split_argument_abi_required","ordinary_argument_abi_required",
+                   "graphics compiler source identity mismatch","graphics cache must be private","cache file extent",
+                   "graphics cache integrity","graphics cache ABI mismatch","graphics cache identity",
+                   "graphics request lengths","graphics request extent","graphics stage mismatch","compiler module changed")
+            if message in known:detail=" reason="+message.replace(" ","_")
+            elif message.startswith(("vs compiler selection: ","ps compiler selection: ")):
+                detail=" reason=stage_selection_"+message[:2]
         print("V07 GRAPHICS_JIT REJECT: "+type(exc).__name__+detail, file=sys.stderr)
         sys.exit(1)
