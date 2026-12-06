@@ -100,9 +100,20 @@ jobs:
           test -O "$WINEPREFIX"
           timeout 120s wineboot --init
           timeout 60s wineserver -w
-          timeout 90s wine /tmp/wh-build/fence-address.exe --controls-only 2>&1 | tee /tmp/wh-fence-address.log
+          echo "=== Fence control execution ==="
+          timeout 90s wine /tmp/wh-build/fence-address.exe --controls-only 2>&1 | sed 's/\r$//' | tee /tmp/wh-fence-address.log
+          echo "=== Fence control executable returned success ==="
+          for marker in \
+            "V07 SHARED FENCE CONTROL PASS aliases=1 lifetime=1 pending=1 errors=1 rewind=1 concurrency=1" \
+            "V07 SHARED FENCE ORDERED PASS fifo=1 rewind=1 repeated-ticket=1 capacity=64 stale-wait=1" \
+            "V07 SHARED FENCE EVENT PASS pending=1 duplicate=1 lifetime=1 no-early-signal=1" \
+            "V07 FUTURE EVENT PASS alias=1 rewind=1 isolation=1 cancellation=1" \
+            "V07 FENCE_ADDRESS_CONTROL PASS stable=1 aliases=1 pending=1 rewind=1 failure=1"; do
+            grep -Fx "$marker" /tmp/wh-fence-address.log
+          done
+          echo "=== Fence control markers verified ==="
           timeout 60s wineserver -w
-          grep -Fx "V07 FENCE_ADDRESS_CONTROL PASS stable=1 aliases=1 pending=1 rewind=1 failure=1" /tmp/wh-fence-address.log
+          echo "=== Fence Wine shutdown complete ==="
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -Wno-misleading-indentation -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -shared -static-libgcc guest/xbox-native-provider.c guest/rpc-client.c guest/xmem-backing.c crates/wormhole-vulkan/fixtures/xbox-native-provider.def -lws2_32 -luuid -o /tmp/wh-build/d3d12_xs-depth-candidate.dll
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/depth-candidate.exe
           x86_64-w64-mingw32-gcc -Wl,--no-insert-timestamp -std=c11 -O2 -Wall -Wextra -Werror -DWH_ENABLE_OPAQUE_DEPTH_HINT=1 -DWH_ENABLE_INTEGER_ATTACHMENT_CONTROL=1 -DWH_ENABLE_FLOAT_ATTACHMENT_CONTROL=1 -static-libgcc crates/wormhole-vulkan/fixtures/xbox-queue-timestamp-guest.c -luuid -o /tmp/wh-build/integer-candidate.exe
