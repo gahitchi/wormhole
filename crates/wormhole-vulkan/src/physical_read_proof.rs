@@ -49,6 +49,45 @@ fn scalar(values:&BTreeMap<u32,Value>,id:u32)->Option<u64>{
     match values.get(&id)?{Value::Scalar(v)=>Some(*v),_=>None}
 }
 fn mask(width:u32)->Option<u64>{match width{32=>Some(u32::MAX as u64),64=>Some(u64::MAX),_=>None}}
+/// Identify operands that cannot be semantic pointer/type uses in an
+/// independently validated SPIR-V module. Keep unknown opcodes and
+/// operands conservative. Literal widths, indices and masks are NOT IDs.
+/// Debug/annotation instructions cannot publish a pointer SSA value.
+fn semantic_operand(op:u32,a:&[u32],i:usize)->bool{
+    match op{
+        // Source/name/debug, annotations, capabilities, execution modes.
+        2..=8|10|14|16|17|71..=75|317|330|331|332=>false,
+        11=>i==1, // OpExtInstImport result; remaining words are a string.
+        12=>i!=4, // OpExtInst instruction number.
+        15=>{
+            // OpEntryPoint: model, function, NUL-terminated name, IDs.
+            if i==1{return false;}if i==2{return true;}
+            let end=a.get(3..).and_then(|words|words.iter().position(|w|w.to_le_bytes().contains(&0)));
+            end.is_none_or(|end|i>3+end)
+        },
+        21|22=>i==1, // scalar width and signedness
+        23|24=>i<=2, // component/column count
+        25=>i<=2, // image shape enumerants
+        31=>i==1, // opaque type name
+        32=>i!=2, // pointer storage class
+        39=>i==1, // forward pointer storage class
+        43|50=>i<=2, // literal scalar constants
+        52=>i!=3, // OpSpecConstantOp opcode; keep all other operands
+        54=>i!=3, // function control
+        59=>i!=3, // variable storage class
+        61=>i<=3, // optional memory-access operands cannot be pointers
+        62|63=>i<=2, // store/copy pointer/value operands
+        64=>i<=3, // CopyMemorySized retains size ID
+        79=>i<=4, // vector shuffle component literals
+        81=>i<=3, // composite extraction indices
+        82=>i<=4, // composite insertion indices
+        246=>i<=2, // loop merge labels, then control and parameters
+        247=>i==1, // selection merge label, then control
+        250=>i<=3, // conditional branch weights
+        251=>i<=2, // switch selector and default; case values/labels
+        _=>true,
+    }
+}
 fn read_region<'a>(regions:&'a [ReadRegion<'a>],address:u64,size:u64,alignment:u64)->Result<Option<&'a [u8]>>{
     if size==0||!alignment.is_power_of_two()||address%alignment!=0{return Err("physical load alignment".into());}
     let end=address.checked_add(size).ok_or("physical read overflow")?;
@@ -143,6 +182,7 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
     // Unknown literal collisions can only cause conservative rejection.
     for &(op,a) in &instructions{
         for (i,id) in a.iter().enumerate().skip(1){
+            if !semantic_operand(op,a,i){continue;}
             if physical.contains_key(id){
                 if !matches!((op,i),(32,1)|(39,1)|(120,1)|(65,1)|(66,1)|(83,1)|(169,1)|(245,1)|(5,1)|(71,1)){
                     return Err("physical pointer type escape".into());
@@ -184,16 +224,17 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
         }
         for &(op,a) in &instructions{
             for (i,id) in a.iter().enumerate().skip(1){
+                if !semantic_operand(op,a,i){continue;}
                 if resource_types.contains(id)&&!matches!((op,i),(32,1)|(59,1)|(65,1)|(66,1)|(5,1)|(71,1)){
-                    return Err("sampled pointer type escape".into());
+                    return Err(format!("sampled pointer type escape opcode={op} operand={i}"));
                 }
                 if resource_roots.contains_key(id)&&
                     !matches!((op,i),(59,2)|(65,3)|(66,3)|(5,1)|(71,1))&&
                     !(op==15&&i>=5){
-                    return Err("sampled root escape".into());
+                    return Err(format!("sampled root escape opcode={op} operand={i}"));
                 }
                 if resource_ptrs.contains(id)&&!matches!((op,i),(65,2)|(66,2)|(61,3)|(5,1)|(71,1)){
-                    return Err("sampled pointer escape".into());
+                    return Err(format!("sampled pointer escape opcode={op} operand={i}"));
                 }
             }
         }
@@ -553,6 +594,26 @@ pub(crate) fn verify_with_heap(words:&[u32],model:u32,payload:&GraphicsAbiPayloa
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn operand_roles_distinguish_literals_and_real_pointer_uses(){
+        assert!(!semantic_operand(43,&[0,10,12,14],3));
+        assert!(!semantic_operand(21,&[0,10,32,0],2));
+        assert!(!semantic_operand(81,&[0,10,12,13,14],4));
+        assert!(!semantic_operand(71,&[0,10,33,14],3));
+        assert!(semantic_operand(65,&[0,10,12,13,14],3));
+        assert!(semantic_operand(62,&[0,14,15],1));
+        assert!(semantic_operand(57,&[0,10,12,13,14],4));
+        assert!(semantic_operand(999,&[0,14],1));
+        let entry=[0,4,50,u32::from_le_bytes(*b"main"),0,14];
+        assert!(!semantic_operand(15,&entry,3));
+        assert!(semantic_operand(15,&entry,5));
+        let r=[ReadRegion{address:0x1000,bytes:16,known:None}];
+        let p=GraphicsAbiPayload{push:[0;32],tail:[0;4]};
+        let mut w=module(0x1000,false);
+        // Literal value equals the physical pointer result ID.
+        let at=w.iter().position(|v|*v==(4<<16)|120).unwrap();
+        w.splice(at..at,[(4<<16)|43,10,20,14]);
+        assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
+    }
     #[test]fn bounded_union_never_excludes_incoming_values(){
         let a=Bounds::exact(4).union(Bounds::exact(12));
         assert_eq!(a,Bounds{lo:4,hi:12,zeros:2});
