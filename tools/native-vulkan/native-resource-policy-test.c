@@ -32,8 +32,14 @@ int main(void){
             total++;
         }
     }
-    assert(opaque==75&&total==44*6*16&&accepted+negative==total);
+    assert(opaque==79&&total==44*6*16&&accepted+negative==total);
     assert(wh_native_resource_plan(3,2560,1440,1,1,17,1,0,0,0,0xc00005).usage==5);
+    for(unsigned fmt=24;fmt<=26;fmt+=2){
+        struct wh_native_resource_plan p=wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,0,0,0xc00005);
+        assert(p.profile==WH_RESOURCE_OPAQUE_ATTACHMENT&&p.usage==5&&p.texel_bytes==4&&p.clear_class==WH_CLEAR_FLOAT);
+        assert(!wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,258,0,0xc00005).profile);
+        assert(!wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,0,0,0x04c00005).profile);
+    }
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,1,0,258,0,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,2,17,1,0,0,0,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,4,0,0,0,0xc00005).profile);

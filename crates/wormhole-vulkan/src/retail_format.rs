@@ -130,6 +130,19 @@ mod tests {
         assert!(native_plane_usage(27,0,1,1).is_none());
         assert!(native_plane_usage(55,0,1,1).is_none());
     }
+    #[test] fn packed_native_color_usage_preserves_format_and_permissions(){
+        for (dxgi,format) in [(24,vk::Format::A2B10G10R10_UNORM_PACK32),(26,vk::Format::B10G11R11_UFLOAT_PACK32)]{
+            let info=info(dxgi).unwrap();
+            assert_eq!(info.typed.vk,format);assert_eq!(info.typed.bytes,4);
+            assert!(by_dxgi(dxgi).is_none()); // XG execution stays unqualified.
+            for flags in [0,1,4,5,9,13]{
+                let (usage,features)=native_plane_usage(dxgi,flags,2560,1440).unwrap();
+                assert_eq!(usage.contains(vk::ImageUsageFlags::STORAGE),flags&4!=0);
+                assert_eq!(features.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),flags&1!=0);
+            }
+            assert!(native_plane_usage(dxgi,0x00c00005,2560,1440).is_none());
+        }
+    }
     #[test] fn graphics_sampled_scalar_matches_typed_image(){
         assert_eq!(graphics_sampled_class(vk::Format::R32G32_UINT),Some(3));
         assert_eq!(graphics_sampled_class(vk::Format::R32G32_SINT),Some(2));

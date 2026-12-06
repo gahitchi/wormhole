@@ -1556,20 +1556,20 @@ static int float_attachment_guest_control(void *dev,void *queue){
     };
     D3D12_HEAP_PROPERTIES hp={.Type=D3D12_HEAP_TYPE_DEFAULT,.CreationNodeMask=1,.VisibleNodeMask=1};
     NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);
-    unsigned supported=0,unsupported=0,negative=0,exact=0,exact_rg=0,exact_uint=0;
+    unsigned supported=0,unsupported=0,negative=0,exact=0,exact_rg=0,exact_uint=0,packed10=0,packed11=0;
     for(unsigned usage=0;usage<2;usage++)for(unsigned f=0;f<sizeof(formats)/sizeof(formats[0]);f++){
         if(!formats[f])continue;
         D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=17,.Height=9,
             .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},
             .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
-        if(formats[f]==DXGI_FORMAT_R32_FLOAT||(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))){rd.Width=2560;rd.Height=1440;}
+        if(formats[f]==DXGI_FORMAT_R32_FLOAT||formats[f]==DXGI_FORMAT_R10G10B10A2_UNORM||formats[f]==DXGI_FORMAT_R11G11B10_FLOAT||(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))){rd.Width=2560;rd.Height=1440;}
         rd.Flags=(D3D12_RESOURCE_FLAGS)(1u|(usage?4u:0u));
         D3D12_RESOURCE_ALLOCATION_INFO plain={0},info={0},bad={0};
         CHECK(query(&plain,dev,1,1,&rd)==&plain);
         rd.Flags=(D3D12_RESOURCE_FLAGS)(0x00c00001u|(usage?4u:0u));
         CHECK(query(&info,dev,1,1,&rd)==&info);
         if(plain.SizeInBytes==UINT64_MAX){
-            CHECK(formats[f]!=DXGI_FORMAT_R32_FLOAT&&!(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))&&info.SizeInBytes==UINT64_MAX);
+            CHECK(formats[f]!=DXGI_FORMAT_R32_FLOAT&&formats[f]!=DXGI_FORMAT_R10G10B10A2_UNORM&&!(usage&&(formats[f]==DXGI_FORMAT_R32G32_FLOAT||formats[f]==DXGI_FORMAT_R32G32_UINT))&&info.SizeInBytes==UINT64_MAX);
             unsupported++;continue;
         }
         CHECK(info.SizeInBytes==plain.SizeInBytes&&info.Alignment==plain.Alignment&&info.Alignment==65536);
@@ -1582,7 +1582,12 @@ static int float_attachment_guest_control(void *dev,void *queue){
         void *image=NULL,*overlap=NULL;
         CHECK(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
         CHECK(FAILED(METHOD(dev,44,CreateAddressed)(dev,address,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&overlap))&&!overlap);negative++;
-        CHECK(!METHOD(image,2,Release)(image));CHECK(VirtualFree(base,0,MEM_RELEASE));
+        CHECK(!METHOD(image,2,Release)(image));
+        if(formats[f]==DXGI_FORMAT_R10G10B10A2_UNORM){
+            CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,address,&rd,usage?3:6,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+            CHECK(!METHOD(image,2,Release)(image));
+        }
+        CHECK(VirtualFree(base,0,MEM_RELEASE));
         CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
         D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_RTV,.NumDescriptors=1};
         void *heap=NULL;
@@ -1602,7 +1607,9 @@ static int float_attachment_guest_control(void *dev,void *queue){
         }
         CHECK(!METHOD(image,2,Release)(image));
         supported++;
-        if(formats[f]==DXGI_FORMAT_R32_FLOAT){
+        if(formats[f]==DXGI_FORMAT_R32_FLOAT||formats[f]==DXGI_FORMAT_R10G10B10A2_UNORM||formats[f]==DXGI_FORMAT_R11G11B10_FLOAT){
+            const int r32=formats[f]==DXGI_FORMAT_R32_FLOAT;
+            const int rgb10=formats[f]==DXGI_FORMAT_R10G10B10A2_UNORM;
             rd.Width=8;rd.Height=8;
             CHECK(METHOD(dev,27,CreateRes)(dev,&hp,0,&rd,D3D12_RESOURCE_STATE_RENDER_TARGET,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
             CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
@@ -1614,7 +1621,7 @@ static int float_attachment_guest_control(void *dev,void *queue){
             UINT ld[4]={D3D12_COMMAND_LIST_TYPE_DIRECT,0,1,0};
             CHECK(METHOD(dev,9,CreateAlloc)(dev,D3D12_COMMAND_LIST_TYPE_DIRECT,&IID_ID3D12CommandAllocator,&alloc)==S_OK);
             CHECK(METHOD(dev,73,CreateList)(dev,ld,alloc,NULL,&IID_ID3D12GraphicsCommandList,&list)==S_OK);
-            const FLOAT color[]={0.375f,0,0,1};METHOD(list,52,BarrierClearRtv)(list,handle,color,0,NULL);
+            const FLOAT color[]={r32?0.375f:0.0f,r32?0.0f:1.0f,0,1};METHOD(list,52,BarrierClearRtv)(list,handle,color,0,NULL);
             D3D12_RESOURCE_BARRIER barrier={.Type=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION};
             barrier.Transition.pResource=image;barrier.Transition.Subresource=UINT32_MAX;
             barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_RENDER_TARGET;barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -1627,14 +1634,18 @@ static int float_attachment_guest_control(void *dev,void *queue){
             void *mapped=NULL;D3D12_RANGE read={0,2048},written={0,0};
             CHECK(METHOD(buf,8,Map)(buf,0,&read,&mapped)==S_OK&&mapped);
             for(unsigned y=0;y<8;y++)for(unsigned x=0;x<8;x++){
-                FLOAT value;memcpy(&value,(unsigned char*)mapped+y*256+x*4,4);CHECK(value==0.375f);
+                uint32_t bits;memcpy(&bits,(unsigned char*)mapped+y*256+x*4,4);
+                if(r32){FLOAT value;memcpy(&value,&bits,4);CHECK(value==0.375f);}
+                else CHECK(bits==(rgb10?UINT32_C(0xc00ffc00):UINT32_C(0x001e0000)));
             }
             METHOD(buf,9,Unmap)(buf,0,&written);
             CHECK(!METHOD(list,2,Release)(list));CHECK(!METHOD(alloc,2,Release)(alloc));
-            CHECK(!METHOD(buf,2,Release)(buf));CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));exact++;
+            CHECK(!METHOD(buf,2,Release)(buf));CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));
+            if(r32)exact++;else if(rgb10)packed10++;else packed11++;
         }
     }
-    CHECK(exact==2&&exact_rg&&exact_uint&&supported+unsupported==76&&negative==supported*3);
+    CHECK(exact==2&&exact_rg&&exact_uint&&packed10==2&&packed11<=2&&supported+unsupported==80&&negative==supported*3);
+    printf("V07 GUEST PACKED_COLOR PASS rgb10a2=%u r11g11b10=%u full_size=1 slot133=2 pixels=%u\n",packed10,packed11,64*(packed10+packed11));
     printf("V07 GUEST OPAQUE_ATTACHMENT_MATRIX PASS supported=%u unsupported=%u negatives=%u exact_r32=2 exact_rg32=1 exact_rg32_uint=1 pixels=128\n",supported,unsupported,negative);
     return 0;
 }
