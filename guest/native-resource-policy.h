@@ -39,7 +39,7 @@ static inline struct wh_native_resource_plan wh_native_resource_plan(
     else if(modifier==0x00c00000u&&(usage==1u||usage==5u))p.profile=WH_RESOURCE_OPAQUE_ATTACHMENT;
     else return rejected;
     if(usage==8u||(format==67&&usage!=0)||
-       ((usage&4u)&&(format==29||format==67))||
+       ((usage&4u)&&(format==29||format==67||format==91))||
        ((usage&1u)&&p.clear_class==WH_CLEAR_NONE))return rejected;
     p.usage=usage;
     return p;

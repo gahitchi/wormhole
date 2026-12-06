@@ -2953,6 +2953,8 @@ impl Store{
         let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
         let flags=flags.unwrap_or(1|8);
         if dxgi==67&&flags!=0{return Err(Error::Invalid);}
+        // Do not let the legacy image fallback bypass typed sRGB usage policy.
+        if matches!(dxgi,29|91)&&flags&4!=0{return Err(Error::Invalid);}
         if dxgi==65&&(!self.maintenance5||dimension!=Plane||layers!=1||samples!=1||flags!=1){return Err(Error::Invalid);}
         let general_plane=if dimension==Plane&&layers==1&&samples==1{
             crate::retail_format::native_plane_usage(dxgi,flags,width,height)

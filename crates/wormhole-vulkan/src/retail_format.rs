@@ -40,7 +40,7 @@ pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
     // Native-only packed format: do not admit an unverified XG swizzle.
     let f=info(dxgi).filter(|f|f.general)?.typed;
     if width==0||height==0||flags&!13!=0||flags==8||(dxgi==67&&flags!=0){return None;}
-    if flags&4!=0&&f.vk==vk::Format::R8G8B8A8_SRGB{return None;}
+    if flags&4!=0&&matches!(f.vk,vk::Format::R8G8B8A8_SRGB|vk::Format::B8G8R8A8_SRGB){return None;}
     if flags&1!=0&&!float_color(dxgi)&&integer_color(dxgi).is_none(){return None;}
     let mut usage=vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST;
     let mut features=vk::FormatFeatureFlags::TRANSFER_SRC|vk::FormatFeatureFlags::TRANSFER_DST;
@@ -142,6 +142,30 @@ mod tests {
             }
             assert!(native_plane_usage(dxgi,0x00c00005,2560,1440).is_none());
         }
+    }
+    #[test] fn native_bgra_usage_preserves_format_and_permissions(){
+        for (dxgi,format) in [(87,vk::Format::B8G8R8A8_UNORM),(91,vk::Format::B8G8R8A8_SRGB)]{
+            let info=info(dxgi).unwrap();
+            assert!(info.general);
+            assert_eq!(info.typed.vk,format);
+            assert_eq!(info.typed.bytes,4);
+            // Do not admit console tiling or reinterpret a storage shader's
+            // declared RGBA8 format as BGRA8.
+            assert!(by_dxgi(dxgi).is_none());
+            assert_eq!(graphics_sampled_class(format),Some(1));
+            for (w,h) in [(17,9),(994,624),(2560,1440)]{
+                for flags in [0,1,4,5,9,13]{
+                    let got=native_plane_usage(dxgi,flags,w,h);
+                    if dxgi==91&&flags&4!=0{assert!(got.is_none());continue;}
+                    let (u,f)=got.unwrap();
+                    assert_eq!(u.contains(vk::ImageUsageFlags::STORAGE),flags&4!=0);
+                    assert_eq!(u.contains(vk::ImageUsageFlags::SAMPLED),flags&8==0);
+                    assert_eq!(f.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT),flags&1!=0);
+                }
+                assert!(native_plane_usage(dxgi,0x00c00005,w,h).is_none());
+            }
+        }
+        assert_eq!(graphics_storage_format(4,1),Some(vk::Format::R8G8B8A8_UNORM));
     }
     #[test] fn graphics_sampled_scalar_matches_typed_image(){
         assert_eq!(graphics_sampled_class(vk::Format::R32G32_UINT),Some(3));

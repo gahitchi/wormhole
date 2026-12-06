@@ -17,7 +17,7 @@ int main(void){
             struct wh_native_resource_plan p=wh_native_resource_plan(3,2560,1440,1,1,dxgi,1,0,0,0,flags);
             const int expected=registry[f].general&&!(low&2)&&low!=8&&
                 (h<2||(h==2&&(low==1||low==5)))&&
-                (dxgi!=67||low==0)&&(!(low&4)||dxgi!=29)&&
+                (dxgi!=67||low==0)&&(!(low&4)||(dxgi!=29&&dxgi!=91))&&
                 (!(low&1)||registry[f].clear||wh_integer_class(dxgi)!=WH_CLEAR_NONE);
             assert((p.profile!=0)==expected);
             if(expected){
@@ -32,7 +32,7 @@ int main(void){
             total++;
         }
     }
-    assert(opaque==79&&total==44*6*16&&accepted+negative==total);
+    assert(opaque==82&&total==44*6*16&&accepted+negative==total);
     assert(wh_native_resource_plan(3,2560,1440,1,1,17,1,0,0,0,0xc00005).usage==5);
     for(unsigned fmt=24;fmt<=26;fmt+=2){
         struct wh_native_resource_plan p=wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,0,0,0xc00005);
@@ -40,6 +40,17 @@ int main(void){
         assert(!wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,258,0,0xc00005).profile);
         assert(!wh_native_resource_plan(3,2560,1440,1,1,fmt,1,0,0,0,0x04c00005).profile);
     }
+    for(unsigned modifier=0;modifier<3;modifier++){
+        const unsigned high[]={0,0x00300000,0x00c00000};
+        for(unsigned low=1;low<=5;low+=4){
+            struct wh_native_resource_plan p=wh_native_resource_plan(3,994,624,1,1,87,1,0,0,0,high[modifier]|low);
+            assert(p.profile==modifier+1&&p.usage==low&&p.texel_bytes==4&&p.clear_class==WH_CLEAR_FLOAT);
+            struct wh_native_resource_plan srgb=wh_native_resource_plan(3,994,624,1,1,91,1,0,0,0,high[modifier]|low);
+            assert((srgb.profile!=0)==(low==1));
+        }
+    }
+    assert(!wh_native_resource_plan(3,994,624,1,1,87,1,0,258,0,0xc00005).profile);
+    assert(!wh_native_resource_plan(3,994,624,1,1,87,1,0,0,0,0x40c00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,1,0,258,0,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,2,17,1,0,0,0,0xc00005).profile);
     assert(!wh_native_resource_plan(3,2560,1440,1,1,17,4,0,0,0,0xc00005).profile);

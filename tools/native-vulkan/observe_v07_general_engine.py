@@ -236,8 +236,11 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
                 "integer attachment candidate not qualified")
         print("V07 GUEST INTEGER_ATTACHMENT HARDWARE PASS formats=2 addressed=2 pixels=128 negatives=4",flush=True)
         floating=re.search(r"^V07 GUEST OPAQUE_ATTACHMENT_MATRIX PASS supported=([0-9]+) unsupported=([0-9]+) negatives=([0-9]+) exact_r32=2 exact_rg32=1 exact_rg32_uint=1 pixels=128$", (control/"guest.log").read_text(errors="replace"),re.M)
-        require(floating and int(floating[1])+int(floating[2])==80 and int(floating[1])>=1 and int(floating[3])==3*int(floating[1]),"float attachment candidate not qualified")
+        require(floating and int(floating[1])+int(floating[2])==84 and int(floating[1])>=1 and int(floating[3])==3*int(floating[1]),"float attachment candidate not qualified")
         print(floating[0].replace("PASS","HARDWARE PASS"),flush=True)
+        bgra="V07 GUEST BGRA_ATTACHMENT PASS exact_bgra8=2 odd_extent=1 slot133=2 pixels=128"
+        require(bgra in (control/"guest.log").read_text(errors="replace").splitlines(),"BGRA attachment candidate not qualified")
+        print(bgra.replace("PASS","HARDWARE PASS"),flush=True)
         packed=re.search(r"^V07 GUEST PACKED_COLOR PASS rgb10a2=2 r11g11b10=([0-2]) full_size=1 slot133=2 pixels=([0-9]+)$",(control/"guest.log").read_text(errors="replace"),re.M)
         require(packed and int(packed[2])==64*(2+int(packed[1])),"packed color qualification missing")
         print(packed[0].replace("PASS","HARDWARE PASS"),flush=True)
