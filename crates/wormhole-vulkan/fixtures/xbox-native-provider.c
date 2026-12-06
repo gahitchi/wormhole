@@ -2523,9 +2523,9 @@ static HRESULT retail_address_buffer(Device *d,uint64_t address,const D3D12_RESO
     return retail_placement_result("mapped",address,bytes,end,S_OK);
 }
 static HRESULT WINAPI retail_place_layout(Device *d,uint64_t address,const D3D12_RESOURCE_DESC *desc,
-                                          D3D12_BARRIER_LAYOUT initial,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
+                                          uint32_t initial,const D3D12_CLEAR_VALUE *clear,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);
-    if(SUCCEEDED(hr))hr=(initial==D3D12_BARRIER_LAYOUT_UNDEFINED||initial==D3D12_BARRIER_LAYOUT_COMMON)
+    if(SUCCEEDED(hr))hr=(initial==UINT32_MAX||initial==0u)
         ?retail_address_buffer(d,address,desc,D3D12_RESOURCE_STATE_COMMON,clear,iid,out):E_NOTIMPL;
     retail_resource_trace(133,desc,initial,hr);return hr;
 }
@@ -2550,7 +2550,7 @@ static HRESULT WINAPI retail_committed(Device *d,const D3D12_HEAP_PROPERTIES *he
 /* Device11 slot 127 adds an enhanced-barrier layout and format list to
  * committed creation. Translate only layouts represented by the native path. */
 static HRESULT WINAPI retail_committed_layout(Device *d,const D3D12_HEAP_PROPERTIES *heap,D3D12_HEAP_FLAGS flags,
-    const D3D12_RESOURCE_DESC *desc,D3D12_BARRIER_LAYOUT initial,const D3D12_CLEAR_VALUE *clear,
+    const D3D12_RESOURCE_DESC *desc,uint32_t initial,const D3D12_CLEAR_VALUE *clear,
     void *session,UINT count,const DXGI_FORMAT *formats,const GUID *iid,void **out){
     HRESULT hr=check_output(iid,&IID_ID3D12Resource,out);
     if(FAILED(hr))return hr;
@@ -2559,12 +2559,12 @@ static HRESULT WINAPI retail_committed_layout(Device *d,const D3D12_HEAP_PROPERT
     else {
         D3D12_RESOURCE_STATES state;
         switch(initial){
-        case D3D12_BARRIER_LAYOUT_UNDEFINED:case D3D12_BARRIER_LAYOUT_COMMON:state=D3D12_RESOURCE_STATE_COMMON;break;
-        case D3D12_BARRIER_LAYOUT_RENDER_TARGET:state=D3D12_RESOURCE_STATE_RENDER_TARGET;break;
-        case D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;
-        case D3D12_BARRIER_LAYOUT_COPY_SOURCE:state=D3D12_RESOURCE_STATE_COPY_SOURCE;break;
-        case D3D12_BARRIER_LAYOUT_COPY_DEST:state=D3D12_RESOURCE_STATE_COPY_DEST;break;
-        case D3D12_BARRIER_LAYOUT_GENERIC_READ:state=D3D12_RESOURCE_STATE_GENERIC_READ;break;
+        case UINT32_MAX:case 0u:state=D3D12_RESOURCE_STATE_COMMON;break;
+        case 2u:state=D3D12_RESOURCE_STATE_RENDER_TARGET;break;
+        case 3u:state=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;break;
+        case 7u:state=D3D12_RESOURCE_STATE_COPY_SOURCE;break;
+        case 8u:state=D3D12_RESOURCE_STATE_COPY_DEST;break;
+        case 1u:state=D3D12_RESOURCE_STATE_GENERIC_READ;break;
         default:hr=E_NOTIMPL;state=D3D12_RESOURCE_STATE_COMMON;break;
         }
         if(SUCCEEDED(hr))hr=create_resource(d,heap,flags,desc,state,clear,iid,out);
