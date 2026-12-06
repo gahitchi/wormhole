@@ -246,3 +246,19 @@ The physical control chains mapping and upload/readback without an intermediate
 wait, verifies a disjoint coherent CPU write remains independent, validates
 rejection of partially invalid batches, checks byte-exact results and staging
 retirement. Snapshot restoration and guest RPC wiring remain separate work.
+
+## Batched content-preserving restoration
+
+The pooled profile now consolidates missing data in a protected descriptor read
+set. It deduplicates ordinary tiles and opaque groups, restores every previously
+initialized tail subresource, packs up to 16 MiB of private staging, and queues
+one binding batch followed by one upload batch. Snapshots remain owned until
+upload submission; staging remains charged through its exact timeline ticket.
+Read-set preparation falls back to the existing reserved-scratch implementation
+on recoverable capacity rejection. A failure after successful bind submission
+poisons the session rather than exposing partial restored contents. The existing
+sampled-view callbacks remain synchronous; this is not yet a guest RPC.
+
+```sh
+WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_restore_batches_vulkan -- --ignored --nocapture
+```
