@@ -61,6 +61,33 @@ def inventory(root, paths):
         require(regular(path),"missing regular provider: "+str(path))
         result[name]=sha(path)
     return result
+def resource_inventory(package):
+    """Check archive presence and readability, not authenticity or completeness."""
+    count=0
+    size=0
+    empty=[]
+    for base,dirs,files in os.walk(package,followlinks=False,
+                                   onerror=lambda exc: (_ for _ in ()).throw(exc)):
+        dirs.sort()
+        for name in sorted(files):
+            if Path(name).suffix.lower()!=".rpf":
+                continue
+            path=Path(base)/name
+            relative=str(path.relative_to(package))
+            require(regular(path),"non-regular resource archive: "+relative)
+            length=path.stat().st_size
+            count+=1
+            size+=length
+            if length==0:
+                empty.append(relative)
+                continue
+            with path.open("rb") as stream:
+                require(bool(stream.read(1)),"unreadable resource archive: "+relative)
+    require(count>0,"no resource archives found")
+    require(not empty,f"empty resource archives ({len(empty)}/{count}): "+", ".join(empty[:12]))
+    return dict(archive_count=count,archive_bytes=size,empty_archives=0,
+                completeness_verified=False)
+
 def matching(source, package):
     return inventory(source/"build",PROVIDERS)==inventory(package,{n:n for n in PROVIDERS})
 # Bound filesystem discovery without assuming a particular integration layout.
@@ -122,6 +149,7 @@ def locate(root, original, source=None, package=None, diagnostics=None):
         counts["package_candidates"]+=1
         try:
             require(regular(p/EXE),"game executable missing")
+            resource_inventory(p)
             pkgs.append((p,inventory(p,{n:n for n in PROVIDERS})))
             counts["package_qualified"]+=1
         except (OSError,ValueError) as exc:
@@ -153,6 +181,7 @@ def recovery_inputs(source, package, original, expected_revision):
             "source revision differs from requested revision")
     inventory(source/"build",PROVIDERS)
     require(regular(package/EXE),"staged executable missing")
+    resource_inventory(package)
     inventory(package,{n:n for n in PROVIDERS})
     return source,package,revision
 
@@ -290,6 +319,8 @@ def main():
         selected=pinned or pairs
         require(len(selected)==1,"multiple matched pairs; select --source and --package from the inventory")
         source,package,revision=selected[0]
+    resources=resource_inventory(package)
+    print("REFERENCE_RESOURCE_PREFLIGHT",json.dumps(resources),flush=True)
     require(sha(package/EXE)==a.expected_exe_sha256,"game executable hash differs from requested build")
     proton=get("proton") or home/".local/share/Steam/compatibilitytools.d/GE-Proton11-14-x86_64"
     prefix=get("prefix") or (package.parent/"prefix" if (package.parent/"prefix").is_dir()
@@ -315,6 +346,7 @@ def main():
         providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
         source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),
         recovery=a.recover,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False,
+        resource_preflight=resources,
         launcher_capabilities=sorted(capabilities),
         launcher_provider_guard="--require-current-provider" in capabilities,
         wrapper_provider_inventory_verified=False)
@@ -328,6 +360,7 @@ def main():
             if a.recover:
                 report["recovered_providers"]=recover_providers(source,stage)
                 print("REFERENCE_RECOVERED",json.dumps(report["recovered_providers"]),flush=True)
+            require(resource_inventory(stage)==resources,"resource inventory changed before launch")
             require(matching(source,stage),"provider inventory changed before launch")
             report["stage"]=str(stage)
             report["wrapper_provider_inventory_verified"]=True

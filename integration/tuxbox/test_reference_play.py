@@ -15,6 +15,7 @@ class ReferencePlay(unittest.TestCase):
                 p=source/"build"/rel;p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(name.encode())
                 package.mkdir(exist_ok=True);(package/name).write_bytes(name.encode())
             (source/"tuxbox.py").touch();(package/r.EXE).touch()
+            (package/"fixture.rpf").write_bytes(b"fixture")
             self.assertTrue(r.matching(source,package))
             with patch.object(r,"source_revision",return_value=r.PIN):
                 self.assertEqual(r.locate(root,original,source,package),[(source,package,r.PIN)])
@@ -47,6 +48,7 @@ class ReferencePlay(unittest.TestCase):
                 (package/name).write_bytes(name.encode())
             (source/"tuxbox.py").touch()
             (package/r.EXE).touch()
+            (package/"fixture.rpf").write_bytes(b"fixture")
             original.mkdir()
             (original/r.EXE).touch()
             def git(*args):
@@ -69,6 +71,22 @@ class ReferencePlay(unittest.TestCase):
             self.assertEqual(diagnostics["provider_mismatches"],[dict(source=str(source),
                 package=str(package),revision=revision,differing_providers=["d3d12_xs.dll"])])
             self.assertEqual(r.locate(root,original,source,original),[])
+    def test_resource_preflight_rejects_placeholder_packages(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            with self.assertRaisesRegex(ValueError,"no resource archives"):
+                r.resource_inventory(root)
+            (root/"appdata.rpf").touch()
+            (root/"pack").mkdir()
+            (root/"pack/world.RPF").write_bytes(b"fixture")
+            with self.assertRaisesRegex(ValueError,"empty resource archives"):
+                r.resource_inventory(root)
+            (root/"appdata.rpf").write_bytes(b"fixture")
+            self.assertEqual(r.resource_inventory(root),dict(archive_count=2,
+                archive_bytes=14,empty_archives=0,completeness_verified=False))
+            (root/"linked.rpf").symlink_to(root/"appdata.rpf")
+            with self.assertRaisesRegex(ValueError,"non-regular resource archive"):
+                r.resource_inventory(root)
     def test_bounded_discovery(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
