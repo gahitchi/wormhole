@@ -66,6 +66,29 @@ def run(host, disabled, device):
                         third=struct.unpack("<Q",control(sock,3,bind(0,0)+bind(1,0),size=8))[0]
                         assert third==second+1
                         rpc(sock,33,struct.pack("<Q",third))
+                        # Independent explicit heap ownership through the
+                        # actual RPC; mapped memory must not be reallocated.
+                        heap=struct.unpack("<Q",control(sock,6,struct.pack("<QQ",image,4*block),size=8))[0]
+                        other=struct.unpack("<Q",control(sock,1,desc,size=8))[0]
+                        def explicit(resource, h, offset, x=0):
+                            return struct.pack("<3Q4I",resource,h,offset,0,0,x,0)
+                        control(sock,8,explicit(image,heap,0)+explicit(other,heap,0),expected=-1)
+                        control(sock,8,explicit(image,heap,1),expected=-1)
+                        mapped=struct.unpack("<Q",control(sock,8,explicit(image,heap,0)+
+                            explicit(other,heap,block),size=8))[0]
+                        assert mapped==third+1
+                        control(sock,7,struct.pack("<Q",heap),expected=-1)
+                        control(sock,3,bind(0,0),expected=-1)
+                        assert struct.unpack("<Q",control(sock,8,explicit(image,heap,0),size=8))[0]==mapped
+                        upload=struct.unpack("<Q",control(sock,4,transfer(0,0,1)+transfer(0,2*block,0),size=8))[0]
+                        assert upload==mapped+1
+                        assert rpc(sock,12,struct.pack("<QQI",staging,2*block,block),size=block)==a
+                        control(sock,8,explicit(other,heap,0),expected=-1)
+                        control(sock,8,explicit(image,0,0),size=8)
+                        control(sock,8,explicit(other,heap,0),size=8)
+                        control(sock,5,struct.pack("<Q",other))
+                        control(sock,7,struct.pack("<Q",heap))
+                        control(sock,7,struct.pack("<Q",heap),expected=-1)
                         control(sock,5,struct.pack("<Q",image))
                         control(sock,2,struct.pack("<Q",image),expected=-1)
                         rpc(sock,15,struct.pack("<Q",staging))
@@ -79,7 +102,7 @@ def run(host, disabled, device):
                 if proc.poll() is None:
                     proc.kill();proc.wait()
         print("CORE SPARSE_IMAGE_RPC_DISABLED PASS" if disabled else
-              "CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1")
+              "CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1")
 
 def main():
     parser=argparse.ArgumentParser()

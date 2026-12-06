@@ -67,6 +67,8 @@ jobs:
       - name: Hardware runner syntax
         run: |
           bash -n tools/native-vulkan/general-engine-hardware.sh
+          bash -n tools/native-vulkan/sparse-hardware.sh
+          python3 -m py_compile tools/native-vulkan/qualify_sparse_image_rpc.py
           cc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/rpc-timeout-test.c -o /tmp/wh-rpc-timeout-test
           /tmp/wh-rpc-timeout-test
           python3 -m py_compile tools/native-vulkan/replay_title_pipelines.py tools/native-vulkan/qualify_title_shader_corpus.py tools/native-vulkan/observe_v07.py tools/native-vulkan/observe_v07_general_engine.py

@@ -305,3 +305,14 @@ Physical test:
 ```sh
 WORMHOLE_NATIVE_SPARSE_IMAGES=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_sparse_explicit_heaps_vulkan -- --ignored --nocapture
 ```
+
+## Consolidated hardware qualification
+
+Run `bash tools/native-vulkan/sparse-hardware.sh 10de:28e1` from a clean
+checkout. It uses a single Cargo target directory, verifies both shader fixtures,
+runs the dedicated baseline and pooled physical controls separately, exercises
+the explicit-heap RPC, and records the exact commit, GPU and hashed evidence.
+The script never launches a title or accesses private game assets. A failed
+case stops the run and preserves its logs. Set CARGO_TARGET_DIR to an existing
+build location to reuse compiled dependencies; the receipt itself stays in a
+fresh directory. Hosted CI validates script syntax and disabled RPC only.
