@@ -181,14 +181,29 @@ fn runtime_graphics_response(data:&[u8],parts:[&[u8];3])->Result<Package,String>
 /// graphics request, stdout is one WHPSO1 or WHPSO2 package. No guest-controlled path,
 /// shell interpolation, unbounded stdout or implicit shader substitutions.
 pub(crate) fn compile_runtime_graphics(data:&[u8])->Result<Option<Package>,String>{
-    let Some(script)=std::env::var_os("WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT")else{return Ok(None);};
+    compile_runtime_graphics_impl(data,false)
+}
+/// Separate trusted route for split candidates. The ordinary pipeline
+/// constructor never receives a split package as an executable substitute.
+pub(crate) fn compile_runtime_split_graphics(parts:[&[u8];3])->Result<Option<Package>,String>{
+    let mut data=Vec::new();
+    for p in &parts{
+        if p.is_empty()||p.len()>MAX_BLOB{return Err("split request extent".into());}
+        data.extend((p.len() as u32).to_le_bytes());
+    }
+    for p in parts{data.extend_from_slice(p);}
+    compile_runtime_graphics_impl(&data,true)
+}
+fn compile_runtime_graphics_impl(data:&[u8],split:bool)->Result<Option<Package>,String>{
+    let key=if split{"WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT"}else{"WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT"};
+    let Some(script)=std::env::var_os(key)else{return Ok(None);};
     let parts=request(data)?;
     // Runtime compilation is opt-in. The configured script is a trusted host
     // component, not a guest-provided executable or a pretranslated fallback.
     let script=std::path::PathBuf::from(script);
     if !script.is_absolute()||!script.is_file(){return Err("graphics compiler path must be absolute and available".into());}
     let _permit=crate::compiler_scheduler::acquire()?;
-    let output=invoke_graphics_compiler(&script,data)?;
+    let output=invoke_graphics_compiler(&script,data,split)?;
     let package=runtime_graphics_response(&output,parts)?;
     crate::stage_interface::link_raster_program(&package.vs,&package.ps)?;
     validate_runtime_graphics_spirv(&package.vs)?;
@@ -215,9 +230,10 @@ pub(crate) fn validate_runtime_graphics_spirv(words:&[u32])->Result<(),String>{
     if result.is_err(){drop(child.stdin.take());let _=child.wait();}
     result
 }
-fn invoke_graphics_compiler(script:&Path,data:&[u8])->Result<Vec<u8>,String>{
+fn invoke_graphics_compiler(script:&Path,data:&[u8],split:bool)->Result<Vec<u8>,String>{
     let mut command=std::process::Command::new("timeout");
     command.args(["--kill-after=5s","180s","python3","-I","-B"]).arg(script);
+    if split{command.arg("--split");}
     crate::compiler_scheduler::bounded_process(command,data,MAX_PACKAGE)
 }
 // Single local retail pair. The launcher pins all five byte sequences;

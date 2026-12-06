@@ -125,7 +125,27 @@ def self_test():
             assert actual["WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE"]==str(int(raw))
             assert Path(actual["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]).is_dir()
             assert Path(actual["WORMHOLE_NATIVE_PIPELINE_CAPTURE_DIR"]).is_absolute()
+            assert actual["WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION"]=="0"
             assert env["WORMHOLE_NATIVE_INPUT_ASSEMBLY"]=="0"
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp);received=[]
+        env={"WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE":"0"}
+        jit={"WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT":"/private/compile.py",
+             "WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT":"/private/compile.py",
+             "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE":"/private/compiler"}
+        ns=dict(old=SimpleNamespace(sup=SimpleNamespace(run_peer=lambda *a:received.append(a[4]))),
+            host=None,guest=None,bundle=None,execution=root/"execution",env=env,
+            wine=None,server=None,Path=Path)
+        exec(compile(capture_environment(source,True,jit_env=jit,execute_logical_raw=True),"<control>","exec"),ns)
+        ns["launch"]()
+        assert all(received[0][key]==value for key,value in jit.items())
+        assert received[0]["WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION"]=="1"
+        assert received[0]["WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE"]=="1"
+        assert env=={"WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE":"0"}
+        for kw in (dict(jit_env={"UNREVIEWED":"1"}),dict(execute_logical_raw=True)):
+            try: capture_environment(source,**kw)
+            except RuntimeError: pass
+            else: raise AssertionError("unapproved runtime route")
     print("V07 RAW_FIRST_DRAW_RECEIPT PASS complete=1 duplicate_reject=1 failed_capture=1 opt_in=1 feature_mask=50")
 
 if __name__=="__main__":

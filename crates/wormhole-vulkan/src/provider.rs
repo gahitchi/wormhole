@@ -353,7 +353,8 @@ pub fn graphics_raw_live_draw(id:u64,data:&[u8],out:&mut u32)->i32{
     status(||{
         if !graphics_record_mode(|k|std::env::var(k).ok())||
             std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").as_deref()!=Ok("1")||
-            std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY").is_none(){return Err(UNSUPPORTED);}
+            (std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY").is_none()&&
+             std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT").is_none()){return Err(UNSUPPORTED);}
         let r=raw_draw_request(data)?;
         let execute=std::env::var("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION").as_deref()==Ok("1");
         let done=buffer_call(id,|s|s.live_raw_graphics(r.profile,r.specialization,r.resource,r.sampler,r.initialized,r.words,

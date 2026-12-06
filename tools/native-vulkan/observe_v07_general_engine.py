@@ -68,7 +68,8 @@ def replace_host(source, replacement):
     raw = source.encode("utf-8")
     return (raw[:start] + replacement.encode("utf-8") + raw[end:]).decode("utf-8")
 
-def capture_environment(source, raw_first_draw=False, graphics_library=None, split_library=None):
+def capture_environment(source, raw_first_draw=False, graphics_library=None, split_library=None,
+                        jit_env=None, execute_logical_raw=False):
     """Wrap the actual supervisor environment argument, not its producer.
     Historical observers build that environment in several different ways."""
     tree=ast.parse(source)
@@ -81,6 +82,12 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
     execution=ast.get_source_segment(source,call.args[3])
     original=ast.get_source_segment(source,env)
     require(execution and original,"cannot identify observer execution directory or environment")
+    jit_env=dict(jit_env or {})
+    require(set(jit_env)<={
+        "WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT","WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT",
+        "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE","WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",
+        "WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT"},"unknown graphics JIT environment key")
+    require(not execute_logical_raw or raw_first_draw,"logical raw execution requires raw observation")
     replacement=('(lambda wh_env, wh_dir, wh_guest: ('
                  'wh_dir.mkdir(mode=0o700,exist_ok=False),'
                  'wh_guest.mkdir(mode=0o700,exist_ok=False),'
@@ -92,8 +99,10 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
                  + (f'WORMHOLE_NATIVE_RETAIL_PSO_LIBRARY={str(graphics_library)!r},'
                     'WORMHOLE_NATIVE_RETAIL_PSO_PREFER_LIBRARY="1",' if graphics_library is not None else "")
                  + (f'WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY={str(split_library/"split-library")!r},'
-                    'WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE="1",'
-                    'WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION="0",' if split_library is not None else "")
+                    'WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE="1",' if split_library is not None else "")
+                 + ('WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE="1",' if split_library is None and "WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT" in jit_env else "")
+                 + f'WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION="{int(execute_logical_raw)}",'
+                 + "".join(f'{key}={value!r},' for key,value in sorted(jit_env.items()))
                  + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).resolve().parent/"private-pipeline-captures",'
                  f'Path({execution}).resolve().parent/"private-guest-pipeline-captures")')
@@ -301,7 +310,19 @@ def main():
     parser.add_argument("--split-graphics-library",type=Path,help="private physically qualified split preparation library")
     parser.add_argument("--raw-first-draw",action="store_true",
         help="observe first original bindless draw, retire captures and stop without rendering")
+    parser.add_argument("--graphics-jit-source",type=Path,help="local pinned Leonida checkout for ordinary cache misses")
+    parser.add_argument("--graphics-jit-xdat-helper",type=Path)
+    parser.add_argument("--graphics-jit-xdat-receipt",type=Path)
+    parser.add_argument("--raw-graphics-jit",action="store_true",help="also compile exact split candidates on a raw draw cache miss")
+    parser.add_argument("--execute-logical-raw",action="store_true",help="attempt only the host's checked logical-constant subset; never bypass physical access gates")
     a=parser.parse_args()
+    require(not a.raw_graphics_jit or (a.raw_first_draw and a.graphics_jit_source),"split JIT requires raw observation and local source")
+    require(not a.execute_logical_raw or (a.raw_first_draw and (a.split_graphics_library or a.raw_graphics_jit)),
+            "logical raw execution requires a split source and raw observation")
+    require(not a.graphics_jit_source or (a.capture_pipelines and a.authorize_initialization and a.integer_candidate),
+            "graphics JIT requires captured title observation and fresh candidate controls")
+    require(bool(a.graphics_jit_xdat_helper)==bool(a.graphics_jit_xdat_receipt),"XDAT helper and receipt must be paired")
+    require(a.graphics_jit_source or not a.graphics_jit_xdat_helper,"XDAT helper requires graphics JIT source")
     require(not a.raw_first_draw or (a.capture_pipelines and a.authorize_initialization and
         a.core_hardware and a.integer_candidate and a.depth_candidate_revision),
         "raw first draw requires fresh matching candidate hardware controls and private capture")
@@ -426,10 +447,27 @@ def main():
         for name,sha in evidence.items():verified(Path(name),sha)
         print("CORE CANDIDATE_PROVIDER sha256="+evidence[str(provider)],flush=True)
     guest_microtile_control(guest_checkout,out,cfg0,observer,host,provider,evidence,bool(a.depth_candidate_revision),a.integer_candidate)
+    jit_env={}
+    if a.graphics_jit_source:
+        source_dir=a.graphics_jit_source.resolve(strict=True)
+        require(source_dir.is_dir(),"graphics compiler source is not a directory")
+        bridge=guest_checkout/"tools/native-vulkan/compile_runtime_graphics.py"
+        require(bridge.is_file() and not bridge.is_symlink(),"graphics compiler bridge unavailable")
+        evidence[str(bridge)]=digest(bridge)
+        jit_env.update(WORMHOLE_NATIVE_GRAPHICS_JIT_SCRIPT=str(bridge),
+                       WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE=str(source_dir))
+        if a.raw_graphics_jit:jit_env["WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT"]=str(bridge)
+        if a.graphics_jit_xdat_helper:
+            for name,path in (("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",a.graphics_jit_xdat_helper),
+                              ("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT",a.graphics_jit_xdat_receipt)):
+                path=path.resolve(strict=True)
+                evidence[str(path)]=digest(path)
+                jit_env[name]=str(path)
     receipt=out/"general-engine-integration.json"
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
         revision=revision,host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
-        raw_first_draw=a.raw_first_draw,prior_provider_sha256=previous_data["provider_sha256"],
+        raw_first_draw=a.raw_first_draw,graphics_jit=bool(jit_env),raw_graphics_jit=a.raw_graphics_jit,
+        logical_raw_execution=a.execute_logical_raw,prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
     receipt_sha=digest(receipt)
@@ -461,7 +499,8 @@ def main():
     script=source.replace(anchor,addition+"\n"+anchor,1)
     script=replace_host(script,f"verified(Path({str(host)!r}),{evidence[str(host)]!r})")
     if a.capture_pipelines:
-        script=capture_environment(script,a.raw_first_draw,a.graphics_library,a.split_graphics_library)
+        script=capture_environment(script,a.raw_first_draw,a.graphics_library,a.split_graphics_library,
+                                   jit_env,a.execute_logical_raw)
     target=write_observer_instance(observer,script)
     argv[3]=str(target)
     argv+=["--timeout",str(a.timeout)]

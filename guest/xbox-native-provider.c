@@ -4690,7 +4690,7 @@ static void execute_raw_graphics_observation(ImageOp *op){
     HRESULT sampler_hr=wh_guest_graphics_sampler_capture(d,s->table_heaps[1],&samplers);
     int resource_ok=SUCCEEDED(resource_hr),sampler_ok=SUCCEEDED(sampler_hr);
     UINT executed=0;HRESULT prepare_hr=E_NOTIMPL;
-    if(getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY"))
+    if(getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY")||getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT"))
         prepare_hr=submit_raw_graphics(op,resource_ok?resources.table:0,sampler_ok?samplers.table:0,&executed);
     if(resource_ok&&FAILED(wh_guest_graphics_retire(&resources)))fatal("raw resource observation retirement failed");
     if(sampler_ok&&FAILED(wh_guest_graphics_retire(&samplers)))fatal("raw sampler observation retirement failed");

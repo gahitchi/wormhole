@@ -59,13 +59,13 @@ def exact_modules(vs, ps, manifest):
         result.append(module)
     return tuple(result)
 
-def ordinary_package(parts, modules):
+def graphics_package(parts, modules, *, split=False):
     root, vs, ps = parts
     vm, fm = modules
     vi, fi = stage_info(vm), stage_info(fm)
     require(vi["model"] == 0 and fi["model"] == 4, "graphics stage mismatch")
-    require(not vi["push"] and not fi["push"],
-            "split argument ABI required; ordinary JIT cannot execute this pair")
+    require(bool(vi["push"] or fi["push"]) == split,
+            "compiled argument ABI does not match the requested route")
     try:
         wire = semantic_map(vs, vm)
     except RuntimeError:
@@ -73,7 +73,7 @@ def ordinary_package(parts, modules):
         wire = semantic_map(vs, vm, pinned_register_contract=True)
     return pack_semantic((root, vs, ps, vm, fm), wire)
 
-def compile_exact(parts):
+def compile_exact(parts, *, split=False):
     source = configured_path("WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE", directory=True)
     helper = configured_path("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER", required=False)
     receipt = configured_path("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT", required=False)
@@ -97,7 +97,7 @@ def compile_exact(parts):
                                 timeout=150, check=False).returncode
         require(status == 0, "exact local graphics translation did not qualify both stages")
         modules = exact_modules(parts[1], parts[2], out / "candidates" / "manifest.json")
-        return ordinary_package(parts, modules)
+        return graphics_package(parts, modules, split=split)
 
 def self_test():
     from unittest.mock import patch
@@ -116,16 +116,26 @@ def self_test():
     modules = (b"module-vs", b"module-ps")
     with patch(__name__+".stage_info", side_effect=[{"model":0,"push":False},{"model":4,"push":False}]), \
          patch(__name__+".semantic_map", return_value=struct.pack("<I",0)):
-        assert unpack_package(ordinary_package(parts, modules))[:5] == [*parts, *modules]
+        assert unpack_package(graphics_package(parts, modules))[:5] == [*parts, *modules]
     for reports in ([{"model":0,"push":True},{"model":4,"push":False}],
                     [{"model":0,"push":False},{"model":0,"push":False}]):
         with patch(__name__+".stage_info", side_effect=reports):
             try:
-                ordinary_package(parts, modules)
+                graphics_package(parts, modules)
             except RuntimeError:
                 pass
             else:
                 raise AssertionError("incompatible ABI or stage accepted")
+    with patch(__name__+".stage_info", side_effect=[{"model":0,"push":True},{"model":4,"push":False}]), \
+         patch(__name__+".semantic_map", return_value=struct.pack("<I",0)):
+        assert unpack_package(graphics_package(parts, modules, split=True))[:5] == [*parts, *modules]
+    with patch(__name__+".stage_info", side_effect=[{"model":0,"push":False},{"model":4,"push":False}]):
+        try:
+            graphics_package(parts, modules, split=True)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("ordinary pair admitted to split route")
     key = ("vs", sha(parts[1]))
     with patch(__name__+".manifest_candidates", return_value=[(key, {"pinned_register_contract":False})]), \
          patch(__name__+".choose", return_value=(None,"missing_matching_candidate")) as selection:
@@ -141,10 +151,10 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         self_test()
         return 0
-    require(len(sys.argv)==1, "unexpected compiler arguments")
+    require(sys.argv[1:] in ([], ["--split"]), "unexpected compiler arguments")
     os.umask(0o077)
     parts = request(sys.stdin.buffer.read(MAX_REQUEST+1))
-    package = compile_exact(parts)
+    package = compile_exact(parts, split=sys.argv[1:] == ["--split"])
     require(0 < len(package) <= 32 + 6*MAX, "graphics compiler output extent")
     sys.stdout.buffer.write(package)
     sys.stdout.buffer.flush()
