@@ -2919,7 +2919,7 @@ impl Store{
             || !matches!(flags,Some(0|4)) || crate::retail_format::by_dxgi(dxgi).is_none()
             || (matches!(dxgi,29|67) && flags==Some(4))) { return Err(Error::Invalid); }
         let mip_plane=dimension.is_mip_plane();
-        if mip_plane&&(samples!=1||mips<2||mips>32-width.max(height).leading_zeros()||
+        if mip_plane&&(samples!=1||mips==0||mips>32-width.max(height).leading_zeros()||
             depth==0||depth>64||!matches!(flags,Some(0|4))||
             crate::retail_format::xg_format(dxgi).is_none()||
             (flags==Some(4)&&!crate::retail_format::xg_storage(dxgi))){return Err(Error::Invalid);}
@@ -3244,8 +3244,8 @@ impl Store{
         self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},
             desc.format,Some(desc.flags&4),place,false,1,0)
     }
-    // Native-owned multi-mip image: validate the actual guest backing geometry,
-    // but do not claim aliasing to an externally addressed allocation.
+    // Native-owned typed XG plane, including a single mip: validate the
+    // actual guest backing geometry without claiming coherent CPU aliasing.
     pub(crate) fn typed_xg_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
         desc.requirements().map_err(|_|Error::Invalid)?;
         let id=self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},desc.format,Some(desc.flags&4),place,false,1,0)?;

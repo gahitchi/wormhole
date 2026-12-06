@@ -454,6 +454,36 @@ mod tests{
         assert!(cases>100);
         println!("P0 XG_RESERVATION_MATRIX PASS cases={cases}");
     }
+    #[test]fn single_mip_projection_matrix(){
+        let mut cases=0;
+        for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg){
+            for flags in [0x00300000,0x00300004]{
+                if flags&4!=0&&!f.xg_storage{continue;}
+                let desc=TypedLayout{width:160,height:90,layers:2,mips:1,format:f.typed.dxgi,layout:258,flags,alignment:0};
+                let p=desc.plane().unwrap();let (bytes,alignment)=desc.requirements().unwrap();
+                assert_eq!(alignment,256);
+                if f.typed.dxgi==16{assert_eq!(bytes,2*117760);}
+                let mut expected=vec![0xa7;bytes as usize];let mut actual=expected.clone();
+                for layer in 0..desc.layers{
+                    let (off,plan)=desc.projected_plan(0,layer).unwrap();
+                    let n=f.typed.bytes as usize;
+                    let data:Vec<u8>=(0..plan.linear_bytes).map(|i|((i*13+layer*7)%127) as u8).collect();
+                    for y in 0..desc.height{for x in 0..desc.width{
+                        let at=p.element_offset_in_slice(layer,0,u64::from(x),y).unwrap() as usize;
+                        let pos=(y*desc.width+x) as usize*n;
+                        expected[at..at+n].copy_from_slice(&data[pos..pos+n]);
+                    }}
+                    let span=&mut actual[off as usize..off as usize+plan.source_bytes as usize];
+                    plan.retile(&data,span).unwrap();
+                    let mut read=vec![0;data.len()];plan.copy(span,&mut read).unwrap();assert_eq!(read,data);
+                }
+                assert_eq!(actual,expected);
+                assert!(desc.projected_plan(1,0).is_err());
+                assert!(desc.projected_plan(0,2).is_err());cases+=1;
+            }
+        }
+        assert!(cases>60);
+    }
     #[test]fn general_typed_layout_roundtrip_matrix(){
         for f in crate::retail_format::ALL_FORMATS.into_iter().filter(|f|f.xg).map(|f|f.typed) {
             for layout in [256,257,258,261]{
