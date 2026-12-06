@@ -1937,7 +1937,14 @@ static void wh_capture_raster(const Root *r,const D3D12_GRAPHICS_PIPELINE_STATE_
     if(n<3||n>=sizeof(base)||base[1]!=':'||(base[2]!='\\'&&base[2]!='/'))return;
     DWORD attr=GetFileAttributesA(base);if(attr==INVALID_FILE_ATTRIBUTES||!(attr&FILE_ATTRIBUTE_DIRECTORY)||(attr&FILE_ATTRIBUTE_REPARSE_POINT))return;
     if(!r->len||r->len>1048576||!p->VS.BytecodeLength||p->VS.BytecodeLength>1048576||!p->PS.BytecodeLength||p->PS.BytecodeLength>1048576)return;
-    static volatile LONG sequence;LONG seq=InterlockedIncrement(&sequence);if(seq<1||seq>128)return;
+    // Reserve a separate bounded capture budget for the previously
+    // rejected named-input / inactive-depth family.
+    static volatile LONG sequence,inactive_depth_sequence;
+    const int inactive_depth=p->InputLayout.NumElements&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN&&
+        !p->DepthStencilState.DepthEnable&&!p->DepthStencilState.StencilEnable;
+    LONG seq=InterlockedIncrement(inactive_depth?&inactive_depth_sequence:&sequence);
+    if(seq<1||seq>128)return;
+    if(inactive_depth)seq+=128;
     int len=snprintf(dir,sizeof(dir),"%s\\pso-%lu-%ld",base,(unsigned long)GetCurrentProcessId(),(long)seq);
     if(len<0||(size_t)len>=sizeof(dir)||!CreateDirectoryA(dir,NULL))return;
     if(!wh_raster_capture_blob(dir,"root.dxbc",r->bytes,r->len)||!wh_raster_capture_blob(dir,"vs.dxbc",p->VS.pShaderBytecode,p->VS.BytecodeLength)||!wh_raster_capture_blob(dir,"ps.dxbc",p->PS.pShaderBytecode,p->PS.BytecodeLength))return;
@@ -2105,6 +2112,10 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
        p->RasterizerState.CullMode!=D3D12_CULL_MODE_NONE||p->RasterizerState.DepthBias||
        p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias||p->RasterizerState.MultisampleEnable))||
        (!retail_raster&&!p->RasterizerState.DepthClipEnable)||
+       // Without a native depth attachment, format-dependent depth bias
+       // has not been qualified; do not silently change shader Z.
+       (profile&&!active_depth&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN&&
+        (p->RasterizerState.DepthBias||p->RasterizerState.DepthBiasClamp||p->RasterizerState.SlopeScaledDepthBias))||
        p->RasterizerState.AntialiasedLineEnable||p->RasterizerState.ForcedSampleCount||
        p->RasterizerState.ConservativeRaster){
         if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_STATE_REJECT color=%u dsv=%u depth_clip=%u\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned)!!p->RasterizerState.DepthClipEnable);
@@ -2214,6 +2225,9 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
         o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];
         addref(&r->obj);*out=o;
         fprintf(stderr,"V07 RAW_OBSERVATION_PSO records=%u executable=0\n",raw_plan.count);
+        if(!active_depth&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN)
+            fprintf(stderr,"V07 INACTIVE_DEPTH_PROFILE_ACCEPT declared=%u native=%u input=%u executable=0\n",
+                (UINT)p->DSVFormat,native_dsv,p->InputLayout.NumElements);
         return S_OK;
     }
     hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));free(packet);
@@ -2235,7 +2249,11 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             o->table_count=count;
         }
     }
-    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->depth_active=active_depth;o->normalized_profile=profile;o->retail_raster=retail_raster;o->samples=p->SampleDesc.Count;o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];addref(&r->obj);*out=o;return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
+    init_obj(&o->obj,pipeline_vt,PIPELINE,d);o->id=wh_get64(result);o->root=r;o->format=p->RTVFormats[0];o->depth_format=p->DSVFormat;o->depth_active=active_depth;o->normalized_profile=profile;o->retail_raster=retail_raster;o->samples=p->SampleDesc.Count;o->extra_count=p->NumRenderTargets-1;for(UINT i=0;i<o->extra_count;i++)o->extra_formats[i]=p->RTVFormats[i+1];addref(&r->obj);*out=o;
+    if(profile&&!active_depth&&p->DSVFormat!=DXGI_FORMAT_UNKNOWN)
+        fprintf(stderr,"V07 INACTIVE_DEPTH_PROFILE_ACCEPT declared=%u native=%u input=%u executable=1\n",
+            (UINT)p->DSVFormat,native_dsv,p->InputLayout.NumElements);
+    return wh_xdxr_trace_hr(__func__,__LINE__,S_OK);
 }
 /* Trace direct slot 60 separately from slot 86 stream admission. */
 /* Shared completion order across entry points. RVAs and sizes suffice to
