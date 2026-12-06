@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 import tempfile
+import subprocess
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -28,4 +29,49 @@ class ReferencePlay(unittest.TestCase):
                 self.assertNotIn("WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT",env)
                 self.assertNotIn("TUXBOX_XSHADER",env)
                 self.assertEqual(env["TUXBOX_LARGE_COMPILES"],"1")
+    def test_nested_discovery_and_real_git_rejection(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            source=root/"integration"/"run"/"nested"/"source"
+            package=root/"integration"/"run"/"title"/"staged"/"application"
+            original=root/"original"
+            invalid=root/"exported-source"
+            invalid.mkdir()
+            (invalid/"tuxbox.py").touch()
+            for name,rel in r.PROVIDERS.items():
+                p=source/"build"/rel
+                p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_bytes(name.encode())
+                package.mkdir(parents=True,exist_ok=True)
+                (package/name).write_bytes(name.encode())
+            (source/"tuxbox.py").touch()
+            (package/r.EXE).touch()
+            original.mkdir()
+            (original/r.EXE).touch()
+            def git(*args):
+                return subprocess.check_output(["git","-C",str(source),*args],stderr=subprocess.PIPE,text=True).strip()
+            git("init","-q")
+            git("add","tuxbox.py")
+            git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm","fixture")
+            revision=git("rev-parse","HEAD")
+            diagnostics={}
+            self.assertEqual(r.locate(root,original,diagnostics=diagnostics),
+                             [(source,package,revision)])
+            self.assertEqual(diagnostics["counts"]["source_rejected"],1)
+            self.assertEqual(diagnostics["counts"]["matched_pairs"],1)
+            self.assertEqual(diagnostics["counts"]["package_candidates"],1)
+            self.assertIn("not a git repository",diagnostics["details"][0][2])
+            (package/"d3d12_xs.dll").write_bytes(b"changed")
+            diagnostics={}
+            self.assertEqual(r.locate(root,original,diagnostics=diagnostics),[])
+            self.assertEqual(diagnostics["counts"]["provider_mismatch_pairs"],1)
+            self.assertEqual(r.locate(root,original,source,original),[])
+    def test_bounded_discovery(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            (root/"a"/"b").mkdir(parents=True)
+            with self.assertRaisesRegex(ValueError,"directory limit"):
+                list(r.directories(root,root/"original",max_dirs=1))
+            self.assertEqual(set(r.directories(root,root/"original",max_depth=1)),
+                             {root,root/"a"})
 if __name__=="__main__":unittest.main()
