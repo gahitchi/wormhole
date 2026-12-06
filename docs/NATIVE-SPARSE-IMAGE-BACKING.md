@@ -39,3 +39,18 @@ the affected initialization records. Metadata aspects are still rejected. No aut
 content preservation or retail descriptor integration is enabled. Unit tests cover
 both tail geometries; an ignored physical control covers two layers, rollback,
 remapping, readback and accounting on the actual driver.
+
+## Ordinary tile content preservation
+
+Explicit eviction now captures an initialized tile in a bounded host snapshot,
+waits for its transfer, then unbinds physical memory. The shared buffer/image
+snapshot cap and live RAM reserve apply. Explicit restoration or the next tile
+transfer rematerializes the tile and uploads the original bytes before discarding
+the snapshot. Invalid requests do not restore backing; a failed recoverable
+admission retains the snapshot. Device/retirement failures poison the session.
+Snapshot entries count toward the Store slot cap and shared snapshot accounting.
+Destroying a sparse image also releases its saved data. Tail eviction still
+discards contents and requires explicit reinitialization. No global automatic
+pressure eviction or descriptor-driven scheduling is enabled. The physical
+regression checks RGBA8 and BC7, snapshot-limit rejection, restore-limit rejection,
+transparent read restoration, repeat cycles, neighboring data and cleanup.

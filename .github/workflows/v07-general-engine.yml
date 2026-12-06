@@ -33,6 +33,7 @@ on:
       - v07/native-compiler-transport
       - v07/native-compact-xg
       - v07/native-sparse-image-backing
+      - v07/native-sparse-image-restoration
   workflow_dispatch:
 permissions:
   contents: read

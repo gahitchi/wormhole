@@ -987,7 +987,7 @@ impl Store{
         Ok(())
     }
     fn allocation_slots(&self)->usize{
-        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len()+self.sparse_images.len()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
+        self.live.len()+self.inline_constant_buffers.len()+self.retired_buffers.len()+self.images.len()+self.retired_images.len()+self.image_heaps.len()+self.evicted.len()+self.sparse.len() +self.sparse_images.len()+self.sparse_images.values().map(|i|i.snapshots.len()).sum::<usize>()+self.sparse_pages+self.tile_pools.len()+self.tile_views.len()+usize::from(self.arena.is_some())
     }
     // Independent inventory oracle, enabled only in qualification runs.
     // Count physical backing once, not once per placed view or tile alias.
@@ -1020,6 +1020,10 @@ impl Store{
         }
         for img in self.sparse_images.values(){
             add_logical(img.logical)?;
+            for (key,data) in &img.snapshots{
+                if data.is_empty()||img.pages.contains_key(key){return Err(Error::Backend);}
+                evicted=evicted.checked_add(data.len() as u64).ok_or(Error::Backend)?;
+            }
             for page in img.pages.values(){
                 if page.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
                 pages=pages.checked_add(1).ok_or(Error::Backend)?;
@@ -1335,7 +1339,7 @@ impl Store{
                 self.release_physical_buffer(b);self.evicted_bytes+=bytes.len() as u64;self.evicted.insert(id,bytes);
             }
         }
-        debug_assert_eq!(self.evicted_bytes,self.evicted.values().map(|b|b.len() as u64).sum::<u64>());
+        debug_assert_eq!(self.evicted_bytes,self.evicted.values().map(|b|b.len() as u64).sum::<u64>()+self.sparse_images.values().flat_map(|i|i.snapshots.values()).map(|b|b.len() as u64).sum::<u64>());
         for (id,_,new,_) in transitions{
             if new==1{self.residency_refs.remove(&id);}else{self.residency_refs.insert(id,new);}
         }
