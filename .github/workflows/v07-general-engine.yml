@@ -202,6 +202,7 @@ jobs:
           grep -Fx "V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1" /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 PREPARED_GRAPHICS_EXECUTION PASS draws=2 cache_reuse=1 distinct_state=1 failure_preserves_cache=1" /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 PROVEN_SAMPLED_READ PASS draws=1 pixels=16 lookup=2 descriptor_loads=2 negatives=2" /tmp/wh-graphics-store-heap.log
+          grep -Fx "V07 PROVEN_MIP_SAMPLED_READ PASS draws=1 pixels=16 undefined_reject=2 complete_view=1" /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 GRAPHICS_STORE_INDEXED PASS draws=1 pixels=16 arena_inputs=2 bounds_rejected=2" /tmp/wh-graphics-store-heap.log
           grep -Fx "V07 GRAPHICS_STORE_ATTACHMENTS PASS draws=3 pixels=32 colors=2 samples=4 depth=1 stencil=1 negatives=4" /tmp/wh-graphics-store-heap.log
           WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 WORMHOLE_NATIVE_GPU_ARENA_MIB=16 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_proven_physical_read_vulkan -- --ignored --nocapture | tee /tmp/wh-proven-physical-read.log

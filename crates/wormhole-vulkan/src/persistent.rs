@@ -1440,7 +1440,7 @@ impl Store{
             let r=plan.resources.iter().find(|r|r.byte_offset==slot.byte_offset).ok_or(Error::Invalid)?;
             let source=match r.class{
                 0=>{
-                    self.resolve_descriptor_view(&record,1).ok_or(Error::Invalid)?;
+                    self.resolve_graphics_sampled_view(&record).ok_or(Error::Invalid)?;
                     GraphicsPhysicalSource::Sampled(record)
                 },
                 2=>{
@@ -1566,7 +1566,7 @@ impl Store{
         for row in rows{
             let record=match row.source{
                 GraphicsPhysicalSource::Sampled(key)=>{
-                    let view=self.resolve_descriptor_view(&key,1).ok_or(Error::Invalid)?;
+                    let view=self.resolve_graphics_sampled_view(&key).ok_or(Error::Invalid)?;
                     images.push(view.pin);
                     let mut record=[0;32];
                     for (i,w) in key.iter().enumerate(){record[i*4..i*4+4].copy_from_slice(&w.to_le_bytes());}
@@ -1883,11 +1883,32 @@ impl Store{
         use crate::retail_descriptor::{View,Dimension};
         use crate::retail_vk_descriptor::{GraphicsView,NativeView};
         let image=self.images.get(&u64::from(key[0])).ok_or(Error::Invalid)?;
-        if !image.initialized||image.dimension!=Plane||image.samples!=1||image.microtile||
+        if image.samples!=1||image.microtile||
             image.typed_backing.is_some()||image.linear_backing.is_some()||
             !image.usage.contains(vk::ImageUsageFlags::SAMPLED){return Err(Error::Invalid);}
-        let resolved=self.resolve_descriptor_view(key,1).ok_or(Error::Invalid)?;
-        let View::Image{dimension:Dimension::D2,arrayed,format,writable:false,..}=resolved.view else{return Err(Error::Invalid);};
+        let resolved=self.resolve_graphics_sampled_view(key).ok_or(Error::Invalid)?;
+        let View::Image{dimension:Dimension::D2,arrayed,format,writable:false,first_mip,mips,first_layer,layers,..}=resolved.view else{return Err(Error::Invalid);};
+        // Every subresource accessible through the exact native view must
+        // have defined contents in GENERAL layout. A narrow view may be
+        // sampled while unrelated mips/layers remain uninitialized.
+        match image.dimension{
+            Plane if image.initialized=>{},
+            MipPlane{mips:total}=>{
+                let end_mip=first_mip.checked_add(mips).filter(|n|*n<=total).ok_or(Error::Invalid)?;
+                let end_layer=first_layer.checked_add(layers).filter(|n|*n<=image.depth).ok_or(Error::Invalid)?;
+                if mips==0||layers==0{return Err(Error::Invalid);}
+                for layer in first_layer..end_layer{
+                    for mip in first_mip..end_mip{
+                        let sub=layer*total+mip;
+                        let width=(image.width>>mip).max(1);
+                        if !image.defined_lines.get(&sub).is_some_and(|r|r.covers(0,u64::from(width))){
+                            return Err(Error::Invalid);
+                        }
+                    }
+                }
+            },
+            _=>return Err(Error::Invalid),
+        }
         let scalar=crate::retail_format::graphics_sampled_class(vk::Format::from_raw(format as i32)).ok_or(Error::Invalid)?;
         let NativeView::Image(view)=resolved.native else{return Err(Error::Invalid);};
         let bank=crate::shader_reflection::SampledBank{binding:16+3*u32::from(arrayed)+scalar-1,arrayed,scalar};
@@ -5458,7 +5479,9 @@ impl Store{
             .format(view_format).components(mapping).subresource_range(Self::image_range().base_mip_level(mip.0).level_count(mip.1).base_array_layer(if image.dimension==Volume{0}else{base}).layer_count(if image.dimension==Volume{1}else{count}).aspect_mask(aspect)).push_next(&mut usage),None)?};
         // Packed UAV metadata is real, but typed shader execution needs
         // explicit pack/unpack lowering. Do not expose it as a normalized UAV.
-        let descriptor=if !packed_uav && !image.dimension.is_mip_plane() && image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
+        let native_sampled_mips=image.dimension.is_mip_plane()&&image.typed_backing.is_none()&&
+            image.linear_backing.is_none()&&access==1;
+        let descriptor=if !packed_uav && (!image.dimension.is_mip_plane()||native_sampled_mips) && image.samples==1 && aspects==vk::ImageAspectFlags::COLOR && matches!(kind,8|9|12|13) {
             use crate::retail_descriptor::{View,Resource,Dimension};
             Some(View::Image{resource:Resource{id,generation:id},dimension:if image.dimension.is_line(){Dimension::D1}else{Dimension::D2},
                 writable:access==2,arrayed:matches!(kind,12|13),format:image.format.as_raw() as u32,
@@ -5471,6 +5494,16 @@ impl Store{
         Ok(key)
     }
 
+    fn resolve_graphics_sampled_view(&self,key:&crate::descriptor::Key)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>> {
+        let image=self.images.get(&u64::from(key[0]))?;
+        if image.dimension.is_mip_plane(){
+            if image.microtile||image.typed_backing.is_some()||image.linear_backing.is_some(){return None;}
+            let pin=image.retail_views.get(&(*key,1))?;
+            return Some(crate::retail_vk_descriptor::Resolved{view:pin.descriptor?,
+                native:crate::retail_vk_descriptor::NativeView::Image(pin.handle),pin:pin.clone()});
+        }
+        self.resolve_descriptor_view(key,1)
+    }
     fn resolve_descriptor_view(&self,key:&crate::descriptor::Key,access:u32)->Option<crate::retail_vk_descriptor::Resolved<RegisteredView>> {
         let image=self.images.get(&u64::from(key[0]))?;
         // Addressed tiled images are not coherent with guest CPU memory
@@ -7274,6 +7307,46 @@ void main(){{
             s.image_batch(&[[2,target,readback,0,16,0]])?;
             assert_eq!(s.read(readback,0,64)?,[255,0,0,255].repeat(16));
             println!("V07 PROVEN_SAMPLED_READ PASS draws=1 pixels=16 lookup=2 descriptor_loads=2 negatives=2");
+            // Native-owned mip chains: sample precisely the initialized view
+            // through the same retained heap, proof, and real draw path.
+            let desc=crate::xg::TypedLayout{width:4,height:4,layers:1,mips:3,
+                format:28,layout:0,flags:0,alignment:0};
+            let mip_image=s.native_mip_create(desc,None)?;
+            let full=s.retail_native_view(mip_image,1,28,5768,9,None,(0,3))?;
+            let selected=s.retail_native_view(mip_image,1,28,5768,9,None,(1,1))?;
+            assert!(s.graphics_heap_image(&selected).is_err());
+            let upload=s.create(64)?;
+            s.write(upload,0,&[0,255,0,255].repeat(4))?;
+            s.image_batch(&[[14,mip_image,upload,0,8,1]])?;
+            assert!(s.graphics_heap_image(&full).is_err());
+            assert!(s.resolve_descriptor_view(&selected,1).is_none()); // compute unchanged
+            assert!(s.graphics_heap_image(&selected).is_ok());
+            let (mip_table,_)=s.capture_graphics_root_table(&sig,5,0,&physical,
+                &BTreeMap::from([((0,7),GraphicsPhysicalSource::Sampled(selected))]),true)?;
+            let mip_args=s.snapshot_graphics_arguments(&sig,&abi,&BTreeMap::from([((5,0),mip_table)]),
+                &samplers,&BTreeMap::from([((1,0),127),((1,1),64),((1,2),128)]))?;
+            let mip_plan=s.graphics_heap_plan(&mip_args,&[bank])?;
+            let lookup=mip_plan.lookup.words();
+            let iw=lookup[1..].chunks_exact(10).position(|slot|slot[..8]==selected[..]).unwrap()*10+9;
+            let sw=lookup[1..].chunks_exact(10).position(|slot|slot[..8]==sampler_key[..]).unwrap()*10+9;
+            let mip_source=proven_source.replace(&format!("table.words[{image_word}]"),"MIP_IMAGE_SLOT")
+                .replace(&format!("table.words[{sampler_word}]"),"MIP_SAMPLER_SLOT")
+                .replace("MIP_IMAGE_SLOT",&format!("table.words[{iw}]"))
+                .replace("MIP_SAMPLER_SLOT",&format!("table.words[{sw}]"));
+            let mip_shader=compile("fragment",&mip_source);
+            crate::programs::validate_runtime_graphics_spirv(&mip_shader).unwrap();
+            assert_eq!(crate::physical_read_proof::verify_with_heap(&mip_shader,4,
+                &mip_args.payloads.fragment,&[],Some(&mip_plan)).unwrap(),(0,2));
+            s.draw_prepared_graphics_modules(&vs,&mip_shader,&state,mip_args,&[bank],
+                &BTreeMap::from([(bank,selected)]),sampler,&[target],None,&[],None,0,3,1,0,0,None)?;
+            s.image_batch(&[[2,target,readback,0,16,0]])?;
+            assert_eq!(s.read(readback,0,64)?,[0,255,0,255].repeat(16));
+            s.release_graphics_physical_table(mip_table)?;
+            s.write(upload,0,&[255,0,0,255].repeat(16))?;
+            s.image_batch(&[[14,mip_image,upload,0,16,0],[14,mip_image,upload,0,4,2]])?;
+            assert!(s.graphics_heap_image(&full).is_ok());
+            s.image_destroy(mip_image)?;s.destroy(upload)?;
+            println!("V07 PROVEN_MIP_SAMPLED_READ PASS draws=1 pixels=16 undefined_reject=2 complete_view=1");
             // An independently linked vertex-input pipeline uses real
             // indexed arena geometry, including signed base-vertex handling.
             let indexed_vs=compile("vertex",r#"#version 450
