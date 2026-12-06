@@ -247,6 +247,9 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         single="V07 GUEST SINGLE_MIP_PROJECTION PASS cases=4 exact_rg32=1 bytes=117760 alignment=256 views=8 pixels=14859 overlap=4 guards=preserved"
         require(single in (control/"guest.log").read_text(errors="replace").splitlines(),"single mip projection not qualified")
         print(single.replace("PASS","HARDWARE PASS"),flush=True)
+        aligned_single="V07 GUEST SINGLE_MIP_ALIGNMENT PASS formats=3 alignment=4096 negatives=6"
+        require(aligned_single in (control/"guest.log").read_text(errors="replace").splitlines(),"single mip alignment not qualified")
+        print(aligned_single.replace("PASS","HARDWARE PASS"),flush=True)
     if depth_candidate:
         require("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=16 views=28 addressed=4 negatives=36" in (control/"guest.log").read_text(errors="replace"),
                 "depth attachment candidate not qualified")
@@ -257,6 +260,9 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         require("V07 GUEST STRUCTURED_BUFFER_VIEWS PASS full_size=1 strides=6 srv=6 uav=6" in (control/"guest.log").read_text(errors="replace").splitlines(),
                 "structured buffer view qualification missing")
         print("V07 GUEST STRUCTURED_BUFFER_VIEWS HARDWARE PASS full_size=1 strides=6 srv=6 uav=6",flush=True)
+        typed="V07 GUEST TYPED_BUFFER_VIEWS PASS scalar_formats=12 srv=12 uav=12 exact_r32_uint=1"
+        require(typed in (control/"guest.log").read_text(errors="replace").splitlines(),"typed buffer views not qualified")
+        print(typed.replace("PASS","HARDWARE PASS"),flush=True)
     require("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected" in (control/"guest.log").read_text(errors="replace"),"missing guest projection qualification")
     require("G03 GUEST_MIP_PLANE PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing guest mip copy qualification")
     if integer_candidate:

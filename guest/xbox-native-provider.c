@@ -732,7 +732,7 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
     if(layout==261)return (!d->Alignment||d->Alignment==4096)&&(flags==0||flags==0x00300000u);
     if(layout<256||layout>258)return 0;
     return (!d->Alignment||d->Alignment==256||
-        (d->Alignment==4096&&d->MipLevels>1&&(layout==257||layout==258)))&&!(flags&~0x00300004u)&&
+        (d->Alignment==4096&&(layout==257||layout==258)))&&!(flags&~0x00300004u)&&
         (!(flags&4u)||retail_format_lookup(d->Format,&bytes,&components,5));
 }
 /* The generalized projected XG plane is not inherently multi-mip.
@@ -741,7 +741,7 @@ static int typed_xg_query_desc(const D3D12_RESOURCE_DESC *d){
  * planes. No native image is treated as directly coherent CPU memory. */
 static int typed_mip_plane(const D3D12_RESOURCE_DESC *d){
     return typed_xg_query_desc(d)&&d->DepthOrArraySize<=64&&
-        (d->MipLevels>1||((UINT)d->Layout==258&&!retail_microtile_execution_desc(d)));
+        (d->MipLevels>1||((UINT)d->Layout==258&&!retail_microtile_execution_desc(d))||((UINT)d->Layout==257&&d->Alignment==4096));
 }
 /* Native-owned multi-mip 2D textures use physical VkImage requirements.
  * They never acquire or project an external console tiled allocation. */
@@ -6123,37 +6123,22 @@ static void retail_raw_buffer(Device *d,UINT slot,const D3D12_RESOURCE_DESC *sha
 static const char *retail_buffer_srv_record(const D3D12_RESOURCE_DESC *shape,uint64_t address,
                                             const D3D12_SHADER_RESOURCE_VIEW_DESC *view,uint32_t record[8]){
     const D3D12_BUFFER_SRV *v=&view->Buffer;
-    const uint64_t limit=UINT64_C(1)<<48;
     if(!shape||shape->Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER)return "resource-shape";
-    UINT stride,alignment,control;
-    if(view->Format==DXGI_FORMAT_R16_UINT){
-        if(v->StructureByteStride||v->Flags)return "typed-format";
-        stride=alignment=2;
-        control=4u|(1u<<9)|(11u<<12)|(1u<<24);
-    }else{
-        if(view->Format!=DXGI_FORMAT_UNKNOWN)return "structured-format";
+    if(view->Format==DXGI_FORMAT_UNKNOWN)
         return wh_structured_buffer_record(shape->Width,address,v->FirstElement,v->NumElements,
             v->StructureByteStride,WH_STRUCTURED_STRIDE_MAX,
             !(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),v->Flags,record,retail_mapping_error);
-    }
-    const uint64_t width=shape->Width,bytes=(uint64_t)v->NumElements*stride;
-    if(!v->NumElements||v->FirstElement>width/stride||
-       bytes>width-v->FirstElement*stride)return "element-range";
-    if(!address||address%alignment||address>=limit||width>limit-address)return "address-range";
-    const uint64_t base=address+v->FirstElement*stride;
-    uint64_t checked=base;
-    const char *reason=retail_mapping_error(base,bytes,&checked);
-    if(reason)return reason;
-    const uint32_t words[8]={(uint32_t)base,(uint32_t)(base>>32)|(stride<<16),
-                             v->NumElements,control,0,0,0,0};
-    memcpy(record,words,sizeof(words));return NULL;
+    return wh_typed_buffer_record(shape->Width,address,v->FirstElement,v->NumElements,
+        view->Format,v->StructureByteStride,!(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),
+        v->Flags,record,retail_mapping_error);
 }
 
 static void retail_buffer_srv(Device *d,UINT slot,const D3D12_RESOURCE_DESC *shape,uint64_t address,
                               const D3D12_SHADER_RESOURCE_VIEW_DESC *view,D3D12_CPU_DESCRIPTOR_HANDLE dst,
                               const void *caller){
     const D3D12_BUFFER_SRV *v=&view->Buffer;
-    if(view->Format!=DXGI_FORMAT_R16_UINT&&view->Format!=DXGI_FORMAT_UNKNOWN){
+    unsigned typed_bytes;
+    if(view->Format!=DXGI_FORMAT_UNKNOWN&&!wh_typed_buffer_format(view->Format,&typed_bytes)){
         retail_raw_buffer(d,slot,shape,address,view->Format,v->FirstElement,v->NumElements,
                           v->StructureByteStride,v->Flags,dst);
         return;
@@ -6172,6 +6157,9 @@ static void retail_buffer_srv(Device *d,UINT slot,const D3D12_RESOURCE_DESC *sha
     }
     if(reason){reject_retail_view(slot,D3D12_SRV_DIMENSION_BUFFER,view->Format,address!=0,0,reason);return;}
     store_retail_view(d,slot,D3D12_SRV_DIMENSION_BUFFER,view->Format,1,dst,record);
+    if(view->Format!=DXGI_FORMAT_UNKNOWN&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
+        fprintf(stderr,"V07 TYPED_BUFFER_SRV slot=%u format=%u elements=%u execution_qualified=0\n",slot,(UINT)view->Format,v->NumElements);
+    }
     if(view->Format==DXGI_FORMAT_R16_UINT&&slot==70&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")){
         static LONG logged;
         if(InterlockedIncrement(&logged)<=32)
@@ -6460,6 +6448,17 @@ static void WINAPI retail_uav(Device *d,Resource *r,Resource *counter,const D3D1
             if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")&&InterlockedIncrement(&logged)<=32)
                 fprintf(stderr,"V07 STRUCTURED_UAV_VIEW stride=%u first=%llu elements=%u execution_qualified=0\n",
                     v->StructureByteStride,(unsigned long long)v->FirstElement,v->NumElements);
+            return;
+        }
+        unsigned typed_bytes;
+        if(wh_typed_buffer_format(desc->Format,&typed_bytes)){
+            uint32_t record[8];
+            const char *reason=wh_typed_buffer_record(r->desc.Width,r->guest_va,v->FirstElement,v->NumElements,
+                desc->Format,v->StructureByteStride,r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
+                (r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),v->Flags,record,retail_mapping_error);
+            if(reason){reject_retail_view(19,desc->ViewDimension,desc->Format,1,0,reason);return;}
+            store_retail_view(d,19,desc->ViewDimension,desc->Format,1,dst,record);
+            fprintf(stderr,"V07 TYPED_BUFFER_UAV format=%u elements=%u execution_qualified=0\n",(UINT)desc->Format,v->NumElements);
             return;
         }
         retail_raw_buffer(d,19,&r->desc,r->guest_va,desc->Format,v->FirstElement,v->NumElements,v->StructureByteStride,v->Flags,dst);return;

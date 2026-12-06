@@ -1331,6 +1331,28 @@ static int structured_buffer_view_control(void *dev){
     CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(buffer,2,Release)(buffer));
     CHECK(VirtualFree(base,0,MEM_RELEASE));
     puts("V07 GUEST STRUCTURED_BUFFER_VIEWS PASS full_size=1 strides=6 srv=6 uav=6");
+    rd.Width=16;
+    base=VirtualAlloc(NULL,16,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(base);
+    CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,UINT32_MAX,NULL,&IID_ID3D12Resource,&buffer)==S_OK&&buffer);
+    CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+    sh.ptr=METHOD(heap,9,BarrierCpuHandle)(heap);uh.ptr=sh.ptr+32;
+    const UINT formats[]={41,42,43,54,56,57,58,59,61,62,63,64};
+    const UINT sizes[]={4,4,4,2,2,2,2,2,1,1,1,1};
+    const UINT codes[]={22,20,21,13,7,11,8,12,1,5,2,6};
+    for(unsigned i=0;i<12;i++){
+        UINT n=16/sizes[i];
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=(DXGI_FORMAT)formats[i],.ViewDimension=D3D12_SRV_DIMENSION_BUFFER,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Buffer={.NumElements=n}};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud={.Format=sd.Format,.ViewDimension=D3D12_UAV_DIMENSION_BUFFER,.Buffer={.NumElements=n}};
+        METHOD(dev,18,NativeColorSrv)(dev,buffer,&sd,sh);METHOD(dev,19,AddressedColorUav)(dev,buffer,NULL,&ud,uh);
+        uint64_t addr=(uintptr_t)base;
+        uint32_t expected[8]={(uint32_t)addr,(uint32_t)(addr>>32)|(sizes[i]<<16),n,4u|(1u<<9)|(codes[i]<<12)|(1u<<24)};
+        CHECK(!memcmp((const void *)sh.ptr,expected,32)&&!memcmp((const void *)uh.ptr,expected,32));
+    }
+    CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(buffer,2,Release)(buffer));
+    CHECK(VirtualFree(base,0,MEM_RELEASE));
+    puts("V07 GUEST TYPED_BUFFER_VIEWS PASS scalar_formats=12 srv=12 uav=12 exact_r32_uint=1");
     return 0;
 }
 typedef void (WINAPI *DepthCreateDsv)(void *,void *,const D3D12_DEPTH_STENCIL_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
@@ -1615,6 +1637,22 @@ static int single_mip_projection_control(void *dev,void *queue){
         CHECK(VirtualFree(base,0,MEM_RELEASE));cases++;pixels+=w*h;hp.Type=D3D12_HEAP_TYPE_DEFAULT;
     }
     printf("V07 GUEST SINGLE_MIP_PROJECTION PASS cases=%u exact_rg32=1 bytes=117760 alignment=256 views=8 pixels=%u overlap=4 guards=preserved\n",cases,pixels);
+    const UINT aligned_formats[]={41,42,62},sizes[]={61440,61440,16384};
+    for(unsigned f=0;f<3;f++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Alignment=4096,.Width=160,.Height=90,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=(DXGI_FORMAT)aligned_formats[f],.SampleDesc={1,0},
+            .Layout=(D3D12_TEXTURE_LAYOUT)258,.Flags=(D3D12_RESOURCE_FLAGS)0x00300004u};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info&&info.SizeInBytes==sizes[f]&&info.Alignment==4096);
+        unsigned char *base=VirtualAlloc(NULL,(SIZE_T)info.SizeInBytes,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+        CHECK(base);void *image=NULL;
+        CHECK(FAILED(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base+256,&rd,3,NULL,&IID_ID3D12Resource,&image))&&!image);
+        CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,3,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(!METHOD(image,2,Release)(image));CHECK(VirtualFree(base,0,MEM_RELEASE));
+        rd.Width=16384;
+        CHECK(METHOD(dev,25,NativeColorAllocation)(&info,dev,1,1,&rd)==&info&&info.SizeInBytes==UINT64_MAX);
+    }
+    puts("V07 GUEST SINGLE_MIP_ALIGNMENT PASS formats=3 alignment=4096 negatives=6");
     return 0;
 }
 static int float_attachment_guest_control(void *dev,void *queue){

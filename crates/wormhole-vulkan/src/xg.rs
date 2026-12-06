@@ -66,7 +66,7 @@ impl TypedLayout {
         Ok(p)
     }
     fn small_aligned_envelope(self)->bool{
-        self.alignment==4096&&self.mips>1&&matches!(self.layout,257|258)
+        self.alignment==4096&&matches!(self.layout,257|258)
     }
     pub fn requirements(self)->Result<(u64,u64)>{
         let p=self.plane()?;
@@ -373,7 +373,7 @@ mod tests{
                             for flags in [0,4,0x00300000,0x00300004,0x80300004]{
                                 for alignment in [0,256,4096]{
                                     let d=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment};
-                                    let envelope=matches!(layout,257|258)&&alignment==4096&&mips>1;
+                                    let envelope=matches!(layout,257|258)&&alignment==4096;
                                     let expected_alignment=if layout==261||envelope{4096}else{256};
                                     let microtile_bytes=if matches!(layout,257|258)&&mips<=32-width.max(height).leading_zeros(){
                                         let (tw,th)=match f.typed.bytes{1=>(16u32,16u32),2=>(16,8),4=>(8,8),8=>(8,4),16=>(4,4),_=>unreachable!()};
@@ -424,7 +424,7 @@ mod tests{
             for layout in [257,258]{
                 for flags in [0x00300000,0x00300004]{
                     if flags&4!=0&&!f.xg_storage{continue;}
-                    for (width,height,layers,mips) in [(17,9,1,4),(33,19,2,5),(160,90,1,5)]{
+                    for (width,height,layers,mips) in [(17,9,1,4),(33,19,2,5),(160,90,1,5),(160,90,1,1)]{
                         let base=TypedLayout{width,height,layers,mips,format:f.typed.dxgi,layout,flags,alignment:0};
                         let aligned=TypedLayout{alignment:4096,..base};
                         let (bytes,alignment)=base.requirements().unwrap();
@@ -449,7 +449,7 @@ mod tests{
         let exact=TypedLayout{width:160,height:90,layers:1,mips:5,format:54,layout:258,flags:0x00300004,alignment:4096};
         assert_eq!(exact.requirements().unwrap(),(45056,4096));
         assert!(TypedLayout{width:1024,..exact}.requirements().is_err());
-        assert!(TypedLayout{mips:1,..exact}.requirements().is_err());
+        assert_eq!(TypedLayout{mips:1,..exact}.requirements().unwrap(),(32768,4096));
         assert!(TypedLayout{alignment:8192,..exact}.requirements().is_err());
         assert!(cases>100);
         println!("P0 XG_RESERVATION_MATRIX PASS cases={cases}");
