@@ -845,6 +845,7 @@ pub(crate) struct Store{
     managed:BTreeMap<u64,u64>,managed_clock:u64,
     managed_protected:std::collections::BTreeSet<u64>,
     managed_evictions:u64,managed_restores:u64,
+    host_reserve:Option<u64>,snapshot_limit:u64,shared_device_memory:bool,
     live:BTreeMap<u64,Buffer>,heaps:BTreeMap<u64,Heap>,placed:BTreeMap<u64,Placed>,table_snapshots:BTreeMap<u64,(u64,u64,u64,crate::recycle::Allocation)>,graphics_physical_tables:BTreeMap<u64,GraphicsPhysicalTable>,pending_graphics_heap:Option<PendingGraphicsHeapDraw>,images:BTreeMap<u64,Image>,image_heaps:BTreeMap<u64,ImageHeap>,evicted:BTreeMap<u64,Vec<u8>>,evicted_bytes:u64,residency_refs:BTreeMap<u64,u32>,next:u64,logical:u64,allocated:u64,max_count:usize,logical_limit:u64,allocation_limit:u64,resource_limit:u64,heap_usage:[u64;16],heap_limits:[u64;16],sparse_enabled:bool,sparse_limit:u64,sparse:BTreeMap<u64,SparseBuffer>,sparse_pages:usize,tile_pools:BTreeMap<u64,TilePool>,tile_views:BTreeMap<u64,TileView>,live_reserve:Option<u64>,arena_capacity:Option<u64>,arena:Option<DeviceArena>,audit_memory:bool,
 }
 // Vulkan timestampPeriod is nanoseconds per device timestamp tick.
@@ -900,6 +901,21 @@ impl Store{
         };
         if arena_capacity.is_some_and(|n|n>allocation_limit){return Err(Error::Invalid);}
         if allocation_limit!=physical_default{println!("V02K PHYSICAL_CAP bytes={allocation_limit} logical={logical_limit}");}
+        // Default only for hardware Linux runtime sessions. Keep synthetic
+        // controls and non-Linux hosts unchanged unless explicitly requested.
+        let host_reserve=match std::env::var("WORMHOLE_NATIVE_HOST_RESERVE_MIB"){
+            Ok(s)=>{let n=s.parse::<u64>().ok().filter(|n|*n<=8192).ok_or(Error::Invalid)?;
+                if n==0{None}else{Some(n*MIB)}},
+            Err(std::env::VarError::NotPresent)=>if cfg!(target_os="linux")&&runtime.is_some()&&!cpu_device{Some(1536*MIB)}else{None},
+            Err(_)=>return Err(Error::Invalid),
+        };
+        let snapshot_limit=match std::env::var("WORMHOLE_NATIVE_SNAPSHOT_LIMIT_MIB"){
+            Ok(s)=>s.parse::<u64>().ok().filter(|n|*n<=512).ok_or(Error::Invalid)?*MIB,
+            Err(std::env::VarError::NotPresent)=>16*MIB,Err(_)=>return Err(Error::Invalid),
+        };
+        let shared_device_memory=matches!(physical_props.device_type,
+            vk::PhysicalDeviceType::INTEGRATED_GPU|vk::PhysicalDeviceType::CPU);
+        if runtime.is_some(){println!("CORE HOST_PRESSURE reserve={} snapshot_limit={snapshot_limit} shared_device_memory={shared_device_memory}",host_reserve.unwrap_or(0));}
         let resource_limit=if runtime.is_some(){MAX_RUNTIME_RESOURCE.min(logical_limit)}else{MAX_BYTES};
         let sparse_limit=if runtime.is_some(){resource_limit}else{4*MIB};
         // Runtime sessions use live pressure information when supported.
@@ -928,7 +944,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,host_reserve,snapshot_limit,shared_device_memory,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1048,7 +1064,18 @@ impl Store{
         Ok(true)
     }
     fn admit_allocation(&mut self,size:u64,ty:u32)->Result<usize>{
+        let heap=heap_for_type(&self.props,ty);
+        let host_backed=self.shared_device_memory||
+            !self.props.memory_heaps[heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
         loop{
+            // Do not move more data into system RAM to address system RAM
+            // pressure. Retired resources may be reclaimed first.
+            if host_backed&&!crate::host_pressure::allows(self.host_reserve,size){
+                if self.reclaim_one()?{continue;}
+                self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
+                println!("CORE HOST_PRESSURE_REJECT requested={size} heap={heap}");
+                return Err(Error::Limit);
+            }
             match self.check_allocation(size,ty){
                 Err(Error::Limit)=>{
                     if self.reclaim_one()?{continue;}
@@ -1088,17 +1115,17 @@ impl Store{
         Ok(())
     }
     fn evict_managed(&mut self,heap:usize)->Result<bool>{
-        const SNAPSHOT_LIMIT:u64=16*MIB;
         let candidate=self.managed.iter().filter_map(|(&id,&age)|{
             let b=self.live.get(&id)?;
             if b.heap!=heap||self.managed_protected.contains(&id)||!self.direct_host_buffer(id)||
-               self.residency_refs.contains_key(&id)||self.evicted_bytes.checked_add(b.size)?>SNAPSHOT_LIMIT{return None;}
+               self.residency_refs.contains_key(&id)||self.evicted_bytes.checked_add(b.size)?>self.snapshot_limit{return None;}
             let access=crate::hazards::Access::new(b.memory.as_raw(),0,b.size,true)?;
             if self.pending_access.conflict(access).is_some(){return None;}
             Some((age,id))
         }).min().map(|(_,id)|id);
         let Some(id)=candidate else{return Ok(false);};
         let b=self.live.get(&id).ok_or(Error::Backend)?;
+        if !crate::host_pressure::allows(self.host_reserve,b.size){return Ok(false);}
         let mut bytes=Vec::new();
         bytes.try_reserve_exact(b.size as usize).map_err(|_|Error::Limit)?;
         bytes.resize(b.size as usize,0u8);
@@ -1168,7 +1195,7 @@ impl Store{
             let new=if make{old.checked_add(1).ok_or(Error::Limit)?}else{old.checked_sub(1).ok_or(Error::Invalid)?};
             if new==0{
                 snapshot_bytes=snapshot_bytes.checked_add(size).ok_or(Error::Limit)?;
-                if snapshot_bytes>16*MIB{return Err(Error::Limit);}
+                if snapshot_bytes>self.snapshot_limit{return Err(Error::Limit);}
             }
             transitions.push((id,old,new,size));
         }
@@ -1205,6 +1232,9 @@ impl Store{
             // Read every snapshot before freeing any allocation. Invalid
             // input, snapshot allocation failure or map failure leaves all
             // object states unchanged.
+            if !crate::host_pressure::allows(self.host_reserve,snapshot_bytes-self.evicted_bytes){
+                return Err(Error::Limit);
+            }
             let mut staged=Vec::new();
             for &(id,_,new,size) in &transitions{
                 if new!=0{continue;}
@@ -6641,6 +6671,22 @@ mod core_managed_residency_tests{
             s.manage_buffer(a,true)?;s.manage_buffer(b,true)?;
             let original_limit=s.allocation_limit;
             s.allocation_limit=s.allocated;
+            let old_snapshot_limit=s.snapshot_limit;
+            s.snapshot_limit=0;
+            assert!(matches!(s.create_coherent(n),Err(Error::Limit)));
+            assert_eq!(s.evicted_bytes,0);
+            assert_eq!(s.read_coherent(a,0,n as usize)?,vec![0x31;n as usize]);
+            assert_eq!(s.read_coherent(b,0,n as usize)?,vec![0x42;n as usize]);
+            // Reading both in age order leaves a as the oldest candidate.
+            s.snapshot_limit=old_snapshot_limit;
+            #[cfg(target_os="linux")]
+            {
+                let old=s.host_reserve;
+                s.host_reserve=Some(u64::MAX);
+                assert!(matches!(s.create_coherent(n),Err(Error::Limit)));
+                assert_eq!(s.evicted_bytes,0);
+                s.host_reserve=old;
+            }
             let c=s.create_coherent(n)?;
             assert!(s.evicted.contains_key(&a));assert!(s.live.contains_key(&b));
             s.write_coherent(a,8,&[0x76;4])?;

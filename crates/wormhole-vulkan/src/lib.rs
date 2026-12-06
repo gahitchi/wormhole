@@ -20,6 +20,7 @@ pub mod vertex_input;
 pub mod stage_interface;
 mod presentation;
 pub mod memory;
+mod host_pressure;
 pub mod suballoc;
 pub mod placement;
 pub mod recycle;
