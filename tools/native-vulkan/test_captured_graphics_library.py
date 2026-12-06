@@ -31,6 +31,28 @@ class LibraryTests(unittest.TestCase):
             m=semantic_map(b"x",struct.pack("<"+"I"*len(w),*w))
             self.assertEqual(struct.unpack_from("<4I",m),(1,4,2,8))
             self.assertEqual(m[16:24],b"POSITION")
+    def test_pinned_register_contract_uses_sparse_register_and_type(self):
+        def signature_row(name,index,register,kind,offset):
+            return struct.pack("<6I",0,offset,index,0,kind,register)+bytes([15,15])+bytes(6)
+        raw=struct.pack("<2I",2,8)+signature_row("POSITION",0,7,3,72)+signature_row("TEXCOORD",2,2,1,81)+b"POSITION\0TEXCOORD\0"
+        w=[0x07230203,0x00010300,0,20,0,(7<<16)|15,0,1,0x6e69616d,0,10,11,
+           (3<<16)|22,2,32,(4<<16)|21,3,32,0,(4<<16)|23,4,2,4,(4<<16)|23,5,3,4,
+           (4<<16)|32,6,1,4,(4<<16)|32,7,1,5,
+           (4<<16)|59,6,10,1,(4<<16)|59,7,11,1,(4<<16)|71,10,30,7,(4<<16)|71,11,30,2]
+        module=lambda:struct.pack("<"+"I"*len(w),*w)
+        with patch("captured_graphics_abi.chunks",return_value={b"ISG1":raw}):
+            with self.assertRaises(RuntimeError):semantic_map(b"x",module())
+            m=semantic_map(b"x",module(),pinned_register_contract=True)
+            self.assertEqual(struct.unpack_from("<4I",m),(2,2,2,8))
+            self.assertEqual(m[16:24],b"TEXCOORD")
+            self.assertEqual(struct.unpack_from("<3I",m,80),(7,0,8))
+            self.assertEqual(m[92:100],b"POSITION")
+            w[-1]=6
+            with self.assertRaises(RuntimeError):semantic_map(b"x",module(),pinned_register_contract=True)
+            w[-1]=2
+        packed=struct.pack("<2I",2,8)+signature_row("POSITION",0,7,3,72)+signature_row("TEXCOORD",2,7,3,81)+b"POSITION\0TEXCOORD\0"
+        with patch("captured_graphics_abi.chunks",return_value={b"ISG1":packed}):
+            with self.assertRaises(RuntimeError):semantic_map(b"x",module(),pinned_register_contract=True)
     def test_guest_profiles_are_replayed_and_deduplicated(self):
         pair=("r","v","p")
         def rec(body,mask=50):

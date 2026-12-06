@@ -15,6 +15,7 @@ import struct
 import subprocess
 from replay_title_pipelines import MAGIC, load, replay, require, shader_parts
 from qualify_title_shader_corpus import chunks, explicit_wave
+from qualify_leonida_compiler import PIN,TREE,TRANSLATOR
 from captured_graphics_abi import unpack_package,stage_info,semantic_map,pack_semantic
 
 LIMIT=1024*1024
@@ -39,15 +40,36 @@ def choose(original, variants):
     except (RuntimeError, ValueError, struct.error):
         return None,"original_metadata_rejected"
     eligible=[r for r in variants if wave is None or r["wave"]==wave]
-    modules={r["module_sha256"]:r for r in eligible}
+    modules={}
+    for r in eligible:
+        old=modules.get(r["module_sha256"])
+        if old is None or r.get("pinned_register_contract"):modules[r["module_sha256"]]=r
     if not modules:return None,"missing_matching_candidate"
     if len(modules)!=1:return None,"ambiguous_distinct_modules"
     return next(iter(modules.values())),"unique_candidate"
+
+def pinned_candidate_keys(path):
+    # Legacy manifests have no compiler pin. Corroborate every module
+    # against the sibling full corpus receipt, including exact decode,
+    # original container identity, candidate path, wave and module hash.
+    # Do not infer the compiler from the filename or module producer ID.
+    receipt=path.parent.parent/"receipt.json"
+    if not receipt.is_file() or receipt.is_symlink():return set()
+    try:
+        r=json.loads(bounded(receipt,64*LIMIT))
+        if (r.get("scope"),r.get("compiler_pin"),r.get("compiler_tree"),r.get("translator_blob"))!=(
+                "original_local_shader_corpus_analysis",PIN,TREE,TRANSLATOR):return set()
+        return {(s["role"],s["container_sha256"],a["wave"],t["module_sha256"],t["private_candidate"])
+            for s in r["shaders"] for a in s["attempts"] for t in [a.get("translation",{})]
+            if a.get("exact") and t.get("candidate_validated") and t.get("spirv_valid") and
+               t.get("private_candidate") and t.get("module_sha256") and "wave" in a}
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError):return set()
 
 def manifest_candidates(path, needed):
     path=path.resolve(strict=True)
     data=json.loads(bounded(path,4*LIMIT))
     require(data.get("scope")=="unadmitted_original_shader_candidates","candidate manifest scope")
+    pinned=pinned_candidate_keys(path)
     for row in data["modules"]:
         key=(row["role"],row["container_sha256"])
         if key not in needed:continue
@@ -60,7 +82,8 @@ def manifest_candidates(path, needed):
         require(sha(b)==row["module_sha256"] and row["wave"] in (32,64),"candidate identity mismatch")
         if subprocess.run(["spirv-val","--target-env","vulkan1.3",str(module)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode:
             continue
-        yield key,dict(row,module=str(module))
+        proven=(*key,row["wave"],row["module_sha256"],row["path"]) in pinned
+        yield key,dict(row,module=str(module),pinned_register_contract=proven)
 
 def combined_graphics_records(records, guest_records):
     """Replay complete normalized guest-only profiles through the actual RPC.
@@ -215,8 +238,13 @@ def main():
             row["abi_reject"]=str(exc);continue
         wire=None
         try:
-            wire=semantic_map(vs,vm)
-            row["semantic_map"]="explicit_original_and_compiler_semantics"
+            try:
+                wire=semantic_map(vs,vm)
+                row["semantic_map"]="explicit_original_and_compiler_semantics"
+            except RuntimeError:
+                if not v.get("pinned_register_contract"):raise
+                wire=semantic_map(vs,vm,pinned_register_contract=True)
+                row["semantic_map"]="pinned_isg1_register_location"
         except (RuntimeError,ValueError,struct.error) as exc:
             row["semantic_map"]=str(exc)
         data=pack_semantic((root,vs,ps,vm,fm),wire) if wire is not None else pack((root,vs,ps,vm,fm))
@@ -299,7 +327,13 @@ def main():
         if named and wire is None:
             split_rows.append(dict(profile_sha256=digest,outcome="semantic_evidence_missing"));continue
         work=private/digest;work.mkdir()
-        (work/"request.bin").write_bytes(body);(work/"vs.spv").write_bytes(vm);(work/"ps.spv").write_bytes(fm)
+        (work/"request.bin").write_bytes(body)
+        # Reuse immutable package module files across variants rather
+        # than replicate every shader binary for every PSO.
+        for stage,module in (("vs",vm),("ps",fm)):
+            shared=private/(sha(module)+".spv")
+            if not shared.exists():shared.write_bytes(module)
+            os.link(shared,work/(stage+".spv"))
         if named:(work/"input.sem").write_bytes(wire)
         cmd=[str(host),"--graphics-pair-pipeline",str(work/"request.bin"),str(work/"vs.spv"),str(work/"ps.spv"),str(work/"input.sem") if named else "-"]
         try:
@@ -309,7 +343,10 @@ def main():
             log=(e.stdout or b"").decode(errors="replace");code=-1
         (work/"pipeline.log").write_text(log)
         passed=code==0 and identity in log and "V07 ORIGINAL_PIPELINE_CREATE PASS" in log and "Vulkan validation ERROR" not in log
-        split_rows.append(dict(profile_sha256=digest,outcome="split_pipeline_created" if passed else "split_pipeline_rejected",exit=code))
+        error=next((line for line in reversed(log.splitlines()) if "HOST FAIL:" in line),"")
+        split_rows.append(dict(profile_sha256=digest,package_sha256=package.stem,
+            outcome="split_pipeline_created" if passed else "split_pipeline_rejected",exit=code,
+            reason=error[:512],physical_identity_verified=identity in log,validation_errors=log.count("Vulkan validation ERROR")))
     # Existing metadata-derived argument preparation is distinct from
     # driver creation. Execute it once per exact pair; do not convert either
     # success into draw admission. Reuse the same module bytes.
@@ -338,6 +375,8 @@ def main():
         stage_selection=dict(Counter(reason for _,reason in selection.values())),packages=len(packages),
         outcomes=dict(Counter(r["outcome"] for r in results)),guest_complete_profiles=len(guest_records),guest_only_replayed_requests=guest_only_requests,
         existing_packages_scanned=scanned,split_profiles=dict(Counter(r["outcome"] for r in split_rows)),
+        semantic_outcomes=dict(Counter(r.get("semantic_map","not_prepared") for r in status.values())),
+        split_rejections=dict(Counter(r.get("reason") or r["outcome"] for r in split_rows if r["outcome"]!="split_pipeline_created")),
         split_arguments=dict(Counter(str(r["structural_pass"]) for r in argument_rows)),
         raw_split_arguments=dict(Counter(str(r["structural_pass"]) for r in raw_argument_rows)),
         host_sha256=a.host_sha256,device=a.require_device,

@@ -669,6 +669,7 @@ def translate(upstream,role,blob,code,listing,wave,work,source_meta,root_profile
                 bindings=m.get("bindings"),features=m.get("features"),
                 compiler_local_size=m.get("local_size"),compiler_user_sgprs=m.get("user_sgprs"),
                 compiler_user_sgpr_reads=m.get("user_sgpr_reads"),compiler_uses_code_base=m.get("uses_code_base"),
+                compiler_vertex_inputs=m.get("vertex_inputs",[]),compiler_vertex_input_signature=m.get("vertex_input_signature",[]),
                 wave_explicit=source_meta.get("wave_explicit",False),
                 user_sgpr_metadata_verified=False,lds_metadata_verified=False,
                 root_profile_candidate=root_profile,
@@ -963,7 +964,7 @@ def main():
                 validated_translation_attempts=sum(a.get("translation",{}).get("spirv_valid",False) for a in attempts),
                 direct_title_scan=scan_summary,guest_capture_census=dict(guest_census),failure_families=dict(families),runtime_admitted=False,gpu_execution_verified=False,
                 gameplay_verified=False,original_compute_root_profiles=roots,shaders=rows)
-    if a.retain_candidates:(out/"candidates"/"manifest.json").write_text(json.dumps(dict(scope="unadmitted_original_shader_candidates",runtime_admitted=False,modules=candidate_files),indent=2)+"\n")
+    if a.retain_candidates:(out/"candidates"/"manifest.json").write_text(json.dumps(dict(scope="unadmitted_original_shader_candidates",compiler_pin=PIN,compiler_tree=TREE,translator_blob=TRANSLATOR,runtime_admitted=False,modules=candidate_files),indent=2)+"\n")
     (out/"receipt.json").write_text(json.dumps(report,indent=2)+"\n")
     print(json.dumps({k:v for k,v in report.items() if k!="shaders"},indent=2))
     def qualified(row):
