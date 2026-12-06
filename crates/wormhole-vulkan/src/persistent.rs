@@ -1063,6 +1063,32 @@ impl Store{
         println!("V02L ARENA_TRIM bytes={} heap={}",a.backing.allocated,a.backing.heap);
         Ok(true)
     }
+    // Only the native non-aliasing image-heap profile is eligible. No
+    // image, registered descriptor, GPU operation, or tile pool may retain
+    // the backing once its final placed range has been safely destroyed.
+    // The logical heap handle and capacity remain reserved.
+    fn trim_idle_image_heap(&mut self,preferred:usize,host_only:bool)->Result<bool>{
+        if !self.deferred_image_heaps{return Ok(false);}
+        let selected=self.image_heaps.iter().filter(|(_,p)|{
+            p.open&&p.ranges.is_empty()&&p.memory!=vk::DeviceMemory::null()&&
+                (!host_only||self.shared_device_memory||
+                 !self.props.memory_heaps[p.heap].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        }).max_by_key(|(&id,p)|(p.heap==preferred,p.bytes,std::cmp::Reverse(id)))
+            .map(|(&id,_)|id);
+        let Some(id)=selected else{return Ok(false);};
+        let p=self.image_heaps.get_mut(&id).ok_or(Error::Backend)?;
+        let access=crate::hazards::Access::new(p.memory.as_raw(),0,p.bytes,true).ok_or(Error::Backend)?;
+        // An empty range index should already imply no in-flight access;
+        // fail closed if the independent hazard tracker disagrees.
+        if self.pending_access.conflict(access).is_some(){return Err(Error::Backend);}
+        let allocated=self.allocated.checked_sub(p.bytes).ok_or(Error::Backend)?;
+        let usage=self.heap_usage[p.heap].checked_sub(p.bytes).ok_or(Error::Backend)?;
+        let memory=std::mem::replace(&mut p.memory,vk::DeviceMemory::null());
+        unsafe{self.device.free_memory(memory,None);}
+        self.allocated=allocated;self.heap_usage[p.heap]=usage;
+        println!("CORE IMAGE_HEAP_TRIM id={id} bytes={} heap={}",p.bytes,p.heap);
+        Ok(true)
+    }
     fn next_retirement(&self)->Option<u64>{
         self.retired_buffers.front().map(|(n,_)|*n).into_iter()
             .chain(self.retired_images.front().map(|(n,_)|*n)).min()
@@ -1082,6 +1108,7 @@ impl Store{
             // pressure. Retired resources may be reclaimed first.
             if host_backed&&!crate::host_pressure::allows(self.host_reserve,size){
                 if self.reclaim_one()?{continue;}
+                if self.trim_idle_image_heap(heap,true)?{continue;}
                 self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
                 println!("CORE HOST_PRESSURE_REJECT requested={size} heap={heap}");
                 return Err(Error::Limit);
@@ -1090,7 +1117,8 @@ impl Store{
                 Err(Error::Limit)=>{
                     if self.reclaim_one()?{continue;}
                     if self.trim_idle_arena()?{continue;}
-                    if self.evict_managed(heap_for_type(&self.props,ty))?{continue;}
+                    if self.trim_idle_image_heap(heap,false)?{continue;}
+                    if self.evict_managed(heap)?{continue;}
                     self.core_stats.pressure_rejections=self.core_stats.pressure_rejections.saturating_add(1);
                     return Err(Error::Limit);
                 },
@@ -3434,8 +3462,8 @@ impl Store{
                     placement_conflicts(&p.ranges,offset,end){return Err(Error::Invalid);}
                 let (previous,ty,heap,bytes)=(p.memory,p.ty,p.heap,p.bytes);
                 memory=if previous==vk::DeviceMemory::null(){
-                    // The heap has never backed a resource. Allocate its full
-                    // extent privately; publish only after bind and view succeed.
+                    // First backing or rematerialization of an empty heap.
+                    // Allocate privately; publish only after bind and view succeed.
                     self.admit_allocation(bytes,ty)?;
                     let allocated=unsafe{d.allocate_memory(&vk::MemoryAllocateInfo::default()
                         .allocation_size(bytes).memory_type_index(ty),None)?};
@@ -6800,6 +6828,53 @@ mod deferred_image_heap_controls{
         }).unwrap();
         context.close().unwrap();
         println!("CORE DEFERRED_IMAGE_HEAP PASS unused=1 rollback=1 retained=1 cleanup=1");
+    }
+
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn pressure_image_heap_reclaim_vulkan(){
+        let mut context=crate::host::Context::session(0).unwrap();
+        context.buffer_op(|s|{
+            s.deferred_image_heaps=true;
+            let (bytes,_)=s.image_requirements_with_usage(16,16,28,None)?;
+            let baseline=(s.logical,s.allocated);
+            let staging=s.create(2048)?;
+            let live_heap=s.image_heap_create(bytes)?;
+            let idle_heap=s.image_heap_create(bytes)?;
+            let next_heap=s.image_heap_create(bytes)?;
+            let live=s.image_placed_create(live_heap,0,16,16,28)?;
+            let idle=s.image_placed_create(idle_heap,0,16,16,28)?;
+            s.write(staging,0,&[0x5a;1024])?;
+            s.image_batch(&[[4,live,staging,0,64,0]])?;
+            s.image_destroy(idle)?;
+            let limit=s.allocation_limit;
+            let physical=s.allocated;
+            s.allocation_limit=physical;
+            let next=s.image_placed_create(next_heap,0,16,16,28)?;
+            assert_eq!(s.allocated,physical);
+            assert!(s.image_heaps[&idle_heap].memory==vk::DeviceMemory::null());
+            assert!(s.image_heaps[&live_heap].memory!=vk::DeviceMemory::null());
+            assert!(matches!(s.image_placed_create(idle_heap,0,16,16,28),Err(Error::Limit)));
+            s.audit_memory_accounting()?;
+            s.image_destroy(next)?;
+            let restored=s.image_placed_create(idle_heap,0,16,16,28)?;
+            assert_ne!(idle,restored);
+            assert!(s.image_heaps[&next_heap].memory==vk::DeviceMemory::null());
+            assert_eq!(s.allocated,physical);
+            s.image_batch(&[[2,live,staging,1024,64,0]])?;
+            assert_eq!(s.read(staging,1024,1024)?,vec![0x5a;1024]);
+            s.write(staging,0,&[0xa6;1024])?;
+            s.image_batch(&[[4,restored,staging,0,64,0],[2,restored,staging,1024,64,0]])?;
+            assert_eq!(s.read(staging,1024,1024)?,vec![0xa6;1024]);
+            s.allocation_limit=limit;
+            s.image_destroy(restored)?;s.image_destroy(live)?;
+            for heap in [live_heap,idle_heap,next_heap]{s.image_heap_destroy(heap)?;}
+            s.destroy(staging)?;
+            assert_eq!((s.logical,s.allocated),baseline);
+            s.audit_memory_accounting()
+        }).unwrap();
+        context.close().unwrap();
+        println!("CORE IMAGE_HEAP_PRESSURE PASS trims=2 live_protected=1 rematerialized=1 bytes=2048");
     }
 }
 

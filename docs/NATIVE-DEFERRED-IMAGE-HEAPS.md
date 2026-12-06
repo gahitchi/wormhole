@@ -8,8 +8,8 @@ first valid placed-image creation allocates the full heap, checks physical
 and RAM budgets, binds the image, creates its view and only then publishes
 the backing. Failed placement leaves the heap unbacked and uncharged.
 An unused heap can close without ever allocating Vulkan memory. Once backed,
-it retains memory until closed and the last placed resource retires; no
-data is discarded on temporary emptiness. Committed images remain eager.
+it retains memory while any placed resource is alive. Empty open heaps
+retain backing unless pressure requires reclamation (see follow-up below). Committed images remain eager.
 Image and image-heap admission also reclaims pending retirement when logical
 or record pressure blocks creation, matching the existing buffer behavior.
 
@@ -23,3 +23,20 @@ The Vulkan regression verifies unused reservation and destruction, invalid
 offset rejection, physical budget refusal and rollback, first placement,
 retention across reuse and close, final cleanup, and independent accounting.
 Existing eager path controls remain unchanged.
+
+## Pressure reclamation follow-up
+
+With the same deferred-heap opt-in, allocation pressure can release an open
+heap's physical backing only after all placed images have been destroyed and
+the independent hazard tracker confirms no pending access. The logical heap
+and capacity remain stable; the next valid placement rematerializes it.
+Prefer the requested heap, then the largest eligible backing. Host RAM
+pressure considers only host-backed heaps. No other allocation policy is
+changed. The contract excludes physical alias preservation, so the newly
+created image starts undefined, as before. No live image contents are
+removed. Tile pools are excluded because unmapped tiles can retain data.
+
+The new Vulkan test forces two reclaim/rematerialization cycles under a
+static physical cap, rejects allocation when all heaps are live, and checks
+byte-exact transfer results for both a retained image and a newly initialized
+image. Test and title performance evidence pending.
