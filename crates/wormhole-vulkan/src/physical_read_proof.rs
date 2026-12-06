@@ -84,7 +84,8 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     if !matches!(memory_model,Some(0|5348)){return Err("unsupported physical memory model".into());}
     if forwards.iter().any(|id|!physical.contains_key(id)){return Err("unresolved physical forward pointer".into());}
     for &(op,a) in &instructions{
-        if ((op==120&&a.len()==4)||(matches!(op,65|66)&&a.len()>=5))&&physical.contains_key(&a[1]){
+        if ((matches!(op,120|83)&&a.len()==4)||(matches!(op,65|66)&&a.len()>=5)||
+            (op==169&&a.len()==6)||(op==245&&a.len()>=5&&a.len()%2==1))&&physical.contains_key(&a[1]){
             converted.insert(a[2]);
         }
     }
@@ -95,12 +96,13 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     for &(op,a) in &instructions{
         for (i,id) in a.iter().enumerate().skip(1){
             if physical.contains_key(id){
-                if !matches!((op,i),(32,1)|(39,1)|(120,1)|(65,1)|(66,1)|(5,1)|(71,1)){
+                if !matches!((op,i),(32,1)|(39,1)|(120,1)|(65,1)|(66,1)|(83,1)|(169,1)|(245,1)|(5,1)|(71,1)){
                     return Err("physical pointer type escape".into());
                 }
             }
             if converted.contains(id){
-                if !matches!((op,i),(120,2)|(65,2|3)|(66,2|3)|(61,3)|(5,1)|(71,1)){
+                if !matches!((op,i),(120,2)|(65,2|3)|(66,2|3)|(83,2|3)|(169,2|4|5)|(245,2)|(61,3)|(5,1)|(71,1))
+                    && !(op==245&&i>=3&&i%2==1){
                     return Err("physical pointer value escape".into());
                 }
             }
@@ -124,6 +126,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
     let mut arg_regions=BTreeMap::<u32,ArgRegion>::new();
     let mut values=BTreeMap::<u32,Value>::new();
     let mut addresses=BTreeMap::<u32,(u64,u32,u64)>::new();
+    let mut bools=BTreeMap::<u32,bool>::new();
     let mut loads=0usize;
     for &(op,a) in &instructions{
         let n=a.len();
@@ -134,6 +137,7 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
                 let flat=count==4&&structs.get(&block).is_some_and(|members|members.len()==4);
                 arg_regions.insert(a[2],ArgRegion{first:if count==32{0}else{32},count,level:if flat{3}else{0}});
             },
+            41|42 if n==3=>{bools.insert(a[2],op==41);},
             43 if n==4&&ints.get(&a[1])==Some(&32)=>{values.insert(a[2],Value::Scalar(a[3] as u64));},
             43 if n==5&&ints.get(&a[1])==Some(&64)=>{values.insert(a[2],Value::Scalar(a[3] as u64|((a[4] as u64)<<32)));},
             46 if n==3&&ints.get(&a[1]).is_some_and(|w|mask(*w).is_some())=>{values.insert(a[2],Value::Scalar(0));},
@@ -166,7 +170,37 @@ pub(crate) fn verify(words:&[u32],model:u32,payload:&GraphicsAbiPayload,regions:
                     if let Some(&w)=v.get(a[4] as usize){values.insert(a[2],Value::Scalar(w as u64));}
                 }
             },
-            83 if n==4=>{if let Some(v)=values.get(&a[3]).cloned(){values.insert(a[2],v);}},
+            83 if n==4&&physical.contains_key(&a[1])=>{
+                let p=*addresses.get(&a[3]).ok_or("unresolved physical pointer copy")?;
+                if p.1!=physical[&a[1]]{return Err("physical pointer copy type".into());}
+                addresses.insert(a[2],p);
+            },
+            83 if n==4=>{
+                if let Some(v)=values.get(&a[3]).cloned(){values.insert(a[2],v);}
+                if let Some(v)=bools.get(&a[3]).copied(){bools.insert(a[2],v);}
+            },
+            169 if n==6&&physical.contains_key(&a[1])=>{
+                let p=*addresses.get(&a[4]).ok_or("unresolved physical select true pointer")?;
+                let q=*addresses.get(&a[5]).ok_or("unresolved physical select false pointer")?;
+                if p.1!=physical[&a[1]]||q.1!=p.1{return Err("physical select type".into());}
+                let selected=match bools.get(&a[3]){
+                    Some(true)=>p,Some(false)=>q,None if p==q=>p,
+                    _=>return Err("dynamic physical select has unequal origins".into()),
+                };
+                addresses.insert(a[2],selected);
+            },
+            245 if n>=5&&n%2==1&&physical.contains_key(&a[1])=>{
+                // Only equal, previously resolved incoming values are
+                // accepted. A loop-carried or forward value cannot be
+                // established by a single linear pass and fails closed.
+                let mut incoming=a[3..].chunks_exact(2);
+                let first=incoming.next().ok_or("missing physical phi inputs")?;
+                let p=*addresses.get(&first[0]).ok_or("unresolved physical phi input")?;
+                if p.1!=physical[&a[1]]||incoming.any(|pair|addresses.get(&pair[0])!=Some(&p)){
+                    return Err("physical phi has unequal or unresolved origins".into());
+                }
+                addresses.insert(a[2],p);
+            },
             113 if n==4=>{
                 if let (Some(v),Some(m))=(scalar(&values,a[3]),ints.get(&a[1]).and_then(|w|mask(*w))){
                     values.insert(a[2],Value::Scalar(v&m));
@@ -280,6 +314,28 @@ mod tests{
         assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
         let adjacent=[ReadRegion{address:4096,bytes:8,known:None},ReadRegion{address:4104,bytes:4,known:None}];
         assert!(verify(&w,4,&p,&adjacent).is_err());
+    }
+    #[test]fn exact_pointer_aliases_only(){
+        let r=[ReadRegion{address:0x1000,bytes:16,known:None}];
+        let p=GraphicsAbiPayload{push:[0;32],tail:[0;4]};
+        let mut w=module(0x1000,false);
+        let at=w.iter().position(|v|*v==(6<<16)|61).unwrap();
+        // Copy followed by an equal-pointer select and identical phi.
+        w.splice(at..at,[(4<<16)|83,12,50,14,
+            (6<<16)|169,12,51,60,14,50,
+            (7<<16)|245,12,52,51,61,50,62]);
+        let at=w.iter().position(|v|*v==(6<<16)|61).unwrap();
+        w[at+3]=52;
+        assert_eq!(verify(&w,4,&p,&r).unwrap(),1);
+        let mut different=w.clone();
+        let select=different.iter().position(|v|*v==(6<<16)|169).unwrap();
+        different.splice(select..select,[(5<<16)|43,11,63,0x1004,0,(4<<16)|120,12,64,63]);
+        let select=different.iter().position(|v|*v==(6<<16)|169).unwrap();
+        different[select+5]=64;
+        assert!(verify(&different,4,&p,&r).is_err());
+        let phi=w.iter().position(|v|*v==(7<<16)|245).unwrap();
+        w[phi+5]=70;
+        assert!(verify(&w,4,&p,&r).is_err());
     }
     #[test]fn direct_load_and_escape_rejection(){
         let r=[ReadRegion{address:0x1000,bytes:16,known:None}];
