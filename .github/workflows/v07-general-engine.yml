@@ -29,6 +29,7 @@ on:
       - integration/shared-frontend-v07
       - v07/general-native-bgra-candidate
       - v07/native-compiler-memory-admission
+      - v07/native-texture-transport
   workflow_dispatch:
 permissions:
   contents: read

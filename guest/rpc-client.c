@@ -36,13 +36,16 @@ static int recv_all(SOCKET s,void *data,size_t n){
     while(n){int r=recv(s,p,(int)n,0);if(r<=0)return 0;p+=r;n-=(size_t)r;}return 1;
 }
 static int hexval(char c){if(c>='0'&&c<='9')return c-'0';if(c>='a'&&c<='f')return c-'a'+10;return -1;}
-static int32_t receive(WhRpc *rpc,void *out,size_t n){
+static int32_t receive_mode(WhRpc *rpc,void *out,size_t n,int private_output){
     uint8_t head[8];
     if(!recv_all(rpc->socket,head,8))goto broken;
     int32_t status=(int32_t)wh_get32(head);uint32_t length=wh_get32(head+4);
     if(status){if(length!=0)goto broken;return status;}
     if(length!=n)goto broken;
-    if(n){
+    if(n&&private_output){
+        /* Caller owns unpublished scratch and discards it on any error. */
+        if(!recv_all(rpc->socket,out,n))goto broken;
+    }else if(n){
         /* Commit caller memory only after the entire response arrives. */
         uint8_t small[256];
         void *tmp=n<=sizeof(small)?small:malloc(n);if(!tmp)goto broken;
@@ -55,6 +58,7 @@ static int32_t receive(WhRpc *rpc,void *out,size_t n){
 broken:
     closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;return -3;
 }
+static int32_t receive(WhRpc *rpc,void *out,size_t n){return receive_mode(rpc,out,n,0);}
 int wh_rpc_connect(WhRpc *rpc){
     const char *port=getenv("WORMHOLE_NATIVE_PORT"),*token=getenv("WORMHOLE_NATIVE_TOKEN");
     memset(rpc,0,sizeof(*rpc));rpc->socket=INVALID_SOCKET;
@@ -118,7 +122,7 @@ int32_t wh_rpc_upload(WhRpc *rpc,uint64_t buffer,uint64_t offset,const void *dat
     }
     LeaveCriticalSection(&rpc->lock);return status;
 }
-int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n){
+static int32_t call_mode(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n,int private_output){
     if(!rpc->ready||n>MAX_BYTES+16||out_n>MAX_BYTES||(!body&&n)||(!out&&out_n))return -1;
     if(op==11&&n>16&&!out_n){
         const uint8_t *bytes=body;
@@ -142,12 +146,19 @@ int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,s
         }
         wh_put32(head,op);wh_put32(head+4,(uint32_t)n);
         if(send_frame(rpc->socket,head,body,n)){
-            status=receive(rpc,shared_read?NULL:out,shared_read?0:out_n);
+            status=receive_mode(rpc,shared_read?NULL:out,shared_read?0:out_n,private_output);
             if(!status&&shared_read){MemoryBarrier();memcpy(out,rpc->arena,out_n);}
         }else{closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;}
         if(compiler_wait&&rpc->socket!=INVALID_SOCKET){timeout=30000;if(setsockopt(rpc->socket,SOL_SOCKET,SO_RCVTIMEO,(const char *)&timeout,sizeof(timeout))){closesocket(rpc->socket);rpc->socket=INVALID_SOCKET;status=-3;}}
     }
     LeaveCriticalSection(&rpc->lock);return status;
+}
+int32_t wh_rpc_call(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n){
+    return call_mode(rpc,op,body,n,out,out_n,0);
+}
+int32_t wh_rpc_call_private(WhRpc *rpc,uint32_t op,const void *body,size_t n,void *out,size_t out_n){
+    if(!out||!out_n)return -1;
+    return call_mode(rpc,op,body,n,out,out_n,1);
 }
 void wh_rpc_disconnect(WhRpc *rpc){
     if(!rpc->ready)return;

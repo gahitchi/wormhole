@@ -22,6 +22,16 @@ int main(void){
     wh_put64(b,c);wh_put64(b+8,0);wh_put32(b+16,64);
     if(wh_rpc_call(&rpc,12,b,20,out,64))return 9;
     for(unsigned i=0;i<64;i++)if(out[i]!=(i<16?0x71:0x3c))return 10;
+    /* Private scratch path uses the same wire contract. Disable the
+     * arena for this read to exercise direct socket reception. */
+    uint8_t *saved_arena=rpc.arena;rpc.arena=NULL;
+    memset(out,0xa5,sizeof(out));
+    int32_t private_status=wh_rpc_call_private(&rpc,12,b,20,out,64);
+    rpc.arena=saved_arena;
+    if(private_status)return 61;
+    for(unsigned i=0;i<64;i++)if(out[i]!=(i<16?0x71:0x3c))return 62;
+    if(wh_rpc_call_private(&rpc,12,b,20,NULL,0)!=-1)return 63;
+    puts("CORE PRIVATE_RPC_RECEIVE PASS bytes=64");
     if(wh_rpc_call(&rpc,4,NULL,0,out,8)||wh_get64(out)!=3)return 11;
     wh_put64(b,a);if(wh_rpc_call(&rpc,15,b,8,NULL,0))return 12;
     wh_put64(b,a);wh_put64(b+8,0);wh_put32(b+16,64);memset(out,0xa5,64);

@@ -4444,7 +4444,12 @@ static HRESULT sync_xg_mip(Resource *r,UINT sub,int download){
         pos+=actual;
     }
     if(SUCCEEDED(hr)&&pos!=bytes)hr=E_FAIL;
-    if(SUCCEEDED(hr))hr=status(wh_rpc_call(&r->obj.parent->rpc,download?97:96,packet,(SIZE_T)bytes+12,download?packet+12:NULL,download?(SIZE_T)bytes:0));
+    if(SUCCEEDED(hr)){
+        /* packet is private until a successful full response; publication
+         * into projected title pages below is gated on SUCCEEDED(hr). */
+        if(download)hr=status(wh_rpc_call_private(&r->obj.parent->rpc,97,packet,(SIZE_T)bytes+12,packet+12,(SIZE_T)bytes));
+        else hr=status(wh_rpc_call(&r->obj.parent->rpc,96,packet,(SIZE_T)bytes+12,NULL,0));
+    }
     if(download){
         pos=0;
         for(uint32_t i=0;SUCCEEDED(hr)&&i<count;i++){
@@ -4475,7 +4480,7 @@ static HRESULT sync_xg_texture(Resource *r,int download){
     const int line=retail_linear_desc(&r->desc);
     const int padded=microtile||line||bytes==4096||(r->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&r->desc.DepthOrArraySize>1);
     wh_put64(packet,r->id);HRESULT hr=S_OK;
-    if(download&&!padded){hr=status(wh_rpc_call(&r->obj.parent->rpc,70,packet,8,packet+8,bytes));if(FAILED(hr)){free(packet);return hr;}}
+    if(download&&!padded){hr=status(wh_rpc_call_private(&r->obj.parent->rpc,70,packet,8,packet+8,bytes));if(FAILED(hr)){free(packet);return hr;}}
     WhBacking lease={0};WhBackingRun runs[WH_MAX_RUNS];uint32_t count=WH_MAX_RUNS;
     hr=project_retail(r,0,bytes,&lease,runs,&count);
     if(FAILED(hr)){free(packet);return hr;}
@@ -4496,7 +4501,7 @@ static HRESULT sync_xg_texture(Resource *r,int download){
             if(!ReadProcessMemory(GetCurrentProcess(),(const void *)(uintptr_t)runs[i].address,packet+8+pos,(SIZE_T)runs[i].bytes,&actual)||actual!=runs[i].bytes){hr=E_FAIL;break;}
             pos+=actual;
         }
-        if(SUCCEEDED(hr)&&pos==bytes)hr=status(wh_rpc_call(&r->obj.parent->rpc,microtile?90:line?78:70,packet,bytes+8,packet+8,bytes));
+        if(SUCCEEDED(hr)&&pos==bytes)hr=status(wh_rpc_call_private(&r->obj.parent->rpc,microtile?90:line?78:70,packet,bytes+8,packet+8,bytes));
         else if(SUCCEEDED(hr))hr=E_FAIL;
     }
     size_t pos=0;
