@@ -84,6 +84,8 @@ jobs:
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/ordered-async-policy-test.c -o /tmp/wh-build/ordered-async-policy
           /tmp/wh-build/ordered-async-policy | tee /tmp/wh-guest-async-policy.log
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/structured-buffer-record-test.c -o /tmp/wh-build/structured-buffer-record
+          /tmp/wh-build/structured-buffer-record
           for flags in '' '-DWH_ENABLE_OPAQUE_DEPTH_HINT=1'; do
             cc -std=c11 -O2 -Wall -Wextra -Werror $flags tools/native-vulkan/depth-attachment-policy-test.c -o /tmp/wh-build/depth-policy
             /tmp/wh-build/depth-policy

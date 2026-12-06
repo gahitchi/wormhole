@@ -248,6 +248,9 @@ def guest_microtile_control(checkout, out, cfg0, observer, host, provider, evide
         require("V07 GUEST PAIRED_DEPTH_MODIFIER PASS families=4 full_size=1 slot133=1 sampled_views=4 negatives=12" in (control/"guest.log").read_text(errors="replace").splitlines(),
                 "paired depth modifier candidate not qualified")
         print("V07 GUEST PAIRED_DEPTH_MODIFIER HARDWARE PASS families=4 full_size=1 slot133=1 sampled_views=4 negatives=12",flush=True)
+        require("V07 GUEST STRUCTURED_BUFFER_VIEWS PASS full_size=1 strides=6 srv=6 uav=6" in (control/"guest.log").read_text(errors="replace").splitlines(),
+                "structured buffer view qualification missing")
+        print("V07 GUEST STRUCTURED_BUFFER_VIEWS HARDWARE PASS full_size=1 strides=6 srv=6 uav=6",flush=True)
     require("G05 GUEST_PROJECTED_MIP PASS subresources=12 padding=preserved overlap=rejected" in (control/"guest.log").read_text(errors="replace"),"missing guest projection qualification")
     require("G03 GUEST_MIP_PLANE PASS subresources=12 views=2" in (control/"guest.log").read_text(errors="replace"),"missing guest mip copy qualification")
     if integer_candidate:

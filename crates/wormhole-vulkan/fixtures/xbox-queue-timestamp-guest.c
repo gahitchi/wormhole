@@ -1304,6 +1304,35 @@ static int generic_mip_guest_control(void *dev,void *queue){
     return 0;
 }
 #if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
+static int structured_buffer_view_control(void *dev){
+    const UINT strides[]={4,12,32,180,320,2048};
+    D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER,.Width=460800,.Height=1,
+        .DepthOrArraySize=1,.MipLevels=1,.SampleDesc={1,0},.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        .Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    void *base=VirtualAlloc(NULL,(SIZE_T)rd.Width,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    CHECK(base);void *buffer=NULL,*heap=NULL;
+    CHECK(METHOD(dev,133,NativeColorPlaceLayout)(dev,(uintptr_t)base,&rd,UINT32_MAX,NULL,&IID_ID3D12Resource,&buffer)==S_OK&&buffer);
+    D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=2};
+    CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+    D3D12_CPU_DESCRIPTOR_HANDLE sh={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)},uh={.ptr=sh.ptr+32};
+    CHECK(sh.ptr);
+    for(unsigned i=0;i<sizeof(strides)/sizeof(strides[0]);i++){
+        UINT stride=strides[i],first=i?1:0,n=i?3:115200;
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=DXGI_FORMAT_UNKNOWN,.ViewDimension=D3D12_SRV_DIMENSION_BUFFER,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Buffer={.FirstElement=first,.NumElements=n,.StructureByteStride=stride}};
+        D3D12_UNORDERED_ACCESS_VIEW_DESC ud={.Format=DXGI_FORMAT_UNKNOWN,.ViewDimension=D3D12_UAV_DIMENSION_BUFFER,
+            .Buffer={.FirstElement=first,.NumElements=n,.StructureByteStride=stride}};
+        METHOD(dev,18,NativeColorSrv)(dev,buffer,&sd,sh);
+        METHOD(dev,19,AddressedColorUav)(dev,buffer,NULL,&ud,uh);
+        uint64_t addr=(uintptr_t)base+(uint64_t)first*stride;
+        uint32_t expected[8]={(uint32_t)addr,(uint32_t)(addr>>32)|(stride<<16),n,0x01016fac};
+        CHECK(!memcmp((const void *)sh.ptr,expected,32)&&!memcmp((const void *)uh.ptr,expected,32));
+    }
+    CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(buffer,2,Release)(buffer));
+    CHECK(VirtualFree(base,0,MEM_RELEASE));
+    puts("V07 GUEST STRUCTURED_BUFFER_VIEWS PASS full_size=1 strides=6 srv=6 uav=6");
+    return 0;
+}
 typedef void (WINAPI *DepthCreateDsv)(void *,void *,const D3D12_DEPTH_STENCIL_VIEW_DESC *,D3D12_CPU_DESCRIPTOR_HANDLE);
 static int depth_attachment_candidate_control(void *dev){
     const DXGI_FORMAT formats[]={19,39,44,53},typed[]={20,40,45,55},sampled[]={21,41,46,56};
@@ -1679,6 +1708,7 @@ static int microtile_execution_control(Factory create){
     }
 #if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
     CHECK(depth_attachment_candidate_control(dev)==0);
+    CHECK(structured_buffer_view_control(dev)==0);
     {
         const unsigned formats[]={19,39,44,53};
         NativeColorAllocation query=METHOD(dev,25,NativeColorAllocation);

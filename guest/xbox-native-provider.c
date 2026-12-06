@@ -19,6 +19,7 @@
 #include "native-input-wire.h"
 #include "graphics-record-wire.h"
 #include "graphics-pair-pool.h"
+#include "structured-buffer-record.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -6097,12 +6098,10 @@ static const char *retail_buffer_srv_record(const D3D12_RESOURCE_DESC *shape,uin
         stride=alignment=2;
         control=4u|(1u<<9)|(11u<<12)|(1u<<24);
     }else{
-        stride=v->StructureByteStride;
-        if(view->Format!=DXGI_FORMAT_UNKNOWN||v->Flags||!stride||stride%4||
-           stride>WH_STRUCTURED_STRIDE_MAX)return "structured-format";
-        if(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)return "srv-flags";
-        alignment=4;
-        control=0xfacu|(22u<<12)|(1u<<24);
+        if(view->Format!=DXGI_FORMAT_UNKNOWN)return "structured-format";
+        return wh_structured_buffer_record(shape->Width,address,v->FirstElement,v->NumElements,
+            v->StructureByteStride,WH_STRUCTURED_STRIDE_MAX,
+            !(shape->Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE),v->Flags,record,retail_mapping_error);
     }
     const uint64_t width=shape->Width,bytes=(uint64_t)v->NumElements*stride;
     if(!v->NumElements||v->FirstElement>width/stride||
@@ -6415,7 +6414,22 @@ static void WINAPI retail_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_
 }
 static void WINAPI retail_uav(Device *d,Resource *r,Resource *counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE dst){
     if(r&&r->obj.parent==d&&r->retail_addressed&&!counter&&desc&&desc->ViewDimension==D3D12_UAV_DIMENSION_BUFFER&&desc->Buffer.CounterOffsetInBytes==0){
-        const D3D12_BUFFER_UAV *v=&desc->Buffer;retail_raw_buffer(d,19,&r->desc,r->guest_va,desc->Format,v->FirstElement,v->NumElements,v->StructureByteStride,v->Flags,dst);return;
+        const D3D12_BUFFER_UAV *v=&desc->Buffer;
+        if(desc->Format==DXGI_FORMAT_UNKNOWN){
+            uint32_t record[8];
+            const char *reason=wh_structured_buffer_record(r->desc.Width,r->guest_va,v->FirstElement,v->NumElements,
+                v->StructureByteStride,WH_STRUCTURED_STRIDE_MAX,
+                r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
+                (r->desc.Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),v->Flags,record,retail_mapping_error);
+            if(reason){reject_retail_view(19,desc->ViewDimension,desc->Format,1,0,reason);return;}
+            store_retail_view(d,19,desc->ViewDimension,desc->Format,1,dst,record);
+            static LONG logged;
+            if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")&&InterlockedIncrement(&logged)<=32)
+                fprintf(stderr,"V07 STRUCTURED_UAV_VIEW stride=%u first=%llu elements=%u execution_qualified=0\n",
+                    v->StructureByteStride,(unsigned long long)v->FirstElement,v->NumElements);
+            return;
+        }
+        retail_raw_buffer(d,19,&r->desc,r->guest_va,desc->Format,v->FirstElement,v->NumElements,v->StructureByteStride,v->Flags,dst);return;
     }
     if(r&&!counter&&r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER){
         D3D12_UNORDERED_ACCESS_VIEW_DESC inferred={0};
