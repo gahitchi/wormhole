@@ -166,8 +166,9 @@ pub(crate) struct LinearBacking {
 impl LinearDesc {
     pub(crate) fn plan(self)->Result<LinearBacking>{
         let Self{dimension,width,height,layers,mips,format,flags,requested}=self;
-        let f=crate::retail_format::by_dxgi(format).ok_or("linear format")?;
-        if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && matches!(format,29|67))
+        let f=if dimension==2{crate::retail_format::line_format(format)}
+              else{crate::retail_format::by_dxgi(format)}.ok_or("linear format")?;
+        if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && matches!(format,29|65|67))
             || !matches!(requested,0|256|4096|65536) {
             return Err("unsupported linear usage or alignment".into());
         }
@@ -348,6 +349,24 @@ impl CopyPlan{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]fn alpha_linear_1d_geometry(){
+        for width in [1u32,37,128,256,1024]{
+            for layers in 1..=3{
+                for mips in 1..=3{
+                    if width>>(mips-1)==0{continue;}
+                    for requested in [0,256,4096,65536]{
+                        let d=LinearDesc{dimension:2,width,height:1,layers,mips,format:65,flags:0x300000,requested};
+                        let p=d.plan().unwrap();
+                        let r=LinearDesc{format:61,..d}.plan().unwrap();
+                        assert_eq!((p.bytes,p.alignment,p.pitch,p.rows),(r.bytes,r.alignment,r.pitch,r.rows));
+                        assert!(LinearDesc{flags:0x300004,..d}.plan().is_err());
+                    }
+                }
+            }
+        }
+        let d=LinearDesc{dimension:3,width:128,height:1,layers:1,mips:1,format:65,flags:0,requested:0};
+        assert!(d.plan().is_err());
+    }
     #[test]fn r8_linear_rows_and_padding(){
         let d=ImageDesc::with_format(3,2,1,1,Format::R8).unwrap();
         let p=CopyPlan::build(d,256,0,0).unwrap();

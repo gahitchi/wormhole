@@ -674,13 +674,20 @@ static size_t retail_xg_bytes(const D3D12_RESOURCE_DESC *d){
     if(retail_typed_tile(d))return (size_t)4096*d->DepthOrArraySize;
     return 0;
 }
+/* Linear 1D format contract includes the native alpha-only representation.
+ * Keep the 2D and tiled format policies independent. */
+static unsigned retail_linear_format(const D3D12_RESOURCE_DESC *d,unsigned *bytes,unsigned *channels){
+    if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&d->Format==DXGI_FORMAT_A8_UNORM)
+        return retail_format_lookup(d->Format,bytes,channels,0);
+    return retail_typed_format(d->Format,bytes,channels);
+}
 static int retail_linear_desc(const D3D12_RESOURCE_DESC *d){
     unsigned bytes,channels;
     if(!d||(UINT)d->Layout!=256||!d->Width||d->Width>16384||!d->Height||d->Height>16384||
        d->SampleDesc.Count!=1||d->SampleDesc.Quality||((UINT)d->Flags&~0x00300004u)||
-       ((d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP))||
+       ((d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP||d->Format==DXGI_FORMAT_A8_UNORM))||
        (d->Alignment&&d->Alignment!=256&&d->Alignment!=4096&&d->Alignment!=65536)||
-       !retail_typed_format(d->Format,&bytes,&channels))return 0;
+       !retail_linear_format(d,&bytes,&channels))return 0;
     if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D)
         return d->DepthOrArraySize==1&&d->MipLevels==1&&d->Width*d->Height*bytes<=65536&&
                !(d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -6370,8 +6377,11 @@ static void WINAPI retail_address_srv(Device *d,const D3D12_RESOURCE_DESC *shape
         if(invalid){
             reject_retail_view(70,desc?desc->view.ViewDimension:0,shape->Format,desc&&desc->address,0,"unverified-linear-address-view");return;
         }
-        UINT format=retail_typed_format(shape->Format,&texel,&channels),select=0;
-        for(UINT c=0;c<4;c++)select|=(c<channels?4+c:c==3?1u:0u)<<(3*c);
+        UINT format=retail_linear_format(shape,&texel,&channels),select=0;
+        if(shape->Format==DXGI_FORMAT_A8_UNORM){
+            /* GFX10's physical single component is X; logical alpha is A. */
+            select=4u<<9;
+        }else for(UINT c=0;c<4;c++)select|=(c<channels?4+c:c==3?1u:0u)<<(3*c);
         UINT w=(UINT)shape->Width-1,last=shape->MipLevels-1;
         uint32_t record[8]={(uint32_t)(desc->address>>8),(uint32_t)(desc->address>>40)|(format<<20)|((w&3)<<30),
             0x80000000u|((shape->Height-1)<<14)|(w>>2),(kind<<28)|(last<<16)|select,

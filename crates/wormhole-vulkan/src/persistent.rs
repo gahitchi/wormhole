@@ -6159,6 +6159,27 @@ mod retail_line_controls {
                     assert!(s.linear_create(bad).is_err());
                 }
             }
+            // Alpha-only linear images use the exact same pinned XG backing
+            // geometry as R8 but retain their native alpha format and selectors.
+            for requested in [0,4096]{
+                let desc=crate::xg::LinearDesc{dimension:2,width:128,height:1,layers:1,mips:1,format:65,flags:0x300000,requested};
+                match s.linear_requirements(desc){
+                    Ok((bytes,alignment))=>{
+                        assert_eq!((bytes,alignment),(256,requested.max(256)));
+                        let id=s.linear_create(desc)?;
+                        let mut input=vec![0x51;bytes as usize];
+                        let mut expected=vec![0xa7;bytes as usize];
+                        for i in 0..128{input[i]=(i*17) as u8;expected[i]=input[i];}
+                        s.xg_line_transfer(id,&input,false)?;
+                        assert_eq!(s.xg_line_transfer(id,&vec![0xa7;bytes as usize],true)?,expected);
+                        s.image_destroy(id)?;
+                        assert!(s.linear_requirements(crate::xg::LinearDesc{flags:0x300004,..desc}).is_err());
+                        println!("V07 ALPHA_LINEAR_XG PASS requested={requested} exact_bytes=128 padding=128");
+                    },
+                    Err(Error::Invalid)=>println!("V07 ALPHA_LINEAR_XG UNSUPPORTED physical_format"),
+                    Err(e)=>return Err(e),
+                }
+            }
             // Two padded R16_UINT rows exercise 2D pitch independently of the 1D adapter.
             let d=crate::xg::LinearDesc{dimension:3,width:13,height:2,layers:1,mips:1,format:57,flags:0x300000,requested:4096};
             let plane=s.linear_create(d)?;
