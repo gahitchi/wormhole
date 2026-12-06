@@ -18,6 +18,23 @@
 static inline int wh_graphics_capture_route(int ordinary,int eligible,int captured,int observe){
     return !ordinary&&eligible&&(captured||observe);
 }
+/* DSV declaration and depth/stencil enable are independent. Retain the
+ * declaration for guest binding validation, but omit a disabled depth
+ * attachment from the normalized native draw. Preserve the old narrow
+ * no-input D32S8 route for existing controls. */
+static inline int wh_graphics_normalized_profile(int retail,int input,int active,
+    uint32_t declared_dsv,uint32_t elements,int mrt,int capture_only){
+    return retail&&input&&(active||!declared_dsv||elements||mrt||capture_only||declared_dsv!=20);
+}
+static inline uint32_t wh_graphics_native_dsv(uint32_t declared_dsv,int active,int normalized){
+    return normalized&&!active?0:declared_dsv;
+}
+static inline int wh_graphics_depth_binding(int active,int normalized,uint32_t declared,
+    int bound,uint32_t actual,int valid){
+    if(active)return bound&&valid&&actual==declared;
+    if(!bound)return 1;
+    return normalized&&declared&&valid&&actual==declared;
+}
 typedef struct{uint32_t parameter,descriptor,words[8];} WhGraphicsRecord;
 typedef struct{uint64_t guest_base,resource,resource_offset,bytes;} WhGraphicsGuestBuffer;
 typedef struct{uint32_t parameter,count,descriptor[32],flags[32];} WhGraphicsRecordPlan;

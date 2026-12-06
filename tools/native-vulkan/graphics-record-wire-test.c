@@ -25,6 +25,27 @@ static void test_ranges(void){
 }
 int main(void){
     test_ranges();
+    const uint32_t formats[]={20,40,45,55};
+    for(unsigned i=0;i<4;i++)for(unsigned elements=1;elements<=32;elements++){
+        uint32_t f=formats[i];
+        assert(wh_graphics_normalized_profile(1,1,0,f,elements,0,0));
+        assert(wh_graphics_native_dsv(f,0,1)==0);
+        assert(wh_graphics_native_dsv(f,1,1)==f);
+        assert(wh_graphics_depth_binding(0,1,f,0,0,0));
+        assert(wh_graphics_depth_binding(0,1,f,1,f,1));
+        assert(!wh_graphics_depth_binding(0,1,f,1,f,0));
+        assert(!wh_graphics_depth_binding(0,1,f,1,0,1));
+        assert(!wh_graphics_depth_binding(1,1,f,0,0,0));
+        assert(wh_graphics_depth_binding(1,1,f,1,f,1));
+    }
+    assert(!wh_graphics_normalized_profile(1,1,0,20,0,0,0));
+    assert(wh_graphics_native_dsv(20,0,0)==20);
+    assert(!wh_graphics_depth_binding(0,0,20,1,20,1));
+    assert(wh_graphics_normalized_profile(1,1,0,20,0,0,1));
+    assert(wh_graphics_normalized_profile(1,1,0,20,0,1,0));
+    assert(!wh_graphics_normalized_profile(1,0,0,20,1,0,1));
+    assert(!wh_graphics_depth_binding(0,1,0,1,20,1));
+    puts("V07 GUEST INACTIVE_DEPTH_PROFILE PASS formats=4 named_counts=32 legacy_preserved=1");
     WhRawPairPool pool={0};
     uint8_t original[]={1,2,3,4,5,6},changed[]={1,2,3,4,5,7};
     const size_t budget=2*(sizeof(WhRawPair)+sizeof(original));
