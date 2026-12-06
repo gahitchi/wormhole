@@ -20,6 +20,7 @@
 #include "graphics-record-wire.h"
 #include "graphics-pair-pool.h"
 #include "structured-buffer-record.h"
+#include "page-mapping-policy.h"
 #include <initguid.h>
 #include <d3d12.h>
 #include "retail-layout-abi.h"
@@ -5612,6 +5613,40 @@ static HRESULT WINAPI retail_queue_timestamp_frequency(RetailQueue *q,UINT64 *fr
 static HRESULT WINAPI retail_queue_clock_calibration(RetailQueue *q,UINT64 *gpu,UINT64 *cpu){
     return queue_clock_calibration(q->core,gpu,cpu);
 }
+typedef HRESULT (WINAPI *WhCopyPageMappings)(UINT,const WhPageBatch *,uint64_t,UINT);
+static int page_mapping_read(void *ctx,const void *src,void *dst,size_t bytes){
+    (void)ctx;SIZE_T got=0;
+    return ReadProcessMemory(GetCurrentProcess(),src,dst,bytes,&got)&&got==bytes;
+}
+/* Correctness-first queue-ordered aperture transaction. Drain all prior
+ * native work in this session before mutating CPU aliases. The existing
+ * XMem callback retires stale backing watches. Do not promise completion
+ * behind an unresolved guest queue dependency: that case requires a
+ * pending-aperture registry shared by every CPU/GPU access route. */
+static HRESULT WINAPI retail_copy_page_mappings(RetailQueue *queue,UINT count,
+    const WhPageBatch *batches,uint64_t source,UINT pages,UINT flags){
+    if(!queue||queue->vt!=retail_queue_vt||!queue->core)return E_INVALIDARG;
+    if(flags)return E_NOTIMPL;
+    WhPageSnapshot snapshot={0};
+    int plan=wh_page_snapshot(&snapshot,count,batches,source,pages,page_mapping_read,NULL);
+    if(plan!=WH_MAP_OK)return plan==WH_MAP_INVALID?E_INVALIDARG:E_OUTOFMEMORY;
+    Queue *q=queue->core;Device *d=q->obj.parent;
+    AcquireSRWLockExclusive(&scheduler_lock);
+    HRESULT hr=q->head?E_NOTIMPL:ensure_xmem_subscription(d);
+    WhCopyPageMappings apply=NULL;
+    if(SUCCEEDED(hr)){
+        apply=(WhCopyPageMappings)(Slot)GetProcAddress(d->xmem,"TuxBoxCopyPageMappings");
+        if(!apply)hr=E_NOTIMPL;
+    }
+    if(SUCCEEDED(hr))hr=status(wh_rpc_call(&d->rpc,124,NULL,0,NULL,0));
+    if(SUCCEEDED(hr))hr=apply(snapshot.count,snapshot.batches,source,pages);
+    ReleaseSRWLockExclusive(&scheduler_lock);
+    if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
+        fprintf(stderr,"V07 PAGE_MAPPING_BATCH batches=%u ranges=%u pages=%llu hr=%08lx\n",
+          snapshot.count,snapshot.range_count,(unsigned long long)snapshot.changed_pages,(unsigned long)(uint32_t)hr);
+    wh_page_snapshot_free(&snapshot);
+    return hr;
+}
 static HRESULT WINAPI retail_queue_signal_x(RetailQueue *q,Fence *f,uint64_t value,UINT flush){
     if (flush!=0 && flush!=0x08000000) return E_NOTIMPL;
     return queue_signal(q->core,f,value);
@@ -6656,6 +6691,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_queue_vt,18,retail_queue_timestamp_frequency);
     SLOT(retail_queue_vt,19,retail_queue_clock_calibration);
     SLOT(retail_queue_vt,25,retail_queue_signal_x);
+    SLOT(retail_queue_vt,31,retail_copy_page_mappings);
     SLOT(retail_queue_vt,32,retail_present);
     SLOT(retail_queue_vt,35,retail_execute_frame);
     return TRUE;

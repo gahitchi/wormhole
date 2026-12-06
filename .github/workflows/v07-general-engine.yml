@@ -88,6 +88,9 @@ jobs:
           /tmp/wh-build/ordered-async-policy | tee /tmp/wh-guest-async-policy.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/structured-buffer-record-test.c -o /tmp/wh-build/structured-buffer-record
           /tmp/wh-build/structured-buffer-record
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/page-mapping-policy-test.c -o /tmp/wh-build/page-mapping-policy
+          /tmp/wh-build/page-mapping-policy | tee /tmp/wh-page-mapping-policy.log
+          grep -Fx "V07 PAGE_MAPPING_POLICY PASS modes=4 immutable=1 overlap_order=1 negatives=12" /tmp/wh-page-mapping-policy.log
           for flags in '' '-DWH_ENABLE_OPAQUE_DEPTH_HINT=1'; do
             cc -std=c11 -O2 -Wall -Wextra -Werror $flags tools/native-vulkan/depth-attachment-policy-test.c -o /tmp/wh-build/depth-policy
             /tmp/wh-build/depth-policy
@@ -257,6 +260,7 @@ jobs:
             /tmp/wh-graphics-store-heap.log
             /tmp/wh-proven-physical-read.log
             /tmp/wh-fence-address.log
+            /tmp/wh-page-mapping-policy.log
             /tmp/wh-core-mixed-lane.log
             /tmp/wh-guest-async-policy.log
             /tmp/wh-resource-policy.log

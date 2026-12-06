@@ -185,6 +185,12 @@ fn buffer_call<T>(id:u64,f:impl FnOnce(&mut crate::persistent::Store)->std::resu
         Err(Error::Backend)=>{session.failed=true;Err(BACKEND)}
     }
 }
+// Native aperture mutation must observe real completion of all previous
+// work, including resources used by another logical queue in this session.
+// buffer_call uses Context::buffer_op, whose first step is Store::drain.
+pub fn drain_for_page_mapping(id:u64)->i32{
+    status(||buffer_call(id,|_|Ok(())))
+}
 // Private snapshot transport. The authenticated provider is responsible
 // for retaining live guest registrations and synchronizing descriptor
 // reads at queue execution. The packet supplies no executable SPIR-V,
