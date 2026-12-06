@@ -74,7 +74,7 @@ def mixed_root_file(directory, space, register, uniform_space, uniform_register)
     root.write_bytes(struct.pack("<29I", *words))
     return root
 
-def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None, nonuniform_ps=None, nonuniform_texture_ps=None, uav_ps=None, uav_root=None):
+def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, sparse_input=False, mrt_ps=None, table_ps=None, table_root=None, sampler_ps=None, sampler_root=None, array_ps=None, array_root=None, indexed_ps=None, nonuniform_ps=None, nonuniform_texture_ps=None, uav_ps=None, uav_root=None, wide_mrt=None):
     """Use the authenticated production transport, not the internal Store API."""
     import socket
     import time
@@ -310,6 +310,45 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 for ident in (aux,small,wrong):
                     call(22,struct.pack("<Q",ident))
                 print("P1 MRT_RPC PASS draws=1 targets=2 pixels=128 negatives=5",flush=True)
+                # Full normalized profile (opcode 112) and ordered attachment
+                # draw, using the five-target title shape and the eight-target
+                # architectural maximum. Every auxiliary location writes a
+                # distinct value; reject aliasing before touching any image.
+                if wide_mrt is None or set(wide_mrt)!={5,8}:
+                    raise RuntimeError("missing wide MRT modules")
+                for count,module in sorted(wide_mrt.items()):
+                    blobs=[root.read_bytes(),vs.read_bytes(),module.read_bytes()]
+                    wire=struct.pack("<3I",*map(len,blobs))+b"".join(blobs)
+                    profile=struct.pack("<9I",1,0xffffffff,0,3,1,1,0,0,0)
+                    extra=struct.pack("<9I",42,1,0,0,0,0,0,0,0)*(count-1)
+                    body=profile+struct.pack("<I",count)+mrt_state+bytes(56)+struct.pack("<I",len(named))+extra+named+wire
+                    bad=bytearray(body);struct.pack_into("<I",bad,36,9)
+                    call(112,bad,expected=-1)
+                    wide=handle(112,body)
+                    targets=[handle(20,struct.pack("<3I",8,8,42)) for _ in range(count-1)]
+                    call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                    for target in targets:call(21,struct.pack("<6Q",1,target,0,0,0,0))
+                    draw=struct.pack("<QQ3Ii4I3Q",image,wide,6,2,1,-1,2,0,57,0,pi,0,16)+placed_rows
+                    def wide_draw(rows,expected=0):
+                        prefix=struct.pack("<QII",0,0,len(rows))+b"".join(struct.pack("<Q",t) for t in rows)
+                        call(108,prefix+draw,expected)
+                    wide_draw(targets[:-1],expected=-1)
+                    wide_draw([targets[0]]*len(targets),expected=-1)
+                    colors(blue,blue)
+                    for target in targets:
+                        call(21,struct.pack("<6Q",2,target,readback,0,32,0))
+                        if call(12,struct.pack("<QQI",readback,0,256))!=bytes(256):
+                            raise RuntimeError("rejected wide MRT draw changed a target")
+                    wide_draw(targets)
+                    colors([255,0,255,255],blue)
+                    for location,target in enumerate(targets,1):
+                        call(21,struct.pack("<6Q",2,target,readback,0,32,0))
+                        if call(12,struct.pack("<QQI",readback,0,256))!=struct.pack("<I",100+location)*64:
+                            raise RuntimeError("wide MRT location/readback mismatch")
+                    call(24,struct.pack("<Q",wide))
+                    for target in targets:call(22,struct.pack("<Q",target))
+                    print(f"V07 WIDE_MRT_RPC PASS targets={count} draws=1 pixels={count*64} negatives=3",flush=True)
+                print("V07 WIDE_MRT_MATRIX PASS draws=2 targets=13 pixels=832 negatives=6",flush=True)
                 # Full quad occupies the left half in clip space. Shift
                 # viewport, clip by signed scissor, and verify exact rectangle.
                 call(21,struct.pack("<6Q",1,image,0,0,one,one))
@@ -949,6 +988,13 @@ layout(location=0) out vec4 color;
 layout(location=1) out uint objectId;
 void main(){color=value;objectId=37u;}
 """)
+    wide_mrt={}
+    for count in (5,8):
+        declarations="\n".join(f"layout(location={i}) out uint target{i};" for i in range(1,count))
+        stores="".join(f"target{i}={100+i}u;" for i in range(1,count))
+        wide_mrt[count]=compile_module(empty,f"wide-mrt-{count}.frag",
+            "#version 450\nlayout(location=0) in vec4 value;\nlayout(location=0) out vec4 color;\n"
+            +declarations+"\nvoid main(){color=value;"+stores+"}\n")
     table_ps=compile_module(empty,"graphics-table.frag","""#version 450
 layout(set=0,binding=1) uniform texture2D sourceTexture;
 layout(set=0,binding=2) uniform sampler sourceSampler;
@@ -1041,7 +1087,7 @@ void main(){
     uav_payload=struct.pack("<"+"I"*len(uav_words),*uav_words)
     uav_root=empty/"graphics-uav-root.dxbc"
     uav_root.write_bytes(struct.pack("<11I",0x43425844,0,0,0,0,1,44+len(uav_payload),1,36,0x30535452,len(uav_payload))+uav_payload)
-    nonuniform_draws,nonuniform_unsupported=qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps,nonuniform_ps,nonuniform_texture_ps,uav_ps,uav_root)
+    nonuniform_draws,nonuniform_unsupported=qualify_input_rpc(empty,host,input_root,vertex_vs,vertex_ps,env,args.guest_input_layout,args.sparse_input,mrt_ps,table_ps,table_root,sampler_ps,sampler_root,array_ps,array_root,indexed_ps,nonuniform_ps,nonuniform_texture_ps,uav_ps,uav_root,wide_mrt)
     instanced_vs = compile_module(empty,"instanced.vert","""#version 450
 layout(location=0) flat out vec4 value;
 void main() {
@@ -1113,6 +1159,7 @@ void main() {{ color={ty}({value}); }}
                   placed_input_draws=1,placed_input_pixels=64,placed_input_negatives=5,
                   depth_stencil_draws=4,depth_stencil_pixel_checks=5,depth_stencil_negatives=8,
                   mrt_draws=1,mrt_targets=2,mrt_pixels=128,mrt_negatives=5,
+                  wide_mrt_draws=2,wide_mrt_targets=13,wide_mrt_pixels=832,wide_mrt_negatives=6,
                   dynamic_draws=2,dynamic_pixels=128,dynamic_negatives=4,
                   graphics_table_draws=2,graphics_table_pixels=128,graphics_table_negatives=7,
                   dynamic_sampler_draws=3,dynamic_sampler_pixels=192,dynamic_sampler_negatives=4,

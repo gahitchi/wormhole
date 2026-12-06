@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-only
-"""Opt-in ordinary-ABI runtime compiler for exact local graphics requests.
+"""Opt-in ordinary/split-ABI runtime compiler for exact local graphics requests.
 
 Input: three length-prefixed root/VS/PS blobs from native-host.
 Output: one WHPSO2 package, or no bytes and nonzero exit.
 Use only a pinned local compiler. The native host independently validates
-the response and creates the physical pipeline. No split-ABI substitution,
-retail draw claim, remote fetch, or persistent proprietary output.
+the response and creates the physical pipeline. The split route supplies
+only candidates to the existing argument verifier. No retail draw claim,
+remote fetch, or persistent proprietary output.
 """
 import os
 from pathlib import Path
@@ -145,7 +146,7 @@ def self_test():
             assert selection.call_args.args[1] == []
         else:
             raise AssertionError("unproven candidate accepted")
-    print("V07 ORDINARY_GRAPHICS_JIT SELF_TEST PASS malformed=5 incompatible=2 unproven=1 synthetic_only=1")
+    print("V07 GRAPHICS_JIT SELF_TEST PASS malformed=5 incompatible=3 unproven=1 ordinary=1 split=1 synthetic_only=1")
 
 def main():
     if sys.argv[1:] == ["--self-test"]:
