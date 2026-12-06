@@ -309,13 +309,14 @@ def main():
     parser.add_argument("--graphics-library",type=Path,help="private ordinary PSO library from exact captured pipeline replay")
     parser.add_argument("--split-graphics-library",type=Path,help="private physically qualified split preparation library")
     parser.add_argument("--raw-first-draw",action="store_true",
-        help="observe first original bindless draw, retire captures and stop without rendering")
+        help="capture ordered original bindless draws; stop unless separately authorized and proven executable")
     parser.add_argument("--graphics-jit-source",type=Path,help="local pinned Leonida checkout for ordinary cache misses")
     parser.add_argument("--graphics-jit-cache",type=Path,help="private bounded graphics package cache, reusable across runs")
     parser.add_argument("--graphics-jit-xdat-helper",type=Path)
     parser.add_argument("--graphics-jit-xdat-receipt",type=Path)
     parser.add_argument("--raw-graphics-jit",action="store_true",help="also compile exact split candidates on a raw draw cache miss")
-    parser.add_argument("--execute-logical-raw",action="store_true",help="attempt only the host's checked logical-constant subset; never bypass physical access gates")
+    parser.add_argument("--execute-proven-raw","--execute-logical-raw",dest="execute_logical_raw",action="store_true",
+        help="attempt verified logical, physical-read and sampled draws; stop on unproven accesses")
     a=parser.parse_args()
     require(not a.raw_graphics_jit or (a.raw_first_draw and a.graphics_jit_source),"split JIT requires raw observation and local source")
     require(not a.execute_logical_raw or (a.raw_first_draw and (a.split_graphics_library or a.raw_graphics_jit)),
@@ -420,7 +421,7 @@ def main():
         require(os.access(host,os.X_OK),"candidate host missing")
         evidence[str(host)]=digest(host);evidence[str(control)]=digest(control)
         if a.raw_first_draw:
-            from raw_graphics_observation import validate_native_graphics_control
+            from raw_graphics_observation import validate_native_graphics_control, validate_physical_read_control
             raster_control=out/"candidate-prepared-graphics.log"
             raster_env=dict(env,WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="128",
                 WORMHOLE_NATIVE_GPU_ARENA_MIB="16")
@@ -430,7 +431,15 @@ def main():
                     env=raster_env,stdout=log,stderr=subprocess.STDOUT,check=True)
             validate_native_graphics_control(raster_control.read_text(errors="replace"))
             evidence[str(raster_control)]=digest(raster_control)
+            physical_control=out/"candidate-proven-physical-read.log"
+            with physical_control.open("x") as log:
+                subprocess.run(cargo+["test",*manifest,"--lib","graphics_proven_physical_read_vulkan",
+                    "--","--ignored","--nocapture","--test-threads=1"],cwd=guest_checkout,
+                    env=raster_env,stdout=log,stderr=subprocess.STDOUT,check=True)
+            validate_physical_read_control(physical_control.read_text(errors="replace"))
+            evidence[str(physical_control)]=digest(physical_control)
             print("V07 PREPARED_GRAPHICS PHYSICAL CONTROL PASS",flush=True)
+            print("V07 PROVEN_READ_AND_SAMPLE HARDWARE CONTROL PASS",flush=True)
         print(match[0],flush=True)
         print("CORE CANDIDATE_HOST sha256="+evidence[str(host)],flush=True)
     if a.core_hardware:
@@ -473,7 +482,8 @@ def main():
     receipt.write_text(json.dumps(dict(scope="local_general_engine_hardware_to_title",
         revision=revision,host_revision=host_revision,integer_candidate=a.integer_candidate,guest_revision=guest_revision,depth_candidate=bool(a.depth_candidate_revision),device=DEVICE,production_authorized=False,
         raw_first_draw=a.raw_first_draw,graphics_jit=bool(jit_env),raw_graphics_jit=a.raw_graphics_jit,
-        logical_raw_execution=a.execute_logical_raw,prior_provider_sha256=previous_data["provider_sha256"],
+        logical_raw_execution=a.execute_logical_raw,proven_raw_execution=a.execute_logical_raw,
+        prior_provider_sha256=previous_data["provider_sha256"],
         prior_receipt_sha256=PRIOR_RECEIPT,provider_sha256=evidence[str(provider)],
         native_host_sha256=evidence[str(host)],sha256=evidence),indent=2)+"\n")
     receipt_sha=digest(receipt)
@@ -550,7 +560,7 @@ def main():
                 gameplay_verified=False,production_authorized=False,markers=counts)
     if a.raw_first_draw:
         from raw_graphics_observation import summarize
-        raw=summarize(title/"execution")
+        raw=summarize(title/"execution",execute_proven=a.execute_logical_raw)
         raw.update(revision=guest_revision,host_sha256=evidence[str(host)],
             provider_sha256=evidence[str(provider)],integration_receipt_sha256=receipt_sha)
         (out/"raw-first-draw.json").write_text(json.dumps(raw,indent=2)+"\n")

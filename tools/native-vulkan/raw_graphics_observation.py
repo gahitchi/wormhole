@@ -12,7 +12,14 @@ CONTROL_MARKERS=(
     "V07 GRAPHICS_STORE_INDEXED PASS draws=1 pixels=16 arena_inputs=2 bounds_rejected=2",
     "V07 GRAPHICS_STORE_ATTACHMENTS PASS draws=3 pixels=32 colors=2 samples=4 depth=1 stencil=1 negatives=4",
     "V07 GRAPHICS_STORE_HEAP PASS draws=2 pixels=32 physical_lookup=1 immutable_arguments=1 accounting=1",
+    "V07 PROVEN_SAMPLED_READ PASS draws=1 pixels=16 lookup=2 descriptor_loads=2 negatives=2",
 )
+PHYSICAL_READ_MARKERS=(
+    "V07 PROVEN_PHYSICAL_READ PASS draws=2 pixels=32 retained_range=1 foreign_reject=1 mutable_read=1",
+    "V07 PROVEN_DYNAMIC_PHYSICAL_READ PASS draws=1 pixels=16 bounded_index=4 short_range_reject=1",
+)
+LIVE_HOST=re.compile(r"V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only=([01]) proven_physical_reads=(\d+) proven_descriptor_reads=(\d+)")
+LIVE_GUEST=re.compile(r"V07 LIVE_RAW_DRAW_RESULT hr=([0-9a-f]{8}) executed=([01])")
 DRAW=re.compile(r"V07 RAW_OBSERVATION_DRAW resources=([01]) resource_hr=([0-9a-f]{8}) samplers=([01]) sampler_hr=([0-9a-f]{8}) initialized=(\d+) executed=0")
 PSO=re.compile(r"V07 RAW_OBSERVATION_PSO records=(\d+) executable=0")
 HOST=re.compile(r"V07 GRAPHICS_RAW_CAPTURE PASS records=(\d+) logical_origin=0 runtime_admitted=0")
@@ -23,8 +30,14 @@ def validate_native_graphics_control(log):
     if any(log.splitlines().count(m)!=1 for m in CONTROL_MARKERS):
         raise RuntimeError("incomplete prepared graphics hardware qualification")
 
-def summarize(execution):
+def validate_physical_read_control(log):
+    validate_gpu_log(log,"proven physical reads")
+    if any(log.splitlines().count(m)!=1 for m in PHYSICAL_READ_MARKERS):
+        raise RuntimeError("incomplete physical-read hardware qualification")
+
+def summarize(execution, *, execute_proven=False):
     draw=[];psos=0;host_records=[];stops=0;errors=0;identities=set();hashes={};live_prepared=0;live_executed=0;live_result=[]
+    guest_success=0;host_success=0;physical_draws=0;sampled_draws=0;present_markers=0;invalid_success=0
     for name in ("guest.log","host.log"):
         p=execution/name
         if not p.is_file() or p.is_symlink():
@@ -43,11 +56,27 @@ def summarize(execution):
                         if len(draw)<2:
                             draw.append(dict(resources=bool(int(m[1])),resource_hr=m[2],
                                 samplers=bool(int(m[3])),sampler_hr=m[4],initialized=int(m[5])))
-                    if line.startswith("V07 LIVE_RAW_DRAW_RESULT ") and len(live_result)<2:live_result.append(line[:256])
+                    if line.startswith("V07 LIVE_RAW_DRAW_RESULT "):
+                        if len(live_result)<2:live_result.append(line[:256])
+                        match=LIVE_GUEST.fullmatch(line)
+                        if match and match[2]=="1":
+                            if int(match[1],16)<0x80000000:guest_success+=1
+                            else:invalid_success+=1
+                        elif not match:invalid_success+=1
                     stops+=line==STOP
                 else:
                     live_prepared+=line.startswith("V07 LIVE_RAW_PIPELINE PASS ")
                     live_executed+=line.startswith("V07 LIVE_RAW_DRAW_COMPLETED ")
+                    m=LIVE_HOST.fullmatch(line)
+                    if m:
+                        logical,p,d=map(int,m.groups())
+                        if (logical and p==d==0) or (not logical and p+d>0):
+                            host_success+=1
+                            physical_draws+=p>0
+                            sampled_draws+=d>0
+                        else:invalid_success+=1
+                    elif line.startswith("V07 LIVE_RAW_DRAW_COMPLETED "):invalid_success+=1
+                    present_markers+=line.startswith("V06S PRESENT PASS")
                     m=HOST.fullmatch(line)
                     if m and len(host_records)<2:host_records.append(int(m[1]))
                     identities.update(re.findall(r"selected_identity vendor=([0-9a-f]{4}) device=([0-9a-f]{4}) type=(\S+)",line))
@@ -63,7 +92,14 @@ def summarize(execution):
             all(1<=n<=32 for n in host_records))
     capture_verified=bool(boundary and coherent and adapter and not errors and
                           draw[0]["resources"] and draw[0]["samplers"])
+    retail_draw_verified=bool(execute_proven and adapter and not errors and not invalid_success and psos>0
+        and guest_success==host_success==live_executed and 0<host_success<=live_prepared)
     return dict(scope="private_ordered_raw_first_draw",observation_psos=psos,
+        proven_execution_requested=execute_proven,retail_draw_verified=retail_draw_verified,
+        matched_draws=host_success if retail_draw_verified else 0,
+        physical_read_draws=physical_draws if retail_draw_verified else 0,
+        sampled_draws=sampled_draws if retail_draw_verified else 0,
+        present_markers=present_markers,draw_and_present_observed=bool(retail_draw_verified and present_markers),
         boundary_reached=boundary,markers_consistent=coherent,physical_adapter_verified=adapter,
         validation_errors=errors,observations=draw,physical_records=host_records,
         capture_verified=capture_verified,live_raw_pipeline_prepared=live_prepared,live_raw_draw_completed=live_executed,live_raw_guest_result=live_result,log_sha256=hashes,
@@ -73,6 +109,7 @@ def summarize(execution):
 def self_test():
     identity="selected_identity vendor=10de device=28e1 type=DISCRETE_GPU"
     validate_native_graphics_control("\n".join((identity,*CONTROL_MARKERS)))
+    validate_physical_read_control("\n".join((identity,*PHYSICAL_READ_MARKERS)))
     try:
         validate_native_graphics_control(identity)
     except RuntimeError:
@@ -94,6 +131,14 @@ def self_test():
         assert r["boundary_reached"] and r["markers_consistent"] and not r["capture_verified"]
         host.write_text(host.read_text()+"Vulkan validation ERROR\n")
         assert not summarize(p)["capture_verified"]
+        guest.write_text("V07 RAW_OBSERVATION_PSO records=3 executable=0\nV07 LIVE_RAW_DRAW_RESULT hr=00000000 executed=1\n")
+        host.write_text(identity+"\nV07 LIVE_RAW_PIPELINE PASS images=1 samplers=1 inputs=0 constants=0 draw_admitted=0\n"+
+            "V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only=0 proven_physical_reads=2 proven_descriptor_reads=2\nV06S PRESENT PASS\n")
+        r=summarize(p,execute_proven=True)
+        assert r["retail_draw_verified"] and r["draw_and_present_observed"] and r["sampled_draws"]==1 and not r["gameplay_verified"]
+        assert not summarize(p)["retail_draw_verified"]
+        guest.write_text(guest.read_text()+"V07 LIVE_RAW_DRAW_RESULT hr=00000000 executed=1\n")
+        assert not summarize(p,execute_proven=True)["retail_draw_verified"]
     # Confirm the AST wrapper changes the actual environment argument and
     # explicitly disables the raw gate for ordinary private captures.
     from observe_v07_general_engine import capture_environment
