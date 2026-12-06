@@ -3641,8 +3641,8 @@ void WINAPI WhNativeClearDepth(List *l,D3D12_CPU_DESCRIPTOR_HANDLE handle,D3D12_
     uint64_t words[6]={WH_DEPTH_CLEAR_OP,z->id,bits,stencil,0,0};
     image_record(l,z,NULL,words,D3D12_RESOURCE_STATE_DEPTH_WRITE,D3D12_RESOURCE_STATE_DEPTH_WRITE);
 }
-/* Explicit normalized control entry points, not assignments to unverified
- * Xbox vtable slots. All view ownership is captured atomically. */
+/* Normalized input entry points shared by control exports and reviewed
+ * retail slots. All view ownership is captured atomically. */
 static int input_buffer(const Resource *r){
     return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
         !r->reserved&&!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed;
@@ -3760,7 +3760,11 @@ static int input_resolve(List *l,uint64_t address,UINT bytes,UINT stride,InputBi
 }
 static void WINAPI input_vertices(List *l,UINT first,UINT count,const D3D12_VERTEX_BUFFER_VIEW *views){
     if(!graphics_recording(l))return;
-    if(!input_enabled(l->obj.parent)||first>32||count>32-first||(count&&!views)){l->error=E_INVALIDARG;return;}
+    if(!input_enabled(l->obj.parent)||first>32||count>32-first){l->error=E_INVALIDARG;return;}
+    if(!views){
+        for(UINT i=0;i<count;i++)input_binding_clear(&l->input.vertices[first+i]);
+        return;
+    }
     InputBinding pending[32]={0};int valid=1;
     for(UINT i=0;i<count;i++){
         D3D12_VERTEX_BUFFER_VIEW v;SIZE_T got=0;
@@ -3985,7 +3989,7 @@ invalid:
 void WINAPI WhNativeInputVertices(List *l,UINT first,UINT count,const D3D12_VERTEX_BUFFER_VIEW *views){input_vertices(l,first,count,views);}
 void WINAPI WhNativeInputIndex(List *l,const D3D12_INDEX_BUFFER_VIEW *view){input_index(l,view);}
 void WINAPI WhNativeInputDrawIndexed(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance){
-    if(graphics_recording(l))record_input_draw(l,count,instances,first,base,start_instance,1);
+    if(graphics_recording(l)&&count&&instances)record_input_draw(l,count,instances,first,base,start_instance,1);
 }
 static void WINAPI draw(List *l,UINT vertices,UINT instances,UINT first,UINT instance){
     if(!graphics_recording(l))return;
@@ -5547,6 +5551,12 @@ static HRESULT WINAPI retail_compute_queue(Device *d,const XboxComputeQueueDesc 
 static void WINAPI retail_execute(RetailQueue *q,UINT count,List *const *lists){
     execute(q->core,count,lists);
 }
+static void WINAPI retail_update_tiles(RetailQueue *q,Resource *r,UINT regions,
+    const D3D12_TILED_RESOURCE_COORDINATE *coord,const D3D12_TILE_REGION_SIZE *size,
+    MemoryHeap *h,UINT ranges,const D3D12_TILE_RANGE_FLAGS *range_flags,
+    const UINT *offsets,const UINT *counts,D3D12_TILE_MAPPING_FLAGS flags){
+    update_tiles(q->core,r,regions,coord,size,h,ranges,range_flags,offsets,counts,flags);
+}
 /* Observed slot 35 zero-flags candidate: regular command-list execution
  * associated with an already issued/pending frame origin. Extended
  * flags and larger batches are not inferred from the call convention. */
@@ -6629,6 +6639,14 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     /* Bind only verified startup methods. Later interfaces and inline layouts
      * need separate implementations before they can return objects. */
     memcpy(retail_list6_vt,list_vt,sizeof(retail_list6_vt));
+    /* Reviewed DEVICE11 signatures are identical to the already qualified
+       normalized command entry points. Preserve the existing admission and
+       resource ownership checks; do not create a second recording path. */
+    SLOT(retail_list6_vt,13,WhNativeInputDrawIndexed);
+    SLOT(retail_list6_vt,24,WhNativeStencilRef);
+    SLOT(retail_list6_vt,47,input_index);
+    SLOT(retail_list6_vt,48,input_vertices);
+    SLOT(retail_list6_vt,51,WhNativeClearDepth);
     SLOT(retail_list6_vt,42,bind_graphics_cbv);
     SLOT(retail_list6_vt,44,bind_graphics_srv);
     /* Standard paired root-descriptor methods. The host still validates
@@ -6685,6 +6703,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_queue_vt,1,retail_queue_addref);
     SLOT(retail_queue_vt,2,retail_queue_release);
     SLOT(retail_queue_vt,7,retail_queue_device);
+    SLOT(retail_queue_vt,8,retail_update_tiles);
     SLOT(retail_queue_vt,10,retail_execute);
     SLOT(retail_queue_vt,16,retail_queue_signal);
     SLOT(retail_queue_vt,17,retail_queue_wait);
