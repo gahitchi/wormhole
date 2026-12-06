@@ -76,4 +76,24 @@ class ReferencePlay(unittest.TestCase):
                 list(r.directories(root,root/"original",max_dirs=1))
             self.assertEqual(set(r.directories(root,root/"original",max_depth=1)),
                              {root,root/"a"})
+    def test_recovery_replaces_only_mismatched_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d);source=root/"source";lower=root/"lower";view=root/"view"
+            lower.mkdir();view.mkdir()
+            for name,rel in r.PROVIDERS.items():
+                p=source/"build"/rel;p.parent.mkdir(parents=True,exist_ok=True)
+                p.write_bytes(name.encode())
+                (lower/name).write_bytes(b"old" if name=="d3d12_xs.dll" else name.encode())
+                # A hardlink fixture demonstrates replacement, not in-place writes.
+                (view/name).hardlink_to(lower/name)
+            before=r.inventory(lower,{n:n for n in r.PROVIDERS})
+            self.assertEqual(r.recover_providers(source,view),["d3d12_xs.dll"])
+            self.assertTrue(r.matching(source,view))
+            self.assertEqual(r.inventory(lower,{n:n for n in r.PROVIDERS}),before)
+            self.assertEqual(r.recover_providers(source,view),[])
+            self.assertEqual(list(view.glob(".wormhole-provider-*")),[])
+            with self.assertRaisesRegex(ValueError,"separate staged package"):
+                r.recovery_inputs(source,lower,lower,None)
+            with self.assertRaisesRegex(ValueError,"explicit"):
+                r.recovery_inputs(None,lower,root/"original",None)
 if __name__=="__main__":unittest.main()

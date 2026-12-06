@@ -2,11 +2,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Run the intact local TuxBox reference backend, separately from native Vulkan.
 
-No source acquisition, package staging, DLL replacement or cache deletion.
-Only pre-existing local inputs are used. A run is never proof of gameplay.
+Only pre-existing local inputs are used. Optional recovery stages provider
+binaries in a private copy-on-write view, never in the original package.
+A run is never proof of gameplay.
 """
 import argparse
 from collections import Counter
+from contextlib import contextmanager, nullcontext
 import hashlib
 import json
 import os
@@ -15,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 PIN = "6e2c5dab406139014ed3f710151de023519c4265"
 EXE = "game_scarlett_master.exe"
@@ -138,6 +141,77 @@ def locate(root, original, source=None, package=None, diagnostics=None):
             packages=[str(p) for p,_ in pkgs])
     return sorted(pairs,key=lambda row:(row[2]!=PIN,str(row[0]),str(row[1])))
 
+def recovery_inputs(source, package, original, expected_revision):
+    require(source is not None and package is not None,
+            "--recover requires explicit --source and --package")
+    require(package!=original and not package.is_relative_to(original)
+            and not original.is_relative_to(package),
+            "recovery requires a separate staged package")
+    revision=source_revision(source)
+    require(not expected_revision or revision==expected_revision,
+            "source revision differs from requested revision")
+    inventory(source/"build",PROVIDERS)
+    require(regular(package/EXE),"staged executable missing")
+    inventory(package,{n:n for n in PROVIDERS})
+    return source,package,revision
+
+def recover_providers(source, view):
+    # Replace directory entries rather than modifying lower files or hardlinks.
+    expected=inventory(source/"build",PROVIDERS)
+    before=inventory(view,{n:n for n in PROVIDERS})
+    changed=[]
+    for name,relative in PROVIDERS.items():
+        if before[name]==expected[name]:
+            continue
+        fd,tmp=tempfile.mkstemp(prefix=".wormhole-provider-",dir=view)
+        os.close(fd)
+        try:
+            shutil.copy2(source/"build"/relative,tmp)
+            require(sha(Path(tmp))==expected[name],"provider changed during staging: "+name)
+            os.replace(tmp,view/name)
+            changed.append(name)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+    require(matching(source,view),"recovered provider inventory mismatch")
+    return changed
+
+@contextmanager
+def recovery_view(package, run):
+    fuse=shutil.which("fuse-overlayfs")
+    unmount=shutil.which("fusermount3") or shutil.which("fusermount")
+    require(fuse and unmount and Path("/dev/fuse").exists(),
+            "copy-on-write recovery requires fuse-overlayfs, fusermount and /dev/fuse")
+    upper,work,view=(run/n for n in ("upper","work","stage"))
+    for p in (package,upper,work,view):
+        require(not any(c in str(p) for c in ",:\\\n"),
+                "overlay paths must not contain commas, colons, backslashes or newlines")
+    for p in (upper,work,view):
+        p.mkdir(mode=0o700)
+    options=f"lowerdir={package},upperdir={upper},workdir={work}"
+    with (run/"overlay.log").open("w") as log:
+        proc=subprocess.Popen([fuse,"-f","-o",options,str(view)],
+                              stdout=log,stderr=subprocess.STDOUT)
+        try:
+            deadline=time.monotonic()+15
+            while not os.path.ismount(view):
+                require(proc.poll() is None and time.monotonic()<deadline,
+                        "overlay mount failed; see "+str(run/"overlay.log"))
+                time.sleep(0.1)
+            yield view
+        finally:
+            if os.path.ismount(view):
+                result=subprocess.run([unmount,"-u",str(view)],capture_output=True,text=True)
+                if result.returncode:
+                    # Do not terminate an active filesystem server.
+                    print("REFERENCE_OVERLAY_STILL_MOUNTED",view,file=sys.stderr,flush=True)
+                    raise RuntimeError("overlay busy; unmount after all title processes exit: "+str(view))
+            if proc.poll() is None:
+                proc.terminate()
+                try:proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
 def command(python,source,package,proton,prefix,log,prepare):
     argv=[str(python),str(source/"tuxbox.py"),"run","--backend","proton",
           "--proton",str(proton),"--prefix",str(prefix),"--offline",
@@ -164,6 +238,7 @@ def main():
     p.add_argument("--original",type=Path,default=home/"Downloads/GTA6.Xbox.v1.0.2.1")
     for name in ("source","package","proton","prefix","python"):
         p.add_argument("--"+name,type=Path)
+    p.add_argument("--recover",action="store_true",help="stage providers in an isolated copy-on-write view")
     p.add_argument("--expected-revision")
     p.add_argument("--expected-exe-sha256",default=EXE_SHA)
     mode=p.add_mutually_exclusive_group()
@@ -173,22 +248,25 @@ def main():
     root=a.root.expanduser().resolve(strict=True)
     original=a.original.expanduser().resolve()
     get=lambda n:getattr(a,n).expanduser().resolve(strict=True) if getattr(a,n) else None
-    diagnostics={}
-    pairs=locate(root,original,get("source"),get("package"),diagnostics)
-    print("REFERENCE_DISCOVERY",json.dumps(diagnostics),flush=True)
-    if a.expected_revision:pairs=[row for row in pairs if row[2]==a.expected_revision]
-    for s,pkg,rev in pairs:print("REFERENCE_PAIR",json.dumps(dict(source=str(s),package=str(pkg),revision=rev)),flush=True)
-    require(pairs,"no matching local checkout and staged package; provide --source and --package")
-    if not (a.launch or a.prepare_only):return 0
-    # Prefer the documented exact reference. Otherwise use the sole
-    # compatible local pair; ambiguous local candidates require selection.
-    pinned=[row for row in pairs if row[2]==PIN]
-    selected=pinned or pairs
-    require(len(selected)==1,"multiple matched pairs; select --source and --package from the inventory")
-    source,package,revision=selected[0]
+    if a.recover:
+        require(a.launch or a.prepare_only,"--recover requires --launch or --prepare-only")
+        source,package,revision=recovery_inputs(get("source"),get("package"),original,a.expected_revision)
+    else:
+        diagnostics={}
+        pairs=locate(root,original,get("source"),get("package"),diagnostics)
+        print("REFERENCE_DISCOVERY",json.dumps(diagnostics),flush=True)
+        if a.expected_revision:pairs=[row for row in pairs if row[2]==a.expected_revision]
+        for s,pkg,rev in pairs:print("REFERENCE_PAIR",json.dumps(dict(source=str(s),package=str(pkg),revision=rev)),flush=True)
+        require(pairs,"no matching local checkout and staged package; provide --source and --package")
+        if not (a.launch or a.prepare_only):return 0
+        pinned=[row for row in pairs if row[2]==PIN]
+        selected=pinned or pairs
+        require(len(selected)==1,"multiple matched pairs; select --source and --package from the inventory")
+        source,package,revision=selected[0]
     require(sha(package/EXE)==a.expected_exe_sha256,"game executable hash differs from requested build")
     proton=get("proton") or home/".local/share/Steam/compatibilitytools.d/GE-Proton11-14-x86_64"
-    prefix=get("prefix") or root/"arch-round105c-r1.VVPmtqtn/prefix"
+    prefix=get("prefix") or (package.parent/"prefix" if (package.parent/"prefix").is_dir()
+                            else root/"arch-round105c-r1.VVPmtqtn/prefix")
     require(prefix.is_dir() and not prefix.is_relative_to(package) and not prefix.is_relative_to(original),
             "existing reference prefix required; specify --prefix")
     require(os.access(proton/"proton",os.X_OK),"existing GE-Proton required; specify --proton")
@@ -201,19 +279,33 @@ def main():
     os.umask(0o077)
     run=Path(tempfile.mkdtemp(prefix="wormhole-reference.",dir=root))
     report=dict(backend="tuxbox_d3d12_vkd3d",reference_revision=revision,documented_pin=revision==PIN,
-        providers=inventory(package,{n:n for n in PROVIDERS}),exe_sha256=a.expected_exe_sha256,
+        providers=inventory(source/"build",PROVIDERS),exe_sha256=a.expected_exe_sha256,
         source=str(source),package=str(package),prefix=str(prefix),proton=str(proton),
-        offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False)
+        recovery=a.recover,offline_requested=True,prepare_only=a.prepare_only,gameplay_verified=False)
     receipt=run/"reference-receipt.json"
-    receipt.write_text(json.dumps(report,indent=2)+"\n")
+    def save():
+        receipt.write_text(json.dumps(report,indent=2)+"\n")
+    save()
     print("REFERENCE_RUN",run,flush=True)
-    result=subprocess.run(command(python,source,package,proton,prefix,run/"runtime.log",a.prepare_only),
-                          cwd=source,env=environment(home))
-    report["exit"]=result.returncode
-    receipt.write_text(json.dumps(report,indent=2)+"\n")
-    print("REFERENCE_RECEIPT",receipt,flush=True)
+    try:
+        with (recovery_view(package,run) if a.recover else nullcontext(package)) as stage:
+            if a.recover:
+                report["recovered_providers"]=recover_providers(source,stage)
+                print("REFERENCE_RECOVERED",json.dumps(report["recovered_providers"]),flush=True)
+            require(matching(source,stage),"provider inventory changed before launch")
+            report["stage"]=str(stage)
+            save()
+            result=subprocess.run(command(python,source,stage,proton,prefix,run/"runtime.log",a.prepare_only),
+                                  cwd=source,env=environment(home))
+            report["exit"]=result.returncode
+    except BaseException as exc:
+        report["error"]=str(exc)
+        raise
+    finally:
+        save()
+        print("REFERENCE_RECEIPT",receipt,flush=True)
     return result.returncode
 if __name__=="__main__":
     try:sys.exit(main())
-    except (OSError,ValueError,subprocess.SubprocessError) as exc:
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
         sys.exit("REFERENCE_BLOCKED: "+str(exc))
