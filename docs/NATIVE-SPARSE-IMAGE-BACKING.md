@@ -28,3 +28,14 @@ Run with the exact RTX 4050 selection and validation enabled. Physical
 execution, opaque tail mapping, descriptor coverage and title admission
 remain pending. The consolidated MVP rejects the new flag until those
 contracts are implemented.
+
+## Opaque mip tails
+The driver-reported opaque color tail is validated against the allocation extent,
+alignment, stride and single-tail flag. Tail bindings share timeline and pressure
+accounting with ordinary tiles; per-layer tails retain independent contents, whereas
+single-tail bindings cover all layers. Explicit transfers cover a complete tail mip
+and track initialization separately per layer and mip. Unbinding invalidates exactly
+the affected initialization records. Metadata aspects are still rejected. No automatic
+content preservation or retail descriptor integration is enabled. Unit tests cover
+both tail geometries; an ignored physical control covers two layers, rollback,
+remapping, readback and accounting on the actual driver.

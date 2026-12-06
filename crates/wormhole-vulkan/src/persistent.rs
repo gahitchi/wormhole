@@ -1025,6 +1025,10 @@ impl Store{
                 pages=pages.checked_add(1).ok_or(Error::Backend)?;
                 charge(img.heap,img.block_bytes)?;
             }
+            for tail in img.tails.values(){
+                if tail.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
+                pages=pages.checked_add(1).ok_or(Error::Backend)?;charge(img.heap,tail.bytes)?;
+            }
         }
         for p in self.tile_pools.values(){add_logical(p.bytes)?;charge(p.heap,p.bytes)?;}
         for p in self.image_heaps.values(){
@@ -5951,6 +5955,7 @@ impl Drop for Store{
             for img in self.sparse_images.values(){
                 self.device.destroy_image(img.handle,None);
                 for page in img.pages.values(){self.device.free_memory(page.memory,None);}
+                for tail in img.tails.values(){self.device.free_memory(tail.memory,None);}
             }
             for v in self.tile_views.values(){self.device.destroy_buffer(v.handle,None);}
             for p in self.tile_pools.values(){self.device.free_memory(p.memory,None);}
