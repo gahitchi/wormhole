@@ -88,6 +88,9 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
         "WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE","WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",
         "WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_RECEIPT","WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE"},"unknown graphics JIT environment key")
     require(not execute_logical_raw or raw_first_draw,"logical raw execution requires raw observation")
+    # The historical observer binds only its title output writable.
+    # Shared cache stays read-only; active cache is within that output.
+    shared_cache=jit_env.pop("WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE",None)
     replacement=('(lambda wh_env, wh_dir, wh_guest: ('
                  'wh_dir.mkdir(mode=0o700,exist_ok=False),'
                  'wh_guest.mkdir(mode=0o700,exist_ok=False),'
@@ -103,6 +106,8 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
                  + ('WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE="1",' if split_library is None and "WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT" in jit_env else "")
                  + f'WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION="{int(execute_logical_raw)}",'
                  + "".join(f'{key}={value!r},' for key,value in sorted(jit_env.items()))
+                 + (f'WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED={shared_cache!r},'
+                    'WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE=str(wh_dir.parent/"private-graphics-jit-cache"),' if shared_cache is not None else "")
                  + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).resolve().parent/"private-pipeline-captures",'
                  f'Path({execution}).resolve().parent/"private-guest-pipeline-captures")')
@@ -469,8 +474,8 @@ def main():
                        WORMHOLE_NATIVE_GRAPHICS_JIT_SOURCE=str(source_dir))
         if a.raw_graphics_jit:jit_env["WORMHOLE_NATIVE_RAW_GRAPHICS_JIT_SCRIPT"]=str(bridge)
         if a.graphics_jit_cache:
-            require(a.graphics_jit_cache.is_absolute(),"graphics cache requires absolute path")
-            require(not a.graphics_jit_cache.is_symlink(),"graphics cache cannot be a symlink")
+            from compile_runtime_graphics import cache_directory
+            cache_directory(a.graphics_jit_cache,create=True)
             jit_env["WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE"]=str(a.graphics_jit_cache)
         if a.graphics_jit_xdat_helper:
             for name,path in (("WORMHOLE_NATIVE_GRAPHICS_JIT_XDAT_HELPER",a.graphics_jit_xdat_helper),
@@ -527,6 +532,13 @@ def main():
     title=out/"title"
     with (out/"launch.log").open("w") as log:
         proc=subprocess.run(argv+["--out",str(title),"--authorize-initialization"],stdout=log,stderr=subprocess.STDOUT)
+    if a.graphics_jit_cache:
+        from compile_runtime_graphics import promote_cache
+        try:
+            count=promote_cache(title/"private-graphics-jit-cache",a.graphics_jit_cache)
+            print("V07 GRAPHICS_JIT_CACHE_PROMOTED count="+str(count),flush=True)
+        except (OSError,RuntimeError) as exc:
+            print("V07 GRAPHICS_JIT_CACHE_PROMOTION_REJECT "+type(exc).__name__,flush=True)
     print("TITLE_OBSERVATION_EXIT="+str(proc.returncode),flush=True)
     print("TITLE_RECEIPTS="+str(title),flush=True)
     if a.capture_pipelines:

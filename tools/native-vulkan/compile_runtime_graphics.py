@@ -10,6 +10,7 @@ only candidates to the existing argument verifier. No retail draw claim,
 remote fetch. An explicitly configured private cache retains exact local packages.
 """
 import os
+import re
 import fcntl
 import json
 import stat
@@ -122,7 +123,7 @@ def cache_identity(parts, split, inputs):
     # hit still passes the host's independent SPIR-V and ABI checks.
     scripts = {p.name: sha(bounded(p, 4*MAX)) for p in sorted(tool_dir.glob("*.py"))}
     versions = {}
-    for tool in ("spirv-val", "llvm-objdump"):
+    for tool in ("spirv-val", "spirv-as", "llvm-mc"):
         versions[tool] = subprocess.check_output([tool, "--version"],timeout=10).decode("utf-8")
     config = dict(schema=1, pin=PIN, tree=TREE, translator=TRANSLATOR,
                   split=split, parts=[sha(p) for p in parts],
@@ -157,50 +158,92 @@ def validate_cached(raw, parts, split):
             "graphics cache ABI mismatch")
     return package
 
+def cache_directory(root, *, create=False):
+    require(root.is_absolute(),"graphics cache must be absolute")
+    if create:
+        root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    metadata=root.lstat()
+    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid==os.getuid()
+            and not metadata.st_mode & 0o077,"graphics cache must be private")
+
+def cache_lock(root):
+    fd=os.open(root/".lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o600)
+    lock=os.fdopen(fd,"rb+")
+    try:
+        info=os.fstat(lock.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
+                and info.st_nlink==1 and not info.st_mode&0o077,"unsafe graphics cache lock")
+        acquire_cache_lock(lock,fcntl.LOCK_EX,time.monotonic()+15)
+        return lock
+    except BaseException:
+        lock.close()
+        raise
+
+def store_cache(root,path,raw):
+    entries=list(root.glob("*.whpso"))
+    used=sum(p.lstat().st_size for p in entries)
+    if len(entries)>=CACHE_ENTRIES or used+len(raw)>CACHE_BYTES:
+        return False
+    name=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root,prefix=".pending-",delete=False) as out:
+            name=Path(out.name)
+            out.write(raw);out.flush();os.fsync(out.fileno())
+        os.replace(name,path)
+    finally:
+        if name is not None and name.exists():name.unlink()
+    return True
+
+def promote_cache(local,shared):
+    """Run only outside the title's read-only root mount.
+    Reuse exact keyed package bytes; the next compiler invocation still
+    checks original identity, ABI, and integrity. Never replace a hit."""
+    if not local.exists():return 0
+    cache_directory(local)
+    cache_directory(shared,create=True)
+    require(local.resolve()!=shared.resolve(),"cache promotion identity")
+    count=0
+    with cache_lock(shared):
+        for entry in sorted(local.glob("*.whpso"))[:CACHE_ENTRIES]:
+            if not re.fullmatch(r"[a-f0-9]{64}\.whpso",entry.name):continue
+            path=shared/entry.name
+            if path.exists() or path.is_symlink():continue
+            raw=private_file(entry)
+            require(len(raw)>64 and raw[:64]==sha(raw[64:]).encode("ascii") and
+                    raw[64:].startswith(b"WHPSO2\0\0"),"cache promotion integrity")
+            if store_cache(shared,path,raw):count+=1
+    return count
+
 def cached_compile(parts, *, split=False, inputs=None):
     configured = os.environ.get("WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE")
     if not configured:
         return compile_exact(parts,split=split,inputs=inputs)
     inputs = inputs if inputs is not None else compiler_inputs()
     root = Path(configured)
-    require(root.is_absolute(),"graphics cache must be absolute")
-    root.mkdir(mode=0o700,parents=True,exist_ok=True)
-    metadata=root.lstat()
-    require(stat.S_ISDIR(metadata.st_mode) and metadata.st_uid==os.getuid()
-            and not metadata.st_mode & 0o077,"graphics cache must be private")
+    cache_directory(root,create=True)
     key=cache_identity(parts,split,inputs)
     path=root/(key+".whpso")
     # Serialize writers and capacity accounting; the process supervisor
     # bounds total wait. No partial entries are visible to readers.
-    fd=os.open(root/".lock",os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK,0o600)
-    with os.fdopen(fd,"rb+") as lock:
-        info=os.fstat(lock.fileno())
-        require(stat.S_ISREG(info.st_mode) and info.st_uid==os.getuid()
-                and info.st_nlink==1 and not info.st_mode&0o077,"unsafe graphics cache lock")
-        acquire_cache_lock(lock,fcntl.LOCK_EX,time.monotonic()+15)
+    with cache_lock(root):
         if path.exists() or path.is_symlink():
             result=validate_cached(private_file(path),parts,split)
             print("V07 GRAPHICS_JIT_CACHE HIT",file=sys.stderr)
             return result
+        seed=os.environ.get("WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED")
+        if seed:
+            seed_root=Path(seed)
+            cache_directory(seed_root)
+            seed_path=seed_root/path.name
+            if seed_path.exists() or seed_path.is_symlink():
+                result=validate_cached(private_file(seed_path),parts,split)
+                print("V07 GRAPHICS_JIT_CACHE HIT readonly_seed=1",file=sys.stderr)
+                return result
         package=compile_exact(parts,split=split,inputs=inputs)
         raw=sha(package).encode("ascii")+package
         require(validate_cached(raw,parts,split)==package,"fresh cache validation")
-        entries=list(root.glob("*.whpso"))
-        # Keep a hard bound and never delete another run's cache. When
-        # full, compile uncached instead of growing the persistent store.
-        used=sum(p.lstat().st_size for p in entries)
-        if len(entries)<CACHE_ENTRIES and used+len(raw)<=CACHE_BYTES:
-            name=None
-            try:
-                with tempfile.NamedTemporaryFile(dir=root,prefix=".pending-",delete=False) as out:
-                    name=Path(out.name)
-                    out.write(raw);out.flush();os.fsync(out.fileno())
-                os.replace(name,path)
-            finally:
-                if name is not None and name.exists():name.unlink()
-            print("V07 GRAPHICS_JIT_CACHE MISS stored=1",file=sys.stderr)
-        else:
-            print("V07 GRAPHICS_JIT_CACHE MISS stored=0 capacity=1",file=sys.stderr)
+        stored=store_cache(root,path,raw)
+        print(f"V07 GRAPHICS_JIT_CACHE MISS stored={int(stored)}",file=sys.stderr)
         return package
 
 def self_test():
@@ -263,6 +306,13 @@ def self_test():
                 assert cached_compile(parts,inputs=(None,None,None))==package
                 assert compiler.call_count==1
             entry=cache/("a"*64+".whpso")
+            shared=Path(tmp)/"shared"
+            assert promote_cache(cache,shared)==1
+            assert promote_cache(cache,shared)==0
+            with patch.dict(os.environ,{"WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE":str(Path(tmp)/"new-run"),
+                                       "WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED":str(shared)}),patch(__name__+".compile_exact") as compiler:
+                assert cached_compile(parts,inputs=(None,None,None))==package
+                assert compiler.call_count==0
             entry.write_bytes(entry.read_bytes()[:-1]+b"X")
             try:cached_compile(parts,inputs=(None,None,None))
             except RuntimeError:pass
@@ -297,5 +347,7 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, ValueError, UnicodeError, KeyError, TypeError,
             struct.error, subprocess.TimeoutExpired) as exc:
         # Do not echo original program bytes or local private paths.
-        print("V07 ORDINARY_GRAPHICS_JIT REJECT: " + type(exc).__name__, file=sys.stderr)
+        # Emit errno, not private filenames or game inputs.
+        detail=f" errno={exc.errno}" if isinstance(exc,OSError) else ""
+        print("V07 GRAPHICS_JIT REJECT: "+type(exc).__name__+detail, file=sys.stderr)
         sys.exit(1)

@@ -184,7 +184,9 @@ def self_test():
             wine=None,server=None,Path=Path)
         exec(compile(capture_environment(source,True,jit_env=jit,execute_logical_raw=True),"<control>","exec"),ns)
         ns["launch"]()
-        assert all(received[0][key]==value for key,value in jit.items())
+        assert all(received[0][key]==value for key,value in jit.items() if key!="WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE")
+        assert received[0]["WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED"]=="/private/cache"
+        assert received[0]["WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE"]==str(root/"private-graphics-jit-cache")
         assert received[0]["WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION"]=="1"
         assert received[0]["WORMHOLE_NATIVE_GRAPHICS_ARGUMENT_NORMALIZE"]=="1"
         assert env=={"WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE":"0"}
