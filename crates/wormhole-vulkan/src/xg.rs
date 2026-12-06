@@ -325,8 +325,8 @@ impl ProjectedPlan {
             return Err("XG copy buffer length mismatch".into());
         }
         self.table.try_for_each_run(|source,y,x,n|->Result<()>{
-            let at=usize::try_from(source.checked_sub(self.origin).ok_or("XG offset")?)?;
-            let dest=usize::try_from(u64::from(y)*self.row+u64::from(x)*u64::from(self.element))?;
+            let at=usize::try_from(source.checked_sub(self.origin).ok_or("XG offset")?).map_err(|_|"XG source index overflow")?;
+            let dest=usize::try_from(u64::from(y)*self.row+u64::from(x)*u64::from(self.element)).map_err(|_|"XG destination index overflow")?;
             let src=linear.get(dest..dest.checked_add(n).ok_or("XG linear overflow")?).ok_or("XG linear bounds")?;
             let dst=tiled.get_mut(at..at.checked_add(n).ok_or("XG tiled overflow")?).ok_or("XG tiled bounds")?;
             dst.copy_from_slice(src);Ok(())
