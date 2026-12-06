@@ -31,7 +31,7 @@ MAX = 1024 * 1024
 MAX_REQUEST = 12 + 3 * MAX
 MAX_PACKAGE = 5 * MAX + 36 + 76 * 32
 CACHE_BYTES = 64 * MAX
-CACHE_ENTRIES = 128
+CACHE_ENTRIES = 512
 
 def request(data):
     require(12 <= len(data) <= MAX_REQUEST, "graphics request extent")
@@ -52,22 +52,26 @@ def configured_path(name, *, directory=False, required=True):
     require(path.is_dir() if directory else path.is_file(), name + " is unavailable")
     return path
 
-def exact_modules(vs, ps, manifest):
-    originals = {("vs", sha(vs)): vs, ("ps", sha(ps)): ps}
+def exact_stage_modules(stages, manifest):
+    originals = {(role, sha(blob)): blob for role, blob in stages.items()}
     variants = {key: [] for key in originals}
     for key, row in manifest_candidates(manifest, originals):
         # A manifest alone is not sufficient. Require the corresponding
         # exact-decoder, pinned-compiler and validated module receipt.
         if row.get("pinned_register_contract") is True:
             variants[key].append(row)
-    result = []
+    result = {}
     for key, original in originals.items():
         row, reason = choose(original, variants[key])
         require(row is not None, key[0] + " compiler selection: " + reason)
         module = bounded(Path(row["module"]))
         require(sha(module) == row["module_sha256"], "compiler module changed")
-        result.append(module)
-    return tuple(result)
+        result[key[0]]=module
+    return result
+
+def exact_modules(vs, ps, manifest):
+    result=exact_stage_modules({"vs":vs,"ps":ps},manifest)
+    return result["vs"],result["ps"]
 
 def graphics_package(parts, modules, *, split=False):
     root, vs, ps = parts
@@ -93,20 +97,21 @@ def compiler_inputs():
     require((helper is None) == (receipt is None), "XDAT helper and receipt must be paired")
     return source, helper, receipt
 
-def compile_exact(parts, *, split=False, inputs=None):
-    source, helper, receipt = inputs if inputs is not None else compiler_inputs()
+def compile_stage_modules(stages, inputs):
+    require(bool(stages) and set(stages)<= {"vs","ps"},"invalid stage request")
+    source, helper, receipt = inputs
     with tempfile.TemporaryDirectory(prefix="wormhole-graphics-jit-") as directory:
         work = Path(directory)
-        vs, ps = work / "vs.dxbc", work / "ps.dxbc"
-        vs.write_bytes(parts[1])
-        ps.write_bytes(parts[2])
         out = work / "qualified"
         tool = Path(__file__).resolve().with_name("qualify_title_shader_corpus.py")
         cmd = [sys.executable, "-E", "-B", str(tool), "--source", str(source),
-               "--shader", "vs=" + str(vs), "--shader", "ps=" + str(ps),
-               "--limit", "2", "--translate", "--retain-candidates",
+               "--limit", str(len(stages)), "--translate", "--retain-candidates",
                "--independent-llvm", "--nop-literal-prefix", "--summary-only",
                "--out", str(out)]
+        for role,blob in stages.items():
+            filename=work/(role+".dxbc")
+            filename.write_bytes(blob)
+            cmd.extend(["--shader",role+"="+str(filename)])
         if helper is not None:
             cmd.extend(["--xdat-helper", str(helper), "--xdat-receipt", str(receipt)])
         # Leave headroom under the host's outer 180-second process deadline.
@@ -123,10 +128,53 @@ def compile_exact(parts, *, split=False, inputs=None):
                       f"validated={int(census.get('validated_original_stage_shaders',0))}",
                       file=sys.stderr)
             raise RuntimeError("translation_not_qualified")
-        modules = exact_modules(parts[1], parts[2], out / "candidates" / "manifest.json")
-        return graphics_package(parts, modules, split=split)
+        return exact_stage_modules(stages,out / "candidates" / "manifest.json")
 
-def cache_identity(parts, split, inputs):
+def stage_envelope(role, original, module):
+    require(role in ("vs","ps") and 0<len(module)<=MAX,"stage cache extent")
+    body=b"WHSTG1\0\0"+role.encode("ascii")+sha(original).encode("ascii")+module
+    return sha(body).encode("ascii")+body
+
+def validate_stage(raw, role, original):
+    require(len(raw)>138 and len(raw)<=138+MAX and raw[:64]==sha(raw[64:]).encode("ascii"),
+            "stage cache integrity")
+    require(raw[64:72]==b"WHSTG1\0\0" and raw[72:74]==role.encode("ascii") and
+            raw[74:138]==sha(original).encode("ascii"),"stage cache identity")
+    module=raw[138:]
+    require(stage_info(module)["model"]==(0 if role=="vs" else 4),"graphics stage mismatch")
+    return module
+
+def stage_modules_cached(stages, inputs, root, seed, fingerprint):
+    # Caller holds the active cache lock. Individual stages are keyed by
+    # their exact original bytes and compiler configuration, independent
+    # of root signature, partner shader, pipeline state and ABI route.
+    result={};missing={};paths={}
+    for role,blob in stages.items():
+        key=cache_identity((b"WHSTAGE1:"+role.encode("ascii"),blob),None,inputs,fingerprint=fingerprint)
+        path=root/(key+".whstage")
+        paths[role]=path
+        candidates=[path]+([seed/path.name] if seed is not None else [])
+        existing=next((p for p in candidates if p.exists() or p.is_symlink()),None)
+        if existing is None:missing[role]=blob
+        else:result[role]=validate_stage(private_file(existing),role,blob)
+    if missing:
+        compiled=compile_stage_modules(missing,inputs)
+        require(set(compiled)==set(missing),"stage translation inventory")
+        for role,module in compiled.items():
+            raw=stage_envelope(role,missing[role],module)
+            result[role]=validate_stage(raw,role,missing[role])
+            store_cache(root,paths[role],raw)
+    print(f"V07 GRAPHICS_STAGE_CACHE reused={len(stages)-len(missing)} compiled={len(missing)}",file=sys.stderr)
+    return result
+
+def compile_exact(parts, *, split=False, inputs=None, cache_root=None, seed=None, fingerprint=None):
+    inputs=inputs if inputs is not None else compiler_inputs()
+    stages={"vs":parts[1],"ps":parts[2]}
+    result=(stage_modules_cached(stages,inputs,cache_root,seed,fingerprint)
+            if cache_root is not None else compile_stage_modules(stages,inputs))
+    return graphics_package(parts,(result["vs"],result["ps"]),split=split)
+
+def compiler_fingerprint(inputs):
     source, helper, receipt = inputs
     require(git(source, "rev-parse", PIN+"^{tree}", PIN+":tools/rdna2spirv.py",
                 timeout=10).decode().splitlines() == [TREE,TRANSLATOR],
@@ -138,11 +186,14 @@ def cache_identity(parts, split, inputs):
     versions = {}
     for tool in ("spirv-val", "spirv-as", "llvm-mc"):
         versions[tool] = subprocess.check_output([tool, "--version"],timeout=10).decode("utf-8")
-    config = dict(schema=2, pin=PIN, tree=TREE, translator=TRANSLATOR,
-                  parts=[sha(p) for p in parts],
+    config = dict(schema=3, pin=PIN, tree=TREE, translator=TRANSLATOR,
                   python=sys.version, scripts=scripts, tools=versions,
                   xdat=[sha(bounded(p,128*MAX)) for p in (helper,receipt) if p is not None])
     return sha(json.dumps(config,sort_keys=True,separators=(",",":")).encode())
+
+def cache_identity(parts, split, inputs, *, fingerprint=None):
+    if fingerprint is None:fingerprint=compiler_fingerprint(inputs)
+    return sha(json.dumps([fingerprint,*map(sha,parts)],separators=(",",":")).encode())
 
 def private_file(path):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
@@ -193,7 +244,7 @@ def cache_lock(root):
         raise
 
 def store_cache(root,path,raw):
-    entries=list(root.glob("*.whpso"))
+    entries=list(root.glob("*.whpso"))+list(root.glob("*.whstage"))
     used=sum(p.lstat().st_size for p in entries)
     if len(entries)>=CACHE_ENTRIES or used+len(raw)>CACHE_BYTES:
         return False
@@ -217,13 +268,15 @@ def promote_cache(local,shared):
     require(local.resolve()!=shared.resolve(),"cache promotion identity")
     count=0
     with cache_lock(shared):
-        for entry in sorted(local.glob("*.whpso"))[:CACHE_ENTRIES]:
-            if not re.fullmatch(r"[a-f0-9]{64}\.whpso",entry.name):continue
+        entries=list(local.glob("*.whstage"))+list(local.glob("*.whpso"))
+        for entry in sorted(entries,key=lambda p:(p.suffix!=".whstage",p.name))[:CACHE_ENTRIES]:
+            if not re.fullmatch(r"[a-f0-9]{64}\.(whpso|whstage)",entry.name):continue
             path=shared/entry.name
             if path.exists() or path.is_symlink():continue
             raw=private_file(entry)
+            magic=b"WHSTG1\0\0" if entry.suffix==".whstage" else b"WHPSO2\0\0"
             require(len(raw)>64 and raw[:64]==sha(raw[64:]).encode("ascii") and
-                    raw[64:].startswith(b"WHPSO2\0\0"),"cache promotion integrity")
+                    raw[64:].startswith(magic),"cache promotion integrity")
             if store_cache(shared,path,raw):count+=1
     return count
 
@@ -234,7 +287,8 @@ def cached_compile(parts, *, split=False, inputs=None):
     inputs = inputs if inputs is not None else compiler_inputs()
     root = Path(configured)
     cache_directory(root,create=True)
-    key=cache_identity(parts,None,inputs)
+    fingerprint=compiler_fingerprint(inputs)
+    key=cache_identity(parts,None,inputs,fingerprint=fingerprint)
     path=root/(key+".whpso")
     # Serialize writers and capacity accounting; the process supervisor
     # bounds total wait. No partial entries are visible to readers.
@@ -244,8 +298,8 @@ def cached_compile(parts, *, split=False, inputs=None):
             print("V07 GRAPHICS_JIT_CACHE HIT",file=sys.stderr)
             return result
         seed=os.environ.get("WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED")
-        if seed:
-            seed_root=Path(seed)
+        seed_root=Path(seed) if seed else None
+        if seed_root is not None:
             cache_directory(seed_root)
             seed_path=seed_root/path.name
             if seed_path.exists() or seed_path.is_symlink():
@@ -255,7 +309,7 @@ def cached_compile(parts, *, split=False, inputs=None):
         # Save a qualified translation even if the caller requested the
         # wrong execution ABI. A later split/ordinary request reuses the
         # exact package, but only the correct route receives output.
-        package=compile_exact(parts,split=None,inputs=inputs)
+        package=compile_exact(parts,split=None,inputs=inputs,cache_root=root,seed=seed_root,fingerprint=fingerprint)
         raw=sha(package).encode("ascii")+package
         require(validate_cached(raw,parts,None)==package,"fresh cache validation")
         stored=store_cache(root,path,raw)
@@ -313,6 +367,7 @@ def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         cache=Path(tmp)/"cache"
         with patch.dict(os.environ,{"WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE":str(cache)}), \
+             patch(__name__+".compiler_fingerprint",return_value="test-compiler"), \
              patch(__name__+".cache_identity",return_value="a"*64), \
              patch(__name__+".stage_info",side_effect=lambda m:{"model":0 if m==modules[0] else 4,"push":False}), \
              patch(__name__+".semantic_map",return_value=struct.pack("<I",0)):
@@ -344,6 +399,7 @@ def self_test():
                 assert not entry.exists()
     with tempfile.TemporaryDirectory() as tmp:
         with patch.dict(os.environ,{"WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE":str(Path(tmp)/"routes")}), \
+             patch(__name__+".compiler_fingerprint",return_value="test-compiler"), \
              patch(__name__+".cache_identity",return_value="b"*64), \
              patch(__name__+".stage_info",side_effect=lambda m:{"model":0 if m==modules[0] else 4,"push":m==modules[0]}), \
              patch(__name__+".semantic_map",return_value=struct.pack("<I",0)):
@@ -358,6 +414,31 @@ def self_test():
             try:cached_compile(parts,split=False,inputs=(None,None,None))
             except RuntimeError as e:assert str(e)=="split_argument_abi_required"
             else:raise AssertionError("cached wrong route admitted")
+    with tempfile.TemporaryDirectory() as tmp:
+        root=Path(tmp)/"stage-cache";root.mkdir(mode=0o700)
+        seed=Path(tmp)/"stage-seed"
+        # Deliberately change both root and fragment; the vertex is exact.
+        # The fixture exercises cache transport, not real translation.
+        def translate(stages,inputs):
+            return {role:b"compiled-"+role.encode()+b":"+blob for role,blob in stages.items()}
+        def reflect(module):
+            return {"model":0 if module.startswith(b"compiled-vs:") else 4,"push":False}
+        with patch(__name__+".compile_stage_modules",side_effect=translate) as compiler, \
+             patch(__name__+".stage_info",side_effect=reflect):
+            first=stage_modules_cached({"vs":b"v1","ps":b"p1"},(None,None,None),root,None,"test")
+            second=stage_modules_cached({"vs":b"v1","ps":b"p2"},(None,None,None),root,None,"test")
+            assert compiler.call_count==2 and compiler.call_args.args[0]=={"ps":b"p2"}
+            assert first["vs"]==second["vs"] and first["ps"]!=second["ps"]
+            assert promote_cache(root,seed)==3
+            new=Path(tmp)/"new-stage-cache";new.mkdir(mode=0o700)
+            assert stage_modules_cached({"vs":b"v1","ps":b"p2"},(None,None,None),new,seed,"test")==second
+            assert compiler.call_count==2
+            raw=stage_envelope("vs",b"v1",first["vs"])
+            for corrupt,role,original in ((raw[:-1]+b"!", "vs", b"v1"),(raw,"ps",b"v1"),(raw,"vs",b"v2")):
+                try:validate_stage(corrupt,role,original)
+                except RuntimeError:pass
+                else:raise AssertionError("invalid stage cache accepted")
+    print("V07 GRAPHICS_STAGE_CACHE PASS unique_stages=3 exact_reuse=3 negatives=3")
     print("V07 GRAPHICS_JIT SHARED_ROUTE_CACHE PASS translate=1 wrong_route_reject=2 exact_reuse=1")
     print("V07 GRAPHICS_JIT SELF_TEST PASS malformed=5 incompatible=3 unproven=1 ordinary=1 split=1 cache_hit=1 cache_negatives=2 capacity=1 synthetic_only=1")
 
