@@ -14,6 +14,13 @@ static inline uint32_t wh_depth_attachment_flags(uint32_t format,uint32_t sample
     }
     if(samples!=1&&samples!=2&&samples!=4&&samples!=8)return UINT32_MAX;
 #if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
+    // Explicit native-only candidate for the reference-observed paired
+    // modifier on typeless, single-sample depth. The actual retail slot
+    // 133 request is 0x04800002, initial shader-read layout. Preserve
+    // original descriptor bits in Resource; only lower native usage.
+    // No storage, extra modifier combinations, or CPU layout is inferred.
+    if(samples==1&&(format==19||format==39||format==44||format==53)&&
+       flags==UINT32_C(0x04800002))return 2;
     if(samples==1)flags&=~WH_DEPTH_OPAQUE_HINT;
 #endif
     return flags==2||flags==10?flags:UINT32_MAX;

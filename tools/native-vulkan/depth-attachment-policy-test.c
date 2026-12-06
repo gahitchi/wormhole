@@ -24,12 +24,23 @@ int main(void){
         assert(!wh_depth_reference_query_flags(f,n,(bits&~0x00300000u)|0x00100000u));
         assert(!wh_depth_reference_query_flags(f,n,bits|8u));
         if(valid){
-            if(bits!=0x00800002u)assert(wh_depth_attachment_flags(f,n,bits)==UINT32_MAX);
+            if(bits==0x04800002u){
+#if defined(WH_ENABLE_OPAQUE_DEPTH_HINT) && WH_ENABLE_OPAQUE_DEPTH_HINT == 1
+                assert(wh_depth_attachment_flags(f,n,bits)==2);
+#else
+                assert(wh_depth_attachment_flags(f,n,bits)==UINT32_MAX);
+#endif
+            }else if(bits!=0x00800002u)assert(wh_depth_attachment_flags(f,n,bits)==UINT32_MAX);
             queries++;
         }
     }
     assert(queries==124);
-    printf("V07 DEPTH_REFERENCE_QUERY_POLICY PASS profiles=%u creation_unchanged=1\n",queries);
+    assert(wh_depth_attachment_flags(20,1,0x04800002u)==UINT32_MAX);
+    assert(wh_depth_attachment_flags(19,2,0x04800002u)==UINT32_MAX);
+    assert(wh_depth_attachment_flags(19,1,0x04800006u)==UINT32_MAX);
+    assert(wh_depth_attachment_flags(19,1,0x0480000au)==UINT32_MAX);
+    assert(wh_depth_attachment_flags(19,1,0x84800002u)==UINT32_MAX);
+    printf("V07 DEPTH_REFERENCE_QUERY_POLICY PASS profiles=%u unsupported_storage_preserved=1\n",queries);
     printf("V07 DEPTH_ATTACHMENT_POLICY PASS cases=%u\n",count);
     return 0;
 }

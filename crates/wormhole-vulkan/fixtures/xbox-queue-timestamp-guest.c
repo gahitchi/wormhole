@@ -1359,6 +1359,36 @@ static int depth_attachment_candidate_control(void *dev){
         }
     }
     CHECK(cases==16&&views==28&&placed==4&&negative==36);
+    // Exercise the exact addressed shader-read path and every typeless
+    // depth family. The title allocation is full size; the other cases
+    // use odd extents to ensure that no size is hard-coded.
+    for(unsigned f=0;f<4;f++){
+        D3D12_RESOURCE_DESC rd={.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D,.Width=f?17:2560,.Height=f?9:1440,
+            .DepthOrArraySize=1,.MipLevels=1,.Format=formats[f],.SampleDesc={1,0},
+            .Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN,.Flags=(D3D12_RESOURCE_FLAGS)0x04800002u};
+        D3D12_RESOURCE_ALLOCATION_INFO info={0};
+        CHECK(query(&info,dev,1,1,&rd)==&info&&info.SizeInBytes!=UINT64_MAX&&info.Alignment==65536);
+        void *base=VirtualAlloc(NULL,(SIZE_T)(info.SizeInBytes+info.Alignment),MEM_RESERVE,PAGE_NOACCESS);
+        CHECK(base);
+        uintptr_t address=((uintptr_t)base+info.Alignment-1)&~(uintptr_t)(info.Alignment-1);
+        NativeColorPlaceLayout place=METHOD(dev,133,NativeColorPlaceLayout);
+        void *image=NULL,*overlap=NULL,*heap=NULL;
+        CHECK(place(dev,address,&rd,6,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(FAILED(place(dev,address,&rd,6,NULL,&IID_ID3D12Resource,&overlap))&&!overlap);
+        D3D12_DESCRIPTOR_HEAP_DESC dh={.Type=D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,.NumDescriptors=1};
+        CHECK(METHOD(dev,14,BarrierCreateDescriptors)(dev,&dh,&IID_ID3D12DescriptorHeap,&heap)==S_OK&&heap);
+        D3D12_CPU_DESCRIPTOR_HANDLE h={.ptr=METHOD(heap,9,BarrierCpuHandle)(heap)};
+        D3D12_SHADER_RESOURCE_VIEW_DESC sd={.Format=sampled[f],.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,.Texture2D={.MipLevels=1}};
+        CHECK(h.ptr);METHOD(dev,18,NativeColorSrv)(dev,image,&sd,h);
+        CHECK(!METHOD(heap,2,Release)(heap));CHECK(!METHOD(image,2,Release)(image));
+        D3D12_RESOURCE_DESC unsupported=rd;unsupported.Flags=(D3D12_RESOURCE_FLAGS)0x04800006u;
+        CHECK(FAILED(place(dev,address,&unsupported,6,NULL,&IID_ID3D12Resource,&image))&&!image);
+        CHECK(FAILED(place(dev,address,&rd,3,NULL,&IID_ID3D12Resource,&image))&&!image);
+        CHECK(place(dev,address,&rd,6,NULL,&IID_ID3D12Resource,&image)==S_OK&&image);
+        CHECK(!METHOD(image,2,Release)(image));CHECK(VirtualFree(base,0,MEM_RELEASE));
+    }
+    puts("V07 GUEST PAIRED_DEPTH_MODIFIER PASS families=4 full_size=1 slot133=1 sampled_views=4 negatives=12");
     printf("V07 GUEST DEPTH_ATTACHMENT_CANDIDATE PASS cases=%u views=%u addressed=%u negatives=%u\n",cases,views,placed,negative);
     return 0;
 }
