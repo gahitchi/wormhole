@@ -3239,7 +3239,8 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
     /* Reserved textures use native transfer and compute-readable states.
      * The queue submission path segments their transfer RPC in order. */
     if(l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&l->obj.parent->compute_enabled&&
-       image->sparse_texture&&(words[0]==0||words[0]==WH_SPARSE_TEXTURE_COPY_OP||words[0]==WH_SPARSE_IMAGE_COPY_OP)&&
+       ((image->sparse_texture&&(words[0]==0||words[0]==WH_SPARSE_TEXTURE_COPY_OP||words[0]==WH_SPARSE_IMAGE_COPY_OP))||
+        (buffer&&buffer->sparse_texture&&words[0]==WH_SPARSE_IMAGE_COPY_OP))&&
        !((before|after)&~(D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))compute=1;
     if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
@@ -4647,16 +4648,23 @@ static int sparse_copy_buffer(Resource *r,int upload){
         !r->xg_addressed&&!r->attachment_addressed&&resource_resident(r)&&
         r->heap.Type==(upload?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK);
 }
+static int sparse_copy_extent(Resource *r,UINT sub,UINT *w,UINT *h){
+    if(!r||!r->id)return 0;
+    if(!r->sparse_texture){
+        if(r->desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN)return 0;
+        return region_image(r,sub,w,h);
+    }
+    if(sub>=r->sparse_texture->layers*r->sparse_texture->mips)return 0;
+    UINT mip=sub%r->desc.MipLevels;
+    *w=wh_st_dim((UINT)r->desc.Width,mip);*h=wh_st_dim(r->desc.Height,mip);return 1;
+}
 static void copy_sparse_images(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,
     const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *box){
     Resource *a=(Resource*)src->pResource,*b=(Resource*)dst->pResource;
-    if(!a->sparse_texture||!b->sparse_texture||a==b||a->desc.Format!=b->desc.Format||
+    UINT sw=0,sh=0,dw=0,dh=0;
+    if((!a->sparse_texture&&!b->sparse_texture)||a==b||a->desc.Format!=b->desc.Format||
        src->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||dst->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||
-       src->SubresourceIndex>=a->sparse_texture->layers*a->sparse_texture->mips||
-       dst->SubresourceIndex>=b->sparse_texture->layers*b->sparse_texture->mips){l->error=E_NOTIMPL;return;}
-    UINT sm=src->SubresourceIndex%a->desc.MipLevels,dm=dst->SubresourceIndex%b->desc.MipLevels;
-    UINT sw=wh_st_dim((UINT)a->desc.Width,sm),sh=wh_st_dim(a->desc.Height,sm);
-    UINT dw=wh_st_dim((UINT)b->desc.Width,dm),dh=wh_st_dim(b->desc.Height,dm);
+       !sparse_copy_extent(a,src->SubresourceIndex,&sw,&sh)||!sparse_copy_extent(b,dst->SubresourceIndex,&dw,&dh)){l->error=E_NOTIMPL;return;}
     UINT sx=box?box->left:0,sy=box?box->top:0,right=box?box->right:sw,bottom=box?box->bottom:sh;
     UINT block,element,tw,th;
     if(!wh_st_format(a->desc.Format,&block,&element,&tw,&th)||
@@ -4717,7 +4725,8 @@ static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,U
     if(!src||!dst||z){l->error=E_NOTIMPL;return;}
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
     if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
-    if(a->sparse_texture&&b->sparse_texture){copy_sparse_images(l,dst,x,y,src,region);return;}
+    if((a->sparse_texture||b->sparse_texture)&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+       dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX){copy_sparse_images(l,dst,x,y,src,region);return;}
     if(a->sparse_texture||b->sparse_texture){copy_reserved_texture(l,dst,x,y,src,region);return;}
     if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){if(y){l->error=E_INVALIDARG;return;}copy_line(l,dst,x,src,region);return;}
     if(x||y||region){copy_rect_2d(l,dst,x,y,src,region);return;}
@@ -4772,10 +4781,13 @@ static void WINAPI copy_resource(List *l,Resource *dst,Resource *src){
         if(dst->desc.Width!=src->desc.Width){l->error=E_INVALIDARG;return;}
         copy_buffer(l,dst,0,src,0,src->desc.Width);return;
     }
-    if(child(dst?&dst->obj:NULL,d,RES)&&child(src?&src->obj:NULL,d,RES)&&dst!=src&&dst->sparse_texture&&src->sparse_texture){
+    if(child(dst?&dst->obj:NULL,d,RES)&&child(src?&src->obj:NULL,d,RES)&&dst!=src&&(dst->sparse_texture||src->sparse_texture)){
         if(dst->desc.Width!=src->desc.Width||dst->desc.Height!=src->desc.Height||
            dst->desc.Format!=src->desc.Format||dst->desc.MipLevels!=src->desc.MipLevels||
            dst->desc.DepthOrArraySize!=src->desc.DepthOrArraySize){l->error=E_INVALIDARG;return;}
+        UINT sw=0,sh=0,dw=0,dh=0;
+        UINT n=src->desc.MipLevels*src->desc.DepthOrArraySize;
+        if(!n||!sparse_copy_extent(src,n-1,&sw,&sh)||!sparse_copy_extent(dst,n-1,&dw,&dh)){l->error=E_NOTIMPL;return;}
         uint64_t words[6]={WH_SPARSE_IMAGE_COPY_OP,dst->id,src->id,UINT64_MAX,0,0};
         image_record(l,dst,src,words,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_DEST);return;
     }
@@ -4929,9 +4941,13 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         }
         if(op->words[0]==WH_SPARSE_IMAGE_COPY_OP){
             Resource *src=op->buffer;
-            if(!src||src==op->image||!src->sparse_texture||!op->image->sparse_texture||
+            UINT sw=0,sh=0,dw=0,dh=0;
+            UINT ss=(UINT)(op->words[3]>>32),ds=(UINT)op->words[3];
+            if(ss==UINT32_MAX&&ds==UINT32_MAX){ss=0;ds=0;}
+            if(!src||src==op->image||(!src->sparse_texture&&!op->image->sparse_texture)||
+               !sparse_copy_extent(src,ss,&sw,&sh)||!sparse_copy_extent(op->image,ds,&dw,&dh)||
                src->desc.Format!=op->image->desc.Format||
-               recorded_state(src,resources,states,&used)!=D3D12_RESOURCE_STATE_COPY_SOURCE)
+               (recorded_state(src,resources,states,&used)&D3D12_RESOURCE_STATE_COPY_SOURCE)!=D3D12_RESOURCE_STATE_COPY_SOURCE)
                 fatal("sparse image copy ownership or state changed");
         }
         if(op->words[0]==WH_SPARSE_TEXTURE_COPY_OP){
