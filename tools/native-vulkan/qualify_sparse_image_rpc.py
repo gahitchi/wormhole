@@ -201,6 +201,29 @@ def run(host, disabled, device):
                         rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
                         retail(sock,10,struct.pack("<3Q3I",di,rb,offset,pitch,0,0))
                         assert rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)==want
+                        dense=struct.unpack("<Q",rpc(sock,20,struct.pack("<4I",256,256,28,0),size=8))[0]
+                        def mixed(dst,src,rect=(0,0,256,256),xy=(0,0),expected=0):
+                            retail(sock,12,struct.pack("<2Q8I",dst,src,0,0,*rect,*xy),expected)
+                        mixed(ri,dense,expected=-1)
+                        mixed(dense,di,(124,124,8,8),(12,16))
+                        def dense_read(rect):
+                            x,y,w,h=rect
+                            packed=x|(y<<16)|(w<<32)|(h<<48)
+                            rpc(sock,21,struct.pack("<6Q",16,dense,rb,offset,pitch,packed))
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        dense_read((12,16,8,8))
+                        got=rpc(sock,12,struct.pack("<QQI",rb,offset,8*pitch),size=8*pitch)
+                        for y in range(8):
+                            assert got[y*pitch:y*pitch+32]==patch[y*256:y*256+32]
+                            assert got[y*pitch+32:(y+1)*pitch]==bytes([0xa5])*(pitch-32)
+                        mixed(ri,dense,expected=-1)
+                        mixed(dense,di)
+                        mixed(ri,dense)
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        copy(0)
+                        assert rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)==want
+                        rpc(sock,22,struct.pack("<Q",dense))
+                        print("V07 MIXED_IMAGE_COPY_RPC PASS directions=2 partial=1 provenance=1 full=1 cleanup=1")
                         retail(sock,5,struct.pack("<Q",di))
                         retail(sock,7,struct.pack("<Q",dh))
                         print("V07 SPARSE_IMAGE_COPY_RPC PASS native=1 full=1 offset=1 hole_reject=1 undefined_reject=1 cleanup=1")
