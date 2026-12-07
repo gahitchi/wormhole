@@ -3665,7 +3665,7 @@ static void WINAPI execute_indirect_compute(List *l,NativeCommandSignature *sig,
     if(sig->native_kind!=2||sig->root||!l->pipeline||!l->pipeline->retail_compute){l->error=E_NOTIMPL;return;}
     if(!max_count)return;
     if(max_count>64||sig->stride<12||sig->stride>4096||(sig->stride&3)||
-       !indirect_operand(d,arguments,argument_offset,(uint64_t)max_count*sig->stride)||
+       !indirect_operand(d,arguments,argument_offset,(uint64_t)(max_count-1)*sig->stride+12)||
        (count_buffer?!indirect_operand(d,count_buffer,count_offset,4):count_offset!=0)||
        l->dispatch_count>=64||l->ordered_count>=sizeof(l->ordered)){l->error=E_INVALIDARG;return;}
     if(!reserve_dispatch(l)){l->error=E_OUTOFMEMORY;return;}
@@ -4550,7 +4550,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 Resource *operands[2]={t->indirect_args,t->indirect_count};
                 for(unsigned q=0;q<2;q++)if(operands[q]){
                     Resource *r=operands[q];uint64_t at=q?t->count_offset:t->argument_offset;
-                    uint64_t bytes=q?4:(uint64_t)t->max_count*t->stride;
+                    uint64_t bytes=q?4:(uint64_t)(t->max_count-1)*t->stride+12;
                     if(!indirect_operand(l->obj.parent,r,at,bytes))fatal("indirect operand ownership changed");
                     UINT state=recorded_state(r,resources,states,&used);
                     if(!(state&D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))fatal("indirect operand state mismatch");
