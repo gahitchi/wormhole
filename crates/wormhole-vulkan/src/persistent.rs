@@ -2100,11 +2100,21 @@ impl Store{
                 (p,true)
             }
         };
+        let prepared=package.prepare_graphics_arguments_from_raw_metadata(original).map_err(|why|{
+            eprintln!("V07 LIVE_RAW_ARGUMENT_PLAN_REJECT {why}");Error::Invalid
+        })?;
+        let modules=prepared.bindless_modules().map_err(|why|{
+            eprintln!("V07 LIVE_RAW_MODULE_REJECT {why}");Error::Invalid
+        })?;
         let map=if request.named.is_some(){
-            crate::stage_interface::validate_semantic_locations(&package.vs,&package.semantics).map_err(|_|Error::Invalid)?;
-            Some(&package.semantics)
+            let map=crate::stage_interface::normalized_semantic_map(&package.vs,&modules.vs,&package.semantics)
+                .map_err(|why|{eprintln!("V07 LIVE_RAW_NORMALIZED_SEMANTIC_REJECT {why}");Error::Invalid})?;
+            if map.0.len()<package.semantics.0.len(){
+                println!("V07 LIVE_RAW_NORMALIZED_INPUT_RECOVERY original={} remaining={}",package.semantics.0.len(),map.0.len());
+            }
+            Some(map)
         }else{None};
-        let mut state=request.resolve(map,Some(specialization)).map_err(|why|{
+        let mut state=request.resolve(map.as_ref(),Some(specialization)).map_err(|why|{
             eprintln!("V07 LIVE_RAW_INPUT_REJECT {why}");Error::Invalid
         })?;
         if state.input.as_ref().map(|s|s.bindings.len()).unwrap_or(0)!=draw.vertices.len(){return Err(Error::Invalid);}
@@ -2114,9 +2124,6 @@ impl Store{
                 return Err(Error::Invalid);
             }
         }
-        let prepared=package.prepare_graphics_arguments_from_raw_metadata(original).map_err(|why|{
-            eprintln!("V07 LIVE_RAW_ARGUMENT_PLAN_REJECT {why}");Error::Invalid
-        })?;
         // Guest packs constants in root-parameter order. Decode from the
         // independently parsed original signature, never an assumed ordinal.
         let mut constants=BTreeMap::new();let mut offset=0usize;
@@ -2134,9 +2141,6 @@ impl Store{
         let samplers=if sampler==0{BTreeMap::new()}else{BTreeMap::from([(1,sampler),(5,sampler)])};
         let args=self.snapshot_prepared_graphics_arguments(&prepared,&resources,&samplers,&constants).map_err(|e|{
             eprintln!("V07 LIVE_RAW_ARGUMENT_SNAPSHOT_REJECT {e:?}");e
-        })?;
-        let modules=prepared.bindless_modules().map_err(|why|{
-            eprintln!("V07 LIVE_RAW_MODULE_REJECT {why}");Error::Invalid
         })?;
         if let Some(spec)=state.input.as_mut(){
             crate::stage_interface::restrict_vertex_spec(&package.vs,&modules.vs,spec).map_err(|why|{
