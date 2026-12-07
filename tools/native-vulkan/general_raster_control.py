@@ -215,6 +215,57 @@ def qualify_input_rpc(directory, host, root, vs, ps, env, guest_layout=None, spa
                 placed_expected=(bytes([0,0,255,255])*4+bytes([0,255,0,255])*4)*8
                 if call(12,struct.pack("<QQI",readback,0,256))!=placed_expected:
                     raise RuntimeError("placed input/base-instance pixel mismatch")
+                # Indirect execution uses real GPU-copied records and a
+                # live count through production opcode 128. Verify pixels,
+                # signed base vertex, stride, count clamp and zero commands.
+                ia=handle(10,struct.pack("<Q",128))
+                ic=handle(10,struct.pack("<Q",4))
+                iu=handle(10,struct.pack("<Q",128))
+                prefix=bytes(16)+struct.pack("<6f4iI",0.,0.,8.,8.,0.,1.,0,0,8,8,0)
+                indexed_template=struct.pack("<QQ3Ii4I3Q",image,pipeline,1,1,0,0,2,0,57,0,pi,0,16)+placed_rows
+                direct_template=struct.pack("<QQ3Ii4I3Q",image,pipeline,1,1,0,0,2,0,0,0,0,0,0)+placed_rows
+                def upload_indirect(data,count):
+                    call(11,struct.pack("<QQ",iu,0)+data)
+                    call(11,struct.pack("<QQI",iu,120,count))
+                    call(16,struct.pack("<5Q",iu,0,ia,4,len(data))+struct.pack("<5Q",iu,120,ic,0,4))
+                def indirect(body,max_count,stride,expected=0,count=ic):
+                    call(128,struct.pack("<4Q2I",ia,4,count,0,max_count,stride)+prefix+body,expected)
+                def read_pixels():
+                    call(21,struct.pack("<6Q",2,image,readback,0,32,0))
+                    return call(12,struct.pack("<QQI",readback,0,256))
+                def clear_indirect():
+                    call(21,struct.pack("<6Q",1,image,0,0,one,one))
+                clear_indirect()
+                data=struct.pack("<3Ii2I",6,1,1,-1,1,0xdeadbeef)+struct.pack("<5I",0,1,0,0,0)
+                upload_indirect(data,99)
+                indirect(indexed_template,2,24)
+                if read_pixels()!=placed_expected:
+                    raise RuntimeError("indirect indexed draw pixel mismatch")
+                clear_indirect()
+                invalid=struct.pack("<3Ii2I",6,1,1,-1,1,0)+struct.pack("<5I",2,1,0xffffffff,0,0)
+                upload_indirect(invalid,2)
+                indirect(indexed_template,2,24,expected=-1)
+                if read_pixels()!=bytes([0,0,255,255])*64:
+                    raise RuntimeError("numeric rejection executed an indirect prefix")
+                upload_indirect(data,0)
+                indirect(indexed_template,2,24)
+                if read_pixels()!=bytes([0,0,255,255])*64:
+                    raise RuntimeError("zero indirect count changed target")
+                # Compare non-indexed indirect pixels against the normal
+                # dynamic raster path, using exactly the same bound views.
+                direct_body=bytearray(direct_template)
+                struct.pack_into("<IIIi",direct_body,16,3,1,0,0)
+                call(110,prefix+direct_body)
+                direct_pixels=read_pixels()
+                if direct_pixels==bytes([0,0,255,255])*64:
+                    raise RuntimeError("nonindexed reference drew no pixels")
+                clear_indirect()
+                upload_indirect(struct.pack("<4I",3,1,0,0),1)
+                indirect(direct_template,1,16,count=0)
+                if read_pixels()!=direct_pixels:
+                    raise RuntimeError("indirect nonindexed draw pixel mismatch")
+                for ident in (ia,ic,iu):call(15,struct.pack("<Q",ident))
+                print("V07 INDIRECT_GRAPHICS_RPC PASS indexed=1 nonindexed=1 gpu_copy=1 count_clamp=1 zero=1 invalid_numeric=1",flush=True)
                 # Depth/stencil state is independent of the vertex layout.
                 # Exercise actual persistent depth writes, stencil update,
                 # read-only testing, reference changes and invalid attachments.
