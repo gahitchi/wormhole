@@ -53,6 +53,7 @@ on:
       - v07/retail-indirect-compute
       - v07/retail-indirect-graphics
       - v07/retail-gpu-indirect-compute
+      - v07/retail-reserved-textures
   workflow_dispatch:
 permissions:
   contents: read
@@ -78,6 +79,9 @@ jobs:
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/feature-query-test.c -o /tmp/wh-feature-query
           /tmp/wh-feature-query
           bash -n tools/native-vulkan/sparse-hardware.sh
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/sparse-texture-layout-test.c -o /tmp/wh-sparse-layout
+          /tmp/wh-sparse-layout | tee /tmp/wh-sparse-layout.log
+          grep -Fx 'V07 GUEST_RESERVED_TEXTURE_LAYOUT PASS array=1 packed=1 bc=1 all_packed=1 roundtrip=24 negatives=12' /tmp/wh-sparse-layout.log
           python3 -m py_compile tools/native-vulkan/qualify_sparse_image_rpc.py
           cc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/rpc-timeout-test.c -o /tmp/wh-rpc-timeout-test
           /tmp/wh-rpc-timeout-test
@@ -321,6 +325,7 @@ jobs:
             /tmp/wh-core-async-images.log
             /tmp/wh-core-descriptor-async.log
             /tmp/wh-gpu-indirect.log
+            /tmp/wh-sparse-layout.log
             /tmp/wh-inline-constant.log
             /tmp/wh-graphics-heap.log
             /tmp/wh-graphics-physical-table.log
