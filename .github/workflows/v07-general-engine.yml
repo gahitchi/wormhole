@@ -48,6 +48,7 @@ on:
       - v07/native-sparse-image-transport
       - v07/native-sparse-explicit-heaps
       - v07/native-sparse-explicit-tail-heaps
+      - v07/retail-copy-footprint-sampler
   workflow_dispatch:
 permissions:
   contents: read
@@ -68,6 +69,8 @@ jobs:
       - name: Hardware runner syntax
         run: |
           bash -n tools/native-vulkan/general-engine-hardware.sh
+          cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/copy-footprint-sampler-test.c -o /tmp/wh-footprint-sampler
+          /tmp/wh-footprint-sampler
           bash -n tools/native-vulkan/sparse-hardware.sh
           python3 -m py_compile tools/native-vulkan/qualify_sparse_image_rpc.py
           cc -std=c11 -O2 -Wall -Wextra -Werror crates/wormhole-vulkan/fixtures/rpc-timeout-test.c -o /tmp/wh-rpc-timeout-test
@@ -77,7 +80,7 @@ jobs:
           python3 tools/native-vulkan/core_hardware_receipt_test.py
           python3 tools/native-vulkan/test_native_resource_view.py
           python3 tools/native-vulkan/test_native_memory_profile.py
-          python3 tools/native-vulkan/audit_retail_interface_coverage.py --out /tmp/wh-retail-interface-coverage.json --require-bound retail_queue_vt:31 --require-bound retail_queue_vt:8 --require-bound retail_list6_vt:11 --require-bound retail_list6_vt:13 --require-bound retail_list6_vt:24 --require-bound retail_list6_vt:47 --require-bound retail_list6_vt:48 --require-bound retail_list6_vt:51 --require-bound fence_vt:12 --require-bound retail_device_vt:30 --require-bound retail_device_vt:34 --require-bound retail_device_vt:35 --require-bound retail_device_vt:42
+          python3 tools/native-vulkan/audit_retail_interface_coverage.py --out /tmp/wh-retail-interface-coverage.json --require-bound retail_queue_vt:31 --require-bound retail_queue_vt:8 --require-bound retail_list6_vt:11 --require-bound retail_list6_vt:13 --require-bound retail_list6_vt:24 --require-bound retail_list6_vt:47 --require-bound retail_list6_vt:48 --require-bound retail_list6_vt:51 --require-bound fence_vt:12 --require-bound retail_device_vt:30 --require-bound retail_device_vt:34 --require-bound retail_device_vt:35 --require-bound retail_device_vt:42 --require-bound retail_device_vt:22 --require-bound retail_device_vt:38
           python3 tools/native-vulkan/raw_graphics_observation.py
           python3 tools/native-vulkan/qualify_title_shader_corpus.py --self-test
           python3 -I -B tools/native-vulkan/compile_runtime_graphics.py --self-test

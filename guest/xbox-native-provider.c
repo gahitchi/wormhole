@@ -16,6 +16,8 @@
 #include "ordered-async-policy.h"
 #include "depth-attachment-policy.h"
 #include "native-resource-policy.h"
+#include "native-copy-footprint.h"
+#include "native-sampler-filter.h"
 #include "native-input-wire.h"
 #include "graphics-record-wire.h"
 #include "graphics-pair-pool.h"
@@ -1231,6 +1233,38 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_trace(D3D12_RES
     return result;
 }
 
+/* Reviewed DEVICE slot 38 uses ordinary pointer output arguments. Keep
+ * copy metadata independent from optimal tiled allocation requirements. */
+static void WINAPI native_copyable_footprints(Device *d,const D3D12_RESOURCE_DESC *desc,
+    UINT first,UINT count,UINT64 base,D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
+    UINT *rows,UINT64 *row_bytes,UINT64 *total){
+    (void)d;
+    if(total)*total=UINT64_MAX;
+    if(count>WH_FOOTPRINT_MAX_SUBRESOURCES)return;
+    struct wh_footprint_plan p;
+    uint64_t size;
+    const struct wh_footprint_desc q=desc?(struct wh_footprint_desc){
+        desc->Width,desc->Alignment,desc->Dimension,desc->Height,desc->DepthOrArraySize,
+        desc->MipLevels,desc->Format,desc->SampleDesc.Count,desc->SampleDesc.Quality,desc->Layout
+    }:(struct wh_footprint_desc){0};
+    if(!wh_fp_plan(&q,&p)||!wh_fp_total(&p,first,count,base,&size)){
+        if(layouts)memset(layouts,0xff,(size_t)count*sizeof(*layouts));
+        if(rows)memset(rows,0xff,(size_t)count*sizeof(*rows));
+        if(row_bytes)memset(row_bytes,0xff,(size_t)count*sizeof(*row_bytes));
+        if(getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS"))
+            fprintf(stderr,"V07 FOOTPRINT_REJECT dimension=%u format=%u first=%u count=%u\n",q.dimension,q.format,first,count);
+        return;
+    }
+    uint64_t cursor=0;
+    for(UINT i=0;i<count;i++){
+        struct wh_footprint f;
+        if(!wh_fp_next(&p,first+i,base,&cursor,&f))fatal("validated footprint changed");
+        if(layouts)layouts[i]=(D3D12_PLACED_SUBRESOURCE_FOOTPRINT){f.offset,{(DXGI_FORMAT)f.format,f.width,f.height,f.depth,f.pitch}};
+        if(rows)rows[i]=f.rows;
+        if(row_bytes)row_bytes[i]=f.row_bytes;
+    }
+    if(total)*total=size;
+}
 static unsigned color_texel(DXGI_FORMAT format){
     unsigned bytes,components;return retail_format_lookup(format,&bytes,&components,0)?bytes:0;
 }
@@ -6087,6 +6121,21 @@ static const char *retail_store_sampler(Device *d,D3D12_CPU_DESCRIPTOR_HANDLE ds
     memcpy((void *)dst.ptr,record,WH_DESCRIPTOR_STRIDE);
     ReleaseSRWLockExclusive(&d->heap_lock);return NULL;
 }
+static void WINAPI retail_sampler(Device *d,const D3D12_SAMPLER_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE dst){
+    struct wh_sampler_filter f;
+    if(!desc||!wh_sampler_filter(desc->Filter,desc->ComparisonFunc,desc->MaxAnisotropy,&f))
+        fatal("unsupported retail standard sampler filter");
+    uint32_t w[21]={0},record[8];
+    w[1]=f.min;w[2]=f.mag;w[3]=f.mip;w[5]=f.reduction;
+    w[6]=desc->AddressU;w[7]=desc->AddressV;w[8]=desc->AddressW;
+    memcpy(&w[9],&desc->MinLOD,4);memcpy(&w[10],&desc->MaxLOD,4);
+    memcpy(&w[11],&desc->MipLODBias,4);
+    w[13]=f.aniso;w[16]=f.comparison;
+    memcpy(&w[17],desc->BorderColor,sizeof(desc->BorderColor));
+    const char *why=retail_sampler_record(w,record);
+    if(!why)why=retail_store_sampler(d,dst,record);
+    if(why){fprintf(stderr,"V07 SAMPLER_REJECT reason=%s\n",why);fatal("unsupported retail standard sampler");}
+}
 static void WINAPI retail_sampler_x(Device *d,const uint32_t *w,D3D12_CPU_DESCRIPTOR_HANDLE dst){
     static volatile LONG logged;
     if(w&&getenv("WORMHOLE_NATIVE_LAUNCH_DIAGNOSTICS")&&InterlockedIncrement(&logged)<=64){
@@ -6663,7 +6712,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
     SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,17,create_cbv);SLOT(dev_vt,18,create_srv);SLOT(dev_vt,19,create_uav);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,22,create_sampler);SLOT(dev_vt,23,copy_descriptors);SLOT(dev_vt,24,copy_descriptors_simple);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,67,deserialize_compute);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,30,create_reserved);SLOT(dev_vt,34,make_resident);SLOT(dev_vt,35,evict);SLOT(dev_vt,42,resource_tiling);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
-    SLOT(dev_vt,26,custom_heap_properties);
+    SLOT(dev_vt,26,custom_heap_properties);SLOT(dev_vt,38,native_copyable_footprints);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,bind_graphics_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,38,graphics_constant);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
@@ -6701,6 +6750,8 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_device_vt,19,retail_uav);
     SLOT(retail_device_vt,20,create_rtv);
     SLOT(retail_device_vt,21,create_dsv);
+    SLOT(retail_device_vt,22,retail_sampler);
+    SLOT(retail_device_vt,38,native_copyable_footprints);
     SLOT(retail_device_vt,23,retail_copy_descriptors);
     SLOT(retail_device_vt,24,retail_copy_simple);
     SLOT(native_query_vt,0,query);SLOT(native_query_vt,1,addref);SLOT(native_query_vt,2,release);
