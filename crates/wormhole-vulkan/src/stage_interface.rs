@@ -206,6 +206,17 @@ pub(crate) fn validate_semantic_locations(vs:&[u32],map:&crate::vertex_input::Se
     if mapped.len()!=map.0.len()||mapped!=locations{return Err("translator semantic map differs from reflected inputs".into());}
     Ok(())
 }
+/// A named layout is resolved against the exact normalized module, not
+/// against dead locations declared by the original translation.
+pub(crate) fn normalized_semantic_map(original:&[u32],candidate:&[u32],map:&crate::vertex_input::SemanticMap)->Result<crate::vertex_input::SemanticMap>{
+    validate_semantic_locations(original,map)?;
+    validate_normalized_interface(original,candidate,0)?;
+    let interface=reflect(candidate,0)?;
+    let mut filtered=map.clone();
+    filtered.0.retain(|_,location|interface.inputs.contains_key(&(*location,0)));
+    validate_semantic_locations(candidate,&filtered)?;
+    Ok(filtered)
+}
 /// Retain the guest's complete slot/stride declaration but remove only
 /// locations independently proved absent from the normalized module.
 pub(crate) fn restrict_vertex_spec(original:&[u32],candidate:&[u32],spec:&mut crate::vertex_input::Spec)->Result<()>{
