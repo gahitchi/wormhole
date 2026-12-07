@@ -4645,7 +4645,7 @@ static void copy_reserved_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst
     const int upload=src->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     const D3D12_TEXTURE_COPY_LOCATION *linear=upload?src:dst,*sub=upload?dst:src;
     Resource *im=(Resource*)sub->pResource,*buf=(Resource*)linear->pResource;
-    if(x||y||!im->sparse_texture||!sparse_copy_buffer(buf,upload)||
+    if(!im->sparse_texture||!sparse_copy_buffer(buf,upload)||
        linear->Type!=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT||sub->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||
        sub->SubresourceIndex>=im->sparse_texture->layers*im->sparse_texture->mips){l->error=E_NOTIMPL;return;}
     UINT mip=sub->SubresourceIndex%im->desc.MipLevels;
@@ -4653,16 +4653,33 @@ static void copy_reserved_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst
     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&linear->PlacedFootprint;
     const D3D12_SUBRESOURCE_FOOTPRINT *f=&p->Footprint;
     if(!wh_st_format(im->desc.Format,&block,&element,&tw,&th)||
-       f->Format!=im->desc.Format||
-       (f->Width!=w&&f->Width!=wh_st_ceil(w,block)*block)||
-       (f->Height!=h&&f->Height!=wh_st_ceil(h,block)*block)||f->Depth!=1||
+       f->Format!=im->desc.Format||!f->Width||!f->Height||f->Width>16384||f->Height>16384||f->Depth!=1||
        p->Offset%512||!f->RowPitch||f->RowPitch%256||
-       (region&&(region->left||region->top||region->front||region->right!=w||region->bottom!=h||region->back!=1))){
+       (region&&(region->front||region->back!=1))){
         l->error=E_INVALIDARG;return;
     }
-    uint64_t row=(uint64_t)wh_st_ceil(w,block)*element;
-    if(row>f->RowPitch||!range(buf,p->Offset,(uint64_t)f->RowPitch*(wh_st_ceil(h,block)-1)+row)){l->error=E_INVALIDARG;return;}
-    uint64_t words[6]={WH_SPARSE_TEXTURE_COPY_OP,im->id,buf->id,p->Offset,f->RowPitch,((uint64_t)upload<<32)|sub->SubresourceIndex};
+    UINT fw=f->Width,fh=f->Height;
+    // GetCopyableFootprints can expose block-rounded edge dimensions.
+    if(fw==wh_st_ceil(w,block)*block)fw=w;
+    if(fh==wh_st_ceil(h,block)*block)fh=h;
+    UINT sw=upload?fw:w,sh=upload?fh:h,dw=upload?w:fw,dh=upload?h:fh;
+    UINT sx=region?region->left:0,sy=region?region->top:0;
+    UINT right=region?region->right:sw,bottom=region?region->bottom:sh;
+    if(right<=sx||bottom<=sy||right>sw||bottom>sh||
+       !region_fits(x,y,right-sx,bottom-sy,dw,dh)||
+       sx%block||sy%block||x%block||y%block){l->error=E_INVALIDARG;return;}
+    UINT cw=right-sx,ch=bottom-sy;
+    if((cw%block&&(right!=sw||x+cw!=dw))||(ch%block&&(bottom!=sh||y+ch!=dh))){
+        l->error=E_INVALIDARG;return;
+    }
+    uint64_t row=(uint64_t)wh_st_ceil(f->Width,block)*element;
+    if(row>f->RowPitch||!range(buf,p->Offset,(uint64_t)f->RowPitch*(wh_st_ceil(f->Height,block)-1)+row)){l->error=E_INVALIDARG;return;}
+    UINT bx=upload?sx:x,by=upload?sy:y,ix=upload?x:sx,iy=upload?y:sy;
+    uint64_t at=p->Offset+(uint64_t)(by/block)*f->RowPitch+(uint64_t)(bx/block)*element;
+    if(at%(element>4?element:4)){l->error=E_NOTIMPL;return;}
+    uint64_t words[6]={WH_SPARSE_TEXTURE_COPY_OP,im->id,buf->id,at,
+        ((uint64_t)(sub->SubresourceIndex|((UINT)upload<<31))<<32)|f->RowPitch,
+        region_words(ix,iy,cw,ch)};
     D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
     image_record(l,im,buf,words,state,state);
 }
@@ -4873,7 +4890,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             if(states[s]!=(op->words[0]==7?D3D12_RESOURCE_STATE_RESOLVE_SOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE))fatal("source image state mismatch");
         }
         if(op->words[0]==WH_SPARSE_TEXTURE_COPY_OP){
-            int upload=(int)(op->words[5]>>32);
+            int upload=(int)(op->words[4]>>63);
             if(!op->image->sparse_texture||!sparse_copy_buffer(op->buffer,upload))fatal("reserved texture transfer ownership changed");
             UINT state=recorded_state(op->buffer,resources,states,&used);
             UINT required=upload?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_COPY_DEST;
@@ -5403,11 +5420,12 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
             if(op>=128&&op<192&&l->images[op-128].words[0]==WH_SPARSE_TEXTURE_COPY_OP){
                 if(n&&wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0))fatal("pre-sparse texture segment failed");
                 n=0;memset(packet,0,bytes);previous=0;groups++;
-                ImageOp *copy=&l->images[op-128];uint8_t wire[44]={0};
-                wh_put32(wire,1);wh_put32(wire+4,10);wh_put64(wire+8,copy->image->id);
+                ImageOp *copy=&l->images[op-128];uint8_t wire[60]={0};
+                wh_put32(wire,1);wh_put32(wire+4,11);wh_put64(wire+8,copy->image->id);
                 wh_put64(wire+16,copy->buffer->id);wh_put64(wire+24,copy->words[3]);
-                wh_put32(wire+32,(UINT)copy->words[4]);wh_put32(wire+36,(UINT)copy->words[5]);
-                wh_put32(wire+40,(UINT)(copy->words[5]>>32));
+                wh_put32(wire+32,(UINT)copy->words[4]);wh_put32(wire+36,(UINT)(copy->words[4]>>32)&0x7fffffffu);
+                wh_put32(wire+40,(UINT)(copy->words[4]>>63));
+                for(unsigned k=0;k<4;k++)wh_put32(wire+44+4*k,(UINT)(copy->words[5]>>(16*k))&65535u);
                 if(wh_rpc_call(&d->rpc,129,wire,sizeof(wire),NULL,0))fatal("native reserved texture transfer failed");
                 continue;
             }
