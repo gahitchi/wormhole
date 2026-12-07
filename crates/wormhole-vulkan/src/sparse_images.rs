@@ -1227,11 +1227,18 @@ impl Store {
         if access!=1||mapping!=5768||!matches!(kind,9|13){return Err(Error::Invalid);}
         let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
         let g=img.geometry;let format=img.format;
-        if self.image_format(dxgi,vk::FormatFeatureFlags::SAMPLED_IMAGE)?.0!=format{return Err(Error::Invalid);}
+        let (expected,code,n)=match dxgi{
+            71=>(vk::Format::BC1_RGBA_UNORM_BLOCK,169,4),
+            77=>(vk::Format::BC3_UNORM_BLOCK,173,4),
+            98=>(vk::Format::BC7_UNORM_BLOCK,181,4),
+            _=>{let (code,n)=retail_color_encoding(dxgi).ok_or(Error::Invalid)?;
+                (self.image_format(dxgi,vk::FormatFeatureFlags::SAMPLED_IMAGE)?.0,code,n)},
+        };
+        let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.optimal_tiling_features;
+        if expected!=format||!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE){return Err(Error::Invalid);}
         let (first_layer,layers)=layers.unwrap_or((0,g.layers));
         let range=SparseViewRange{first_mip:mip.0,mips:mip.1,first_layer,layers,arrayed:kind==13};
         range.read_tiles(g)?;
-        let (code,n)=retail_color_encoding(dxgi).ok_or(Error::Invalid)?;
         let channels=match n{1=>[4,0,0,1],2=>[4,5,0,1],3=>[4,5,6,1],4=>[4,5,6,7],_=>return Err(Error::Invalid)};
         let mut encoded=retail_view_selectors(mapping,channels).map_err(|_|Error::Invalid)?;
         if matches!(dxgi,87|91){for c in &mut encoded{*c=match *c{4=>6,6=>4,x=>x};}}
