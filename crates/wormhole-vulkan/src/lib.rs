@@ -12,6 +12,7 @@ mod pipeline_cache;
 mod compiler_scheduler;
 mod hazards;
 mod retail_compute;
+mod indirect_compute;
 pub mod containers;
 pub mod frontend_root;
 pub mod rootsig;
