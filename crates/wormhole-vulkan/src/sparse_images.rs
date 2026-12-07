@@ -304,6 +304,100 @@ impl Store {
         println!("V07 RESERVED_TEXTURE_COPY sub={sub} upload={upload} tiles={}",ops.len());
         Ok(())
     }
+    // Native image-to-image copies require no linear staging or CPU readback.
+    // Preflight every source and destination tile of every requested mip
+    // before recording any Vulkan commands. Explicit mappings cannot alias.
+    pub(crate) fn sparse_guest_image_copy(&mut self,dst:u64,src:u64,dsub:u32,ssub:u32,source:[u32;4],dest:[u32;2])->Result<()>{
+        use crate::hazards::Access;
+        if dst==src{return Err(Error::Invalid);}
+        self.drain()?;
+        let a=self.sparse_images.get(&src).ok_or(Error::Invalid)?;
+        let b=self.sparse_images.get(&dst).ok_or(Error::Invalid)?;
+        let ga=a.geometry;let gb=b.geometry;
+        if a.format!=b.format{return Err(Error::Invalid);}
+        let full=dsub==u32::MAX&&ssub==u32::MAX;
+        let mut requests=Vec::new();
+        if full{
+            if source!=[0;4]||dest!=[0;2]||(ga.width,ga.height,ga.layers,ga.mips)!=(gb.width,gb.height,gb.layers,gb.mips){return Err(Error::Invalid);}
+            for sub in 0..ga.layers.checked_mul(ga.mips).ok_or(Error::Limit)?{
+                let m=sub%ga.mips;
+                requests.push((sub,sub,[0,0,(ga.width>>m).max(1),(ga.height>>m).max(1)],[0,0]));
+            }
+        }else{requests.push((dsub,ssub,source,dest));}
+        let mut reads=Vec::new();let mut writes=Vec::new();
+        let mut touched=Vec::new();let mut initialized=Vec::new();let mut regions=Vec::new();
+        for (ds,ss,rect,xy) in requests{
+            let [x,y,w,h]=rect;
+            let [dx,dy]=xy;
+            // Reuse the portable rectangle planner for both image extents.
+            // Its synthetic pitch is only for tile projection, not copying.
+            let row=w.div_ceil(ga.block).checked_mul(ga.element).ok_or(Error::Limit)?;
+            let pitch=row.checked_add(255).ok_or(Error::Limit)?&!255;
+            for (id,img,g,sub,r,write) in [(src,a,ga,ss,rect,false),(dst,b,gb,ds,[dx,dy,w,h],true)]{
+                let (_,tiles)=g.guest_region(0,pitch,sub,r)?;
+                if touched.len().checked_add(tiles.len()).is_none_or(|n|n>8192){return Err(Error::Limit);}
+                for (k,_) in tiles{
+                    if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
+                    let (o,e,defined,physical)=if k.mip>=g.tail{
+                        let (o,e,_)=g.tail_mip(k)?;
+                        let (group,_,_)=img.tail.ok_or(Error::Invalid)?.range(k.layer,g.layers)?;
+                        if img.tail_snapshots.contains_key(&group){return Err(Error::Invalid);}
+                        let page=img.tails.get(&group).ok_or(Error::Invalid)?;
+                        (o,e,img.tail_initialized.contains(&(k.mip,k.layer)),
+                            Access::new(page.memory.as_raw(),page.offset,page.bytes,write).ok_or(Error::Backend)?)
+                    }else{
+                        let (o,e,_)=g.tile(k)?;
+                        if img.snapshots.contains_key(&k){return Err(Error::Invalid);}
+                        let page=img.pages.get(&k).ok_or(Error::Invalid)?;
+                        (o,e,page.initialized,Access::new(page.memory.as_raw(),page.offset,img.block_bytes,write).ok_or(Error::Backend)?)
+                    };
+                    let complete=r[0]<=o.x as u32&&r[1]<=o.y as u32&&
+                        r[0]+r[2]>=o.x as u32+e.width&&r[1]+r[3]>=o.y as u32+e.height;
+                    if (!write||!complete)&&!defined{return Err(Error::Invalid);}
+                    if write{writes.push(physical);initialized.push(k);}else{reads.push(physical);}
+                    touched.push((id,k));
+                }
+            }
+            let sm=ss%ga.mips;let sl=ss/ga.mips;let dm=ds%gb.mips;let dl=ds/gb.mips;
+            if !a.layouts.contains(&(sm,sl)){return Err(Error::Invalid);}
+            let sub=|m,l|vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(m).base_array_layer(l).layer_count(1);
+            let region=vk::ImageCopy::default().src_subresource(sub(sm,sl)).dst_subresource(sub(dm,dl))
+                .src_offset(vk::Offset3D{x:x as i32,y:y as i32,z:0})
+                .dst_offset(vk::Offset3D{x:dx as i32,y:dy as i32,z:0}).extent(vk::Extent3D{width:w,height:h,depth:1});
+            regions.push((region,b.layouts.contains(&(dm,dl))));
+        }
+        reads.sort_unstable_by_key(|a|(a.backing,a.start,a.end));writes.sort_unstable_by_key(|a|(a.backing,a.start,a.end));
+        if crate::hazards::overlap(&reads,&writes){return Err(Error::Invalid);}
+        let (from,to)=(a.handle,b.handle);
+        self.submit(|d,cb|unsafe{
+            let all=vk::PipelineStageFlags2::ALL_COMMANDS;
+            let rw=vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE;
+            for &(region,old) in &regions{
+                let sub=region.dst_subresource;
+                let range=vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+                    .base_mip_level(sub.mip_level).level_count(1).base_array_layer(sub.base_array_layer).layer_count(1);
+                let transition=[vk::ImageMemoryBarrier2::default().image(to).subresource_range(range)
+                    .old_layout(if old{vk::ImageLayout::GENERAL}else{vk::ImageLayout::UNDEFINED}).new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED).dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_stage_mask(all).src_access_mask(if old{rw}else{vk::AccessFlags2::NONE})
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER).dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)];
+                let memory=[vk::MemoryBarrier2::default().src_stage_mask(all).src_access_mask(rw)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&memory).image_memory_barriers(&transition));
+                d.cmd_copy_image(cb,from,vk::ImageLayout::GENERAL,to,vk::ImageLayout::GENERAL,&[region]);
+            }
+        })?;
+        let img=self.sparse_images.get_mut(&dst).ok_or(Error::Backend)?;
+        for k in initialized{
+            img.layouts.insert((k.mip,k.layer));
+            if k.mip>=gb.tail{img.tail_initialized.insert((k.mip,k.layer));}
+            else{img.pages.get_mut(&k).ok_or(Error::Backend)?.initialized=true;}
+        }
+        for (id,k) in touched{self.touch_sparse_tile(id,k);}
+        println!("V07 SPARSE_IMAGE_COPY_COMPLETED subresources={} full={full}",regions.len());
+        Ok(())
+    }
     pub(crate) fn sparse_wire_destroy(&mut self,id:u64)->Result<()>{self.sparse_image_destroy(id)}
     pub(crate) fn sparse_explicit_heap_create(&mut self,image:u64,bytes:u64)->Result<u64>{
         let img=self.sparse_images.get(&image).ok_or(Error::Invalid)?;
