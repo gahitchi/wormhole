@@ -459,6 +459,36 @@ fn decode_indirect_dispatch(batch:u64,data:&[u8],stride:u32,limit:[u32;3])->Resu
     }
     Ok(rows)
 }
+// The last record need not include unused trailing stride padding.
+fn indirect_draw_extent(count:u32,stride:u32,record:u32)->Result<u32>{
+    if !(1..=64).contains(&count)||!(record..=4096).contains(&stride)||stride%4!=0{
+        return Err(Error::Invalid);
+    }
+    (count-1).checked_mul(stride).and_then(|n|n.checked_add(record)).ok_or(Error::Invalid)
+}
+fn decode_indirect_draws(template:&crate::vertex_input::DrawRequest,data:&[u8],count:u32,stride:u32)
+    ->Result<Vec<crate::vertex_input::DrawRequest>>{
+    let indexed=template.index.is_some();
+    let record=if indexed{20}else{16};
+    if data.len()!=indirect_draw_extent(count,stride,record)? as usize{return Err(Error::Invalid);}
+    let mut draws=Vec::new();
+    draws.try_reserve_exact(count as usize).map_err(|_|Error::Limit)?;
+    for i in 0..count as usize{
+        let at=i*stride as usize;
+        let word=|j:usize|u32::from_le_bytes(data[at+4*j..at+4*j+4].try_into().unwrap());
+        let n=word(0);let instances=word(1);
+        if n==0||instances==0{continue;}
+        let first=word(2);let base_vertex=if indexed{word(3) as i32}else{0};
+        let first_instance=word(if indexed{4}else{3});
+        if u64::from(n)*u64::from(instances)>1048576||first.checked_add(n-1).is_none()||
+           first_instance.checked_add(instances-1).is_none(){return Err(Error::Invalid);}
+        let mut draw=template.clone();
+        draw.count=n;draw.instances=instances;draw.first=first;
+        draw.base_vertex=base_vertex;draw.first_instance=first_instance;
+        draws.push(draw);
+    }
+    Ok(draws)
+}
 // Accumulate changes across all command groups, then publish only on success.
 #[derive(Default)]
 struct ImageWrites {
@@ -5578,6 +5608,30 @@ impl Store{
         println!("V07 INDIRECT_COMPUTE_COMPLETED requested={max_count} count={actual} executed={}",rows.len());
         Ok(())
     }
+    // Bounded ordered fallback. The arguments remain live until submission,
+    // including the optional GPU-written count. Validate the entire numeric
+    // argument stream before invoking the normal graphics resource checks.
+    pub(crate) fn retail_indirect_draw(&mut self,request:&crate::vertex_input::DrawRequest,
+        depth:Option<(u64,u32)>,extra:&[u64],dynamic:crate::graphics_state::DrawState,table:&[[u64;5]],
+        args:u64,offset:u64,count:u64,count_offset:u64,max_count:u32,stride:u32)->Result<()>{
+        let record_bytes=if request.index.is_some(){20}else{16};
+        let extent=indirect_draw_extent(max_count,stride,record_bytes)?;
+        if offset%4!=0||count_offset%4!=0||(count==0&&count_offset!=0)||
+            self.heaps.contains_key(&args)||(count!=0&&self.heaps.contains_key(&count)){return Err(Error::Invalid);}
+        self.prepare_managed([args,count])?;
+        self.transfer_range(args,offset,u64::from(extent))?;
+        if count!=0{self.transfer_range(count,count_offset,4)?;}
+        let actual=if count==0{max_count}else{
+            let bytes=self.indirect_bytes(count,count_offset,4)?;
+            u32::from_le_bytes(bytes.try_into().map_err(|_|Error::Backend)?).min(max_count)
+        };
+        if actual==0{return Ok(());}
+        let data=self.indirect_bytes(args,offset,indirect_draw_extent(actual,stride,record_bytes)?)?;
+        let draws=decode_indirect_draws(request,&data,actual,stride)?;
+        for draw in &draws{self.retail_draw_tables(draw,depth,extra,Some(dynamic),table)?;}
+        println!("V07 INDIRECT_GRAPHICS_COMPLETED indexed={} requested={max_count} count={actual} executed={}",request.index.is_some(),draws.len());
+        Ok(())
+    }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
         self.prepare_ordered_managed(items)?;
         self.ordered_batch_sparse_safe(items).map(|_|())
@@ -7657,6 +7711,28 @@ mod aligned_reservation_controls{
 #[cfg(test)]
 mod native_mip_controls{
     use super::*;
+    #[test]
+    fn indirect_graphics_records(){
+        use crate::vertex_input::{DrawRequest,IndexView};
+        let mut template=DrawRequest{image:1,pipeline:2,count:1,instances:1,first:0,base_vertex:0,first_instance:0,
+            index:None,vertices:vec![],roots:vec![]};
+        let wire=|words:&[u32]|words.iter().flat_map(|x|x.to_le_bytes()).collect::<Vec<_>>();
+        let data=wire(&[3,2,7,9,0xdeadbeef,0,1,0,0]);
+        let draws=decode_indirect_draws(&template,&data,2,20).unwrap();
+        assert_eq!(draws.len(),1);
+        assert_eq!((draws[0].count,draws[0].instances,draws[0].first,draws[0].first_instance),(3,2,7,9));
+        assert!(decode_indirect_draws(&template,&data[..35],2,20).is_err());
+        assert!(decode_indirect_draws(&template,&wire(&[2,1,u32::MAX,0]),1,16).is_err());
+        assert!(decode_indirect_draws(&template,&wire(&[1048577,1,0,0]),1,16).is_err());
+        template.index=Some(IndexView{resource:3,offset:0,bytes:64,dxgi:42});
+        let draws=decode_indirect_draws(&template,&wire(&[6,1,4,(-3i32) as u32,11]),1,20).unwrap();
+        assert_eq!((draws[0].first,draws[0].base_vertex,draws[0].first_instance),(4,-3,11));
+        assert_eq!(draws[0].index,template.index);
+        assert!(indirect_draw_extent(65,20,20).is_err());
+        assert!(indirect_draw_extent(1,16,20).is_err());
+        assert!(indirect_draw_extent(1,21,20).is_err());
+        assert_eq!(indirect_draw_extent(2,32,20).unwrap(),52);
+    }
     #[test]
     fn indirect_dispatch_records(){
         let mut data=Vec::new();
