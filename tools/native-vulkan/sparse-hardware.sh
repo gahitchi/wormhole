@@ -57,6 +57,7 @@ run_case dedicated native_sparse_graphics_descriptors_vulkan WORMHOLE_NATIVE_GPU
 run_case dedicated native_sparse_explicit_heaps_vulkan
 run_case dedicated native_sparse_explicit_tail_heaps_vulkan
 run_case dedicated native_sparse_guest_texture_vulkan
+run_case dedicated native_sparse_guest_image_copy_vulkan
 for test in native_sparse_image_pools_vulkan native_sparse_binding_batches_vulkan native_sparse_async_bindings_vulkan native_sparse_transfer_batches_vulkan native_sparse_restore_batches_vulkan; do
     run_case pooled "$test" WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1
 done
@@ -65,6 +66,7 @@ python3 tools/native-vulkan/qualify_sparse_image_rpc.py --host "$CARGO_TARGET_DI
 grep -Fx 'CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1 explicit_tail=1' "$out/rpc.log"
 grep -Fx 'V07 RESERVED_TEXTURE_RPC PASS pitched=1 map=1 rollback=1 padding=1 cleanup=1' "$out/rpc.log"
 grep -Fx 'V07 SPARSE_REGION_RPC PASS cross_tiles=1 offset=1 unchanged=1 padding=1 bounds=1' "$out/rpc.log"
+grep -Fx 'V07 SPARSE_IMAGE_COPY_RPC PASS native=1 full=1 offset=1 hole_reject=1 undefined_reject=1 cleanup=1' "$out/rpc.log"
 printf 'PASS pooled native_sparse_image_rpc\n' >> "$out/cases.txt"
 (cd "$out" && sha256sum identity.txt cases.txt unit.log dedicated-*.log pooled-*.log rpc.log vulkaninfo.txt sparse_sample.spv sparse_descriptor.spv > SHA256SUMS)
 echo "CORE SPARSE_HARDWARE_SUITE PASS cases=$(wc -l < "$out/cases.txt") revision=$revision device=$device"
