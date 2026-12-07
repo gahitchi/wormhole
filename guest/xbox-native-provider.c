@@ -4130,13 +4130,19 @@ static HRESULT capture_graphics_table_rows(Pipeline *p,InputSnapshot *s,int exec
             }else if(v->kind!=VIEW_UAV||v->data.uav.ViewDimension!=D3D12_UAV_DIMENSION_TEXTURE2D||
                 v->data.uav.Format!=r->desc.Format||v->data.uav.Texture2D.MipSlice||v->data.uav.Texture2D.PlaneSlice)return E_INVALIDARG;
         }else{
-            if(!barrier_image_owned(r)||r->desc.SampleDesc.Count!=1||(r->desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)||
-                r->desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN)return E_INVALIDARG;
-            if(v->kind==VIEW_NATIVE_SRV){
-                // Base create_srv only records a full 2D view in this kind.
-                if(!texture_float_plane(&r->desc))return E_INVALIDARG;
-            }else if(v->kind!=VIEW_SRV||v->data.srv.ViewDimension!=D3D12_SRV_DIMENSION_TEXTURE2D||
-                v->data.srv.Format!=r->desc.Format)return E_INVALIDARG;
+            if(r&&r->sparse_texture){
+                if(v->kind!=VIEW_NATIVE_SRV||r->desc.DepthOrArraySize!=1||
+                   (v->data.native_key[3]>>28)!=9||v->data.native_key[0]!=r->id)return E_INVALIDARG;
+                offset=v->data.native_key[6]&65535u;bytes=(v->data.native_key[6]>>16)+1u;
+                if(offset>=r->desc.MipLevels||bytes>r->desc.MipLevels-offset)return E_INVALIDARG;
+            }else{
+                if(!barrier_image_owned(r)||r->desc.SampleDesc.Count!=1||(r->desc.Flags&D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)||
+                    r->desc.Layout!=D3D12_TEXTURE_LAYOUT_UNKNOWN)return E_INVALIDARG;
+                if(v->kind==VIEW_NATIVE_SRV){
+                    if(!texture_float_plane(&r->desc))return E_INVALIDARG;
+                }else if(v->kind!=VIEW_SRV||v->data.srv.ViewDimension!=D3D12_SRV_DIMENSION_TEXTURE2D||
+                    v->data.srv.Format!=r->desc.Format)return E_INVALIDARG;
+            }
         }
         addref(&r->obj);s->table[s->table_count++]=(GraphicsTableRow){r,offset,bytes,param,slot,kind,stages,0};
     }
@@ -4639,7 +4645,9 @@ static void copy_reserved_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst
     const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&linear->PlacedFootprint;
     const D3D12_SUBRESOURCE_FOOTPRINT *f=&p->Footprint;
     if(!wh_st_format(im->desc.Format,&block,&element,&tw,&th)||
-       f->Format!=im->desc.Format||f->Width!=w||f->Height!=h||f->Depth!=1||
+       f->Format!=im->desc.Format||
+       (f->Width!=w&&f->Width!=wh_st_ceil(w,block)*block)||
+       (f->Height!=h&&f->Height!=wh_st_ceil(h,block)*block)||f->Depth!=1||
        p->Offset%512||!f->RowPitch||f->RowPitch%256||
        (region&&(region->left||region->top||region->front||region->right!=w||region->bottom!=h||region->back!=1))){
         l->error=E_INVALIDARG;return;
@@ -4816,7 +4824,11 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
                 if(t->kind==3||t->kind==6){if(r)fatal("invalid scalar graphics snapshot");continue;}
                 UINT required=(t->kind==4||t->kind==5)?D3D12_RESOURCE_STATE_UNORDERED_ACCESS:t->kind==0?D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER:
                     ((t->stages&2?D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE:0)|(t->stages&32?D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE:0));
-                if(t->kind==2||t->kind==5){if(!barrier_image_owned(r))fatal("table image ownership changed");}
+                if(t->kind==2||t->kind==5){
+                    if(!(t->kind==2&&r&&r->sparse_texture&&r->desc.DepthOrArraySize==1&&
+                         t->offset<r->desc.MipLevels&&t->bytes&&t->bytes<=r->desc.MipLevels-t->offset)&&
+                        !barrier_image_owned(r))fatal("table image ownership changed");
+                }
                 else if(!input_buffer(r)||r->mapped||!resource_resident(r)||!range(r,t->offset,t->bytes))fatal("table buffer ownership changed");
                 UINT state=recorded_state(r,resources,states,&used);
                 if((t->kind==4||t->kind==5)?state!=required:(state!=D3D12_RESOURCE_STATE_COMMON&&(state&required)!=required))fatal("graphics table resource state mismatch");
