@@ -61,6 +61,35 @@ impl SparseViewRange {
 #[derive(Clone,Copy)]
 struct Geometry { width:u32,height:u32,layers:u32,mips:u32,tail:u32,gran:vk::Extent3D,block:u32,element:u32 }
 impl Geometry {
+    fn guest_region(self,offset:u64,pitch:u32,sub:u32,rect:[u32;4])->Result<(u64,Vec<(Tile,u64)>)>{
+        let g=self;
+        if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?||pitch==0||pitch%256!=0||offset%u64::from(g.element.max(4))!=0{
+            return Err(Error::Invalid);
+        }
+        let mip=sub%g.mips;let layer=sub/g.mips;
+        let width=(g.width>>mip).max(1);let height=(g.height>>mip).max(1);
+        let [x,y,w,h]=rect;
+        let right=x.checked_add(w).filter(|&n|n<=width).ok_or(Error::Invalid)?;
+        let bottom=y.checked_add(h).filter(|&n|n<=height).ok_or(Error::Invalid)?;
+        if w==0||h==0||x%g.block!=0||y%g.block!=0||
+           (right!=width&&w%g.block!=0)||(bottom!=height&&h%g.block!=0){return Err(Error::Invalid);}
+        let row=u64::from(w.div_ceil(g.block))*u64::from(g.element);
+        let span=u64::from(h.div_ceil(g.block)-1)*u64::from(pitch)+row;
+        if row>u64::from(pitch){return Err(Error::Invalid);}
+        let (sx,sy,ex,ey)=if mip>=g.tail{(0,0,1,1)}else{
+            (x/g.gran.width,y/g.gran.height,right.div_ceil(g.gran.width),bottom.div_ceil(g.gran.height))
+        };
+        if u64::from(ex-sx)*u64::from(ey-sy)>4096{return Err(Error::Limit);}
+        let mut tiles=Vec::new();
+        for ty in sy..ey{for tx in sx..ex{
+            let px=x.max(tx*g.gran.width);let py=y.max(ty*g.gran.height);
+            let at=offset.checked_add(u64::from((py-y)/g.block)*u64::from(pitch))
+                .and_then(|n|n.checked_add(u64::from((px-x)/g.block)*u64::from(g.element))).ok_or(Error::Invalid)?;
+            if at%u64::from(g.element.max(4))!=0{return Err(Error::Invalid);}
+            tiles.push((Tile{mip,layer,x:tx,y:ty},at));
+        }}
+        Ok((span,tiles))
+    }
     fn tail_mip(self,k:Tile)->Result<(vk::Offset3D,vk::Extent3D,u64)>{
         if k.mip<self.tail||k.mip>=self.mips||k.layer>=self.layers||k.x!=0||k.y!=0{return Err(Error::Invalid);}
         let w=(self.width>>k.mip).max(1);let h=(self.height>>k.mip).max(1);
@@ -267,31 +296,9 @@ impl Store {
     // not necessarily the start of the entire D3D footprint.
     pub(crate) fn sparse_guest_region(&mut self,id:u64,buffer:u64,offset:u64,pitch:u32,sub:u32,upload:bool,rect:[u32;4])->Result<()>{
         let g=self.sparse_images.get(&id).ok_or(Error::Invalid)?.geometry;
-        if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?||pitch==0||pitch%256!=0||offset%u64::from(g.element.max(4))!=0{
-            return Err(Error::Invalid);
-        }
-        let mip=sub%g.mips;let layer=sub/g.mips;
-        let width=(g.width>>mip).max(1);let height=(g.height>>mip).max(1);
-        let [x,y,w,h]=rect;
-        let right=x.checked_add(w).filter(|&n|n<=width).ok_or(Error::Invalid)?;
-        let bottom=y.checked_add(h).filter(|&n|n<=height).ok_or(Error::Invalid)?;
-        if w==0||h==0||x%g.block!=0||y%g.block!=0||
-           (right!=width&&w%g.block!=0)||(bottom!=height&&h%g.block!=0){return Err(Error::Invalid);}
-        let row=u64::from(w.div_ceil(g.block))*u64::from(g.element);
-        let span=u64::from(h.div_ceil(g.block)-1)*u64::from(pitch)+row;
-        if row>u64::from(pitch){return Err(Error::Invalid);}
+        let (span,tiles)=g.guest_region(offset,pitch,sub,rect)?;
         self.range(buffer,offset,span)?;
-        let (sx,sy,ex,ey)=if mip>=g.tail{(0,0,1,1)}else{
-            (x/g.gran.width,y/g.gran.height,right.div_ceil(g.gran.width),bottom.div_ceil(g.gran.height))
-        };
-        if u64::from(ex-sx)*u64::from(ey-sy)>4096{return Err(Error::Limit);}
-        let mut ops=Vec::new();
-        for ty in sy..ey{for tx in sx..ex{
-            let px=x.max(tx*g.gran.width);let py=y.max(ty*g.gran.height);
-            let at=offset.checked_add(u64::from((py-y)/g.block)*u64::from(pitch))
-                .and_then(|n|n.checked_add(u64::from((px-x)/g.block)*u64::from(g.element))).ok_or(Error::Invalid)?;
-            ops.push(SparseTransfer{image:id,tile:Tile{mip,layer,x:tx,y:ty},staging:buffer,offset:at,upload});
-        }}
+        let ops=tiles.into_iter().map(|(tile,at)|SparseTransfer{image:id,tile,staging:buffer,offset:at,upload}).collect::<Vec<_>>();
         let ticket=self.sparse_transfer_batch_pitched(&ops,false,Some(pitch),Some(rect))?;
         self.wait_ticket(ticket).map_err(|_|Error::Backend)?;
         println!("V07 RESERVED_TEXTURE_COPY sub={sub} upload={upload} tiles={}",ops.len());
@@ -1761,6 +1768,28 @@ mod tests{
         }).unwrap();
         ctx.close().unwrap();
         println!("CORE SPARSE_READ_SET PASS simultaneous=2 dedup=1 budget_reject=1 cleanup=1");
+    }
+    #[test]
+    fn guest_sparse_region_geometry(){
+        let g=Geometry{width:257,height:129,layers:2,mips:4,tail:2,gran:vk::Extent3D{width:128,height:128,depth:1},block:1,element:4};
+        let (span,tiles)=g.guest_region(512,256,4,[124,124,8,5]).unwrap();
+        assert_eq!(span,1056);
+        assert_eq!(tiles,vec![(Tile{mip:0,layer:1,x:0,y:0},512),
+            (Tile{mip:0,layer:1,x:1,y:0},528),(Tile{mip:0,layer:1,x:0,y:1},1536),
+            (Tile{mip:0,layer:1,x:1,y:1},1552)]);
+        let (span,tail)=g.guest_region(516,256,7,[1,1,3,2]).unwrap();
+        assert_eq!(span,268);assert_eq!(tail,vec![(Tile{mip:3,layer:1,x:0,y:0},516)]);
+        let bc=Geometry{width:513,height:257,gran:vk::Extent3D{width:512,height:256,depth:1},block:4,element:8,..g};
+        let (span,tiles)=bc.guest_region(512,256,0,[508,252,5,5]).unwrap();
+        assert_eq!(span,272);assert_eq!(tiles.iter().map(|t|t.1).collect::<Vec<_>>(),vec![512,520,768,776]);
+        assert!(bc.guest_region(512,256,0,[509,252,4,5]).is_err());
+        assert!(bc.guest_region(512,256,0,[508,252,3,4]).is_err());
+        assert!(g.guest_region(512,256,8,[0,0,1,1]).is_err());
+        assert!(g.guest_region(512,256,0,[u32::MAX,0,2,1]).is_err());
+        assert!(g.guest_region(512,256,0,[0,0,65,1]).is_err());
+        assert!(g.guest_region(512,255,0,[0,0,1,1]).is_err());
+        assert!(g.guest_region(513,256,0,[0,0,1,1]).is_err());
+        assert!(g.guest_region(u64::MAX-3,256,0,[124,124,8,5]).is_err());
     }
     #[test]
     fn sparse_sample_view_coverage(){
