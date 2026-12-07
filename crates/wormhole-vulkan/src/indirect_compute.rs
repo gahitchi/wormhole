@@ -52,23 +52,27 @@ fn shader(limits:[u32;3])->Vec<u32>{
     e.op(59,&[6,8,12]);
     e.op(54,&[1,10,0,9]);let label=e.id();e.op(248,&[label]);
     let count=e.load(0,&constants);let max=e.load(1,&constants);
-    let mut invalid=false_id;let mut records=Vec::new();
+    let mut invalid=false_id;let mut any_work=false_id;let mut records=Vec::new();
     for i in 0..MAX{
         let ix=constants[i as usize];
         let a=e.value(176,3,&[ix,count]);
         let b=e.value(176,3,&[ix,max]);
         let active=e.value(167,3,&[a,b]);
-        let mut bad=false_id;let mut groups=[0;3];
+        let mut bad=false_id;let mut work=active;let mut groups=[0;3];
         for j in 0..3{
             groups[j]=e.load(INPUT as u32/4+3*i+j as u32,&constants);
             let above=e.value(172,3,&[groups[j],bounds[j]]);
             bad=e.value(166,3,&[bad,above]);
+            let nonzero=e.value(171,3,&[groups[j],constants[0]]);
+            work=e.value(167,3,&[work,nonzero]);
         }
         bad=e.value(167,3,&[active,bad]);
         invalid=e.value(166,3,&[invalid,bad]);
-        records.push((active,groups));
+        any_work=e.value(166,3,&[any_work,work]);
+        records.push((work,groups));
     }
-    let status=e.value(169,2,&[invalid,constants[1],constants[0]]);
+    let valid_status=e.value(169,2,&[any_work,constants[2],constants[0]]);
+    let status=e.value(169,2,&[invalid,constants[1],valid_status]);
     e.store(2,status,&constants);
     let valid=e.value(168,3,&[invalid]);
     for (i,(active,groups)) in records.into_iter().enumerate(){
