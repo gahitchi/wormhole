@@ -689,10 +689,10 @@ static size_t retail_xg_bytes(const D3D12_RESOURCE_DESC *d){
     if(retail_typed_tile(d))return (size_t)4096*d->DepthOrArraySize;
     return 0;
 }
-/* Linear 1D format contract includes the native alpha-only representation.
- * Keep the 2D and tiled format policies independent. */
+/* Linear color layouts support native alpha-only images without admitting
+ * the format into the legacy tiled or storage-image whitelist. */
 static unsigned retail_linear_format(const D3D12_RESOURCE_DESC *d,unsigned *bytes,unsigned *channels){
-    if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&d->Format==DXGI_FORMAT_A8_UNORM)
+    if((d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D)&&d->Format==DXGI_FORMAT_A8_UNORM)
         return retail_format_lookup(d->Format,bytes,channels,0);
     return retail_typed_format(d->Format,bytes,channels);
 }
@@ -703,9 +703,11 @@ static int retail_linear_desc(const D3D12_RESOURCE_DESC *d){
        ((d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)&&(d->Format==DXGI_FORMAT_R8G8B8A8_UNORM_SRGB||d->Format==DXGI_FORMAT_R9G9B9E5_SHAREDEXP||d->Format==DXGI_FORMAT_A8_UNORM))||
        (d->Alignment&&d->Alignment!=256&&d->Alignment!=4096&&d->Alignment!=65536)||
        !retail_linear_format(d,&bytes,&channels))return 0;
-    if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D)
-        return d->DepthOrArraySize==1&&d->MipLevels==1&&d->Width*d->Height*bytes<=65536&&
+    if(d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D){
+        uint64_t pitch=(d->Width*bytes+255u)&~UINT64_C(255);
+        return d->DepthOrArraySize==1&&d->MipLevels==1&&pitch*d->Height<=16u*1024*1024-256u&&
                !(d->Flags&D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    }
     return d->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D&&d->Height==1&&
         d->DepthOrArraySize&&d->DepthOrArraySize<=3&&d->MipLevels&&d->MipLevels<=3&&
         (d->Width>>(d->MipLevels-1));
@@ -851,7 +853,7 @@ static HRESULT retail_xg_requirements(Device *d,const D3D12_RESOURCE_DESC *desc,
         uint8_t b[36],r[16];retail_linear_wire(b,desc);
         HRESULT hr=status(wh_rpc_call(&d->rpc,75,b,sizeof(b),r,sizeof(r)));if(FAILED(hr))return hr;
         *size=wh_get64(r);*alignment=wh_get64(r+8);
-        return *size&&*size<=2u*1024*1024&&*size%256==0&&*alignment==(desc->Alignment>256?desc->Alignment:256)?S_OK:E_FAIL;
+        return *size&&*size<=16u*1024*1024-256u&&*size%256==0&&*alignment==(desc->Alignment>256?desc->Alignment:256)?S_OK:E_FAIL;
     }
     uint8_t b[36],result[16];wh_put32(b,(UINT)desc->Width);wh_put32(b+4,desc->Height);
     const int volume=desc->Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE3D;

@@ -3458,7 +3458,7 @@ impl Store{
         // Do not let the legacy image fallback bypass typed sRGB usage policy.
         if matches!(dxgi,29|91)&&flags&4!=0{return Err(Error::Invalid);}
         if dxgi==65&&(!self.maintenance5||samples!=1||
-            !(line&&flags==0 || dimension==Plane&&layers==1&&flags==1)){return Err(Error::Invalid);}
+            !(line&&flags==0 || dimension==Plane&&layers==1&&matches!(flags,0|1))){return Err(Error::Invalid);}
         let general_plane=if dimension==Plane&&layers==1&&samples==1{
             crate::retail_format::native_plane_usage(dxgi,flags,width,height)
         }else{None};
@@ -8021,6 +8021,45 @@ mod native_mip_controls{
             s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("V07 RECTANGULAR_COPIES PASS partial=1 promotion=1 ordered=1 mip_layer=1 padding=1 rollback=1");
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn native_alpha_linear_2d_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let mut cases=0;
+            for (width,height) in [(257,13),(2048,2048)]{
+                let desc=crate::xg::LinearDesc{dimension:3,width,height,layers:1,mips:1,format:65,flags:0x300000,requested:0};
+                let layout=desc.plan().map_err(|_|Error::Invalid)?;
+                assert_eq!(layout.pitch,u64::from(width).next_multiple_of(256));
+                let (size,align)=match s.linear_requirements(desc){
+                    Ok(pair)=>pair,
+                    Err(Error::Invalid) if !s.maintenance5=>{
+                        println!("V07 ALPHA_LINEAR_2D UNSUPPORTED maintenance5=0");return Ok(());
+                    },
+                    Err(e)=>return Err(e),
+                };
+                assert_eq!((size,align),(layout.pitch*u64::from(height),256));
+                assert!(s.linear_requirements(crate::xg::LinearDesc{flags:0x300004,..desc}).is_err());
+                let image=s.linear_create(desc)?;
+                let pitch=layout.pitch as usize;
+                let mut input=vec![0x51;size as usize];let mut expected=vec![0xa7;size as usize];
+                for y in 0..height as usize{for x in 0..width as usize{
+                    let v=((x*17+y*31)%251) as u8;input[y*pitch+x]=v;expected[y*pitch+x]=v;
+                }}
+                s.xg_line_transfer(image,&input,false)?;
+                assert_eq!(s.xg_line_transfer(image,&vec![0xa7;size as usize],true)?,expected);
+                let _view=s.retail_native_view(image,1,65,5768,9,None,(0,1))?;
+                s.image_destroy(image)?;
+                assert!(s.xg_line_transfer(image,&input,true).is_err());
+                println!("V07 ALPHA_LINEAR_2D_CASE width={width} height={height} bytes={size} alignment={align}");
+                cases+=1;
+            }
+            s.audit_memory_accounting()?;
+            assert_eq!(cases,2);
+            println!("V07 ALPHA_LINEAR_2D PASS cases=2");
+            Ok(())
+        }).unwrap();ctx.close().unwrap();
     }
     #[test]
     #[ignore="requires Vulkan and validation layer"]

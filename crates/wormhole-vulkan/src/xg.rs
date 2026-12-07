@@ -167,8 +167,8 @@ pub(crate) struct LinearBacking {
 impl LinearDesc {
     pub(crate) fn plan(self)->Result<LinearBacking>{
         let Self{dimension,width,height,layers,mips,format,flags,requested}=self;
-        let f=if dimension==2{crate::retail_format::line_format(format)}
-              else{crate::retail_format::by_dxgi(format)}.ok_or("linear format")?;
+        // A8 is supported by the linear plane layout, not legacy tiled XG.
+        let f=crate::retail_format::line_format(format).ok_or("linear format")?;
         if flags & !0x0030_0004 != 0 || (flags & 4 != 0 && matches!(format,29|65|67))
             || !matches!(requested,0|256|4096|65536) {
             return Err("unsupported linear usage or alignment".into());
@@ -176,7 +176,9 @@ impl LinearDesc {
         match dimension {
             2 if height==1 && (1..=16384).contains(&width) && (1..=3).contains(&layers)
                 && (1..=3).contains(&mips) && width>>(mips-1)!=0=>{},
-            3 if layers==1 && mips==1 && f.small_native(width,height) && flags & 4 == 0=>{},
+            3 if layers==1 && mips==1 && (1..=16384).contains(&width) &&
+                (1..=16384).contains(&height) && flags & 4 == 0 &&
+                (u64::from(width)*u64::from(f.bytes)).next_multiple_of(256)*u64::from(height)<=16*1024*1024-256=>{},
             _=>return Err("unsupported linear shape".into()),
         }
         // Pinned d3d12/device/placement.rs color_plane adapts only the 1D
@@ -185,7 +187,7 @@ impl LinearDesc {
         let plane=Plane::compute(&Desc{dimension:3,alignment:if dimension==2{0}else{requested},
             width:u64::from(width),height,slices:layers as u16,mips:mips as u16,format,
             samples:1,quality:0,layout:256,flags}).map_err(|_|"linear plane")?;
-        if plane.size==0||plane.size>2*1024*1024||plane.size%256!=0||plane.alignment!=256||plane.element_bytes()!=f.bytes{
+        if plane.size==0||plane.size>16*1024*1024-256||plane.size%256!=0||plane.alignment!=256||plane.element_bytes()!=f.bytes{
             return Err("linear backing extent".into());
         }
         let pitch=(u64::from(width)*u64::from(f.bytes)).next_multiple_of(256);
@@ -512,8 +514,16 @@ mod tests{
                 }
             }
         }
-        let d=LinearDesc{dimension:3,width:128,height:1,layers:1,mips:1,format:65,flags:0,requested:0};
-        assert!(d.plan().is_err());
+        // Alpha-only 2D is now independently supported in layout 256.
+        for (width,height) in [(128,1),(257,13),(2048,2048)]{
+            let d=LinearDesc{dimension:3,width,height,layers:1,mips:1,format:65,flags:0x300000,requested:0};
+            let a=d.plan().unwrap();let r=LinearDesc{format:61,..d}.plan().unwrap();
+            assert_eq!((a.bytes,a.alignment,a.pitch,a.rows),(r.bytes,r.alignment,r.pitch,r.rows));
+            assert_eq!(a.bytes,a.pitch*u64::from(height));assert_eq!(a.alignment,256);
+            assert!(LinearDesc{flags:0x300004,..d}.plan().is_err());
+            assert!(LinearDesc{layers:2,..d}.plan().is_err());
+            assert!(LinearDesc{width:4096,height:4096,..d}.plan().is_err());
+        }
     }
     #[test]fn r8_linear_rows_and_padding(){
         let d=ImageDesc::with_format(3,2,1,1,Format::R8).unwrap();

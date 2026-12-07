@@ -278,7 +278,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                 result(code,out.to_le_bytes().to_vec())
             }
         },
-        77|78 if (264..=2*1024*1024+8).contains(&b.len())&&(b.len()-8)%256==0=>
+        77|78 if (264..=MAX-256+8).contains(&b.len())&&(b.len()-8)%256==0=>
             p::retail_xg_line_transfer(id,u64_at(b,0),&b[8..],op==78),
         95 if b.len()==12=>{
             let mut out=[0u64;2];let code=p::typed_xg_span(id,u64_at(b,0),u32_at(b,8),&mut out);

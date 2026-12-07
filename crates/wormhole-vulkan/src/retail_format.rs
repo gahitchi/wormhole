@@ -36,7 +36,7 @@ pub(crate) fn xg_format(dxgi:u32)->Option<Typed>{info(dxgi).filter(|f|f.xg).map(
 pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_storage)}
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.binary_search_by_key(&dxgi,|f|f.dxgi).ok().map(|i|FORMATS[i])}
 pub(crate) fn by_vk(format:vk::Format)->Option<Typed>{FORMATS.iter().copied().find(|f|f.vk==format)}
-// Native alpha-only line textures use the actual maintenance5 format;
+// Native alpha-only linear textures use the actual maintenance5 format;
 // this does not enable alpha in the legacy tiled format whitelist.
 pub(crate) fn line_format(dxgi:u32)->Option<Typed>{
     if dxgi==65{info(dxgi).map(|f|f.typed)}else{by_dxgi(dxgi)}
@@ -85,7 +85,7 @@ pub(crate) fn graphics_sampled_class(format:vk::Format)->Option<u32>{
     if block_width(format)==4{return Some(1);}
     let f=ALL_FORMATS.iter().find(|f|f.typed.vk==format)?;
     if let Some((signed,_))=integer_color(f.typed.dxgi){return Some(if signed{2}else{3});}
-    if f.float_clear||f.typed.dxgi==67{Some(1)}else{None}
+    if f.float_clear||matches!(f.typed.dxgi,65|67){Some(1)}else{None}
 }
 /// Match an explicit SPIR-V Image Format and sampled scalar class to
 /// the exact registered Vulkan image format. No typeless aliases, swizzled

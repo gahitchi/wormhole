@@ -234,6 +234,8 @@ jobs:
           grep -Fx "P0 NATIVE_MIP_PLACEMENT PASS cases=4 subresources=48" /tmp/wh-native-mip.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_bc_roundtrip_vulkan -- --ignored --nocapture | tee /tmp/wh-native-bc.log
           grep -Fx "V07 NATIVE_BC_ROUNDTRIP PASS formats=14" /tmp/wh-native-bc.log
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_alpha_linear_2d_vulkan -- --ignored --nocapture | tee /tmp/wh-native-alpha2d.log
+          grep -Ex "V07 ALPHA_LINEAR_2D (PASS cases=2|UNSUPPORTED maintenance5=0)" /tmp/wh-native-alpha2d.log
           set -o pipefail
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_deferred_buffer_retirement_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement.log
           grep -Fx "CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1" /tmp/wh-core-retirement.log

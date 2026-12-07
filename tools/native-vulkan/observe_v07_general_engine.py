@@ -457,6 +457,16 @@ def main():
         require(len(re.findall(r"^V07 NATIVE_BC_EXACT .*",bc_log,re.M))==2,"missing exact allocation outcomes")
         evidence[str(bc_control)]=digest(bc_control)
         print("V07 NATIVE_BC PHYSICAL CONTROL PASS formats=14",flush=True)
+        alpha_control=out/"candidate-native-alpha2d.log"
+        with alpha_control.open("x") as log:
+            subprocess.run(cargo+["test",*manifest,"--lib","native_alpha_linear_2d_vulkan",
+                "--","--ignored","--nocapture","--test-threads=1"],cwd=guest_checkout,
+                env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+        alpha_log=alpha_control.read_text(errors="replace")
+        validate_gpu_log(alpha_log,"candidate alpha-only linear textures")
+        require("V07 ALPHA_LINEAR_2D PASS cases=2" in alpha_log,"physical alpha-only 2D control did not pass")
+        evidence[str(alpha_control)]=digest(alpha_control)
+        for marker in re.findall(r"^V07 ALPHA_LINEAR_2D.*",alpha_log,re.M):print(marker,flush=True)
         if a.raw_first_draw:
             from raw_graphics_observation import validate_native_graphics_control, validate_physical_read_control
             raster_control=out/"candidate-prepared-graphics.log"
