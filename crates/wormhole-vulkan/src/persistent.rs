@@ -2027,6 +2027,48 @@ impl Store{
     /// Ordered live split transport. The host resolves its own exact
     /// private package; guest supplies only original PSO bytes and live
     /// state. Raw capture IDs cannot be substituted by a logical table.
+    // An ordinary pipeline rejection does not authorize an arbitrary
+    // recording object. Prove the exact split package and argument ABI
+    // before allowing the guest to retain it for the existing draw path.
+    pub(crate) fn prove_split_graphics_route(&mut self,data:&[u8])->Result<()>{
+        if !self.graphics||!self.bda{return Err(Error::Invalid);}
+        let original=crate::programs::request(data).map_err(|_|Error::Invalid)?;
+        if self.raw_graphics_library.is_none(){
+            if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY"){
+                let dir=std::path::Path::new(&dir);
+                if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
+                self.raw_graphics_library=Some(crate::programs::Library::load(dir).map_err(|_|Error::Invalid)?);
+            }
+        }
+        let identity=crate::programs::graphics_pair_identity(original);
+        let cached=self.raw_graphics_library.as_ref().and_then(|lib|lib.resolve_parts(original[0],original[1],original[2]))
+            .map(|(_,p)|p.clone()).or_else(||self.raw_jit_packages.get(&identity).cloned());
+        let package=match cached{
+            Some(p)=>p,
+            None=>crate::programs::compile_runtime_split_graphics(original)
+                .map_err(|why|{eprintln!("V07 SPLIT_ROUTE_COMPILER_REJECT {why}");Error::Invalid})?.ok_or(Error::Invalid)?,
+        };
+        let mut split=false;
+        for (words,model) in [(&package.vs,0),(&package.ps,4)]{
+            split|=crate::shader_reflection::reflect_graphics(words,model).map_err(|_|Error::Invalid)?.push_constants;
+        }
+        if !split{return Err(Error::Invalid);}
+        let prepared=package.prepare_graphics_arguments_from_raw_metadata(original).map_err(|why|{
+            eprintln!("V07 SPLIT_ROUTE_ARGUMENT_REJECT {why}");Error::Invalid
+        })?;
+        prepared.bindless_modules().map_err(|why|{
+            eprintln!("V07 SPLIT_ROUTE_MODULE_REJECT {why}");Error::Invalid
+        })?;
+        drop(prepared);
+        const LIMIT:usize=64*1024*1024;
+        let used:usize=self.raw_jit_packages.values().map(|p|p.retained_bytes()).sum();
+        if !self.raw_jit_packages.contains_key(&identity)&&self.raw_jit_packages.len()<64&&
+            package.retained_bytes()<=LIMIT.saturating_sub(used){
+            self.raw_jit_packages.insert(identity,package);
+        }
+        println!("V07 SPLIT_ROUTE_PROVEN executable=0");
+        Ok(())
+    }
     pub(crate) fn live_raw_graphics(&mut self,profile:&[u8],specialization:&[u8],
         resource:u64,sampler:u64,initialized:u64,words:[u32;64],
         draw:&crate::vertex_input::DrawRequest,extra:&[u64],depth:Option<(u64,u32)>,
