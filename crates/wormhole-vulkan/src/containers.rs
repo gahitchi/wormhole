@@ -512,11 +512,47 @@ impl GraphicsPairBindings{
                 sig.parameters[1..].iter().any(|p|!matches!(&p.binding,Binding::Constants{..})){
                 return Err("unsupported logical split root profile".into());
             }
-            let slots=self.logical_slots(sig)?;
-            if slots.is_empty()||slots.len()>32||slots.iter().any(|s|s.parameter!=0||s.byte_offset>=1024||s.byte_offset%32!=0){
-                return Err("unsupported logical split table extent".into());
+            match self.logical_slots(sig){
+                Ok(slots)=>{
+                    if slots.is_empty()||slots.len()>32||slots.iter().any(|s|s.parameter!=0||s.byte_offset>=1024||s.byte_offset%32!=0){
+                        return Err("unsupported logical split table extent".into());
+                    }
+                    return Ok(slots);
+                },
+                Err(logical_error)=>{
+                    // A finite logical declaration need not enumerate the
+                    // physical entries addressed from the same table base.
+                    // Keep this recovery strictly in raw coordinates. Do
+                    // not mix logical offsets and physical offsets, or
+                    // infer a different table, class, space or visibility.
+                    let root=&sig.parameters[0];
+                    let Binding::Table(ranges)=&root.binding else{return Err(logical_error);};
+                    let [range]=ranges.as_slice() else{return Err(logical_error);};
+                    if sig.version!=2||root.visibility!=0||range.flags!=1||
+                        !matches!(range.kind,0|2)||!matches!(range.offset,0|u32::MAX)||
+                        range.count==0||range.count==u32::MAX||self.sampler_word.is_some(){
+                        return Err(logical_error);
+                    }
+                    crate::rootsig::table_spans(ranges)?;
+                    let req=self.source_requirements(sig)?;
+                    let shared=self.shared_resources()?;
+                    if req.is_empty()||req.iter().any(|r|r.location.is_some())||
+                        shared.resources.is_empty()||shared.resources.len()>32||
+                        shared.resources.iter().any(|r|r.class!=range.kind||r.space!=range.space||
+                            r.byte_offset%32!=0||r.byte_offset>=1024)||
+                        !shared.resources.iter().any(|r|r.byte_offset/32<range.count)||
+                        !shared.resources.iter().any(|r|r.byte_offset/32>=range.count){
+                        return Err(logical_error);
+                    }
+                    // Pair parsing has independently checked both stages'
+                    // user-data, used-resource and PSV records. The guest
+                    // collector must still validate each actual heap slot
+                    // and the host must resolve its live resource backing.
+                    return Ok(shared.resources.iter().map(|r|GraphicsLogicalSlot{
+                        byte_offset:r.byte_offset,parameter:0,descriptor:r.byte_offset/32,flags:1
+                    }).collect());
+                }
             }
-            return Ok(slots);
         }
         if sig.version!=2||!sig.stage_allowed(1)||!sig.stage_allowed(5)||
             !sig.static_samplers.is_empty()||sig.parameters.is_empty(){
@@ -781,6 +817,37 @@ mod tests{
         let mut allowed=sig.clone();
         allowed.parameters[1].visibility=5;
         assert!(pair.source_requirements(&allowed).unwrap()[1].location.is_none());
+    }
+    #[test]fn graphics_ordinary_physical_table_extension(){
+        use crate::rootsig::{Binding,Parameter,Range,Signature,GraphicsArgumentPlan};
+        let sig=Signature{version:2,flags:1,static_samplers:vec![],parameters:vec![
+            Parameter{visibility:0,binding:Binding::Table(vec![
+                Range{kind:2,count:1,register:17,space:1,flags:1,offset:0}])}]};
+        let users=vec![[3,0,1,4,8],[3,8,1,9,8]];
+        let v=PhysicalComputeBindings{users:users.clone(),used:vec![[0x302,0,4,0,0x804]],psv:vec![[2,1,4,4]]};
+        let p=PhysicalComputeBindings{users,used:vec![[0x302,8,9,0,0x804]],psv:vec![[2,1,9,9]]};
+        let pair=GraphicsPairBindings::from_rows(&v,&p,&sig).unwrap();
+        assert!(pair.logical_slots(&sig).is_err());
+        assert_eq!(pair.raw_capture_slots(&sig).unwrap(),[
+            GraphicsLogicalSlot{byte_offset:0,parameter:0,descriptor:0,flags:1},
+            GraphicsLogicalSlot{byte_offset:32,parameter:0,descriptor:1,flags:1}]);
+        let plan=GraphicsArgumentPlan::from_raw_pair_metadata(&sig,&pair,1<<8,1<<8).unwrap();
+        assert!(plan.raw_physical());
+        assert!(plan.validate_pair_sources(&sig,&pair).is_err());
+        for (kind,count,register,space,flags,offset) in [
+            (0,1,17,1,1,0),(2,2,17,1,1,0),(2,1,4,1,1,0),
+            (2,1,17,0,1,0),(2,1,17,1,0,0),(2,1,17,1,1,7),
+            (2,u32::MAX,17,1,1,0)]{
+            let mut bad=sig.clone();
+            bad.parameters[0].binding=Binding::Table(vec![Range{kind,count,register,space,flags,offset}]);
+            assert!(pair.raw_capture_slots(&bad).is_err());
+        }
+        let mut bad=sig.clone();bad.parameters[0].visibility=1;
+        assert!(pair.raw_capture_slots(&bad).is_err());
+        let mut bad=sig.clone();bad.parameters.push(sig.parameters[0].clone());
+        assert!(pair.raw_capture_slots(&bad).is_err());
+        let mut bad=p;bad.used[0][1]=16;
+        assert!(GraphicsPairBindings::from_rows(&v,&bad,&sig).is_err());
     }
     #[test]fn graphics_logical_slot_reconciliation(){
         use crate::rootsig::{Binding,Parameter,Range,Signature};
