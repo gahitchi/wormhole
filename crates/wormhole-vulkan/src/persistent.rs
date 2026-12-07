@@ -4394,6 +4394,26 @@ impl Store{
     // Table rows name the root parameter and logical descriptor offset,
     // never a Vulkan set or raw GPU address. Exact coverage is mandatory.
     pub(crate) fn retail_draw_tables(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>,table:&[[u64;5]])->Result<()>{
+        use crate::rootsig::{BindingLocation,DescriptorKind};
+        if table.len()>128{return Err(Error::Invalid);}
+        let (family,_)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
+        let (_,raster)=self.retail_rasters.get(&family).ok_or(Error::Invalid)?;
+        let mut sparse=BTreeSet::new();
+        for b in raster.root_bindings(){
+            if b.kind!=DescriptorKind::SampledImage{continue;}
+            if let BindingLocation::Table{parameter,descriptor,..}=b.source{
+                for &[p,d,id,first,count] in table{
+                    if p==parameter as u64&&d==u64::from(descriptor)&&self.sparse_images.contains_key(&id){
+                        sparse.insert((id,self.sparse_graphics_range(id,first,count)?,false));
+                    }
+                }
+            }
+        }
+        if sparse.is_empty(){return self.retail_draw_tables_resident(request,depth,extra,dynamic,table);}
+        let sparse=sparse.into_iter().collect::<Vec<_>>();
+        self.with_sparse_sampled_views(&sparse,|s,_|s.retail_draw_tables_resident(request,depth,extra,dynamic,table))
+    }
+    fn retail_draw_tables_resident(&mut self,request:&crate::vertex_input::DrawRequest,depth:Option<(u64,u32)>,extra:&[u64],dynamic:Option<crate::graphics_state::DrawState>,table:&[[u64;5]])->Result<()>{
         use crate::rootsig::BindingLocation;
         use crate::retail_vk_descriptor::GraphicsView;
         let (family,_)=*self.retail_handles.get(&request.pipeline).ok_or(Error::Invalid)?;
@@ -4616,7 +4636,23 @@ impl Store{
                     GraphicsView::Buffer{buffer,offset,bytes,buffer_bytes:physical,usage}
                 },
                 DescriptorKind::SampledImage|DescriptorKind::StorageImage=>{
-                    if offset!=0||bytes!=0||color_ids.contains(&id)||depth.is_some_and(|(z,_)|z==id){return Err(Error::Invalid);}
+                    if color_ids.contains(&id)||depth.is_some_and(|(z,_)|z==id){return Err(Error::Invalid);}
+                    if let Some((image,format))=self.sparse_sample_source(id){
+                        let shape=raster.sampled_shapes.get(&(binding.set,binding.binding)).ok_or(Error::Invalid)?;
+                        if binding.kind!=DescriptorKind::SampledImage||shape.arrayed||shape.multisampled||shape.dim!=1||
+                           crate::retail_format::graphics_sampled_class(format)!=Some(shape.sampled_type)||
+                           image_owners.insert(image,false).is_some_and(|prior|prior){return Err(Error::Invalid);}
+                        let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.optimal_tiling_features;
+                        if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
+                            (linear&&!features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR))||
+                            (shape.sampled_type!=1&&(linear||static_border)){return Err(Error::Invalid);}
+                        let range=self.sparse_graphics_range(id,offset,bytes)?;
+                        let view=self.sparse_graphics_view(id,range)?;
+                        table_views.insert((binding.set,binding.binding,binding.array_element),
+                            GraphicsView::Image{view,layout:vk::ImageLayout::GENERAL,usage:vk::ImageUsageFlags::SAMPLED});
+                        continue;
+                    }
+                    if offset!=0||bytes!=0{return Err(Error::Invalid);}
                     let t=self.images.get(&id).ok_or(Error::Invalid)?;
                     let write=binding.kind==DescriptorKind::StorageImage;
                     // Image heaps enforce disjoint physical placements. Also
