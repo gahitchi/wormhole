@@ -75,6 +75,10 @@ int main(void){
         assert(!wh_graphics_capture_route(0,0,captured,1));
     }
     puts("V07 GUEST_RAW_OBSERVATION_ROUTE PASS requests=16384 capture_limit=128");
+    for(unsigned flags=0;flags<32;flags++){
+        assert(wh_graphics_split_recovery(flags&1,flags&2,flags&4,flags&8,flags&16)==(flags==31));
+    }
+    puts("V07 GUEST_SPLIT_ROUTE_RECOVERY PASS profiles=32 recoverable=1 rejected=31");
     WhInputDraw observation={.image=1,.count=3,.instances=1};
     uint8_t draw_wire[WH_INPUT_DRAW_MAX]={0};
     assert(wh_ia_draw_valid(&observation,1,0));
