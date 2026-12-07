@@ -7102,40 +7102,40 @@ void main(){
             }
             // GPU-produced arguments and a GPU-produced count use a
             // native buffer, not a CPU-side fabricated dispatch record.
-            let args=s.create(64)?;let count=s.create(4)?;
+            let args=s.create(48)?;let count=s.create(8)?;
             let wire=[32u32,1,1,0xdeadbeef,0,1,1,0x12345678,u32::MAX,1,1,0];
             s.write(staging,128,&wire.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
             s.write(staging,192,&2u32.to_le_bytes())?;
-            s.copy_many(&[[staging,128,args,0,48],[staging,192,count,0,4]])?;
+            s.copy_many(&[[staging,128,args,4,44],[staging,192,count,4,4]])?;
             s.write(staging,0,&vec![0;128])?;
             s.image_batch(&[[9,dst,staging,0,32,0]])?;
-            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
+            s.retail_indirect_dispatch(id,args,4,count,4,3,16)?;
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,expected);
             // Invalid later record must prevent every dispatch in this call.
             s.write(staging,0,&vec![0;128])?;
             s.image_batch(&[[9,dst,staging,0,32,0]])?;
-            s.write(count,0,&3u32.to_le_bytes())?;
-            assert!(s.retail_indirect_dispatch(id,args,0,count,0,3,16).is_err());
+            s.write(count,4,&3u32.to_le_bytes())?;
+            assert!(s.retail_indirect_dispatch(id,args,4,count,4,3,16).is_err());
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,vec![0;128]);
-            s.write(count,0,&0u32.to_le_bytes())?;
-            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
-            s.write(count,0,&1u32.to_le_bytes())?;
-            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
+            s.write(count,4,&0u32.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,4,count,4,3,16)?;
+            s.write(count,4,&1u32.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,4,count,4,3,16)?;
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,expected);
             // No count buffer: the maximum is authoritative. With a
             // count buffer, a value beyond maximum must be clamped.
             s.write(staging,0,&vec![0;128])?;
             s.image_batch(&[[9,dst,staging,0,32,0]])?;
-            s.retail_indirect_dispatch(id,args,0,0,0,1,16)?;
+            s.retail_indirect_dispatch(id,args,4,0,0,1,16)?;
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,expected);
             s.write(staging,0,&vec![0;128])?;
             s.image_batch(&[[9,dst,staging,0,32,0]])?;
-            s.write(count,0,&u32::MAX.to_le_bytes())?;
-            s.retail_indirect_dispatch(id,args,0,count,0,2,16)?;
+            s.write(count,4,&u32::MAX.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,4,count,4,2,16)?;
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,expected);
             if mask!=0{
