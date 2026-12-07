@@ -3235,6 +3235,12 @@ static int image_record(List *l,Resource *image,Resource *buffer,const uint64_t 
         (!buffer||(!buffer->backing&&!buffer->xg_addressed&&!buffer->attachment_addressed&&!buffer->retail_addressed))&&
         (words[0]==0||words[0]==2||words[0]==4||words[0]==5)&&
         !((before|after)&~compute_states);
+    /* Reserved textures use native transfer and compute-readable states.
+     * The queue submission path segments their transfer RPC in order. */
+    if(l->allocator->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&l->obj.parent->compute_enabled&&
+       image->sparse_texture&&(words[0]==0||words[0]==WH_SPARSE_TEXTURE_COPY_OP)&&
+       !((before|after)&~(D3D12_RESOURCE_STATE_COPY_SOURCE|D3D12_RESOURCE_STATE_COPY_DEST|
+           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)))compute=1;
     if(l->phase!=OPEN||FAILED(l->error)||(!direct&&!copy&&!compute)||l->image_count>=64||l->ordered_count>=192){l->error=E_NOTIMPL;return 0;}
     if(words[0]&&((image->attachment_addressed&&!addressed_attachment_execution(image))||
         (buffer&&buffer->attachment_addressed&&!addressed_attachment_execution(buffer)))){l->error=E_INVALIDARG;return 0;}
