@@ -47,6 +47,7 @@ on:
       - v07/native-sparse-batch-restoration
       - v07/native-sparse-image-transport
       - v07/native-sparse-explicit-heaps
+      - v07/native-sparse-explicit-tail-heaps
   workflow_dispatch:
 permissions:
   contents: read

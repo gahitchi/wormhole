@@ -1046,7 +1046,7 @@ impl Store{
             }
             for tail in img.tails.values(){
                 if tail.memory==vk::DeviceMemory::null(){return Err(Error::Backend);}
-                pages=pages.checked_add(1).ok_or(Error::Backend)?;charge(img.heap,tail.bytes)?;
+                pages=pages.checked_add(1).ok_or(Error::Backend)?;if tail.explicit.is_none(){charge(img.heap,tail.bytes)?;}
             }
         }
         for (_,backing) in &self.retired_sparse{
@@ -6081,7 +6081,7 @@ impl Drop for Store{
                 for &view in img.sampled_views.values(){self.device.destroy_image_view(view,None);}
                 self.device.destroy_image(img.handle,None);
                 for page in img.pages.values(){if !page.pooled&&page.explicit.is_none(){self.device.free_memory(page.memory,None);}}
-                for tail in img.tails.values(){self.device.free_memory(tail.memory,None);}
+                for tail in img.tails.values(){if tail.explicit.is_none(){self.device.free_memory(tail.memory,None);}}
             }
             for (_,backing) in &self.retired_sparse{backing.free_dedicated(&self.device);}
             for p in self.sparse_image_pools.values(){self.device.free_memory(p.memory,None);}

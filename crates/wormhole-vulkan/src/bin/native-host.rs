@@ -379,6 +379,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                     let mut out=0;let code=p::sparse_image_control_explicit_maps(id,b,&mut out);
                     result(code,out.to_le_bytes().to_vec())
                 },
+                9 if !b.is_empty()&&b.len()%48==0&&b.len()<=4096*48=>{
+                    let mut out=0;let code=p::sparse_image_control_explicit_regions(id,b,&mut out);
+                    result(code,out.to_le_bytes().to_vec())
+                },
                 _=>Err(INVALID),
             }
         },

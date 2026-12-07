@@ -316,3 +316,16 @@ The script never launches a title or accesses private game assets. A failed
 case stops the run and preserves its logs. Set CARGO_TARGET_DIR to an existing
 build location to reuse compiled dependencies; the receipt itself stays in a
 fresh directory. Hosted CI validates script syntax and disabled RPC only.
+
+## Explicit opaque tail ranges
+
+Opcode 125 command 9 accepts 48-byte little-endian records: u64 image,heap,byte
+offset; u32 kind,mip,layer,x,y,reserved (zero). Kind 0 denotes an ordinary tile;
+kind 1 denotes an opaque group and requires mip/x/y zero. Single-tail aliases
+are normalized to group 0. A shared interval index rejects overlap between
+ordinary and opaque bindings, including pending additions. Full group sizes
+come from Vulkan, never inferred from linear texel sizes. Exact no-op retains
+initialization; reassignments invalidate initialization. Heap bytes are charged
+once and mapped groups count once in the backing inventory. Transfers track the
+actual opaque backing offset. Mapping still uses synchronous retirement and
+exclusive ownership, not concurrent aliases. The earlier command 8 is unchanged.

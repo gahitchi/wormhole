@@ -55,6 +55,7 @@ done
 run_case dedicated native_sparse_compute_descriptors_vulkan
 run_case dedicated native_sparse_graphics_descriptors_vulkan WORMHOLE_NATIVE_GPU_ARENA_MIB=16
 run_case dedicated native_sparse_explicit_heaps_vulkan
+run_case dedicated native_sparse_explicit_tail_heaps_vulkan
 for test in native_sparse_image_pools_vulkan native_sparse_binding_batches_vulkan native_sparse_async_bindings_vulkan native_sparse_transfer_batches_vulkan native_sparse_restore_batches_vulkan; do
     run_case pooled "$test" WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS=1
 done
