@@ -5098,6 +5098,14 @@ impl Store{
                 if !matches!(cmd,ImageCommand::Draw(..)){draw_state=None;}
                 match cmd{
                     ImageCommand::RegionBuffer{slice,buffer,offset,row,rect,upload,old}=>{
+                        // Image-scoped barriers do not make staging buffer
+                        // writes visible to a later overlapping transfer.
+                        let barriers=[vk::MemoryBarrier2::default()
+                            .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE)
+                            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                            .dst_access_mask(vk::AccessFlags2::TRANSFER_READ|vk::AccessFlags2::TRANSFER_WRITE)];
+                        d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&barriers));
                         slice.barrier(d,cb,old);
                         let region=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).image_subresource(slice.layers())
                             .image_offset(rect.offset()).image_extent(rect.extent())];

@@ -4383,10 +4383,25 @@ static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,U
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
     if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
     if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){if(y){l->error=E_INVALIDARG;return;}copy_line(l,dst,x,src,region);return;}
-    if(x||y||region||
-       (a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
-        (a->desc.Width!=b->desc.Width||a->desc.Height!=b->desc.Height))){
-        copy_rect_2d(l,dst,x,y,src,region);return;
+    if(x||y||region){copy_rect_2d(l,dst,x,y,src,region);return;}
+    /* Keep previously qualified full XG copies, including different base
+     * dimensions with matching selected mips. Only redirect native planes. */
+    UINT sw=0,sh=0,dw=0,dh=0;
+    if(src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+       dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+       region_image(a,src->SubresourceIndex,&sw,&sh)&&region_image(b,dst->SubresourceIndex,&dw,&dh)&&
+       (sw!=dw||sh!=dh||subresource_plane(&a->desc)!=subresource_plane(&b->desc))){
+        copy_rect_2d(l,dst,x,y,src,NULL);return;
+    }
+    if(src->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT&&dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+       region_image(b,dst->SubresourceIndex,&dw,&dh)&&
+       (src->PlacedFootprint.Footprint.Width!=dw||src->PlacedFootprint.Footprint.Height!=dh)){
+        copy_rect_2d(l,dst,x,y,src,NULL);return;
+    }
+    if(dst->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT&&src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX&&
+       region_image(a,src->SubresourceIndex,&sw,&sh)&&
+       (dst->PlacedFootprint.Footprint.Width!=sw||dst->PlacedFootprint.Footprint.Height!=sh)){
+        copy_rect_2d(l,dst,x,y,src,NULL);return;
     }
     if(subresource_plane(&a->desc)||subresource_plane(&b->desc)){copy_mip_plane(l,dst,src);return;}
     if((a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&a->desc.DepthOrArraySize>1)||
@@ -4542,6 +4557,14 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
             if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
             if(states[s]!=(op->words[0]==7?D3D12_RESOURCE_STATE_RESOLVE_SOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE))fatal("source image state mismatch");
+        }
+        if(op->words[0]==16||op->words[0]==17){
+            Resource *buf=op->buffer;
+            if(!buf||buf->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||buf->reserved||buf->mapped||buf->backing||
+               buf->retail_addressed||!resource_resident(buf))fatal("rectangular staging ownership changed");
+            UINT required=op->words[0]==17?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_COPY_DEST;
+            UINT state=recorded_state(buf,resources,states,&used);
+            if((state&required)!=required&&state!=D3D12_RESOURCE_STATE_COMMON)fatal("rectangular staging state mismatch");
         }
         states[k]=op->after;if(op->words[0]&&++n>256)fatal("image batch limit");
     }

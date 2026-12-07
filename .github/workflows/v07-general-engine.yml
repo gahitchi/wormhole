@@ -175,6 +175,9 @@ jobs:
             exit 1
           fi
           echo "Lavapipe ICD: $VK_DRIVER_FILES"
+          WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_rectangular_copies_vulkan -- --ignored --nocapture 2>&1 | tee /tmp/wh-rectangular-copies.log
+          grep -Fx "V07 RECTANGULAR_COPIES PASS partial=1 promotion=1 ordered=1 mip_layer=1 padding=1 rollback=1" /tmp/wh-rectangular-copies.log
+          ! grep -F 'Vulkan validation ERROR' /tmp/wh-rectangular-copies.log
           export WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV="$RUNNER_TEMP/retail-descriptor.spv"
           glslangValidator -V --target-env vulkan1.1 -S comp crates/wormhole-vulkan/tests/fixtures/retail_descriptor.comp -o "$WORMHOLE_RETAIL_DESCRIPTOR_TEST_SPV"
           cargo +1.85.1 test --locked --release --manifest-path crates/wormhole-vulkan/Cargo.toml --test retail_descriptor_vulkan -- --ignored --nocapture | tee /tmp/wh-retained-descriptor.log

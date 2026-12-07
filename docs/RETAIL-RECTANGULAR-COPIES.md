@@ -24,3 +24,9 @@ through the ordered batch; the async guest policy remains unchanged.
 ```sh
 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB=128 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_rectangular_copies_vulkan -- --ignored --nocapture
 ```
+
+The hosted software Vulkan CI runs the real native rectangular-copy test,
+including staged readback padding and ordered image-to-image transfer. A global
+transfer dependency protects staging visibility within a batch. Existing full
+XG transfers retain their previous admission path; no XG partial execution
+is inferred from native-plane success.
