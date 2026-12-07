@@ -150,6 +150,9 @@ def run(host, disabled, device):
                             retail(sock,10,struct.pack("<3Q3I",ri,rb,offset,pitch,0,upload),expected)
                         copy(1,-1)
                         retail(sock,9,rows[3],size=8)
+                        def region(upload, rect, at=1024, stride=256, expected=0):
+                            retail(sock,11,struct.pack("<3Q7I",ri,rb,at,stride,0,upload,*rect),expected)
+                        region(1,(0,0,4,4),expected=-1)
                         copy(1)
                         sentinel=bytes([0xa5])*size
                         rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
@@ -159,6 +162,23 @@ def run(host, disabled, device):
                         for y in range(256):
                             at=offset+y*pitch;want[at:at+1024]=data[at:at+1024]
                         assert actual==want
+                        patch=bytes((17+i%53 for i in range(8*256)))
+                        rpc(sock,11,struct.pack("<QQ",rb,1024)+patch)
+                        region(1,(124,124,8,8))
+                        region(1,(255,255,8,8),expected=-1)
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        copy(0)
+                        for y in range(8):
+                            at=offset+(124+y)*pitch+124*4
+                            want[at:at+32]=patch[y*256:y*256+32]
+                        assert rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)==want
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        region(0,(124,124,8,8))
+                        got=rpc(sock,12,struct.pack("<QQI",rb,1024,len(patch)),size=len(patch))
+                        for y in range(8):
+                            assert got[y*256:y*256+32]==patch[y*256:y*256+32]
+                            assert got[y*256+32:(y+1)*256]==bytes([0xa5])*224
+                        print("V07 SPARSE_REGION_RPC PASS cross_tiles=1 offset=1 unchanged=1 padding=1 bounds=1")
                         retail(sock,7,struct.pack("<Q",rh),expected=-1)
                         retail(sock,5,struct.pack("<Q",ri))
                         retail(sock,7,struct.pack("<Q",rh))
