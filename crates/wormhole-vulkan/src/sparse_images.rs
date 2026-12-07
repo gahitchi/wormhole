@@ -322,7 +322,7 @@ impl Store {
             img.region_slice(0)?;
             if img.typed_backing.is_some()||img.linear_backing.is_some(){return Err(Error::Invalid);}
             let g=Geometry{width:img.width,height:img.height,layers:img.depth,mips:img.dimension.mips(),
-                tail:0,gran:vk::Extent3D{width:1,height:1,depth:1},block:1,
+                tail:0,gran:vk::Extent3D{width:1,height:1,depth:1},block:img.block(),
                 element:u32::try_from(img.texel).map_err(|_|Error::Invalid)?};
             Ok((g,img.format,img.handle))
         };

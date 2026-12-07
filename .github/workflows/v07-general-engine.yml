@@ -3,6 +3,7 @@ on:
   push:
     branches:
       - v07/general-engine
+      - v07/native-block-compressed-textures
       - v07/launch-input-specialization
       - v07/general-engine-g07-runtime
       - v07/core-consolidation
@@ -229,6 +230,8 @@ jobs:
           grep -Fx "P0 ALIGNED_MIP_RESERVATION PASS mips=5 payload=41984 reservation=45056" /tmp/wh-aligned-reservation.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_mip_placement_vulkan -- --ignored --nocapture | tee /tmp/wh-native-mip.log
           grep -Fx "P0 NATIVE_MIP_PLACEMENT PASS cases=4 subresources=48" /tmp/wh-native-mip.log
+          cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib native_bc_roundtrip_vulkan -- --ignored --nocapture | tee /tmp/wh-native-bc.log
+          grep -Fx "V07 NATIVE_BC_ROUNDTRIP PASS formats=14" /tmp/wh-native-bc.log
           set -o pipefail
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib core_deferred_buffer_retirement_vulkan -- --ignored --nocapture | tee /tmp/wh-core-retirement.log
           grep -Fx "CORE DEFERRED_BUFFER_RETIRE PASS bytes=64 stale_rejected=1 accounting=1" /tmp/wh-core-retirement.log

@@ -524,7 +524,7 @@ impl Context {
         .shader_uniform_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE)
         .shader_storage_buffer_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_buffer_array_dynamic_indexing==vk::TRUE)
         .shader_storage_image_array_dynamic_indexing(graphics_indexing&&available_core.shader_storage_image_array_dynamic_indexing==vk::TRUE)
-        .texture_compression_bc(needs_bc||(sparse_images&&available_core.texture_compression_bc==vk::TRUE))
+        .texture_compression_bc(needs_bc||available_core.texture_compression_bc==vk::TRUE)
         .sparse_binding(sparse||sparse_images).sparse_residency_buffer(sparse).sparse_residency_image2_d(sparse_images);
     println!("V07 GRAPHICS_DESCRIPTOR_INDEXING dynamic_uniform={} dynamic_sampled={} dynamic_storage_buffer={} dynamic_storage_image={} nonuniform_uniform={} nonuniform_sampled={} nonuniform_storage_buffer={} nonuniform_storage_image={}",
         core.shader_uniform_buffer_array_dynamic_indexing==vk::TRUE,core.shader_sampled_image_array_dynamic_indexing==vk::TRUE,

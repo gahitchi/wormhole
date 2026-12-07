@@ -7,7 +7,31 @@ pub(crate) struct Typed { pub dxgi:u32, pub vk:vk::Format, pub bytes:u32 }
 #[derive(Clone,Copy,Debug)]
 pub(crate) struct FormatInfo{pub typed:Typed,pub gfx:u32,pub components:u32,pub xg:bool,pub general:bool,pub float_clear:bool,pub xg_storage:bool}
 include!(concat!(env!("OUT_DIR"),"/retail_formats.rs"));
-pub(crate) fn info(dxgi:u32)->Option<FormatInfo>{ALL_FORMATS.binary_search_by_key(&dxgi,|f|f.typed.dxgi).ok().map(|i|ALL_FORMATS[i])}
+// Block formats intentionally stay outside the legacy per-texel/XG registry.
+pub(crate) fn block_info(dxgi:u32)->Option<FormatInfo>{
+    let (vk,bytes,gfx,components)=match dxgi{
+        71=>(vk::Format::BC1_RGBA_UNORM_BLOCK,8,169,4),
+        72=>(vk::Format::BC1_RGBA_SRGB_BLOCK,8,170,4),
+        74=>(vk::Format::BC2_UNORM_BLOCK,16,171,4),
+        75=>(vk::Format::BC2_SRGB_BLOCK,16,172,4),
+        77=>(vk::Format::BC3_UNORM_BLOCK,16,173,4),
+        78=>(vk::Format::BC3_SRGB_BLOCK,16,174,4),
+        80=>(vk::Format::BC4_UNORM_BLOCK,8,175,1),
+        81=>(vk::Format::BC4_SNORM_BLOCK,8,176,1),
+        83=>(vk::Format::BC5_UNORM_BLOCK,16,177,2),
+        84=>(vk::Format::BC5_SNORM_BLOCK,16,178,2),
+        95=>(vk::Format::BC6H_UFLOAT_BLOCK,16,179,3),
+        96=>(vk::Format::BC6H_SFLOAT_BLOCK,16,180,3),
+        98=>(vk::Format::BC7_UNORM_BLOCK,16,181,4),
+        99=>(vk::Format::BC7_SRGB_BLOCK,16,182,4),
+        _=>return None,
+    };
+    Some(FormatInfo{typed:Typed{dxgi,vk,bytes},gfx,components,xg:false,general:false,float_clear:false,xg_storage:false})
+}
+pub(crate) fn block_width(format:vk::Format)->u32{
+    if matches!(format,vk::Format::BC1_RGBA_UNORM_BLOCK|vk::Format::BC1_RGBA_SRGB_BLOCK|vk::Format::BC2_UNORM_BLOCK|vk::Format::BC2_SRGB_BLOCK|vk::Format::BC3_UNORM_BLOCK|vk::Format::BC3_SRGB_BLOCK|vk::Format::BC4_UNORM_BLOCK|vk::Format::BC4_SNORM_BLOCK|vk::Format::BC5_UNORM_BLOCK|vk::Format::BC5_SNORM_BLOCK|vk::Format::BC6H_UFLOAT_BLOCK|vk::Format::BC6H_SFLOAT_BLOCK|vk::Format::BC7_UNORM_BLOCK|vk::Format::BC7_SRGB_BLOCK){4}else{1}
+}
+pub(crate) fn info(dxgi:u32)->Option<FormatInfo>{ALL_FORMATS.binary_search_by_key(&dxgi,|f|f.typed.dxgi).ok().map(|i|ALL_FORMATS[i]).or_else(||block_info(dxgi))}
 pub(crate) fn xg_format(dxgi:u32)->Option<Typed>{info(dxgi).filter(|f|f.xg).map(|f|f.typed)}
 pub(crate) fn xg_storage(dxgi:u32)->bool{info(dxgi).is_some_and(|f|f.xg&&f.xg_storage)}
 pub(crate) fn by_dxgi(dxgi:u32)->Option<Typed>{FORMATS.binary_search_by_key(&dxgi,|f|f.dxgi).ok().map(|i|FORMATS[i])}
@@ -58,6 +82,7 @@ pub(crate) fn native_plane_usage(dxgi:u32, flags:u32, width:u32, height:u32)
 /// its render-target clear representation. Packed floating point RGB9E5
 /// can be sampled but has no supported clear or storage representation.
 pub(crate) fn graphics_sampled_class(format:vk::Format)->Option<u32>{
+    if block_width(format)==4{return Some(1);}
     let f=ALL_FORMATS.iter().find(|f|f.typed.vk==format)?;
     if let Some((signed,_))=integer_color(f.typed.dxgi){return Some(if signed{2}else{3});}
     if f.float_clear||f.typed.dxgi==67{Some(1)}else{None}

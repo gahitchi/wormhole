@@ -293,6 +293,20 @@ impl Image {
         if self.allocated!=0{(0,self.allocated)}
         else{self.placement.map_or((0,0),|(_,offset,bytes)|(offset,bytes))}
     }
+    fn block(&self)->u32{crate::retail_format::block_width(self.format)}
+    fn copy_shape(&self,w:u32,h:u32,pitch:u64)->Result<(u64,u32)>{
+        if w==0||h==0{return Err(Error::Invalid);}
+        let block=self.block();
+        let row=u64::from(w.div_ceil(block))*self.texel;
+        if pitch<row||pitch%self.texel!=0{return Err(Error::Invalid);}
+        let bytes=pitch.checked_mul(u64::from(h.div_ceil(block)-1)).and_then(|n|n.checked_add(row)).ok_or(Error::Invalid)?;
+        let texels=(pitch/self.texel).checked_mul(u64::from(block)).and_then(|n|u32::try_from(n).ok()).ok_or(Error::Invalid)?;
+        Ok((bytes,texels))
+    }
+    fn block_rect(&self,q:CopyRect,w:u32,h:u32)->bool{
+        let b=self.block();
+        q.fits(w,h)&&q.x%b==0&&q.y%b==0&&(q.w%b==0||q.x+q.w==w)&&(q.h%b==0||q.y+q.h==h)
+    }
     fn region_slice(&self,index:u64)->Result<(u32,LineSlice,u32)>{
         if self.samples!=1||self.packed_storage||self.microtile||
             self.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)||
@@ -3405,9 +3419,11 @@ impl Store{
             || !matches!(flags,Some(0|4)) || crate::retail_format::line_format(dxgi).is_none()
             || (matches!(dxgi,29|65|67) && flags==Some(4))) { return Err(Error::Invalid); }
         let mip_plane=dimension.is_mip_plane();
+        let compressed=crate::retail_format::block_info(dxgi).is_some();
+        if compressed&&(!mip_plane||flags!=Some(0)||unsafe{self.instance.get_physical_device_features(self.physical)}.texture_compression_bc!=vk::TRUE){return Err(Error::Invalid);}
         if mip_plane&&(samples!=1||mips==0||mips>32-width.max(height).leading_zeros()||
             depth==0||depth>64||!matches!(flags,Some(0|4))||
-            crate::retail_format::xg_format(dxgi).is_none()||
+            (!compressed&&crate::retail_format::xg_format(dxgi).is_none())||
             (flags==Some(4)&&!crate::retail_format::xg_storage(dxgi))){return Err(Error::Invalid);}
         let sample_flags=Self::image_sample_flags(samples)?;
         if matches!(flags,Some(2)|Some(10)){
@@ -3730,8 +3746,12 @@ impl Store{
     // Native-owned UNKNOWN-layout mip chains. Do not send them through
     // the XG allocator or expose a fictitious CPU swizzle.
     fn native_mip_profile(desc:crate::xg::TypedLayout)->Result<()>{
-        if desc.layout!=0||!matches!(desc.alignment,0|65536)||desc.mips<2||
-            desc.flags&!0x00300004!=0{return Err(Error::Invalid);}
+        if desc.layout!=0||desc.flags&!0x00300004!=0{return Err(Error::Invalid);}
+        if let Some(f)=crate::retail_format::block_info(desc.format){
+            if desc.mips==0||desc.flags&4!=0||!matches!(desc.alignment,0|4096|65536){return Err(Error::Invalid);}
+            let top=u64::from(desc.width.div_ceil(4))*u64::from(desc.height.div_ceil(4))*u64::from(f.typed.bytes);
+            if desc.alignment==4096&&top.checked_mul(u64::from(desc.layers)).is_none_or(|n|n>65536){return Err(Error::Invalid);}
+        }else if !matches!(desc.alignment,0|65536)||desc.mips<2{return Err(Error::Invalid);}
         Ok(())
     }
     pub(crate) fn native_mip_requirements(&self,desc:crate::xg::TypedLayout)->Result<(u64,u64)>{
@@ -3739,17 +3759,21 @@ impl Store{
         let (info,texel)=self.image_spec_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},
             desc.format,Some(desc.flags&4),true,1)?;
         let handle=self.create_image_checked(&info)?;
-        let (req,_dedicated)=self.image_requirements_native(handle);
+        let (req,dedicated)=self.image_requirements_native(handle);
         unsafe{self.device.destroy_image(handle,None);}
-        let (bytes,alignment)=Self::image_extent(req)?;
-        let minimum=(0..desc.mips).map(|m|u64::from((desc.width>>m).max(1))*u64::from((desc.height>>m).max(1))*u64::from(desc.layers)*texel).sum::<u64>();
+        let (bytes,alignment)=if desc.alignment==4096{
+            if dedicated{return Err(Error::Invalid);}
+            Self::small_image_extent(req)?
+        }else{Self::image_extent(req)?};
+        let block=crate::retail_format::block_width(info.format);
+        let minimum=(0..desc.mips).map(|m|u64::from((desc.width>>m).max(1).div_ceil(block))*u64::from((desc.height>>m).max(1).div_ceil(block))*u64::from(desc.layers)*texel).sum::<u64>();
         if bytes<minimum{return Err(Error::Backend);}
         Ok((bytes,alignment))
     }
     pub(crate) fn native_mip_create(&mut self,desc:crate::xg::TypedLayout,place:Option<(u64,u64)>)->Result<u64>{
         Self::native_mip_profile(desc)?;
         self.image_create_dim(desc.width,desc.height,desc.layers,MipPlane{mips:desc.mips},
-            desc.format,Some(desc.flags&4),place,false,1,0)
+            desc.format,Some(desc.flags&4),place,desc.alignment==4096,1,0)
     }
     // Native-owned typed XG plane, including a single mip: validate the
     // actual guest backing geometry without claiming coherent CPU aliasing.
@@ -3801,7 +3825,8 @@ impl Store{
         let (info,texel)=self.image_spec_dim_with_depth_transfer(width,height,depth,dimension,dxgi,flags,false,samples,depth_transfer)?;
         let packed_storage=dxgi==86&&info.format==vk::Format::R16_UINT;
         let format=if packed_storage{vk::Format::A1R5G5B5_UNORM_PACK16}else{info.format};
-        let logical=(0..dimension.mips()).map(|m|u64::from((width>>m).max(1))*u64::from(if dimension.is_mip_plane(){(height>>m).max(1)}else{height})*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
+        let block=crate::retail_format::block_width(format);
+        let logical=(0..dimension.mips()).map(|m|u64::from((width>>m).max(1).div_ceil(block))*u64::from((if dimension.is_mip_plane(){(height>>m).max(1)}else{height}).div_ceil(block))*u64::from(depth)*texel*u64::from(samples)).sum::<u64>();
         if logical>self.resource_limit{return Err(Error::Limit);}
         self.admit_image_slots(if place.is_none(){logical}else{0})?;
         let id=self.next;let next=id.checked_add(1).ok_or(Error::Limit)?;
@@ -4948,12 +4973,10 @@ impl Store{
                         let (sub,slice,height)=img.plane_slice(e)?;
                         let old=initialized.coverage(img,id,sub).is_some();
                         if op==13&&!old{return Err(Error::Invalid);}
-                        let row=u64::from(slice.width)*img.texel;
-                        if c<row||c%img.texel!=0||c/img.texel>u64::from(u32::MAX){return Err(Error::Invalid);}
-                        let bytes=c.checked_mul(u64::from(height-1)).and_then(|v|v.checked_add(row)).ok_or(Error::Invalid)?;
+                        let (bytes,row)=img.copy_shape(slice.width,height,c)?;
                         let (buffer,offset)=self.transfer_range(a,b,bytes)?;
                         if offset%4!=0||offset%img.texel!=0{return Err(Error::Invalid);}
-                        native.push(ImageCommand::PlaneBuffer{slice,buffer,offset,row:(c/img.texel) as u32,height,upload:op==14,old});
+                        native.push(ImageCommand::PlaneBuffer{slice,buffer,offset,row,height,upload:op==14,old});
                         if op==14{initialized.write(img,id,sub,0,slice.width)?;}
                     },
                     // CopyResource or one complete matching subresource.
@@ -5188,7 +5211,7 @@ impl Store{
             let xy=CopyRect::unpack(c);
             let from=CopyRect{x:xy.x,y:xy.y,w:width,h:height};
             let to=CopyRect{x:xy.w,y:xy.h,w:width,h:height};
-            if !from.fits(source.width,sh)||!to.fits(dest.width,dh)||
+            if !src.block_rect(from,source.width,sh)||!img.block_rect(to,dest.width,dh)||
                 !initialized.region_readable(src,a,si,from){return Err(Error::Invalid);}
             let (ss,sn)=src.physical_extent();let (ds,dn)=img.physical_extent();
             if src.memory==img.memory&&ss<ds.checked_add(dn).ok_or(Error::Backend)?&&ds<ss.checked_add(sn).ok_or(Error::Backend)?{return Err(Error::Invalid);}
@@ -5200,14 +5223,14 @@ impl Store{
             let (sub,slice,height)=img.region_slice(c>>32)?;
             let pitch=c&0xffff_ffff;
             let rect=CopyRect::unpack(e);
-            if !rect.fits(slice.width,height)||pitch%img.texel!=0||pitch<u64::from(rect.w)*img.texel||
+            if !img.block_rect(rect,slice.width,height)||
                 (!upload&&!initialized.region_readable(img,id,sub,rect)){return Err(Error::Invalid);}
-            let bytes=pitch.checked_mul(u64::from(rect.h-1)).and_then(|n|n.checked_add(u64::from(rect.w)*img.texel)).ok_or(Error::Invalid)?;
+            let (bytes,row)=img.copy_shape(rect.w,rect.h,pitch)?;
             let (buffer,offset)=self.transfer_range(a,b,bytes)?;
             if offset%4!=0||offset%img.texel!=0{return Err(Error::Invalid);}
             let old=initialized.region_old(img,id,sub);
             if upload{initialized.region_write(img,id,sub,rect,slice.width,height)?;}
-            native.push(ImageCommand::RegionBuffer{slice,buffer,offset,row:(pitch/img.texel) as u32,rect,upload,old});
+            native.push(ImageCommand::RegionBuffer{slice,buffer,offset,row,rect,upload,old});
         }
         Ok(())
     }
@@ -5850,10 +5873,10 @@ impl Store{
                 let upload=matches!(op,4|9|14|17);
                 let bytes=match op{
                     8|9=>c.checked_mul(img.texel).ok_or(Error::Invalid)?,
-                    16|17=>{let rect=CopyRect::unpack(e);if rect.h==0||rect.w==0{return Err(Error::Invalid);}(c&0xffff_ffff).checked_mul(u64::from(rect.h-1)).and_then(|v|v.checked_add(u64::from(rect.w)*img.texel)).ok_or(Error::Invalid)?},
+                    16|17=>{let rect=CopyRect::unpack(e);img.copy_shape(rect.w,rect.h,c&0xffff_ffff)?.0},
                     13|14=>{
                         let (_,slice,height)=img.plane_slice(e)?;
-                        c.checked_mul(u64::from(height-1)).and_then(|v|v.checked_add(u64::from(slice.width)*img.texel)).ok_or(Error::Invalid)?
+                        img.copy_shape(slice.width,height,c)?.0
                     },
                     _=>c.checked_mul(u64::from(img.height)*u64::from(img.depth)-1).and_then(|v|v.checked_add(u64::from(img.width)*img.texel)).ok_or(Error::Invalid)?,
                 };
@@ -7998,6 +8021,57 @@ mod native_mip_controls{
             s.audit_memory_accounting()
         }).unwrap();ctx.close().unwrap();
         println!("V07 RECTANGULAR_COPIES PASS partial=1 promotion=1 ordered=1 mip_layer=1 padding=1 rollback=1");
+    }
+    #[test]
+    #[ignore="requires Vulkan and validation layer"]
+    fn native_bc_roundtrip_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let mut cases=0;
+            for format in [71,72,74,75,77,78,80,81,83,84,95,96,98,99]{
+                let f=crate::retail_format::block_info(format).unwrap();
+                let desc=crate::xg::TypedLayout{width:33,height:19,layers:2,mips:6,format,layout:0,flags:0x00300000,alignment:0};
+                let (size,align)=s.native_mip_requirements(desc)?;
+                assert!(align>=65536&&size%align==0);
+                assert!(s.native_mip_requirements(crate::xg::TypedLayout{flags:4,..desc}).is_err());
+                let pool=s.image_heap_create(size)?;
+                let a=s.native_mip_create(desc,None)?;
+                let b=s.native_mip_create(desc,Some((pool,0)))?;
+                let staging=s.create(4096)?;let read=s.create(4096)?;
+                for sub in 0..12u64{
+                    let w=(33u32>>(sub%6)).max(1);let h=(19u32>>(sub%6)).max(1);
+                    let rows=h.div_ceil(4) as usize;let row=(w.div_ceil(4)*f.typed.bytes) as usize;
+                    s.write(staging,0,&vec![sub as u8+1;rows*256])?;
+                    s.image_batch(&[[14,a,staging,0,256,sub]])?;
+                    assert!(s.image_batch(&[[13,b,read,0,256,sub]]).is_err());
+                    s.image_batch(&[[15,b,a,sub,sub,0]])?;
+                    s.write(read,0,&vec![0xa7;rows*256])?;
+                    s.image_batch(&[[13,b,read,0,256,sub]])?;
+                    let bytes=s.read(read,0,rows*256)?;
+                    for r in bytes.chunks_exact(256){
+                        assert!(r[..row].iter().all(|&x|x==sub as u8+1));
+                        assert!(r[row..].iter().all(|&x|x==0xa7));
+                    }
+                }
+                let _view=s.retail_native_view(b,1,format,5768,13,Some((0,2)),(0,6))?;
+                s.image_destroy(a)?;s.image_destroy(b)?;s.image_heap_destroy(pool)?;
+                s.destroy(staging)?;s.destroy(read)?;cases+=1;
+            }
+            // Exact launch-433 dimensions: default must be accepted. Small
+            // placement is conditional on the real device's requirements.
+            let d=crate::xg::TypedLayout{width:256,height:256,layers:1,mips:2,format:99,layout:0,flags:0x00300000,alignment:0};
+            let (size,align)=s.native_mip_requirements(d)?;
+            assert!(size>=81920&&align>=65536);
+            if let Ok((size,align))=s.native_mip_requirements(crate::xg::TypedLayout{alignment:4096,..d}){
+                assert!(size>=81920&&align==4096);
+                let a=s.native_mip_create(crate::xg::TypedLayout{alignment:4096,..d},None)?;
+                s.image_destroy(a)?;
+            }
+            s.audit_memory_accounting()?;
+            assert_eq!(cases,14);
+            Ok(())
+        }).unwrap();ctx.close().unwrap();
+        println!("V07 NATIVE_BC_ROUNDTRIP PASS formats=14");
     }
     #[test]
     #[ignore="requires Vulkan and validation layer"]
