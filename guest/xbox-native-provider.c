@@ -99,6 +99,7 @@ typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDr
     /* Volatile descriptors retain the bound heap/handle, not its contents.
        Rows are acquired per actual execution, including after a queue wait. */
     Heap *table_heaps[2]; uint64_t table_handles[32];
+    Resource *indirect_args,*indirect_count; uint64_t argument_offset,count_offset; UINT max_count,stride;
 } InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
 #define WH_DEPTH_CLEAR_OP UINT64_C(4097)
@@ -382,6 +383,8 @@ static void input_snapshot_release(InputSnapshot *s){
     free(s->table);
     for(UINT i=0;i<2;i++)if(s->table_heaps[i])release(&s->table_heaps[i]->obj);
     for(UINT i=0;i<s->extra_count;i++)release(&s->extra[i]->obj);
+    if(s->indirect_args)release(&s->indirect_args->obj);
+    if(s->indirect_count)release(&s->indirect_count->obj);
     input_state_clear(&s->bindings);free(s);
 }
 /* Reset bindings without destroying commands already recorded against
@@ -4098,6 +4101,45 @@ static void record_input_draw(List *l,UINT count,UINT instances,UINT first,INT b
 invalid:
     input_snapshot_release(s);l->error=E_INVALIDARG;
 }
+/* Slot 61 supports single-action draw, indexed draw and dispatch.
+ * Capture bindings now, but read argument bytes at actual execution. */
+static void WINAPI execute_indirect(List *l,NativeCommandSignature *sig,UINT max_count,
+    Resource *arguments,uint64_t argument_offset,Resource *count_buffer,uint64_t count_offset){
+    Device *d=l->obj.parent;
+    if(!child(sig?&sig->obj:NULL,d,COMMANDSIGNATURE)){
+        l->error=E_INVALIDARG;return;
+    }
+    if(sig->native_kind==2){
+        execute_indirect_compute(l,sig,max_count,arguments,argument_offset,count_buffer,count_offset);
+        return;
+    }
+    if(!graphics_recording(l))return;
+    if(sig->native_kind>1||sig->root||!l->pipeline||!l->pipeline->retail_raster||
+       l->pipeline->raw_pair){l->error=E_NOTIMPL;return;}
+    if(!child(arguments?&arguments->obj:NULL,d,RES)||
+       (count_buffer&&!child(&count_buffer->obj,d,RES))||
+       ((argument_offset|count_offset)&3)||(!count_buffer&&count_offset)){
+        l->error=E_INVALIDARG;return;
+    }
+    if(!max_count)return;
+    const UINT record=sig->native_kind==1?20:16;
+    if(max_count>64||sig->stride<record||sig->stride>4096||(sig->stride&3)||
+       !indirect_operand(d,arguments,argument_offset,(uint64_t)(max_count-1)*sig->stride+record)||
+       (count_buffer&&!indirect_operand(d,count_buffer,count_offset,4))){
+        l->error=E_INVALIDARG;return;
+    }
+    const UINT before=l->image_count;
+    /* Placeholder fields encode the snapshot only. Never submitted as a
+     * direct draw; the host replaces them with the real live arguments. */
+    record_input_draw(l,1,1,0,0,0,sig->native_kind==1);
+    if(FAILED(l->error))return;
+    if(l->image_count!=before+1||!l->images[before].input){l->error=E_FAIL;return;}
+    InputSnapshot *s=l->images[before].input;
+    s->indirect_args=arguments;addref(&arguments->obj);
+    s->indirect_count=count_buffer;if(count_buffer)addref(&count_buffer->obj);
+    s->argument_offset=argument_offset;s->count_offset=count_offset;
+    s->max_count=max_count;s->stride=sig->stride;
+}
 void WINAPI WhNativeInputVertices(List *l,UINT first,UINT count,const D3D12_VERTEX_BUFFER_VIEW *views){input_vertices(l,first,count,views);}
 void WINAPI WhNativeInputIndex(List *l,const D3D12_INDEX_BUFFER_VIEW *view){input_index(l,view);}
 void WINAPI WhNativeInputDrawIndexed(List *l,UINT count,UINT instances,UINT first,INT base,UINT start_instance){
@@ -4552,6 +4594,17 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             if(!s||!op->pipeline||!op->pipeline->retail_raster||
                s->draw.pipeline!=(s->variant?s->variant:op->pipeline->id)||
                s->draw.image!=op->image->id||!barrier_image_owned(op->image))fatal("invalid input draw snapshot");
+            if(s->indirect_args){
+                const UINT record=s->bindings.index.resource?20:16;
+                Resource *operands[2]={s->indirect_args,s->indirect_count};
+                for(unsigned q=0;q<2;q++)if(operands[q]){
+                    Resource *r=operands[q];uint64_t at=q?s->count_offset:s->argument_offset;
+                    uint64_t bytes=q?4:(uint64_t)(s->max_count-1)*s->stride+record;
+                    if(!indirect_operand(l->obj.parent,r,at,bytes))fatal("indirect graphics operand ownership changed");
+                    if(!(recorded_state(r,resources,states,&used)&D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
+                        fatal("indirect graphics operand state mismatch");
+                }
+            }
             if(s->extra_count!=op->pipeline->extra_count)fatal("MRT snapshot count mismatch");
             for(UINT slot=0;slot<s->extra_count;slot++)if(!barrier_image_owned(s->extra[slot])||recorded_state(s->extra[slot],resources,states,&used)!=D3D12_RESOURCE_STATE_RENDER_TARGET)fatal("MRT state or ownership mismatch");
             if(s->depth&&(!native_depth_owned(s->depth)||recorded_state(s->depth,resources,states,&used)!=D3D12_RESOURCE_STATE_DEPTH_WRITE))
@@ -5136,7 +5189,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                         execute_raw_graphics_observation(image_op);
                         continue;
                     }
-                    uint8_t draw_wire[116+5120+WH_INPUT_DRAW_MAX]={0};size_t prefix=60+8*input->extra_count+40*input->table_count;
+                    uint8_t draw_wire[40+116+5120+WH_INPUT_DRAW_MAX]={0};size_t prefix=60+8*input->extra_count+40*input->table_count;
                     if(input->depth){wh_put64(draw_wire,input->depth->id);wh_put32(draw_wire+8,input->stencil_ref);}
                     wh_put32(draw_wire+12,input->extra_count);
                     FLOAT viewport[6]={input->viewport.TopLeftX,input->viewport.TopLeftY,input->viewport.Width,input->viewport.Height,input->viewport.MinDepth,input->viewport.MaxDepth};
@@ -5150,7 +5203,16 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                         wh_put64(at,t->parameter);wh_put64(at+8,t->descriptor);wh_put64(at+16,(t->kind==3||t->kind==6)?t->sampler:t->resource->id);wh_put64(at+24,t->offset);wh_put64(at+32,t->bytes);
                     }
                     size_t draw_bytes=wh_ia_draw_profile(&input->draw,draw_wire+prefix,sizeof(draw_wire)-prefix,1);
-                    if(!draw_bytes||wh_rpc_call(&d->rpc,110,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
+                    if(!draw_bytes)fatal("native input snapshot encoding failed");
+                    if(input->indirect_args){
+                        const size_t total=draw_bytes+prefix;
+                        if(total>sizeof(draw_wire)-40)fatal("indirect graphics packet extent");
+                        memmove(draw_wire+40,draw_wire,total);
+                        wh_put64(draw_wire,input->indirect_args->id);wh_put64(draw_wire+8,input->argument_offset);
+                        wh_put64(draw_wire+16,input->indirect_count?input->indirect_count->id:0);
+                        wh_put64(draw_wire+24,input->count_offset);wh_put32(draw_wire+32,input->max_count);wh_put32(draw_wire+36,input->stride);
+                        if(wh_rpc_call(&d->rpc,128,draw_wire,total+40,NULL,0))fatal("native indirect graphics failed");
+                    }else if(wh_rpc_call(&d->rpc,110,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
                 }
                 continue;
             }
@@ -6906,7 +6968,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_list6_vt,47,input_index);
     SLOT(retail_list6_vt,48,input_vertices);
     SLOT(retail_list6_vt,51,WhNativeClearDepth);
-    SLOT(retail_list6_vt,61,execute_indirect_compute);
+    SLOT(retail_list6_vt,61,execute_indirect);
     SLOT(retail_list6_vt,42,bind_graphics_cbv);
     SLOT(retail_list6_vt,44,bind_graphics_srv);
     /* Standard paired root-descriptor methods. The host still validates
