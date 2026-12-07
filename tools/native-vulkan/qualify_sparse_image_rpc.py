@@ -14,6 +14,9 @@ from qualify_depth_storage_rpc import rpc, response
 def control(sock, cmd, payload=b"", expected=0, size=0, version=1):
     return rpc(sock, 125, struct.pack("<II", version, cmd)+payload, expected, size)
 
+def retail(sock, cmd, payload=b"", expected=0, size=0, version=1):
+    return rpc(sock, 129, struct.pack("<II", version, cmd)+payload, expected, size)
+
 def run(host, disabled, device):
     with tempfile.TemporaryDirectory(prefix="wh-sparse-rpc.") as tmp:
         root=Path(tmp); ready=root/"ready"; log=root/"host.log"
@@ -24,6 +27,7 @@ def run(host, disabled, device):
         else:
             env.update(WORMHOLE_REQUIRE_DEVICE_ID=device, WORMHOLE_NATIVE_SPARSE_IMAGES="1",
                        WORMHOLE_NATIVE_SPARSE_IMAGE_POOLS="1", WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL="1",
+                       WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES="1",
                        WORMHOLE_NATIVE_RUNTIME_BUDGET_MIB="128")
         with log.open("w") as stream:
             proc=subprocess.Popen([str(host),str(ready),str(root)],env=env,stdout=stream,stderr=subprocess.STDOUT)
@@ -40,6 +44,7 @@ def run(host, disabled, device):
                     desc=struct.pack("<5I",512,512,1,1,28)
                     if disabled:
                         control(sock,1,desc,expected=-1)
+                        retail(sock,1,desc,expected=-1)
                     else:
                         control(sock,1,desc,expected=-1,version=2)
                         control(sock,1,desc+b"\0",expected=-1)
@@ -123,6 +128,42 @@ def run(host, disabled, device):
                         control(sock,7,struct.pack("<Q",th))
                         control(sock,5,struct.pack("<Q",ti))
                         rpc(sock,15,struct.pack("<Q",staging))
+                        # Production opcode is distinct from private managed
+                        # controls. Exercise explicit mapping and real pitched
+                        # transfers, including rejected unbound subresources.
+                        rd=struct.pack("<5I",256,256,1,1,28)
+                        retail(sock,1,rd,expected=-1,version=2)
+                        ri=struct.unpack("<Q",retail(sock,1,rd,size=8))[0]
+                        rg=struct.unpack("<13Q",retail(sock,2,struct.pack("<Q",ri),size=104))
+                        assert rg[:5]==(256,256,1,1,1) and rg[5:8]==(128,128,65536)
+                        rh=struct.unpack("<Q",retail(sock,6,struct.pack("<QQ",ri,4*65536),size=8))[0]
+                        def rr(x,y,heap,at):
+                            return struct.pack("<3Q6I",ri,heap,at,0,0,0,x,y,0)
+                        rows=[rr(x,y,rh,(2*y+x)*65536) for y in range(2) for x in range(2)]
+                        retail(sock,3,struct.pack("<Q6I",ri,0,0,0,0,0,1),expected=-1)
+                        retail(sock,9,b"".join(rows[:3]),size=8)
+                        pitch=1280;offset=512;size=offset+pitch*256
+                        rb=struct.unpack("<Q",rpc(sock,10,struct.pack("<Q",size),size=8))[0]
+                        data=bytes((i%251 for i in range(size)))
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+data)
+                        def copy(upload,expected=0):
+                            retail(sock,10,struct.pack("<3Q3I",ri,rb,offset,pitch,0,upload),expected)
+                        copy(1,-1)
+                        retail(sock,9,rows[3],size=8)
+                        copy(1)
+                        sentinel=bytes([0xa5])*size
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        copy(0)
+                        actual=rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)
+                        want=bytearray(sentinel)
+                        for y in range(256):
+                            at=offset+y*pitch;want[at:at+1024]=data[at:at+1024]
+                        assert actual==want
+                        retail(sock,7,struct.pack("<Q",rh),expected=-1)
+                        retail(sock,5,struct.pack("<Q",ri))
+                        retail(sock,7,struct.pack("<Q",rh))
+                        rpc(sock,15,struct.pack("<Q",rb))
+                        print("V07 RESERVED_TEXTURE_RPC PASS pitched=1 map=1 rollback=1 padding=1 cleanup=1")
                     rpc(sock,2)
                 if proc.wait(timeout=30)!=0:
                     raise RuntimeError("native host returned failure")
