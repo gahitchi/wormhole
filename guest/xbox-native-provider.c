@@ -4312,12 +4312,82 @@ static void copy_mip_plane(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,const 
     D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
     image_record(l,im,buf,words,state,state);
 }
+/* The rectangular wire only refers to native-owned typed 2D resources.
+ * XG/addressed backing needs its own synchronization and remains on the
+ * established full-transfer path. */
+static int region_image(const Resource *r,UINT sub,UINT *w,UINT *h){
+    if(!r||!r->id||r->reserved||r->mapped||r->backing||r->retail_addressed||r->xg_addressed||
+       r->attachment_addressed||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||
+       r->desc.SampleDesc.Count!=1||!color_texel(r->desc.Format)||!resource_resident((Resource*)r))return 0;
+    if(subresource_plane(&r->desc))return plane_sub_extent(r,sub,w,h);
+    if(sub||r->desc.MipLevels!=1||r->desc.DepthOrArraySize!=1||
+       !(texture_desc(&r->desc)||retail_native_color_desc(&r->desc)))return 0;
+    *w=(UINT)r->desc.Width;*h=r->desc.Height;return 1;
+}
+static uint64_t region_words(UINT x,UINT y,UINT w,UINT h){
+    return (uint64_t)x|((uint64_t)y<<16)|((uint64_t)w<<32)|((uint64_t)h<<48);
+}
+static int region_fits(UINT x,UINT y,UINT w,UINT h,UINT width,UINT height){
+    return w&&h&&x<=width&&y<=height&&w<=width-x&&h<=height-y&&
+        x<=65535&&y<=65535&&w<=65535&&h<=65535;
+}
+static int region_buffer(const Resource *r,const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p,UINT texel,DXGI_FORMAT format,int upload){
+    const D3D12_SUBRESOURCE_FOOTPRINT *f=&p->Footprint;
+    if(!r||r->desc.Dimension!=D3D12_RESOURCE_DIMENSION_BUFFER||r->reserved||r->mapped||r->backing||r->retail_addressed||
+       (!r->placed&&r->heap.Type!=(upload?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK))||
+       !resource_resident((Resource*)r)||!f->Width||!f->Height||f->Width>16384||f->Height>16384||
+       f->Depth!=1||f->Format!=format||p->Offset%512||f->RowPitch%256||(uint64_t)f->Width*texel>f->RowPitch)return 0;
+    return range(r,p->Offset,(uint64_t)f->RowPitch*(f->Height-1)+(uint64_t)f->Width*texel);
+}
+static void copy_rect_2d(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,
+    const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *box){
+    Resource *a=(Resource*)src->pResource,*b=(Resource*)dst->pResource;
+    UINT sw=0,sh=0,dw=0,dh=0;
+    int si=src->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,di=dst->Type==D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    if(!si&&!di){l->error=E_INVALIDARG;return;}
+    if(si&&!region_image(a,src->SubresourceIndex,&sw,&sh)){l->error=E_NOTIMPL;return;}
+    if(di&&!region_image(b,dst->SubresourceIndex,&dw,&dh)){l->error=E_NOTIMPL;return;}
+    if(si&&di){
+        if(a->desc.Format!=b->desc.Format){l->error=E_INVALIDARG;return;}
+    }else{
+        const int upload=!si;
+        Resource *im=upload?b:a,*buf=upload?a:b;
+        const D3D12_TEXTURE_COPY_LOCATION *linear=upload?src:dst;
+        if(linear->Type!=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT||
+           !region_buffer(buf,&linear->PlacedFootprint,color_texel(im->desc.Format),im->desc.Format,upload)){l->error=E_INVALIDARG;return;}
+        const D3D12_SUBRESOURCE_FOOTPRINT *f=&linear->PlacedFootprint.Footprint;
+        if(upload){sw=f->Width;sh=f->Height;}else{dw=f->Width;dh=f->Height;}
+    }
+    UINT sx=box?box->left:0,sy=box?box->top:0,right=box?box->right:sw,bottom=box?box->bottom:sh;
+    if((box&&(box->front||box->back!=1))||right<=sx||bottom<=sy||
+       !region_fits(sx,sy,right-sx,bottom-sy,sw,sh)||!region_fits(x,y,right-sx,bottom-sy,dw,dh)){l->error=E_INVALIDARG;return;}
+    UINT width=right-sx,height=bottom-sy;
+    if(si&&di){
+        uint64_t words[]={18,b->id,a->id,((uint64_t)src->SubresourceIndex<<32)|dst->SubresourceIndex,
+            region_words(sx,sy,x,y),((uint64_t)height<<32)|width};
+        image_record(l,b,a,words,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COPY_DEST);return;
+    }
+    const int upload=!si;
+    const D3D12_TEXTURE_COPY_LOCATION *linear=upload?src:dst,*sub=upload?dst:src;
+    Resource *im=upload?b:a,*buf=upload?a:b;
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&linear->PlacedFootprint;
+    uint64_t offset=p->Offset+(uint64_t)(upload?sy:y)*p->Footprint.RowPitch+(uint64_t)(upload?sx:x)*color_texel(im->desc.Format);
+    if(offset%4||offset%color_texel(im->desc.Format)){l->error=E_INVALIDARG;return;}
+    uint64_t words[]={upload?17:16,im->id,buf->id,offset,((uint64_t)sub->SubresourceIndex<<32)|p->Footprint.RowPitch,
+        region_words(upload?x:sx,upload?y:sy,width,height)};
+    D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
+    image_record(l,im,buf,words,state,state);
+}
 static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *region){
-    if(!src||!dst||y||z){l->error=E_NOTIMPL;return;}
+    if(!src||!dst||z){l->error=E_NOTIMPL;return;}
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
     if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
-    if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){copy_line(l,dst,x,src,region);return;}
-    if(x||region){l->error=E_NOTIMPL;return;}
+    if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){if(y){l->error=E_INVALIDARG;return;}copy_line(l,dst,x,src,region);return;}
+    if(x||y||region||
+       (a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&
+        (a->desc.Width!=b->desc.Width||a->desc.Height!=b->desc.Height))){
+        copy_rect_2d(l,dst,x,y,src,region);return;
+    }
     if(subresource_plane(&a->desc)||subresource_plane(&b->desc)){copy_mip_plane(l,dst,src);return;}
     if((a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&a->desc.DepthOrArraySize>1)||
        (b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE2D&&b->desc.DepthOrArraySize>1)){l->error=E_NOTIMPL;return;}
@@ -4345,6 +4415,11 @@ static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,U
 /* CopyResource operates on the whole image, not one array slice. */
 static void WINAPI copy_resource(List *l,Resource *dst,Resource *src){
     Device *d=l->obj.parent;
+    if(child(dst?&dst->obj:NULL,d,RES)&&child(src?&src->obj:NULL,d,RES)&&dst!=src&&
+       dst->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&src->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER){
+        if(dst->desc.Width!=src->desc.Width){l->error=E_INVALIDARG;return;}
+        copy_buffer(l,dst,0,src,0,src->desc.Width);return;
+    }
     if(!child(dst?&dst->obj:NULL,d,RES)||!child(src?&src->obj:NULL,d,RES)||dst==src||
        (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&!subresource_plane(&dst->desc)&&
         (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||(dst->desc.DepthOrArraySize<=1&&!retail_linear_desc(&dst->desc)&&!retail_linear_desc(&src->desc))||dst->desc.MipLevels!=1))||
@@ -4463,7 +4538,7 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             }
             if(bound!=(op->input?op->input->draw.root_count:op->words[5]))fatal("multi-root binding count mismatch");
         }
-        if(op->words[0]==5||op->words[0]==7||op->words[0]==10||op->words[0]==15){
+        if(op->words[0]==5||op->words[0]==7||op->words[0]==10||op->words[0]==15||op->words[0]==18){
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
             if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
             if(states[s]!=(op->words[0]==7?D3D12_RESOURCE_STATE_RESOLVE_SOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE))fatal("source image state mismatch");

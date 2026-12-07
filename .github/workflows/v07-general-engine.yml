@@ -49,6 +49,7 @@ on:
       - v07/native-sparse-explicit-heaps
       - v07/native-sparse-explicit-tail-heaps
       - v07/retail-copy-footprint-sampler
+      - v07/retail-rectangular-texture-copies
   workflow_dispatch:
 permissions:
   contents: read

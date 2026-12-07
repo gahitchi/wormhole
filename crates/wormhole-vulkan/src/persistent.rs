@@ -283,7 +283,7 @@ impl ImageDimension {
 // A batch holds the registered view until its submission retires. The store
 // retains its image, bound memory and placement while any such pin exists.
 struct RegisteredView { handle:vk::ImageView, descriptor:Option<crate::retail_descriptor::View> }
-struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,typed_backing:Option<crate::xg::TypedLayout>,packed_storage:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
+struct Image{handle:vk::Image,view:vk::ImageView,retail_views:BTreeMap<(crate::descriptor::Key,u32),std::sync::Arc<RegisteredView>>,memory:vk::DeviceMemory,width:u32,height:u32,depth:u32,dimension:ImageDimension,defined_lines:BTreeMap<u32,CopyRanges>,defined_regions:BTreeMap<u32,RectCoverage>,linear_backing:Option<crate::xg::LinearBacking>,microtile:bool,typed_backing:Option<crate::xg::TypedLayout>,packed_storage:bool,logical:u64,samples:u32,format:vk::Format,usage:vk::ImageUsageFlags,texel:u64,allocated:u64,initialized:bool,retail_drawn:bool,heap:usize,placement:Option<(u64,u64,u64)>}
 #[derive(Clone,Copy)]
 struct LineSlice { image:vk::Image, mip:u32, layer:u32, width:u32 }
 impl Image {
@@ -292,6 +292,16 @@ impl Image {
     fn physical_extent(&self)->(u64,u64){
         if self.allocated!=0{(0,self.allocated)}
         else{self.placement.map_or((0,0),|(_,offset,bytes)|(offset,bytes))}
+    }
+    fn region_slice(&self,index:u64)->Result<(u32,LineSlice,u32)>{
+        if self.samples!=1||self.packed_storage||self.microtile||
+            self.usage.contains(vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT)||
+            !self.usage.contains(vk::ImageUsageFlags::TRANSFER_SRC|vk::ImageUsageFlags::TRANSFER_DST){return Err(Error::Invalid);}
+        if self.dimension.is_mip_plane(){return self.plane_slice(index);}
+        // Whole-image legacy state only describes a single layer. Arrays
+        // use the mip-plane resource model with independent layout state.
+        if self.dimension!=Plane||self.depth!=1||index!=0{return Err(Error::Invalid);}
+        Ok((0,LineSlice{image:self.handle,mip:0,layer:0,width:self.width},self.height))
     }
     fn plane_slice(&self,index:u64)->Result<(u32,LineSlice,u32)>{
         let MipPlane{mips}=self.dimension else{return Err(Error::Invalid);};
@@ -329,6 +339,8 @@ impl LineSlice {
 enum ImageCommand{
     PlaneBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,row:u32,height:u32,upload:bool,old:bool},
     PlaneCopy{src:LineSlice,dst:LineSlice,height:u32,old:bool},
+    RegionBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,row:u32,rect:CopyRect,upload:bool,old:bool},
+    RegionCopy{src:LineSlice,dst:LineSlice,from:CopyRect,to:CopyRect,old:bool},
     LineBuffer{slice:LineSlice,buffer:vk::Buffer,offset:u64,x:u32,width:u32,upload:bool,old:bool},
     LineCopy{src:LineSlice,dst:LineSlice,src_x:u32,dst_x:u32,width:u32,old:bool},
     Clear(vk::ImageView,u32,u32,vk::ClearColorValue,bool,vk::Image),Read(vk::Image,vk::Buffer,u64,u32,u32,u32,u32,u32),
@@ -385,11 +397,62 @@ impl CopyRanges{
         self.0.insert(start,end);
     }
 }
+// Compact rectangular coverage, separate from full-subresource definition.
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct CopyRect{x:u32,y:u32,w:u32,h:u32}
+impl CopyRect{
+    fn unpack(v:u64)->Self{Self{x:v as u16 as u32,y:(v>>16) as u16 as u32,w:(v>>32) as u16 as u32,h:(v>>48) as u16 as u32}}
+    fn fits(self,w:u32,h:u32)->bool{
+        self.w!=0&&self.h!=0&&self.x.checked_add(self.w).is_some_and(|n|n<=w)&&self.y.checked_add(self.h).is_some_and(|n|n<=h)
+    }
+    fn full(w:u32,h:u32)->Self{Self{x:0,y:0,w,h}}
+    fn offset(self)->vk::Offset3D{vk::Offset3D{x:self.x as i32,y:self.y as i32,z:0}}
+    fn extent(self)->vk::Extent3D{vk::Extent3D{width:self.w,height:self.h,depth:1}}
+}
+#[derive(Clone,Default)]
+struct RectCoverage(Vec<CopyRect>);
+impl RectCoverage{
+    fn covers(&self,q:CopyRect)->bool{
+        let bottom=q.y+q.h;let right=q.x+q.w;
+        let mut cuts=vec![q.y,bottom];
+        for r in &self.0{
+            if r.y>q.y&&r.y<bottom{cuts.push(r.y);}
+            let end=r.y+r.h;if end>q.y&&end<bottom{cuts.push(end);}
+        }
+        cuts.sort_unstable();cuts.dedup();
+        for band in cuts.windows(2){
+            let mut xs=CopyRanges::default();
+            for r in &self.0{
+                if r.y<=band[0]&&r.y+r.h>=band[1]{xs.insert(u64::from(r.x),u64::from(r.x+r.w));}
+            }
+            if !xs.covers(u64::from(q.x),u64::from(right)){return false;}
+        }
+        true
+    }
+    fn insert(&mut self,mut q:CopyRect)->Result<()>{
+        if self.covers(q){return Ok(());}
+        // Coalesce exactly aligned adjacent or overlapping rectangles.
+        let mut i=0;
+        while i<self.0.len(){
+            let r=self.0[i];
+            let merge=if r.x==q.x&&r.w==q.w&&r.y<=q.y+q.h&&q.y<=r.y+r.h{
+                let end=(r.y+r.h).max(q.y+q.h);q.y=q.y.min(r.y);q.h=end-q.y;true
+            }else if r.y==q.y&&r.h==q.h&&r.x<=q.x+q.w&&q.x<=r.x+r.w{
+                let end=(r.x+r.w).max(q.x+q.w);q.x=q.x.min(r.x);q.w=end-q.x;true
+            }else if q.x<=r.x&&q.y<=r.y&&q.x+q.w>=r.x+r.w&&q.y+q.h>=r.y+r.h{true}
+            else{false};
+            if merge{self.0.swap_remove(i);i=0;}else{i+=1;}
+        }
+        if self.0.len()>=128{return Err(Error::Limit);}
+        self.0.push(q);Ok(())
+    }
+}
 // Accumulate changes across all command groups, then publish only on success.
 #[derive(Default)]
 struct ImageWrites {
     whole:std::collections::BTreeSet<u64>,
     lines:BTreeMap<(u64,u32),CopyRanges>,
+    regions:BTreeMap<(u64,u32),RectCoverage>,
 }
 impl ImageWrites {
     fn coverage<'a>(&'a self,img:&'a Image,id:u64,sub:u32)->Option<&'a CopyRanges>{
@@ -401,9 +464,45 @@ impl ImageWrites {
         if spans.0.len()>256{return Err(Error::Limit);}
         Ok(())
     }
+    fn region_full(&self,img:&Image,id:u64,sub:u32)->bool{
+        if img.dimension.is_mip_plane(){self.coverage(img,id,sub).is_some()}
+        else{img.initialized||self.whole.contains(&id)}
+    }
+    fn region_coverage<'a>(&'a self,img:&'a Image,id:u64,sub:u32)->Option<&'a RectCoverage>{
+        self.regions.get(&(id,sub)).or_else(||img.defined_regions.get(&sub))
+    }
+    fn region_readable(&self,img:&Image,id:u64,sub:u32,q:CopyRect)->bool{
+        self.region_full(img,id,sub)||self.region_coverage(img,id,sub).is_some_and(|c|c.covers(q))
+    }
+    fn region_old(&self,img:&Image,id:u64,sub:u32)->bool{
+        self.region_full(img,id,sub)||self.region_coverage(img,id,sub).is_some()
+    }
+    fn region_write(&mut self,img:&Image,id:u64,sub:u32,q:CopyRect,w:u32,h:u32)->Result<()>{
+        if self.region_full(img,id,sub){return Ok(());}
+        let full=CopyRect::full(w,h);
+        let complete=if q==full{true}else{
+            let coverage=self.regions.entry((id,sub)).or_insert_with(||img.defined_regions.get(&sub).cloned().unwrap_or_default());
+            coverage.insert(q)?;coverage.covers(full)
+        };
+        if complete{
+            self.regions.remove(&(id,sub));
+            if img.dimension.is_mip_plane(){self.write(img,id,sub,0,w)?;}else{self.whole.insert(id);}
+        }
+        Ok(())
+    }
     fn commit(self,images:&mut BTreeMap<u64,Image>)->Result<()> {
-        for id in self.whole{images.get_mut(&id).ok_or(Error::Backend)?.initialized=true;}
-        for ((id,sub),ranges) in self.lines{images.get_mut(&id).ok_or(Error::Backend)?.defined_lines.insert(sub,ranges);}
+        for id in self.whole{
+            let img=images.get_mut(&id).ok_or(Error::Backend)?;
+            img.initialized=true;img.defined_regions.clear();
+        }
+        for ((id,sub),ranges) in self.lines{
+            let img=images.get_mut(&id).ok_or(Error::Backend)?;
+            img.defined_lines.insert(sub,ranges);img.defined_regions.remove(&sub);
+        }
+        for ((id,sub),coverage) in self.regions{
+            let img=images.get_mut(&id).ok_or(Error::Backend)?;
+            if !img.initialized&&!img.defined_lines.contains_key(&sub){img.defined_regions.insert(sub,coverage);}
+        }
         Ok(())
     }
 }
@@ -3688,7 +3787,7 @@ impl Store{
             p.ranges.insert(offset,(offset+size,id));
             println!("V02M IMAGE_PLACE id={id} heap={pool} offset={offset} bytes={size}");
         }else{self.logical+=logical;self.allocated+=allocated;self.heap_usage[heap]+=allocated;}
-        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),linear_backing:None,microtile:false,typed_backing:None,packed_storage,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
+        self.images.insert(id,Image{handle,view,retail_views:BTreeMap::new(),memory,width,height,depth,dimension,defined_lines:Default::default(),defined_regions:Default::default(),linear_backing:None,microtile:false,typed_backing:None,packed_storage,logical,samples,format,usage:info.usage,texel,allocated,initialized:false,retail_drawn:false,heap,placement});
         if matches!(flags,Some(2)|Some(10)){println!("V07 DEPTH_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         else if samples!=1{println!("V07 MSAA_NATIVE_CREATE format={dxgi} samples={samples} placed={} id={id}",placement.is_some());}
         if dimension.is_line(){println!("V07 MVP_1D_NATIVE_CREATE format={dxgi} width={width} layers={depth} mips={} id={id}",dimension.mips());}
@@ -4709,6 +4808,10 @@ impl Store{
             }
             if op!=12&&pending_draw.is_some(){return Err(Error::Invalid);}
             let img=self.images.get(&id).ok_or(Error::Invalid)?;
+            if matches!(op,16|17|18){
+                self.plan_image_region([op,id,a,b,c,e],initialized,&mut native)?;
+                continue;
+            }
             if img.dimension.is_mip_plane(){
                 match op{
                     // Full selected 2D subresource; offset and pitch are bytes.
@@ -4943,6 +5046,42 @@ impl Store{
         if pending_draw.is_some(){return Err(Error::Invalid);}
         Ok(native)
     }
+    fn plan_image_region(&self,row:[u64;6],initialized:&mut ImageWrites,native:&mut Vec<ImageCommand>)->Result<()>{
+        let [op,id,a,b,c,e]=row;
+        let img=self.images.get(&id).ok_or(Error::Invalid)?;
+        if op==18{
+            let src=self.images.get(&a).ok_or(Error::Invalid)?;
+            if a==id||src.format!=img.format||src.texel!=img.texel{return Err(Error::Invalid);}
+            let (si,source,sh)=src.region_slice(b>>32)?;
+            let (di,dest,dh)=img.region_slice(b&0xffff_ffff)?;
+            let width=u32::try_from(e&0xffff_ffff).map_err(|_|Error::Invalid)?;
+            let height=u32::try_from(e>>32).map_err(|_|Error::Invalid)?;
+            let xy=CopyRect::unpack(c);
+            let from=CopyRect{x:xy.x,y:xy.y,w:width,h:height};
+            let to=CopyRect{x:xy.w,y:xy.h,w:width,h:height};
+            if !from.fits(source.width,sh)||!to.fits(dest.width,dh)||
+                !initialized.region_readable(src,a,si,from){return Err(Error::Invalid);}
+            let (ss,sn)=src.physical_extent();let (ds,dn)=img.physical_extent();
+            if src.memory==img.memory&&ss<ds.checked_add(dn).ok_or(Error::Backend)?&&ds<ss.checked_add(sn).ok_or(Error::Backend)?{return Err(Error::Invalid);}
+            let old=initialized.region_old(img,id,di);
+            initialized.region_write(img,id,di,to,dest.width,dh)?;
+            native.push(ImageCommand::RegionCopy{src:source,dst:dest,from,to,old});
+        }else{
+            let upload=op==17;
+            let (sub,slice,height)=img.region_slice(c>>32)?;
+            let pitch=c&0xffff_ffff;
+            let rect=CopyRect::unpack(e);
+            if !rect.fits(slice.width,height)||pitch%img.texel!=0||pitch<u64::from(rect.w)*img.texel||
+                (!upload&&!initialized.region_readable(img,id,sub,rect)){return Err(Error::Invalid);}
+            let bytes=pitch.checked_mul(u64::from(rect.h-1)).and_then(|n|n.checked_add(u64::from(rect.w)*img.texel)).ok_or(Error::Invalid)?;
+            let (buffer,offset)=self.transfer_range(a,b,bytes)?;
+            if offset%4!=0||offset%img.texel!=0{return Err(Error::Invalid);}
+            let old=initialized.region_old(img,id,sub);
+            if upload{initialized.region_write(img,id,sub,rect,slice.width,height)?;}
+            native.push(ImageCommand::RegionBuffer{slice,buffer,offset,row:(pitch/img.texel) as u32,rect,upload,old});
+        }
+        Ok(())
+    }
     fn record_images(d:&Device,cb:vk::CommandBuffer,native:&[ImageCommand]){
         let transition=|d:&Device,cb:vk::CommandBuffer,image:vk::Image,old:vk::ImageLayout,new:vk::ImageLayout|{
             let (stage,access)=if old==vk::ImageLayout::UNDEFINED{(vk::PipelineStageFlags2::NONE,vk::AccessFlags2::NONE)}else{
@@ -4958,6 +5097,19 @@ impl Store{
             for cmd in native.iter().copied(){
                 if !matches!(cmd,ImageCommand::Draw(..)){draw_state=None;}
                 match cmd{
+                    ImageCommand::RegionBuffer{slice,buffer,offset,row,rect,upload,old}=>{
+                        slice.barrier(d,cb,old);
+                        let region=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).image_subresource(slice.layers())
+                            .image_offset(rect.offset()).image_extent(rect.extent())];
+                        if upload{d.cmd_copy_buffer_to_image(cb,buffer,slice.image,vk::ImageLayout::GENERAL,&region);}
+                        else{d.cmd_copy_image_to_buffer(cb,slice.image,vk::ImageLayout::GENERAL,buffer,&region);}
+                    },
+                    ImageCommand::RegionCopy{src,dst,from,to,old}=>{
+                        src.barrier(d,cb,true);dst.barrier(d,cb,old);
+                        let region=[vk::ImageCopy::default().src_subresource(src.layers()).dst_subresource(dst.layers())
+                            .src_offset(from.offset()).dst_offset(to.offset()).extent(from.extent())];
+                        d.cmd_copy_image(cb,src.image,vk::ImageLayout::GENERAL,dst.image,vk::ImageLayout::GENERAL,&region);
+                    },
                     ImageCommand::PlaneBuffer{slice,buffer,offset,row,height,upload,old}=>{
                         slice.barrier(d,cb,old);
                         let region=[vk::BufferImageCopy::default().buffer_offset(offset).buffer_row_length(row).image_subresource(slice.layers())
@@ -5069,7 +5221,7 @@ impl Store{
                 }else{crate::retail_format::by_vk(image.format)}.ok_or(Error::Backend)?;
                 println!("V07 MVP_1D_READBACK format={} id={id}",f.dxgi);
             }
-            let flag=match op{1|3|4|9|10=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6|12=>true,_=>continue};
+            let flag=match op{1|3|4|9|10|14|15|17|18=>false,5|7=>self.images.get(&a).ok_or(Error::Backend)?.retail_drawn,6|12=>true,_=>continue};
             self.images.get_mut(&id).ok_or(Error::Backend)?.retail_drawn=flag;
         }Ok(())
     }
@@ -5084,7 +5236,7 @@ impl Store{
         // pending. Retire that work before planning layout transitions.
         if self.pending_graphics_heap.is_some(){self.drain()?;}
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
-        self.prepare_managed(items.iter().filter(|r|matches!(r[0],2|4|8|9|13|14)).map(|r|r[2]))?;
+        self.prepare_managed(items.iter().filter(|r|matches!(r[0],2|4|8|9|13|14|16|17)).map(|r|r[2]))?;
         let draws=items.iter().filter(|r|matches!(r[0],6|12)).count();
         if draws!=0{self.prepare_retail_draw_batch()?;}
         let mut initialized=ImageWrites::default();
@@ -5361,7 +5513,7 @@ impl Store{
     fn prepare_ordered_managed(&mut self,items:&[[u64;7]])->Result<()>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
         self.prepare_managed(items.iter().flat_map(|r|match r[0]{
-            16=>[r[1],r[3]],21 if matches!(r[1],2|4|8|9|13|14)=>[r[3],0],
+            16=>[r[1],r[3]],21 if matches!(r[1],2|4|8|9|13|14|16|17)=>[r[3],0],
             84=>[r[4],0],87=>[r[1],0],_=>[0,0],
         }))
     }
@@ -5403,13 +5555,14 @@ impl Store{
         let img=self.images.get(&id).ok_or(Error::Invalid)?;
         match op{
             1=>self.image_physical_access(id,true,out),
-            5|7|10|15=>{
+            5|7|10|15|18=>{
                 Ok(self.image_physical_access(a,false,out)?&&self.image_physical_access(id,true,out)?)
             },
-            2|4|8|9|13|14=>{
-                let upload=matches!(op,4|9|14);
+            2|4|8|9|13|14|16|17=>{
+                let upload=matches!(op,4|9|14|17);
                 let bytes=match op{
                     8|9=>c.checked_mul(img.texel).ok_or(Error::Invalid)?,
+                    16|17=>{let rect=CopyRect::unpack(e);if rect.h==0||rect.w==0{return Err(Error::Invalid);}(c&0xffff_ffff).checked_mul(u64::from(rect.h-1)).and_then(|v|v.checked_add(u64::from(rect.w)*img.texel)).ok_or(Error::Invalid)?},
                     13|14=>{
                         let (_,slice,height)=img.plane_slice(e)?;
                         c.checked_mul(u64::from(height-1)).and_then(|v|v.checked_add(u64::from(slice.width)*img.texel)).ok_or(Error::Invalid)?
@@ -7416,6 +7569,62 @@ mod aligned_reservation_controls{
 #[cfg(test)]
 mod native_mip_controls{
     use super::*;
+    #[test]
+    fn rectangular_coverage_union(){
+        let mut c=RectCoverage::default();
+        c.insert(CopyRect{x:0,y:0,w:4,h:3}).unwrap();
+        c.insert(CopyRect{x:4,y:0,w:4,h:2}).unwrap();
+        assert!(!c.covers(CopyRect::full(8,3)));
+        c.insert(CopyRect{x:4,y:2,w:4,h:1}).unwrap();
+        assert!(c.covers(CopyRect::full(8,3)));
+        assert!(!c.covers(CopyRect::full(9,3)));
+        assert!(CopyRect::unpack(0x0003_0004_0002_0001).fits(5,5));
+        assert!(!CopyRect::unpack(0x0003_0004_0002_0001).fits(4,5));
+    }
+    #[test]
+    #[ignore="requires Vulkan transfer-capable device"]
+    fn native_rectangular_copies_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let desc=crate::xg::TypedLayout{width:8,height:8,layers:2,mips:2,format:28,layout:0,flags:0x00300000,alignment:0};
+            let a=s.native_mip_create(desc,None)?;let b=s.native_mip_create(desc,None)?;
+            let staging=s.create(4096)?;let readback=s.create(4096)?;
+            let rect=|x:u64,y:u64,w:u64,h:u64|x|(y<<16)|(w<<32)|(h<<48);
+            let pitch=(2u64<<32)|256; // layer 1, mip 0
+            s.write(staging,0,&vec![0x31;2048])?;
+            s.write(readback,0,&vec![0xa7;4096])?;
+            let upload=[17,a,staging,0,pitch,rect(0,0,4,8)];
+            let gap=[16,a,readback,0,pitch,rect(0,0,8,8)];
+            assert!(s.image_batch(&[upload,gap]).is_err());
+            assert!(s.images[&a].defined_regions.is_empty());
+            s.image_batch(&[upload])?;
+            assert!(s.image_batch(&[gap]).is_err());
+            assert!(s.image_batch(&[[13,a,readback,0,256,2]]).is_err());
+            s.image_batch(&[[16,a,readback,0,pitch,rect(0,0,4,8)]])?;
+            for row in s.read(readback,0,2048)?.chunks_exact(256){
+                assert_eq!(&row[..16],&[0x31;16]);assert!(row[16..].iter().all(|v|*v==0xa7));
+            }
+            s.write(staging,0,&vec![0x72;2048])?;
+            s.image_batch(&[[17,a,staging,0,pitch,rect(4,0,4,8)]])?;
+            assert!(s.images[&a].defined_lines.contains_key(&2));
+            assert!(s.images[&a].defined_regions.is_empty());
+            // Copy source halves in reverse order into the selected mip/layer.
+            let indices=(2u64<<32)|2;
+            let extent=(8u64<<32)|4;
+            s.ordered_batch(&[[21,18,b,a,indices,rect(4,0,0,0),extent],
+                [21,18,b,a,indices,rect(0,0,4,0),extent]])?;
+            s.image_batch(&[[13,b,readback,0,256,2]])?;
+            for row in s.read(readback,0,2048)?.chunks_exact(256){
+                assert_eq!(&row[..16],&[0x72;16]);assert_eq!(&row[16..32],&[0x31;16]);
+                assert!(row[32..].iter().all(|v|*v==0xa7));
+            }
+            assert!(s.image_batch(&[[16,b,readback,0,256,rect(0,0,1,1)]]).is_err());
+            assert!(s.image_batch(&[[18,b,a,indices,rect(7,0,0,0),extent]]).is_err());
+            s.image_destroy(a)?;s.image_destroy(b)?;s.destroy(staging)?;s.destroy(readback)?;
+            s.audit_memory_accounting()
+        }).unwrap();ctx.close().unwrap();
+        println!("V07 RECTANGULAR_COPIES PASS partial=1 promotion=1 ordered=1 mip_layer=1 padding=1 rollback=1");
+    }
     #[test]
     #[ignore="requires Vulkan and validation layer"]
     fn native_mip_placement_vulkan(){
