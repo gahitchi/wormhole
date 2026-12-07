@@ -1269,6 +1269,17 @@ impl Store {
         range.read_tiles(img.geometry)?;
         Ok(Some((resource.id,range)))
     }
+    pub(super) fn sparse_graphics_range(&self,id:u64,first:u64,count:u64)->Result<SparseViewRange>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        if img.geometry.layers!=1{return Err(Error::Invalid);}
+        let range=SparseViewRange{first_mip:u32::try_from(first).map_err(|_|Error::Invalid)?,
+            mips:u32::try_from(count).map_err(|_|Error::Invalid)?,first_layer:0,layers:1,arrayed:false};
+        range.read_tiles(img.geometry)?;Ok(range)
+    }
+    pub(super) fn sparse_graphics_view(&self,id:u64,range:SparseViewRange)->Result<vk::ImageView>{
+        if !self.sparse_descriptor_protected(id,range)?{return Err(Error::Invalid);}
+        self.sparse_images.get(&id).ok_or(Error::Invalid)?.sampled_views.get(&range).copied().ok_or(Error::Backend)
+    }
     pub(super) fn sparse_sample_source(&self,id:u64)->Option<(vk::Image,vk::Format)>{
         self.sparse_images.get(&id).map(|img|(img.handle,img.format))
     }
