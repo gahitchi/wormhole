@@ -2031,13 +2031,13 @@ impl Store{
     // recording object. Prove the exact split package and argument ABI
     // before allowing the guest to retain it for the existing draw path.
     pub(crate) fn prove_split_graphics_route(&mut self,data:&[u8])->Result<()>{
-        if !self.graphics||!self.bda{return Err(Error::Invalid);}
+        if !self.graphics||!self.bda{eprintln!("V07 SPLIT_ROUTE_FEATURE_REJECT graphics={} bda={}",self.graphics,self.bda);return Err(Error::Invalid);}
         let original=crate::programs::request(data).map_err(|_|Error::Invalid)?;
         if self.raw_graphics_library.is_none(){
             if let Some(dir)=std::env::var_os("WORMHOLE_NATIVE_RAW_GRAPHICS_LIBRARY"){
                 let dir=std::path::Path::new(&dir);
-                if !dir.is_absolute()||!dir.is_dir(){return Err(Error::Invalid);}
-                self.raw_graphics_library=Some(crate::programs::Library::load(dir).map_err(|_|Error::Invalid)?);
+                if !dir.is_absolute()||!dir.is_dir(){eprintln!("V07 SPLIT_ROUTE_LIBRARY_REJECT reason=path");return Err(Error::Invalid);}
+                self.raw_graphics_library=Some(crate::programs::Library::load(dir).map_err(|why|{eprintln!("V07 SPLIT_ROUTE_LIBRARY_REJECT {why}");Error::Invalid})?);
             }
         }
         let identity=crate::programs::graphics_pair_identity(original);
@@ -2046,13 +2046,13 @@ impl Store{
         let package=match cached{
             Some(p)=>p,
             None=>crate::programs::compile_runtime_split_graphics(original)
-                .map_err(|why|{eprintln!("V07 SPLIT_ROUTE_COMPILER_REJECT {why}");Error::Invalid})?.ok_or(Error::Invalid)?,
+                .map_err(|why|{eprintln!("V07 SPLIT_ROUTE_COMPILER_REJECT {why}");Error::Invalid})?.ok_or_else(||{eprintln!("V07 SPLIT_ROUTE_COMPILER_REJECT reason=not_configured");Error::Invalid})?,
         };
         let mut split=false;
         for (words,model) in [(&package.vs,0),(&package.ps,4)]{
             split|=crate::shader_reflection::reflect_graphics(words,model).map_err(|_|Error::Invalid)?.push_constants;
         }
-        if !split{return Err(Error::Invalid);}
+        if !split{eprintln!("V07 SPLIT_ROUTE_MODULE_REJECT reason=ordinary_abi");return Err(Error::Invalid);}
         let prepared=package.prepare_graphics_arguments_from_raw_metadata(original).map_err(|why|{
             eprintln!("V07 SPLIT_ROUTE_ARGUMENT_REJECT {why}");Error::Invalid
         })?;
