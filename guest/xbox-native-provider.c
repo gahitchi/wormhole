@@ -18,6 +18,7 @@
 #include "native-resource-policy.h"
 #include "native-copy-footprint.h"
 #include "native-sampler-filter.h"
+#include "native-feature-query.h"
 #include "native-input-wire.h"
 #include "graphics-record-wire.h"
 #include "graphics-pair-pool.h"
@@ -1235,6 +1236,25 @@ static D3D12_RESOURCE_ALLOCATION_INFO * WINAPI retail_allocation_trace(D3D12_RES
 
 /* Reviewed DEVICE slot 38 uses ordinary pointer output arguments. Keep
  * copy metadata independent from optimal tiled allocation requirements. */
+static HRESULT WINAPI native_feature_query(Device *d,UINT feature,void *data,UINT size){
+    struct wh_feature_request req;
+    const int action=wh_feature_prepare(feature,data,size,&req);
+    if(action==WH_FEATURE_UNSUPPORTED)return E_NOTIMPL;
+    if(action==WH_FEATURE_INVALID)return E_INVALIDARG;
+    if(action==WH_FEATURE_LOCAL)return S_OK;
+    uint8_t input[8],result[12];
+    wh_put32(input,req.format);wh_put32(input+4,req.samples);
+    HRESULT hr=status(wh_rpc_call(&d->rpc,126,input,sizeof(input),result,sizeof(result)));
+    if(FAILED(hr))return hr;
+    uint32_t output[2];
+    if(feature==3){
+        output[0]=wh_get32(result);output[1]=wh_get32(result+4);
+        // Without descriptor heaps, shader-visible access is not exposed.
+        if(!d->descriptor_heaps)output[0]&=~(0x100u|0x200u);
+    }else output[0]=wh_get32(result+8);
+    memcpy((uint8_t*)data+req.output_offset,output,req.output_bytes);
+    return S_OK;
+}
 static void WINAPI native_copyable_footprints(Device *d,const D3D12_RESOURCE_DESC *desc,
     UINT first,UINT count,UINT64 base,D3D12_PLACED_SUBRESOURCE_FOOTPRINT *layouts,
     UINT *rows,UINT64 *row_bytes,UINT64 *total){
@@ -6712,7 +6732,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     common(dev_vt,160,0);common(res_vt,32,1);common(alloc_vt,16,1);common(list_vt,149,1);common(queue_vt,64,1);common(fence_vt,16,1);common(heap_vt,16,1);common(root_vt,8,1);common(pipeline_vt,14,1);common(memory_heap_vt,11,1);
     SLOT(dev_vt,8,create_queue);SLOT(dev_vt,9,create_allocator);SLOT(dev_vt,27,create_resource);SLOT(dev_vt,36,create_fence);SLOT(dev_vt,73,create_list);SLOT(dev_vt,14,create_heap);SLOT(dev_vt,15,increment_size);SLOT(dev_vt,17,create_cbv);SLOT(dev_vt,18,create_srv);SLOT(dev_vt,19,create_uav);SLOT(dev_vt,20,create_rtv);SLOT(dev_vt,22,create_sampler);SLOT(dev_vt,23,copy_descriptors);SLOT(dev_vt,24,copy_descriptors_simple);SLOT(dev_vt,16,create_root);SLOT(dev_vt,60,create_graphics_pipeline);SLOT(dev_vt,62,create_compute_pipeline);SLOT(dev_vt,67,deserialize_compute);SLOT(dev_vt,25,allocation_info);SLOT(dev_vt,28,create_memory_heap);SLOT(dev_vt,29,create_placed);SLOT(dev_vt,30,create_reserved);SLOT(dev_vt,34,make_resident);SLOT(dev_vt,35,evict);SLOT(dev_vt,42,resource_tiling);SLOT(dev_vt,44,create_virtual);SLOT(dev_vt,74,register_pages);SLOT(dev_vt,75,unregister_pages);SLOT(memory_heap_vt,8,memory_heap_desc);
     SLOT(heap_vt,8,heap_desc);SLOT(heap_vt,9,cpu_handle);SLOT(heap_vt,10,gpu_handle);
-    SLOT(dev_vt,26,custom_heap_properties);SLOT(dev_vt,38,native_copyable_footprints);
+    SLOT(dev_vt,13,native_feature_query);SLOT(dev_vt,26,custom_heap_properties);SLOT(dev_vt,38,native_copyable_footprints);
     SLOT(res_vt,8,map);SLOT(res_vt,9,unmap);SLOT(res_vt,10,resource_desc);SLOT(res_vt,11,gpu_address);SLOT(res_vt,14,heap_props);
     SLOT(alloc_vt,8,reset_allocator);SLOT(alloc_vt,9,register_allocator_callback);SLOT(list_vt,8,list_type);SLOT(list_vt,9,close_list);SLOT(list_vt,10,reset_list);SLOT(list_vt,15,copy_buffer);SLOT(list_vt,16,copy_texture);SLOT(list_vt,17,copy_resource);SLOT(list_vt,19,resolve_subresource);SLOT(list_vt,26,transition);SLOT(list_vt,52,clear_rtv);SLOT(list_vt,12,draw);SLOT(list_vt,14,dispatch_compute);SLOT(list_vt,32,bind_descriptor_heaps);SLOT(list_vt,35,bind_compute_table);SLOT(list_vt,36,bind_graphics_table);SLOT(list_vt,33,bind_compute_root);SLOT(list_vt,37,compute_constant);SLOT(list_vt,39,compute_constants);SLOT(list_vt,41,bind_cbv);SLOT(list_vt,43,bind_srv);SLOT(list_vt,45,bind_uav);SLOT(list_vt,20,topology);SLOT(list_vt,21,viewport);SLOT(list_vt,22,scissors);SLOT(list_vt,25,bind_pipeline);SLOT(list_vt,34,bind_root);SLOT(list_vt,38,graphics_constant);SLOT(list_vt,40,constants);SLOT(list_vt,50,targets);
     SLOT(queue_vt,8,update_tiles);SLOT(queue_vt,10,execute);SLOT(queue_vt,14,queue_signal);SLOT(queue_vt,15,queue_wait);SLOT(queue_vt,16,queue_timestamp_frequency);SLOT(queue_vt,17,queue_clock_calibration);SLOT(queue_vt,30,present_x);
@@ -6741,6 +6761,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     memcpy(retail_device_vt,dev_vt,7*sizeof(Slot));
     SLOT(retail_device_vt,8,retail_create_queue);
     SLOT(retail_device_vt,9,create_allocator);
+    SLOT(retail_device_vt,13,native_feature_query);
     SLOT(retail_device_vt,14,retail_create_descriptor_heap);
     SLOT(retail_device_vt,15,retail_descriptor_increment);
     SLOT(retail_device_vt,48,retail_compute_queue);

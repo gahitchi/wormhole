@@ -1100,6 +1100,9 @@ pub fn sparse_image_control_heap_destroy(id:u64,heap:u64)->i32{
 pub fn sparse_image_control_explicit_maps(id:u64,data:&[u8],out:&mut u64)->i32{
     status(||{sparse_image_control_enabled()?;*out=buffer_call(id,|s|s.sparse_wire_explicit_maps(data))?;Ok(())})
 }
+pub fn retail_feature_format(id:u64,format:u32,samples:u32,out:&mut [u32;3])->i32{
+    status(||{*out=metadata_call(id,|s|s.retail_feature_format(format,samples))?;Ok(())})
+}
 pub fn sparse_image_control_explicit_regions(id:u64,data:&[u8],out:&mut u64)->i32{
     status(||{sparse_image_control_enabled()?;*out=buffer_call(id,|s|s.sparse_wire_explicit_regions(data))?;Ok(())})
 }

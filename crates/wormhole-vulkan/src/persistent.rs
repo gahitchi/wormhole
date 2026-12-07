@@ -3142,6 +3142,37 @@ impl Store{
     fn color_format(&self,dxgi:u32)->Result<(vk::Format,u64)>{
         supported_color_format(self.color_mask,dxgi)
     }
+    // Conservative format capability projection. Native image usage and
+    // hardware checks must both succeed; never copy desktop support bits
+    // wholesale into the guest ABI. No allocation or command submission.
+    pub(crate) fn retail_feature_format(&self,dxgi:u32,samples:u32)->Result<[u32;3]>{
+        if dxgi>191||!matches!(samples,1|2|4|8){return Err(Error::Invalid);}
+        let mut support=0u32;
+        let mut quality=0u32;
+        let admitted=|flags:u32,count:u32|self.image_spec_dim(4,4,1,Plane,dxgi,Some(flags),true,count).is_ok();
+        if let Some(f)=crate::retail_format::info(dxgi).filter(|f|f.general){
+            if admitted(0,1){
+                support|=0x20; // TEXTURE2D
+                let props=unsafe{self.instance.get_physical_device_format_properties(self.physical,f.typed.vk)}.optimal_tiling_features;
+                if let Some(class)=crate::retail_format::graphics_sampled_class(f.typed.vk){
+                    support|=0x100; // SHADER_LOAD
+                    if class==1&&props.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR){support|=0x200;}
+                }
+                if crate::retail_format::xg_format(dxgi).is_some()&&
+                    self.image_spec_dim(4,4,1,MipPlane{mips:2},dxgi,Some(0),true,1).is_ok(){support|=0x1000;}
+            }
+            if admitted(1,1){support|=0x20|0x4000;}
+            if samples==1&&support!=0{quality=1;}
+            if samples>1&&matches!(dxgi,10|24|26|28|29|61|87|91)&&admitted(1,samples){quality=1;}
+        }
+        // Depth-format admission is separate from typed color formats;
+        // typeless aliases are metadata only, not a advertised DSV format.
+        if matches!(dxgi,20|40|45|55)&&admitted(10,1){
+            support|=0x20|0x10000;
+            if admitted(10,samples){quality=1;}
+        }
+        Ok([support,0,quality])
+    }
     fn image_format(&self,dxgi:u32,required:vk::FormatFeatureFlags)->Result<(vk::Format,u64)>{
         if dxgi==65&&!self.maintenance5{return Err(Error::Invalid);}
         let f=crate::retail_format::info(dxgi).ok_or(Error::Invalid)?.typed;

@@ -24,3 +24,15 @@ D3DX12GetCopyableFootprints helper describe the metadata contract, not the
 Xbox GPU resource layout. No reference implementation source is imported.
 The portable test exercises dimensions, mip/array ordering, compressed blocks,
 overflow, invalid ranges, and the complete 512-case filter encoding matrix.
+
+## Device feature queries (slot 13)
+
+Reviewed Scarlett feature record sizes are handled without overwriting caller
+extensions. Standard format support and MSAA quality query the actual native
+Vulkan image-admission contract through opcode 126. Unsupported dense formats
+return zero support; no UAV/atomic/conformance tiers are inferred from the
+physical adapter alone. Plane-count, root signature 1.0, Options5 and Options7
+are local bounded record operations. Global Options and GPU VA capability
+records remain explicitly unsupported rather than claim incomplete tier or
+address-width semantics. Packed depth/stencil plane count does not imply copy
+support. A portable ABI test and software Vulkan RPC test are in CI.

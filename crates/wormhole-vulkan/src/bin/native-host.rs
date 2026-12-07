@@ -347,6 +347,11 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             result(code,out.to_le_bytes().to_vec())
         },
         124 if b.is_empty()=>result(p::drain_for_page_mapping(id),vec![]),
+        126 if b.len()==8=>{
+            let mut out=[0u32;3];
+            let code=p::retail_feature_format(id,u32_at(b,0),u32_at(b,4),&mut out);
+            result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
         125 if std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL").as_deref()==Ok("1")=>{
             if b.len()<8||u32_at(b,0)!=1{return Err(INVALID);}
             let command=u32_at(b,4);let b=&b[8..];
