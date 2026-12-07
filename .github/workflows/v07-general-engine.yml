@@ -58,6 +58,7 @@ on:
       - v07/retail-sparse-image-copies
       - v07/retail-mixed-texture-copies
       - v07/retail-split-route-recovery
+      - v07/retail-launch-input-recovery
   workflow_dispatch:
 permissions:
   contents: read
