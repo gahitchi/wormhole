@@ -258,26 +258,41 @@ impl Store {
     // Split into standard tiles or one opaque-tail mip; preflight every
     // resident tile and the entire buffer span before any transfer.
     pub(crate) fn sparse_guest_copy(&mut self,id:u64,buffer:u64,offset:u64,pitch:u32,sub:u32,upload:bool)->Result<()>{
-        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
-        let g=img.geometry;
-        if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?||pitch==0||pitch%256!=0||offset%512!=0{
+        let g=self.sparse_images.get(&id).ok_or(Error::Invalid)?.geometry;
+        if offset%512!=0||sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?{return Err(Error::Invalid);}
+        let mip=sub%g.mips;
+        self.sparse_guest_region(id,buffer,offset,pitch,sub,upload,[0,0,(g.width>>mip).max(1),(g.height>>mip).max(1)])
+    }
+    // Offset addresses the first copied block of a pitched linear region,
+    // not necessarily the start of the entire D3D footprint.
+    pub(crate) fn sparse_guest_region(&mut self,id:u64,buffer:u64,offset:u64,pitch:u32,sub:u32,upload:bool,rect:[u32;4])->Result<()>{
+        let g=self.sparse_images.get(&id).ok_or(Error::Invalid)?.geometry;
+        if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?||pitch==0||pitch%256!=0||offset%u64::from(g.element.max(4))!=0{
             return Err(Error::Invalid);
         }
         let mip=sub%g.mips;let layer=sub/g.mips;
         let width=(g.width>>mip).max(1);let height=(g.height>>mip).max(1);
-        let row=u64::from(width.div_ceil(g.block))*u64::from(g.element);
-        let span=u64::from(height.div_ceil(g.block)-1)*u64::from(pitch)+row;
+        let [x,y,w,h]=rect;
+        let right=x.checked_add(w).filter(|&n|n<=width).ok_or(Error::Invalid)?;
+        let bottom=y.checked_add(h).filter(|&n|n<=height).ok_or(Error::Invalid)?;
+        if w==0||h==0||x%g.block!=0||y%g.block!=0||
+           (right!=width&&w%g.block!=0)||(bottom!=height&&h%g.block!=0){return Err(Error::Invalid);}
+        let row=u64::from(w.div_ceil(g.block))*u64::from(g.element);
+        let span=u64::from(h.div_ceil(g.block)-1)*u64::from(pitch)+row;
         if row>u64::from(pitch){return Err(Error::Invalid);}
         self.range(buffer,offset,span)?;
-        let (nx,ny)=if mip>=g.tail{(1,1)}else{(width.div_ceil(g.gran.width),height.div_ceil(g.gran.height))};
-        if u64::from(nx)*u64::from(ny)>4096{return Err(Error::Limit);}
+        let (sx,sy,ex,ey)=if mip>=g.tail{(0,0,1,1)}else{
+            (x/g.gran.width,y/g.gran.height,right.div_ceil(g.gran.width),bottom.div_ceil(g.gran.height))
+        };
+        if u64::from(ex-sx)*u64::from(ey-sy)>4096{return Err(Error::Limit);}
         let mut ops=Vec::new();
-        for y in 0..ny{for x in 0..nx{
-            let at=offset.checked_add(u64::from(y)*u64::from(g.gran.height/g.block)*u64::from(pitch))
-                .and_then(|n|n.checked_add(u64::from(x)*u64::from(g.gran.width/g.block)*u64::from(g.element))).ok_or(Error::Invalid)?;
-            ops.push(SparseTransfer{image:id,tile:Tile{mip,layer,x,y},staging:buffer,offset:at,upload});
+        for ty in sy..ey{for tx in sx..ex{
+            let px=x.max(tx*g.gran.width);let py=y.max(ty*g.gran.height);
+            let at=offset.checked_add(u64::from((py-y)/g.block)*u64::from(pitch))
+                .and_then(|n|n.checked_add(u64::from((px-x)/g.block)*u64::from(g.element))).ok_or(Error::Invalid)?;
+            ops.push(SparseTransfer{image:id,tile:Tile{mip,layer,x:tx,y:ty},staging:buffer,offset:at,upload});
         }}
-        let ticket=self.sparse_transfer_batch_pitched(&ops,false,Some(pitch))?;
+        let ticket=self.sparse_transfer_batch_pitched(&ops,false,Some(pitch),Some(rect))?;
         self.wait_ticket(ticket).map_err(|_|Error::Backend)?;
         println!("V07 RESERVED_TEXTURE_COPY sub={sub} upload={upload} tiles={}",ops.len());
         Ok(())
@@ -1395,9 +1410,9 @@ impl Store {
         self.sparse_transfer_batch_impl(items,false)
     }
     fn sparse_transfer_batch_impl(&mut self,items:&[SparseTransfer],restore:bool)->Result<u64>{
-        self.sparse_transfer_batch_pitched(items,restore,None)
+        self.sparse_transfer_batch_pitched(items,restore,None,None)
     }
-    fn sparse_transfer_batch_pitched(&mut self,items:&[SparseTransfer],restore:bool,pitch:Option<u32>)->Result<u64>{
+    fn sparse_transfer_batch_pitched(&mut self,items:&[SparseTransfer],restore:bool,pitch:Option<u32>,rect:Option<[u32;4]>)->Result<u64>{
         use crate::hazards::Access;
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
         let mut native=Vec::new();native.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
@@ -1426,7 +1441,17 @@ impl Store {
                 (offset,extent,bytes,page.initialized,
                     Access::new(page.memory.as_raw(),page.offset,img.block_bytes,upload).ok_or(Error::Backend)?)
             };
-            if !upload&&!defined&&!initialized.contains(&(id,k)){return Err(Error::Invalid);}
+            let (offset,extent,complete)=if let Some([x,y,w,h])=rect{
+                let left=x.max(offset.x as u32);let top=y.max(offset.y as u32);
+                let right=(x+w).min(offset.x as u32+extent.width);
+                let bottom=(y+h).min(offset.y as u32+extent.height);
+                if left>=right||top>=bottom{return Err(Error::Invalid);}
+                let full=left==offset.x as u32&&top==offset.y as u32&&right-left==extent.width&&bottom-top==extent.height;
+                (vk::Offset3D{x:left as i32,y:top as i32,z:0},vk::Extent3D{width:right-left,height:bottom-top,depth:1},full)
+            }else{(offset,extent,true)};
+            // Partial writes cannot establish whole-tile initialization.
+            // Admit them only when untouched texels already have provenance.
+            if (!upload||!complete)&&!defined&&!initialized.contains(&(id,k)){return Err(Error::Invalid);}
             if at%u64::from(img.geometry.element.max(4))!=0{return Err(Error::Invalid);}
             let (span,row_length)=if let Some(pitch)=pitch{
                 let row=u64::from(extent.width.div_ceil(img.geometry.block))*u64::from(img.geometry.element);
