@@ -104,6 +104,7 @@ typedef struct { volatile LONG refs; Device *device; uint64_t variant; WhInputDr
 } InputSnapshot;
 #define WH_INPUT_IMAGE_OP UINT64_C(4096)
 #define WH_DEPTH_CLEAR_OP UINT64_C(4097)
+#define WH_SPARSE_TEXTURE_COPY_OP UINT64_C(4098)
 typedef struct { Resource *image,*buffer; Pipeline *pipeline; uint64_t words[6]; D3D12_RESOURCE_STATES before,after; GraphicsArgs graphics; InputSnapshot *input; } ImageOp;
 typedef struct { Resource *src,*dst; uint64_t so,doff,n; } Copy;
 typedef struct { NativeQueryHeap *heap; Resource *dst; uint64_t offset; UINT first,count; int direct_address; } TimestampOp;
@@ -3086,6 +3087,24 @@ static int buffer_view_range(Resource *r,uint64_t first,UINT count,UINT stride,i
 static HRESULT retail_native_image_record(Device *d,Resource *r,UINT access,DXGI_FORMAT format,UINT mapping,UINT kind,UINT base,UINT count,UINT mip,UINT levels,uint32_t record[8]);
 static void WINAPI create_srv(Device *d,Resource *r,const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,D3D12_CPU_DESCRIPTOR_HANDLE handle){
     Descriptor *slot=descriptor_span(d,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,handle.ptr,1);
+    if(slot&&child(r?&r->obj:NULL,d,RES)&&r->sparse_texture){
+        UINT kind=9,base=0,count=1,mip=0,levels=r->desc.MipLevels;
+        DXGI_FORMAT format=r->desc.Format;UINT mapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if(!desc){if(r->desc.DepthOrArraySize>1){kind=13;count=r->desc.DepthOrArraySize;}}
+        else{
+            format=desc->Format;mapping=desc->Shader4ComponentMapping;
+            if(desc->ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2D&&!desc->Texture2D.PlaneSlice&&desc->Texture2D.ResourceMinLODClamp==0){
+                mip=desc->Texture2D.MostDetailedMip;levels=desc->Texture2D.MipLevels;
+            }else if(desc->ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2DARRAY&&!desc->Texture2DArray.PlaneSlice&&desc->Texture2DArray.ResourceMinLODClamp==0){
+                kind=13;base=desc->Texture2DArray.FirstArraySlice;count=desc->Texture2DArray.ArraySize;
+                mip=desc->Texture2DArray.MostDetailedMip;levels=desc->Texture2DArray.MipLevels;
+            }else fatal("unsupported reserved texture SRV");
+        }
+        if(levels==UINT32_MAX&&mip<r->desc.MipLevels)levels=r->desc.MipLevels-mip;
+        Descriptor v={.resource=r,.kind=VIEW_NATIVE_SRV};
+        if(FAILED(retail_native_image_record(d,r,1,format,mapping,kind,base,count,mip,levels,v.data.native_key)))fatal("reserved texture SRV failed");
+        store_descriptor(slot,v);return;
+    }
     if(slot&&child(r?&r->obj:NULL,d,RES)&&texture_float_plane(&r->desc)&&getenv("WORMHOLE_NATIVE_RETAIL_COMPUTE")&&
        desc&&desc->ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2D&&desc->Format==r->desc.Format&&
        desc->Shader4ComponentMapping==D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING&&!desc->Texture2D.MostDetailedMip&&
@@ -4440,6 +4459,11 @@ static void WINAPI transition(List *l,UINT count,const D3D12_RESOURCE_BARRIER *b
         if(b->Type!=D3D12_RESOURCE_BARRIER_TYPE_TRANSITION||b->Flags!=D3D12_RESOURCE_BARRIER_FLAG_NONE){l->error=E_NOTIMPL;return;}
         Resource *r=(Resource *)b->Transition.pResource;
         D3D12_RESOURCE_STATES before=b->Transition.StateBefore,after=b->Transition.StateAfter;
+        if(child(r?&r->obj:NULL,l->obj.parent,RES)&&r->sparse_texture){
+            if(b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES||before==after||
+               !sparse_texture_state(before)||!sparse_texture_state(after)){l->error=E_NOTIMPL;return;}
+            uint64_t words[6]={0};if(!image_record(l,r,NULL,words,before,after))return;continue;
+        }
         if(input_enabled(l->obj.parent)&&child(r?&r->obj:NULL,l->obj.parent,RES)&&native_depth_owned(r)){
             if(l->allocator->type!=D3D12_COMMAND_LIST_TYPE_DIRECT||b->Transition.Subresource!=D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES||
                before==after||!retail_attachment_state(&r->desc,before)||!retail_attachment_state(&r->desc,after)){l->error=E_NOTIMPL;return;}
@@ -4596,10 +4620,41 @@ static void copy_rect_2d(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,U
     D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
     image_record(l,im,buf,words,state,state);
 }
+static int sparse_copy_buffer(Resource *r,int upload){
+    return r&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
+        !r->mapped&&!r->reserved&&!r->placed&&!r->pageable&&!r->backing&&!r->retail_addressed&&
+        !r->xg_addressed&&!r->attachment_addressed&&resource_resident(r)&&
+        r->heap.Type==(upload?D3D12_HEAP_TYPE_UPLOAD:D3D12_HEAP_TYPE_READBACK);
+}
+static void copy_reserved_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,
+    const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *region){
+    const int upload=src->Type==D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    const D3D12_TEXTURE_COPY_LOCATION *linear=upload?src:dst,*sub=upload?dst:src;
+    Resource *im=(Resource*)sub->pResource,*buf=(Resource*)linear->pResource;
+    if(x||y||!im->sparse_texture||!sparse_copy_buffer(buf,upload)||
+       linear->Type!=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT||sub->Type!=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX||
+       sub->SubresourceIndex>=im->sparse_texture->layers*im->sparse_texture->mips){l->error=E_NOTIMPL;return;}
+    UINT mip=sub->SubresourceIndex%im->desc.MipLevels;
+    UINT w=wh_st_dim((UINT)im->desc.Width,mip),h=wh_st_dim(im->desc.Height,mip),block,element,tw,th;
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT *p=&linear->PlacedFootprint;
+    const D3D12_SUBRESOURCE_FOOTPRINT *f=&p->Footprint;
+    if(!wh_st_format(im->desc.Format,&block,&element,&tw,&th)||
+       f->Format!=im->desc.Format||f->Width!=w||f->Height!=h||f->Depth!=1||
+       p->Offset%512||!f->RowPitch||f->RowPitch%256||
+       (region&&(region->left||region->top||region->front||region->right!=w||region->bottom!=h||region->back!=1))){
+        l->error=E_INVALIDARG;return;
+    }
+    uint64_t row=(uint64_t)wh_st_ceil(w,block)*element;
+    if(row>f->RowPitch||!range(buf,p->Offset,(uint64_t)f->RowPitch*(wh_st_ceil(h,block)-1)+row)){l->error=E_INVALIDARG;return;}
+    uint64_t words[6]={WH_SPARSE_TEXTURE_COPY_OP,im->id,buf->id,p->Offset,f->RowPitch,((uint64_t)upload<<32)|sub->SubresourceIndex};
+    D3D12_RESOURCE_STATES state=upload?D3D12_RESOURCE_STATE_COPY_DEST:D3D12_RESOURCE_STATE_COPY_SOURCE;
+    image_record(l,im,buf,words,state,state);
+}
 static void WINAPI copy_texture(List *l,const D3D12_TEXTURE_COPY_LOCATION *dst,UINT x,UINT y,UINT z,const D3D12_TEXTURE_COPY_LOCATION *src,const D3D12_BOX *region){
     if(!src||!dst||z){l->error=E_NOTIMPL;return;}
     Resource *a=(Resource *)src->pResource,*b=(Resource *)dst->pResource;
     if(!child(a?&a->obj:NULL,l->obj.parent,RES)||!child(b?&b->obj:NULL,l->obj.parent,RES)||a==b){l->error=E_INVALIDARG;return;}
+    if(a->sparse_texture||b->sparse_texture){copy_reserved_texture(l,dst,x,y,src,region);return;}
     if(a->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D||b->desc.Dimension==D3D12_RESOURCE_DIMENSION_TEXTURE1D){if(y){l->error=E_INVALIDARG;return;}copy_line(l,dst,x,src,region);return;}
     if(x||y||region){copy_rect_2d(l,dst,x,y,src,region);return;}
     /* Keep previously qualified full XG copies, including different base
@@ -4653,7 +4708,7 @@ static void WINAPI copy_resource(List *l,Resource *dst,Resource *src){
         if(dst->desc.Width!=src->desc.Width){l->error=E_INVALIDARG;return;}
         copy_buffer(l,dst,0,src,0,src->desc.Width);return;
     }
-    if(!child(dst?&dst->obj:NULL,d,RES)||!child(src?&src->obj:NULL,d,RES)||dst==src||
+    if(!child(dst?&dst->obj:NULL,d,RES)||!child(src?&src->obj:NULL,d,RES)||dst==src||dst->sparse_texture||src->sparse_texture||
        (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE1D&&!subresource_plane(&dst->desc)&&
         (dst->desc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||(dst->desc.DepthOrArraySize<=1&&!retail_linear_desc(&dst->desc)&&!retail_linear_desc(&src->desc))||dst->desc.MipLevels!=1))||
        src->desc.Dimension!=dst->desc.Dimension||src->desc.DepthOrArraySize!=dst->desc.DepthOrArraySize||
@@ -4796,6 +4851,13 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
             Resource *src=op->buffer;if(!src)fatal("missing source image");size_t s=0;while(s<used&&resources[s]!=src)s++;
             if(s==used){if(used==256)fatal("too many image resources");resources[used]=src;states[used++]=src->state;}
             if(states[s]!=(op->words[0]==7?D3D12_RESOURCE_STATE_RESOLVE_SOURCE:D3D12_RESOURCE_STATE_COPY_SOURCE))fatal("source image state mismatch");
+        }
+        if(op->words[0]==WH_SPARSE_TEXTURE_COPY_OP){
+            int upload=(int)(op->words[5]>>32);
+            if(!op->image->sparse_texture||!sparse_copy_buffer(op->buffer,upload))fatal("reserved texture transfer ownership changed");
+            UINT state=recorded_state(op->buffer,resources,states,&used);
+            UINT required=upload?D3D12_RESOURCE_STATE_COPY_SOURCE:D3D12_RESOURCE_STATE_COPY_DEST;
+            if((state&required)!=required)fatal("reserved texture staging state mismatch");
         }
         if(op->words[0]==16||op->words[0]==17){
             Resource *buf=op->buffer;
@@ -5138,7 +5200,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
-    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0,input_count=0,indirect_count=0;
+    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0,input_count=0,indirect_count=0,sparse_copy_count=0;
     int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0,segment_image_unsupported=0;
     unsigned enhanced_count=0;
     size_t resolved_queries=0;unsigned wait_count=0;
@@ -5149,6 +5211,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
         for(unsigned j=0;j<l->image_count;j++){
             if(enhanced_metadata(&l->images[j]))enhanced_count++;
             if(l->images[j].input||l->images[j].words[0]==WH_DEPTH_CLEAR_OP)input_count++;
+            if(l->images[j].words[0]==WH_SPARSE_TEXTURE_COPY_OP)sparse_copy_count++;
         }
         if(l->wait64_resource){if(!wait64_live(l))fatal("invalid slot 74 lease");wait_count++;}
         if(l->ordered_count!=l->dispatch_count+l->count+l->image_count+l->barrier_count+l->timestamp_count||total_dispatch>64||total_copy>4096)fatal("invalid ordered submission size");
@@ -5249,7 +5312,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     }
     if(input_count&&(external||!async_native_only))fatal("external image or compute operand mixed with input draw unsupported");
     if(external){
-        if(total_dispatch||total_copy||total_timestamps||enhanced_count)fatal("external texture/root mixed submission unsupported");
+        if(total_dispatch||total_copy||total_timestamps||enhanced_count||sparse_copy_count)fatal("external texture/root mixed submission unsupported");
         if(queue->ticket){uint8_t ticket[8];wh_put64(ticket,queue->ticket);if(wh_rpc_call(&d->rpc,33,ticket,8,NULL,0))fatal("external texture queue wait failed");}
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             unsigned index=lists[i]->ordered[j];
@@ -5303,8 +5366,8 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
     if(wh_async_ordered_allowed(d->async_ordered,async_work,async_native_only,async_images_ok,
         inline_count!=0,total_barriers!=0,total_timestamps!=0,enhanced_count!=0))asynchronous=1;
-    if(input_count||indirect_count)asynchronous=0;
-    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows||input_count){
+    if(input_count||indirect_count||sparse_copy_count)asynchronous=0;
+    if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows||input_count||sparse_copy_count){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps+multi_rows;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
         // Call-local storage: no queue-shared scratch or new lock ordering.
@@ -5317,6 +5380,17 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
         size_t n=0;unsigned previous=0,groups=0;
         for(UINT i=0;i<count;i++)for(unsigned j=0;j<lists[i]->ordered_count;j++){
             List *l=lists[i];unsigned op=l->ordered[j];
+            if(op>=128&&op<192&&l->images[op-128].words[0]==WH_SPARSE_TEXTURE_COPY_OP){
+                if(n&&wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0))fatal("pre-sparse texture segment failed");
+                n=0;memset(packet,0,bytes);previous=0;groups++;
+                ImageOp *copy=&l->images[op-128];uint8_t wire[44]={0};
+                wh_put32(wire,1);wh_put32(wire+4,10);wh_put64(wire+8,copy->image->id);
+                wh_put64(wire+16,copy->buffer->id);wh_put64(wire+24,copy->words[3]);
+                wh_put32(wire+32,(UINT)copy->words[4]);wh_put32(wire+36,(UINT)copy->words[5]);
+                wh_put32(wire+40,(UINT)(copy->words[5]>>32));
+                if(wh_rpc_call(&d->rpc,129,wire,sizeof(wire),NULL,0))fatal("native reserved texture transfer failed");
+                continue;
+            }
             if(op>=128&&op<192&&(l->images[op-128].input||l->images[op-128].words[0]==WH_DEPTH_CLEAR_OP)){
                 /* The normalized input RPC checks the actual index bytes
                  * after preceding GPU operations have completed. Flush at
@@ -5445,7 +5519,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
         for(size_t k=0;k<used;k++)resources[k]->state=states[k];
         if(queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE)printf("V06 MIXED COMPUTE dispatches=%llu copies=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,groups);
         if(queue->type==D3D12_COMMAND_LIST_TYPE_DIRECT)printf("V06 MIXED DIRECT dispatches=%llu copies=%llu image_ops=%llu groups=%u\n",(unsigned long long)total_dispatch,(unsigned long long)total_copy,(unsigned long long)total_image,groups);
-        if(n||input_count){
+        if(n||input_count||sparse_copy_count||indirect_count){
             queue->ticket=asynchronous?wh_get64(reply):0;
             if(input_count)printf("P1 GUEST_INPUT_DRAW_COMPLETED count=%llu segmented=1\n",(unsigned long long)input_count);
             if(asynchronous)printf("CORE GUEST_ORDERED_ASYNC ticket=%llu rows=%llu\n",(unsigned long long)queue->ticket,(unsigned long long)n);
