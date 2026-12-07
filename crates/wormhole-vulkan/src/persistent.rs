@@ -447,11 +447,11 @@ impl RectCoverage{
         self.0.push(q);Ok(())
     }
 }
-fn decode_indirect_dispatch(batch:u64,data:&[u8],stride:u32,limit:[u32;3])->Result<Vec<[u64;7]>>{
-    if !(12..=4096).contains(&stride)||stride%4!=0||data.is_empty()||
-       data.len()%stride as usize!=0||data.len()/stride as usize>64{return Err(Error::Invalid);}
-    let mut rows=Vec::new();rows.try_reserve_exact(data.len()/stride as usize).map_err(|_|Error::Limit)?;
-    for record in data.chunks_exact(stride as usize){
+fn decode_indirect_dispatch(batch:u64,data:&[u8],count:u32,stride:u32,limit:[u32;3])->Result<Vec<[u64;7]>>{
+    if data.len()!=indirect_draw_extent(count,stride,12)? as usize{return Err(Error::Invalid);}
+    let mut rows=Vec::new();rows.try_reserve_exact(count as usize).map_err(|_|Error::Limit)?;
+    for i in 0..count as usize{
+        let record=&data[i*stride as usize..i*stride as usize+12];
         let groups=std::array::from_fn::<u32,3,_>(|i|u32::from_le_bytes(record[4*i..4*i+4].try_into().unwrap()));
         if groups.iter().zip(limit).any(|(&n,max)|n>max){return Err(Error::Invalid);}
         if groups.contains(&0){continue;}
@@ -5589,7 +5589,7 @@ impl Store{
         if max_count==0||max_count>64||!(12..=4096).contains(&stride)||stride%4!=0||
            offset%4!=0||count_offset%4!=0||(count==0&&count_offset!=0){return Err(Error::Invalid);}
         let limit=self.image_batches.get(&batch).ok_or(Error::Invalid)?.group_limit;
-        let bytes=max_count.checked_mul(stride).ok_or(Error::Invalid)?;
+        let bytes=indirect_draw_extent(max_count,stride,12)?;
         self.prepare_managed([args,count])?;
         self.transfer_range(args,offset,u64::from(bytes))?;
         if count!=0{self.transfer_range(count,count_offset,4)?;}
@@ -5610,8 +5610,8 @@ impl Store{
             println!("V07 INDIRECT_COMPUTE_COMPLETED requested={max_count} count=0 executed=0");
             return Ok(());
         }
-        let data=self.indirect_bytes(args,offset,actual.checked_mul(stride).ok_or(Error::Invalid)?)?;
-        let rows=decode_indirect_dispatch(batch,&data,stride,limit)?;
+        let data=self.indirect_bytes(args,offset,indirect_draw_extent(actual,stride,12)?)?;
+        let rows=decode_indirect_dispatch(batch,&data,actual,stride,limit)?;
         // Validate every record before issuing any dispatch. Zero-sized
         // groups are specified no-ops, not invented one-group commands.
         if !rows.is_empty(){self.ordered_batch(&rows)?;}
@@ -5681,13 +5681,14 @@ impl Store{
                 }
             })?;
             let status=s.read_coherent(scratch,8,4)?;
-            match u32::from_le_bytes(status.try_into().map_err(|_|Error::Backend)?){
-                0=>{},1=>return Err(Error::Invalid),_=>return Err(Error::Backend),
-            }
-            // Conservative invalidation also covers zero-count executions.
-            for w in batch.batch.snapshot().writes(){
-                if let crate::retail_descriptor::View::Image{resource,writable:true,..}=w.view{
-                    s.images.get_mut(&resource.id).ok_or(Error::Backend)?.retail_drawn=false;
+            let executed=match u32::from_le_bytes(status.try_into().map_err(|_|Error::Backend)?){
+                0=>false,1=>return Err(Error::Invalid),2=>true,_=>return Err(Error::Backend),
+            };
+            if executed{
+                for w in batch.batch.snapshot().writes(){
+                    if let crate::retail_descriptor::View::Image{resource,writable:true,..}=w.view{
+                        s.images.get_mut(&resource.id).ok_or(Error::Backend)?.retail_drawn=false;
+                    }
                 }
             }
             println!("V07 GPU_INDIRECT_COMPUTE_COMPLETED max_count={max_count} status_bytes=4 native_dispatch=1");
@@ -7851,10 +7852,10 @@ mod native_mip_controls{
         for row in [[4u32,2,1,0xdeadbeef],[0,2,1,0x12345678],[8,1,1,0]]{
             data.extend(row.into_iter().flat_map(u32::to_le_bytes));
         }
-        assert_eq!(decode_indirect_dispatch(7,&data,16,[8,8,8]).unwrap(),vec![[79,7,4,2,1,0,0],[79,7,8,1,1,0,0]]);
-        assert!(decode_indirect_dispatch(7,&data,16,[7,8,8]).is_err());
-        assert!(decode_indirect_dispatch(7,&data[..47],16,[8,8,8]).is_err());
-        assert!(decode_indirect_dispatch(7,&data,8,[8,8,8]).is_err());
+        assert_eq!(decode_indirect_dispatch(7,&data[..44],3,16,[8,8,8]).unwrap(),vec![[79,7,4,2,1,0,0],[79,7,8,1,1,0,0]]);
+        assert!(decode_indirect_dispatch(7,&data[..44],3,16,[7,8,8]).is_err());
+        assert!(decode_indirect_dispatch(7,&data[..43],3,16,[8,8,8]).is_err());
+        assert!(decode_indirect_dispatch(7,&data[..44],3,8,[8,8,8]).is_err());
     }
     #[test]
     fn rectangular_coverage_union(){
