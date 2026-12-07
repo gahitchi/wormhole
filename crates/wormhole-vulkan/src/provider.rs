@@ -266,8 +266,8 @@ pub fn graphics_split_route_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
     if std::env::var("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION").as_deref()!=Ok("1"){return UNSUPPORTED;}
     let mut plan=[0;66];
     let code=graphics_record_plan_impl(id,data,&mut plan,true);
-    if code!=0{return code;}
-    if plan[0]!=0{return INVALID;}
+    if code!=0{eprintln!("V07 SPLIT_ROUTE_RECORD_REJECT status={code}");return code;}
+    if plan[0]!=0{eprintln!("V07 SPLIT_ROUTE_RECORD_REJECT reason=table_ordinal");return INVALID;}
     status(||{buffer_call(id,|s|s.prove_split_graphics_route(data))?;*out=plan;Ok(())})
 }
 fn graphics_record_plan_impl(id:u64,data:&[u8],out:&mut [u32;66],raw:bool)->i32{
@@ -277,11 +277,17 @@ fn graphics_record_plan_impl(id:u64,data:&[u8],out:&mut [u32;66],raw:bool)->i32{
         if !(15..=3*1024*1024+12).contains(&data.len()){return Err(INVALID);}
         let parts=crate::programs::request(data).map_err(|_|INVALID)?;
         if parts.iter().any(|p|p.is_empty()||p.len()>1024*1024){return Err(INVALID);}
-        let sig=crate::containers::root_signature(parts[0]).map_err(|_|INVALID)?;
-        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&sig).map_err(|_|INVALID)?;
-        let slots=if raw{pair.raw_capture_slots(&sig)}else{pair.logical_slots(&sig)}.map_err(|_|INVALID)?;
-        let physical=pair.shared_resources().map_err(|_|INVALID)?;
-        let plan=graphics_record_plan_words(&slots,&physical.resources)?;
+        let report=|phase:&str,why:String|{
+            if raw{eprintln!("V07 GRAPHICS_RAW_PLAN_REJECT phase={phase} reason={why}");}
+            INVALID
+        };
+        let sig=crate::containers::root_signature(parts[0]).map_err(|e|report("root",e))?;
+        let pair=crate::containers::GraphicsPairBindings::parse(parts[1],parts[2],&sig).map_err(|e|report("pair",e))?;
+        let slots=if raw{pair.raw_capture_slots(&sig)}else{pair.logical_slots(&sig)}.map_err(|e|report("slots",e))?;
+        let physical=pair.shared_resources().map_err(|e|report("shared",e))?;
+        let plan=graphics_record_plan_words(&slots,&physical.resources).map_err(|e|{
+            if raw{eprintln!("V07 GRAPHICS_RAW_PLAN_REJECT phase=wire status={e}");}e
+        })?;
         metadata_call(id,|_|Ok(()))?;
         *out=plan;Ok(())
     })
