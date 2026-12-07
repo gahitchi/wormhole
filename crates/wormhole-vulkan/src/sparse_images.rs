@@ -311,10 +311,24 @@ impl Store {
         use crate::hazards::Access;
         if dst==src{return Err(Error::Invalid);}
         self.drain()?;
-        let a=self.sparse_images.get(&src).ok_or(Error::Invalid)?;
-        let b=self.sparse_images.get(&dst).ok_or(Error::Invalid)?;
-        let ga=a.geometry;let gb=b.geometry;
-        if a.format!=b.format{return Err(Error::Invalid);}
+        let a=self.sparse_images.get(&src);
+        let b=self.sparse_images.get(&dst);
+        if a.is_none()&&b.is_none(){return Err(Error::Invalid);}
+        // Dense endpoints use existing subresource provenance and physical
+        // placement accounting, never fabricated sparse tile metadata.
+        let meta=|id:u64,sparse:Option<&SparseImage>|->Result<(Geometry,vk::Format,vk::Image)>{
+            if let Some(img)=sparse{return Ok((img.geometry,img.format,img.handle));}
+            let img=self.images.get(&id).ok_or(Error::Invalid)?;
+            img.region_slice(0)?;
+            if img.typed_backing.is_some()||img.linear_backing.is_some(){return Err(Error::Invalid);}
+            let g=Geometry{width:img.width,height:img.height,layers:img.depth,mips:img.dimension.mips(),
+                tail:0,gran:vk::Extent3D{width:1,height:1,depth:1},block:1,
+                element:u32::try_from(img.texel).map_err(|_|Error::Invalid)?};
+            Ok((g,img.format,img.handle))
+        };
+        let (ga,af,from)=meta(src,a)?;let (gb,bf,to)=meta(dst,b)?;
+        if af!=bf||ga.block!=gb.block||ga.element!=gb.element{return Err(Error::Invalid);}
+        let mixed=a.is_none()||b.is_none();
         let full=dsub==u32::MAX&&ssub==u32::MAX;
         let mut requests=Vec::new();
         if full{
@@ -326,6 +340,7 @@ impl Store {
         }else{requests.push((dsub,ssub,source,dest));}
         let mut reads=Vec::new();let mut writes=Vec::new();
         let mut touched=Vec::new();let mut initialized=Vec::new();let mut regions=Vec::new();
+        let mut dense_writes=ImageWrites::default();
         for (ds,ss,rect,xy) in requests{
             let [x,y,w,h]=rect;
             let [dx,dy]=xy;
@@ -333,7 +348,28 @@ impl Store {
             // Its synthetic pitch is only for tile projection, not copying.
             let row=w.div_ceil(ga.block).checked_mul(ga.element.max(4)).ok_or(Error::Limit)?;
             let pitch=row.checked_add(255).ok_or(Error::Limit)?&!255;
-            for (id,img,g,sub,r,write) in [(src,a,ga,ss,rect,false),(dst,b,gb,ds,[dx,dy,w,h],true)]{
+            let mut dest_old=false;
+            for (id,sparse,g,sub,r,write) in [(src,a,ga,ss,rect,false),(dst,b,gb,ds,[dx,dy,w,h],true)]{
+                let Some(img)=sparse else{
+                    let img=self.images.get(&id).ok_or(Error::Invalid)?;
+                    let (index,slice,height)=img.region_slice(u64::from(sub))?;
+                    let q=CopyRect{x:r[0],y:r[1],w:r[2],h:r[3]};
+                    if !q.fits(slice.width,height){return Err(Error::Invalid);}
+                    let (offset,bytes)=img.physical_extent();
+                    let access=Access::new(img.memory.as_raw(),offset,bytes,write).ok_or(Error::Backend)?;
+                    if write{
+                        dest_old=dense_writes.region_old(img,id,index);
+                        dense_writes.region_write(img,id,index,q,slice.width,height)?;
+                        writes.push(access);
+                    }else{
+                        if !dense_writes.region_readable(img,id,index,q){return Err(Error::Invalid);}
+                        reads.push(access);
+                    }
+                    continue;
+                };
+                if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Limit)?{return Err(Error::Invalid);}
+                let state=img.layouts.contains(&(sub%g.mips,sub/g.mips));
+                if write{dest_old=state;}else if !state{return Err(Error::Invalid);}
                 let (_,tiles)=Geometry{element:g.element.max(4),..g}.guest_region(0,pitch,sub,r)?;
                 if touched.len().checked_add(tiles.len()).is_none_or(|n|n>8192){return Err(Error::Limit);}
                 for (k,_) in tiles{
@@ -359,16 +395,14 @@ impl Store {
                 }
             }
             let sm=ss%ga.mips;let sl=ss/ga.mips;let dm=ds%gb.mips;let dl=ds/gb.mips;
-            if !a.layouts.contains(&(sm,sl)){return Err(Error::Invalid);}
             let sub=|m,l|vk::ImageSubresourceLayers::default().aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(m).base_array_layer(l).layer_count(1);
             let region=vk::ImageCopy::default().src_subresource(sub(sm,sl)).dst_subresource(sub(dm,dl))
                 .src_offset(vk::Offset3D{x:x as i32,y:y as i32,z:0})
                 .dst_offset(vk::Offset3D{x:dx as i32,y:dy as i32,z:0}).extent(vk::Extent3D{width:w,height:h,depth:1});
-            regions.push((region,b.layouts.contains(&(dm,dl))));
+            regions.push((region,dest_old));
         }
         reads.sort_unstable_by_key(|a|(a.backing,a.start,a.end));writes.sort_unstable_by_key(|a|(a.backing,a.start,a.end));
         if crate::hazards::overlap(&reads,&writes){return Err(Error::Invalid);}
-        let (from,to)=(a.handle,b.handle);
         self.submit(|d,cb|unsafe{
             let all=vk::PipelineStageFlags2::ALL_COMMANDS;
             let rw=vk::AccessFlags2::MEMORY_READ|vk::AccessFlags2::MEMORY_WRITE;
@@ -388,14 +422,17 @@ impl Store {
                 d.cmd_copy_image(cb,from,vk::ImageLayout::GENERAL,to,vk::ImageLayout::GENERAL,&[region]);
             }
         })?;
-        let img=self.sparse_images.get_mut(&dst).ok_or(Error::Backend)?;
-        for k in initialized{
-            img.layouts.insert((k.mip,k.layer));
-            if k.mip>=gb.tail{img.tail_initialized.insert((k.mip,k.layer));}
-            else{img.pages.get_mut(&k).ok_or(Error::Backend)?.initialized=true;}
+        if !initialized.is_empty(){
+            let img=self.sparse_images.get_mut(&dst).ok_or(Error::Backend)?;
+            for k in initialized{
+                img.layouts.insert((k.mip,k.layer));
+                if k.mip>=gb.tail{img.tail_initialized.insert((k.mip,k.layer));}
+                else{img.pages.get_mut(&k).ok_or(Error::Backend)?.initialized=true;}
+            }
         }
+        dense_writes.commit(&mut self.images)?;
         for (id,k) in touched{self.touch_sparse_tile(id,k);}
-        println!("V07 SPARSE_IMAGE_COPY_COMPLETED subresources={} full={full}",regions.len());
+        println!("V07 SPARSE_IMAGE_COPY_COMPLETED subresources={} full={full} mixed={mixed}",regions.len());
         Ok(())
     }
     pub(crate) fn sparse_wire_destroy(&mut self,id:u64)->Result<()>{self.sparse_image_destroy(id)}
