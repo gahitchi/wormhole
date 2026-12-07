@@ -179,6 +179,31 @@ def run(host, disabled, device):
                             assert got[y*256:y*256+32]==patch[y*256:y*256+32]
                             assert got[y*256+32:(y+1)*256]==bytes([0xa5])*224
                         print("V07 SPARSE_REGION_RPC PASS cross_tiles=1 offset=1 unchanged=1 padding=1 bounds=1")
+                        # A distinct sparse destination; no linear buffer participates in the copy.
+                        di=struct.unpack("<Q",retail(sock,1,rd,size=8))[0]
+                        dh=struct.unpack("<Q",retail(sock,6,struct.pack("<QQ",di,4*65536),size=8))[0]
+                        drows=[struct.pack("<3Q6I",di,dh,(2*y+x)*65536,0,0,0,x,y,0)
+                               for y in range(2) for x in range(2)]
+                        retail(sock,9,b"".join(drows[:3]),size=8)
+                        def image_copy(ds,ss,rect,xy,expected=0):
+                            retail(sock,12,struct.pack("<2Q8I",di,ri,ds,ss,*rect,*xy),expected)
+                        image_copy(0,0,(0,0,256,256),(0,0),-1)
+                        retail(sock,9,drows[3],size=8)
+                        image_copy(0,0,(124,124,8,8),(4,4),-1)
+                        image_copy(0xffffffff,0xffffffff,(0,0,0,0),(0,0))
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        retail(sock,10,struct.pack("<3Q3I",di,rb,offset,pitch,0,0))
+                        assert rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)==want
+                        image_copy(0,0,(124,124,8,8),(4,4))
+                        for y in range(8):
+                            at=offset+(4+y)*pitch+16
+                            want[at:at+32]=patch[y*256:y*256+32]
+                        rpc(sock,11,struct.pack("<QQ",rb,0)+sentinel)
+                        retail(sock,10,struct.pack("<3Q3I",di,rb,offset,pitch,0,0))
+                        assert rpc(sock,12,struct.pack("<QQI",rb,0,size),size=size)==want
+                        retail(sock,5,struct.pack("<Q",di))
+                        retail(sock,7,struct.pack("<Q",dh))
+                        print("V07 SPARSE_IMAGE_COPY_RPC PASS native=1 full=1 offset=1 hole_reject=1 undefined_reject=1 cleanup=1")
                         retail(sock,7,struct.pack("<Q",rh),expected=-1)
                         retail(sock,5,struct.pack("<Q",ri))
                         retail(sock,7,struct.pack("<Q",rh))
