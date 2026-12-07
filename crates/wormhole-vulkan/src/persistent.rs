@@ -7013,7 +7013,11 @@ mod retail_dispatch_control {
     use crate::{retail_descriptor as rd,retail_vk_descriptor as vd};
     #[test]
     #[ignore="requires Vulkan 1.3, the validation layer and glslc"]
-    fn retail_native_line_dispatch_vulkan() {
+    fn retail_native_line_dispatch_vulkan(){retail_line_dispatch_impl(0);}
+    #[test]
+    #[ignore="requires Vulkan 1.3, BDA, validation layer and glslc"]
+    fn retail_gpu_indirect_dispatch_vulkan(){retail_line_dispatch_impl(32);}
+    fn retail_line_dispatch_impl(mask:u32){
         use std::{io::Write,process::{Command,Stdio}};
         // Public synthetic shader and explicit physical table slots for this control.
         let mut compiler=Command::new("glslc").args(["-fshader-stage=compute","-o","-","-"])
@@ -7030,7 +7034,7 @@ void main(){
 "#).unwrap();
         let out=compiler.wait_with_output().unwrap();assert!(out.status.success());
         let words=ash::util::read_spv(&mut std::io::Cursor::new(out.stdout)).unwrap();
-        let mut context=crate::host::Context::session(0).unwrap();
+        let mut context=crate::host::Context::session(mask).unwrap();
         context.buffer_op(|s|{
             let src=s.line_create(32,1,1,1,42,0,0,None)?;
             let dst=s.line_create(32,1,1,1,42,4,0,None)?;
@@ -7120,6 +7124,23 @@ void main(){
             s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
             s.image_batch(&[[8,dst,staging,256,32,0]])?;
             assert_eq!(s.read(staging,256,128)?,expected);
+            // No count buffer: the maximum is authoritative. With a
+            // count buffer, a value beyond maximum must be clamped.
+            s.write(staging,0,&vec![0;128])?;
+            s.image_batch(&[[9,dst,staging,0,32,0]])?;
+            s.retail_indirect_dispatch(id,args,0,0,0,1,16)?;
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            assert_eq!(s.read(staging,256,128)?,expected);
+            s.write(staging,0,&vec![0;128])?;
+            s.image_batch(&[[9,dst,staging,0,32,0]])?;
+            s.write(count,0,&u32::MAX.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,0,count,0,2,16)?;
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            assert_eq!(s.read(staging,256,128)?,expected);
+            if mask!=0{
+                assert!(s.indirect_sanitizer.is_some(),"GPU sanitizer was not executed");
+                println!("V07 GPU_INDIRECT_CONTROL PASS native=1 count_clamp=1 no_count=1 invalid_atomic=1 status_bytes=4");
+            }
             s.destroy(args)?;s.destroy(count)?;
             println!("V07 INDIRECT_COMPUTE_CONTROL PASS gpu_arguments=1 count=1 zero=1 invalid_atomic=1 readback=1");
             s.release_image_table(id)?;
