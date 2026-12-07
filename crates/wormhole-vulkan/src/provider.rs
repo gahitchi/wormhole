@@ -260,6 +260,16 @@ pub fn graphics_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
 pub fn graphics_raw_record_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
     graphics_record_plan_impl(id,data,out,true)
 }
+pub fn graphics_split_route_plan(id:u64,data:&[u8],out:&mut [u32;66])->i32{
+    // Do not recover any rejected ordinary pipeline unless the caller
+    // opted into the existing checked raw execution path.
+    if std::env::var("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION").as_deref()!=Ok("1"){return UNSUPPORTED;}
+    let mut plan=[0;66];
+    let code=graphics_record_plan_impl(id,data,&mut plan,true);
+    if code!=0{return code;}
+    if plan[0]!=0{return INVALID;}
+    status(||{buffer_call(id,|s|s.prove_split_graphics_route(data))?;*out=plan;Ok(())})
+}
 fn graphics_record_plan_impl(id:u64,data:&[u8],out:&mut [u32;66],raw:bool)->i32{
     status(||{
         if raw&&std::env::var("WORMHOLE_NATIVE_GRAPHICS_RAW_OBSERVE").ok().as_deref()!=Some("1"){return Err(UNSUPPORTED);}
