@@ -2167,6 +2167,68 @@ mod tests{
     }
     #[test]
     #[ignore="requires physical sparse image support"]
+    fn native_sparse_guest_texture_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            for dxgi in [28u32,71]{
+                let id=s.sparse_wire_create(1024,512,1,11,dxgi)?;
+                let img=&s.sparse_images[&id];let g=img.geometry;
+                let block=img.block_bytes;assert_eq!(block,65536);
+                let tail=img.tail.ok_or(Error::Invalid)?;
+                let keys=SparseViewRange{first_mip:0,mips:1,first_layer:0,layers:1,arrayed:false}.read_tiles(g)?;
+                let heap=s.sparse_explicit_heap_create(id,keys.len() as u64*block+tail.size)?;
+                let mut maps=keys.iter().enumerate().map(|(i,&tile)|ExplicitRegion{
+                    target:SparseBinding::Tile{image:id,tile},heap,offset:i as u64*block}).collect::<Vec<_>>();
+                let last=maps.pop().unwrap();
+                s.sparse_explicit_regions(&maps)?;
+                let row=u64::from(g.width.div_ceil(g.block))*u64::from(g.element);
+                let pitch=(row.next_multiple_of(256)+256) as u32;
+                let rows=g.height.div_ceil(g.block) as usize;
+                let bytes=512+u64::from(pitch)*rows as u64;
+                let staging=s.create(bytes)?;let readback=s.create(bytes)?;
+                let mut source=vec![0x21;bytes as usize];
+                for y in 0..rows{for x in 0..row as usize{source[512+y*pitch as usize+x]=((x*13+y*7)%251) as u8;}}
+                s.write(staging,0,&source)?;
+                assert!(s.sparse_guest_copy(id,staging,512,pitch,0,true).is_err());
+                assert!(s.sparse_images[&id].pages.values().all(|p|!p.initialized));
+                s.sparse_explicit_regions(&[last,ExplicitRegion{target:SparseBinding::Tail{image:id,layer:0},
+                    heap,offset:keys.len() as u64*block}])?;
+                assert!(s.sparse_explicit_heap_destroy(heap).is_err());
+                assert!(s.sparse_guest_copy(id,staging,4,pitch,0,true).is_err());
+                assert!(s.sparse_guest_copy(id,staging,512,1,0,true).is_err());
+                s.sparse_guest_copy(id,staging,512,pitch,0,true)?;
+                s.write(readback,0,&vec![0xa5;bytes as usize])?;
+                s.sparse_guest_copy(id,readback,512,pitch,0,false)?;
+                let actual=s.read(readback,0,bytes as usize)?;
+                let mut expected=vec![0xa5;bytes as usize];
+                for y in 0..rows{let start=512+y*pitch as usize;expected[start..start+row as usize].copy_from_slice(&source[start..start+row as usize]);}
+                assert_eq!(actual,expected);
+                let range=s.sparse_graphics_range(id,0,1)?;
+                s.with_sparse_sampled_views(&[(id,range,false)],|s,views|{
+                    assert_eq!(views[0],s.sparse_graphics_view(id,range)?);Ok(())
+                })?;
+                let mip=g.tail;
+                let row=u64::from((g.width>>mip).max(1).div_ceil(g.block))*u64::from(g.element);
+                let rows=(g.height>>mip).max(1).div_ceil(g.block) as usize;
+                let pitch=row.next_multiple_of(256) as u32;
+                s.sparse_guest_copy(id,staging,512,pitch,mip,true)?;
+                s.write(readback,0,&vec![0xa5;bytes as usize])?;
+                s.sparse_guest_copy(id,readback,512,pitch,mip,false)?;
+                let actual=s.read(readback,0,bytes as usize)?;
+                for y in 0..rows{let at=512+y*pitch as usize;assert_eq!(&actual[at..at+row as usize],&source[at..at+row as usize]);}
+                s.sparse_explicit_regions(&[ExplicitRegion{target:SparseBinding::Tail{image:id,layer:0},heap:0,offset:0}])?;
+                assert!(s.sparse_guest_copy(id,readback,512,pitch,mip,false).is_err());
+                s.sparse_wire_destroy(id)?;s.sparse_explicit_heap_destroy(heap)?;
+                s.destroy(staging)?;s.destroy(readback)?;
+                assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()?;
+            }
+            Ok(())
+        }).unwrap();ctx.close().unwrap();
+        println!("V07 RESERVED_TEXTURE_PHYSICAL PASS formats=2 pitched=1 tail=1 padding=1 rollback=1 sampled=1 cleanup=1");
+    }
+    #[test]
+    #[ignore="requires physical sparse image support"]
     fn native_sparse_explicit_heaps_vulkan(){
         let mut ctx=crate::host::Context::session(0).unwrap();
         ctx.buffer_op(|s|{
