@@ -227,6 +227,18 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             if end+72>b.len(){return Err(INVALID);}
             result(p::retail_table_draw(id,u64_at(b,0),u32_at(b,8),&b[60..start],&b[16..56],&b[start..end],&b[end..]),vec![])
         },
+        // Indirect graphics: live argument/count buffers followed by the
+        // same bounded captured graphics state packet as opcode 110.
+        128 if (172..=7140).contains(&b.len())=>{
+            let wire=&b[40..];
+            let colors=u32_at(wire,12) as usize;let rows=u32_at(wire,56) as usize;
+            if colors>7||rows>128{return Err(INVALID);}
+            let start=60+8*colors;let end=start+40*rows;
+            if end+72>wire.len(){return Err(INVALID);}
+            result(p::retail_indirect_draw(id,u64_at(wire,0),u32_at(wire,8),&wire[60..start],&wire[16..56],
+                &wire[start..end],&wire[end..],u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),
+                u32_at(b,32),u32_at(b,36)),vec![])
+        },
         111 if b.len()==8=>{
             let mut out=[0u32;513];let code=p::retail_graphics_table_plan(id,u64_at(b,0),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
