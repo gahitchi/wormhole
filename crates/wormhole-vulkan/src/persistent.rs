@@ -447,6 +447,18 @@ impl RectCoverage{
         self.0.push(q);Ok(())
     }
 }
+fn decode_indirect_dispatch(batch:u64,data:&[u8],stride:u32,limit:[u32;3])->Result<Vec<[u64;7]>>{
+    if !(12..=4096).contains(&stride)||stride%4!=0||data.is_empty()||
+       data.len()%stride as usize!=0||data.len()/stride as usize>64{return Err(Error::Invalid);}
+    let mut rows=Vec::new();rows.try_reserve_exact(data.len()/stride as usize).map_err(|_|Error::Limit)?;
+    for record in data.chunks_exact(stride as usize){
+        let groups=std::array::from_fn::<u32,3,_>(|i|u32::from_le_bytes(record[4*i..4*i+4].try_into().unwrap()));
+        if groups.iter().zip(limit).any(|(&n,max)|n>max){return Err(Error::Invalid);}
+        if groups.contains(&0){continue;}
+        rows.push([79,batch,u64::from(groups[0]),u64::from(groups[1]),u64::from(groups[2]),0,0]);
+    }
+    Ok(rows)
+}
 // Accumulate changes across all command groups, then publish only on success.
 #[derive(Default)]
 struct ImageWrites {
@@ -5525,6 +5537,47 @@ impl Store{
             84=>[r[4],0],87=>[r[1],0],_=>[0,0],
         }))
     }
+    // Read real argument bytes after the preceding queue segment has
+    // retired. Non-host-visible buffers use the existing checked native
+    // copy path and a private staging allocation. No guest VA dereference.
+    fn indirect_bytes(&mut self,id:u64,offset:u64,bytes:u32)->Result<Vec<u8>>{
+        if bytes==0||offset%4!=0||bytes%4!=0||self.heaps.contains_key(&id){return Err(Error::Invalid);}
+        self.prepare_managed([id])?;
+        self.transfer_range(id,offset,u64::from(bytes))?;
+        if self.direct_host_buffer(id){
+            self.drain()?;
+            return self.read_coherent(id,offset,bytes as usize);
+        }
+        self.with_xg_staging(bytes,|s,staging|{
+            s.copy(id,offset,staging,0,u64::from(bytes))?;
+            s.read(staging,0,bytes as usize)
+        })
+    }
+    pub(crate) fn retail_indirect_dispatch(&mut self,batch:u64,args:u64,offset:u64,count:u64,count_offset:u64,
+        max_count:u32,stride:u32)->Result<()>{
+        if max_count==0||max_count>64||!(12..=4096).contains(&stride)||stride%4!=0||
+           offset%4!=0||count_offset%4!=0||(count==0&&count_offset!=0){return Err(Error::Invalid);}
+        let limit=self.image_batches.get(&batch).ok_or(Error::Invalid)?.group_limit;
+        let bytes=max_count.checked_mul(stride).ok_or(Error::Invalid)?;
+        self.prepare_managed([args,count])?;
+        self.transfer_range(args,offset,u64::from(bytes))?;
+        if count!=0{self.transfer_range(count,count_offset,4)?;}
+        let actual=if count==0{max_count}else{
+            let data=self.indirect_bytes(count,count_offset,4)?;
+            u32::from_le_bytes(data.try_into().map_err(|_|Error::Backend)?).min(max_count)
+        };
+        if actual==0{
+            println!("V07 INDIRECT_COMPUTE_COMPLETED requested={max_count} count=0 executed=0");
+            return Ok(());
+        }
+        let data=self.indirect_bytes(args,offset,actual.checked_mul(stride).ok_or(Error::Invalid)?)?;
+        let rows=decode_indirect_dispatch(batch,&data,stride,limit)?;
+        // Validate every record before issuing any dispatch. Zero-sized
+        // groups are specified no-ops, not invented one-group commands.
+        if !rows.is_empty(){self.ordered_batch(&rows)?;}
+        println!("V07 INDIRECT_COMPUTE_COMPLETED requested={max_count} count={actual} executed={}",rows.len());
+        Ok(())
+    }
     pub(crate) fn ordered_batch(&mut self,items:&[[u64;7]])->Result<()>{
         self.prepare_ordered_managed(items)?;
         self.ordered_batch_sparse_safe(items).map(|_|())
@@ -6897,6 +6950,33 @@ void main(){
                 s.destroy(extra)?;
                 println!("CORE MIXED_LANE PASS joined=2 serialized=1 bytes=256 pixels=64");
             }
+            // GPU-produced arguments and a GPU-produced count use a
+            // native buffer, not a CPU-side fabricated dispatch record.
+            let args=s.create(64)?;let count=s.create(4)?;
+            let wire=[32u32,1,1,0xdeadbeef,0,1,1,0x12345678,u32::MAX,1,1,0];
+            s.write(staging,128,&wire.into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>())?;
+            s.write(staging,192,&2u32.to_le_bytes())?;
+            s.copy_many(&[[staging,128,args,0,48],[staging,192,count,0,4]])?;
+            s.write(staging,0,&vec![0;128])?;
+            s.image_batch(&[[9,dst,staging,0,32,0]])?;
+            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            assert_eq!(s.read(staging,256,128)?,expected);
+            // Invalid later record must prevent every dispatch in this call.
+            s.write(staging,0,&vec![0;128])?;
+            s.image_batch(&[[9,dst,staging,0,32,0]])?;
+            s.write(count,0,&3u32.to_le_bytes())?;
+            assert!(s.retail_indirect_dispatch(id,args,0,count,0,3,16).is_err());
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            assert_eq!(s.read(staging,256,128)?,vec![0;128]);
+            s.write(count,0,&0u32.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
+            s.write(count,0,&1u32.to_le_bytes())?;
+            s.retail_indirect_dispatch(id,args,0,count,0,3,16)?;
+            s.image_batch(&[[8,dst,staging,256,32,0]])?;
+            assert_eq!(s.read(staging,256,128)?,expected);
+            s.destroy(args)?;s.destroy(count)?;
+            println!("V07 INDIRECT_COMPUTE_CONTROL PASS gpu_arguments=1 count=1 zero=1 invalid_atomic=1 readback=1");
             s.release_image_table(id)?;
             unsafe{s.device.destroy_pipeline(pipeline,None);}
             println!("CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128");
@@ -7577,6 +7657,17 @@ mod aligned_reservation_controls{
 #[cfg(test)]
 mod native_mip_controls{
     use super::*;
+    #[test]
+    fn indirect_dispatch_records(){
+        let mut data=Vec::new();
+        for row in [[4u32,2,1,0xdeadbeef],[0,2,1,0x12345678],[8,1,1,0]]{
+            data.extend(row.into_iter().flat_map(u32::to_le_bytes));
+        }
+        assert_eq!(decode_indirect_dispatch(7,&data,16,[8,8,8]).unwrap(),vec![[79,7,4,2,1,0,0],[79,7,8,1,1,0,0]]);
+        assert!(decode_indirect_dispatch(7,&data,16,[7,8,8]).is_err());
+        assert!(decode_indirect_dispatch(7,&data[..47],16,[8,8,8]).is_err());
+        assert!(decode_indirect_dispatch(7,&data,8,[8,8,8]).is_err());
+    }
     #[test]
     fn rectangular_coverage_union(){
         let mut c=RectCoverage::default();

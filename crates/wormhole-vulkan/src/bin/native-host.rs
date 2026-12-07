@@ -347,6 +347,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             result(code,out.to_le_bytes().to_vec())
         },
         124 if b.is_empty()=>result(p::drain_for_page_mapping(id),vec![]),
+        127 if b.len()==48=>result(p::retail_indirect_dispatch(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),u64_at(b,24),u64_at(b,32),u32_at(b,40),u32_at(b,44)),vec![]),
         126 if b.len()==8=>{
             let mut out=[0u32;3];
             let code=p::retail_feature_format(id,u32_at(b,0),u32_at(b,4),&mut out);

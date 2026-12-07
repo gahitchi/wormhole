@@ -110,7 +110,7 @@ typedef struct { uint32_t values[32],mask; Resource *views[32]; uint64_t offsets
     /* Independent metadata-only root constants; never overlay table SGPRs. */
     uint32_t retail_values[64]; uint64_t retail_mask;
 } RootArgs;
-typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask,uniform_mask; Resource *images[32]; UINT groups[3]; } TypedDispatch;
+typedef struct { volatile LONG refs; Device *device; uint64_t id; uint32_t read_mask,write_mask,uniform_mask; Resource *images[32]; UINT groups[3]; Resource *indirect_args,*indirect_count; uint64_t argument_offset,count_offset; UINT max_count,stride; } TypedDispatch;
 typedef struct { Pipeline *pipeline; Resource *uav; uint64_t offset; RootArgs args; TypedDispatch *typed; } ComputeDispatch;
 /* Device11 code reads packet bounds inline and may write pipeline words.
  * Empty bounds route commands through the vtable. Keep guest writes away
@@ -351,6 +351,8 @@ static void typed_release(TypedDispatch *t){
      * pipeline are released. Host release waits its actual last-use ticket. */
     if(t->id){uint8_t b[8];wh_put64(b,t->id);if(wh_rpc_call(&t->device->rpc,81,b,8,NULL,0))fatal("typed descriptor snapshot release failed");}
     for(unsigned i=0;i<32;i++)if(t->images[i])release(&t->images[i]->obj);
+    if(t->indirect_args)release(&t->indirect_args->obj);
+    if(t->indirect_count)release(&t->indirect_count->obj);
     free(t);
 }
 static void clear_args(RootArgs *a){for(unsigned i=0;i<32;i++)if(a->views[i])release(&a->views[i]->obj);if(a->table_backing)release(&a->table_backing->obj);memset(a,0,sizeof(*a));}
@@ -3642,6 +3644,37 @@ static void WINAPI dispatch_compute(List *l,UINT x,UINT y,UINT z){
     ComputeDispatch *c=&l->dispatches[l->dispatch_count++];*c=(ComputeDispatch){.pipeline=l->pipeline,.uav=l->uav,.offset=l->uav_offset};
     if(l->compute_root->inline_abi){c->args=l->args;for(unsigned i=0;i<32;i++)if(c->args.views[i])addref(&c->args.views[i]->obj);if(snapshot){c->args.views[table_start]=snapshot;c->args.table_backing=backing;}}
 }
+/* Reviewed Xbox list slot 61: single-action DISPATCH signatures only.
+ * Retain live buffers, not their contents, until actual queue execution. */
+static int indirect_operand(Device *d,Resource *r,uint64_t at,uint64_t bytes){
+    return child(r?&r->obj:NULL,d,RES)&&r->id&&r->desc.Dimension==D3D12_RESOURCE_DIMENSION_BUFFER&&
+        !r->mapped&&!r->reserved&&!r->backing&&!r->retail_addressed&&!r->xg_addressed&&!r->attachment_addressed&&
+        resource_resident(r)&&!(at&3)&&range(r,at,bytes);
+}
+static void WINAPI execute_indirect_compute(List *l,NativeCommandSignature *sig,UINT max_count,
+    Resource *arguments,uint64_t argument_offset,Resource *count_buffer,uint64_t count_offset){
+    if(!state_recording(l,1))return;
+    Device *d=l->obj.parent;
+    if(!child(sig?&sig->obj:NULL,d,COMMANDSIGNATURE)||!child(arguments?&arguments->obj:NULL,d,RES)||
+       (count_buffer&&!child(&count_buffer->obj,d,RES))||(argument_offset|count_offset)&3){
+        l->error=E_INVALIDARG;return;
+    }
+    if(sig->native_kind!=2||sig->root||!l->pipeline||!l->pipeline->retail_compute){l->error=E_NOTIMPL;return;}
+    if(!max_count)return;
+    if(max_count>64||sig->stride<12||sig->stride>4096||(sig->stride&3)||
+       !indirect_operand(d,arguments,argument_offset,(uint64_t)max_count*sig->stride)||
+       (count_buffer?!indirect_operand(d,count_buffer,count_offset,4):count_offset!=0)||
+       l->dispatch_count>=64||l->ordered_count>=sizeof(l->ordered)){l->error=E_INVALIDARG;return;}
+    if(!reserve_dispatch(l)){l->error=E_OUTOFMEMORY;return;}
+    TypedDispatch *t=NULL;HRESULT hr=capture_typed_dispatch(l,1,1,1,&t);
+    if(FAILED(hr)){l->error=hr;return;}
+    t->indirect_args=arguments;addref(&arguments->obj);
+    t->indirect_count=count_buffer;if(count_buffer)addref(&count_buffer->obj);
+    t->argument_offset=argument_offset;t->count_offset=count_offset;t->max_count=max_count;t->stride=sig->stride;
+    l->ordered[l->ordered_count++]=(uint8_t)(64+l->dispatch_count);
+    addref(&l->pipeline->obj);
+    l->dispatches[l->dispatch_count++]=(ComputeDispatch){.pipeline=l->pipeline,.typed=t};
+}
 static void WINAPI constants(List *l,UINT index,UINT count,const void *data,UINT offset){
     if(!graphics_recording(l))return;
     if(l->root&&(l->root->metadata_only||l->root->compute)){
@@ -4471,6 +4504,16 @@ static size_t validate_images(UINT count,List *const *lists,Resource **resources
         if(index>=64&&index<128){
             if(index-64>=l->dispatch_count)fatal("invalid compute operation order");
             TypedDispatch *t=l->dispatches[index-64].typed;
+            if(t&&t->indirect_args){
+                Resource *operands[2]={t->indirect_args,t->indirect_count};
+                for(unsigned q=0;q<2;q++)if(operands[q]){
+                    Resource *r=operands[q];uint64_t at=q?t->count_offset:t->argument_offset;
+                    uint64_t bytes=q?4:(uint64_t)t->max_count*t->stride;
+                    if(!indirect_operand(l->obj.parent,r,at,bytes))fatal("indirect operand ownership changed");
+                    UINT state=recorded_state(r,resources,states,&used);
+                    if(!(state&D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))fatal("indirect operand state mismatch");
+                }
+            }
             if(t)for(unsigned slot=0;slot<32;slot++)if(t->images[slot]){
                 Resource *r=t->images[slot];size_t k=0;while(k<used&&resources[k]!=r)k++;
                 if(k==used){if(used==256)fatal("too many typed image resources");resources[used]=r;states[used++]=r->state;}
@@ -4899,7 +4942,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     Device *d=queue->obj.parent;
     Resource *resources[256];D3D12_RESOURCE_STATES states[256];
     size_t used=validate_images(count,lists,resources,states);
-    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0,input_count=0;
+    size_t total_dispatch=0,total_copy=0,total_image=0,inline_count=0,typed_count=0,total_barriers=0,total_timestamps=0,input_count=0,indirect_count=0;
     int timestamp_backing=0,dword_backing=0,virtual_dword_backing=0,external_copy=0,segment_image_unsupported=0;
     unsigned enhanced_count=0;
     size_t resolved_queries=0;unsigned wait_count=0;
@@ -4924,7 +4967,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
         }
         for(unsigned j=0;j<l->dispatch_count;j++){
             ComputeDispatch *c=&l->dispatches[j];if(c->uav&&c->uav->mapped)fatal("mapped compute UAV");
-            if(c->typed){typed_count++;continue;}
+            if(c->typed){typed_count++;if(c->typed->indirect_args)indirect_count++;continue;}
             if(c->pipeline->root->inline_abi){inline_count++;for(unsigned k=0;k<32;k++)if(c->args.views[k]&&c->args.views[k]->mapped)fatal("mapped inline resource");if(c->args.table_backing&&c->args.table_backing->mapped)fatal("mapped table backing");}
         }
         for(unsigned j=0;j<l->count;j++)if(l->copies[j].src->backing||l->copies[j].dst->backing)external_copy=1;
@@ -5064,7 +5107,7 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
     int asynchronous=d->async_compute&&queue->type==D3D12_COMMAND_LIST_TYPE_COMPUTE&&total_dispatch&&!total_image&&!inline_count&&!typed_count&&!total_barriers&&!total_timestamps;
     if(wh_async_ordered_allowed(d->async_ordered,async_work,async_native_only,async_images_ok,
         inline_count!=0,total_barriers!=0,total_timestamps!=0,enhanced_count!=0))asynchronous=1;
-    if(input_count)asynchronous=0;
+    if(input_count||indirect_count)asynchronous=0;
     if(kinds>1||inline_count||typed_count||asynchronous||total_barriers||total_timestamps||enhanced_count||multi_rows||input_count){
         size_t capacity=total_dispatch+total_copy+total_image+32*inline_count+total_barriers+total_timestamps+multi_rows;
         if(capacity>6464)fatal("ordered packet exceeds native limit");
@@ -5110,6 +5153,21 @@ static void execute_ordered_impl(Queue *queue,UINT count,List *const *lists){
                     if(!draw_bytes||wh_rpc_call(&d->rpc,110,draw_wire,draw_bytes+prefix,NULL,0))fatal("native input draw failed");
                 }
                 continue;
+            }
+            if(op>=64&&op<128){
+                TypedDispatch *t=l->dispatches[op-64].typed;
+                if(t&&t->indirect_args){
+                    /* Actual argument bytes may be written by prior GPU
+                     * commands, so retire the preceding ordered segment. */
+                    if(n&&wh_rpc_call(&d->rpc,40,packet,n*56,NULL,0))fatal("pre-indirect ordered segment failed");
+                    n=0;memset(packet,0,bytes);previous=0;groups++;
+                    uint8_t wire[48]={0};
+                    wh_put64(wire,t->id);wh_put64(wire+8,t->indirect_args->id);wh_put64(wire+16,t->argument_offset);
+                    wh_put64(wire+24,t->indirect_count?t->indirect_count->id:0);wh_put64(wire+32,t->count_offset);
+                    wh_put32(wire+40,t->max_count);wh_put32(wire+44,t->stride);
+                    if(wh_rpc_call(&d->rpc,127,wire,sizeof(wire),NULL,0))fatal("native indirect compute failed");
+                    continue;
+                }
             }
             unsigned kind;
             if(op>=ORDER_TIMESTAMP_FIRST){
@@ -6848,6 +6906,7 @@ static BOOL CALLBACK init_tables(PINIT_ONCE once,PVOID param,PVOID *context){
     SLOT(retail_list6_vt,47,input_index);
     SLOT(retail_list6_vt,48,input_vertices);
     SLOT(retail_list6_vt,51,WhNativeClearDepth);
+    SLOT(retail_list6_vt,61,execute_indirect_compute);
     SLOT(retail_list6_vt,42,bind_graphics_cbv);
     SLOT(retail_list6_vt,44,bind_graphics_srv);
     /* Standard paired root-descriptor methods. The host still validates
