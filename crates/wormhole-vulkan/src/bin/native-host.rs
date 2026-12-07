@@ -370,7 +370,7 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             if b.len()<8||u32_at(b,0)!=1{return Err(INVALID);}
             let command=u32_at(b,4);let b=&b[8..];
             // Production does not expose private managed bind/transfer controls.
-            if op==129&&!matches!(command,1|2|5|6|7|9|10|11){return Err(INVALID);}
+            if op==129&&!matches!(command,1|2|5|6|7|9|10|11|12){return Err(INVALID);}
             match command{
                 1 if b.len()==20=>{
                     let mut out=0;
@@ -408,6 +408,8 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                     u32_at(b,24),u32_at(b,28),u32_at(b,32)),vec![]),
                 11 if op==129&&b.len()==52=>result(p::retail_sparse_texture_region(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),
                     u32_at(b,24),u32_at(b,28),u32_at(b,32),[u32_at(b,36),u32_at(b,40),u32_at(b,44),u32_at(b,48)]),vec![]),
+                12 if op==129&&b.len()==48=>result(p::retail_sparse_image_copy(id,u64_at(b,0),u64_at(b,8),u32_at(b,16),u32_at(b,20),
+                    [u32_at(b,24),u32_at(b,28),u32_at(b,32),u32_at(b,36)],[u32_at(b,40),u32_at(b,44)]),vec![]),
                 _=>Err(INVALID),
             }
         },
