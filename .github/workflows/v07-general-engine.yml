@@ -56,6 +56,7 @@ on:
       - v07/retail-reserved-textures
       - v07/retail-sparse-texture-regions
       - v07/retail-sparse-image-copies
+      - v07/retail-mixed-texture-copies
   workflow_dispatch:
 permissions:
   contents: read
