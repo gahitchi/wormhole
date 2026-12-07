@@ -331,10 +331,10 @@ impl Store {
             let [dx,dy]=xy;
             // Reuse the portable rectangle planner for both image extents.
             // Its synthetic pitch is only for tile projection, not copying.
-            let row=w.div_ceil(ga.block).checked_mul(ga.element).ok_or(Error::Limit)?;
+            let row=w.div_ceil(ga.block).checked_mul(ga.element.max(4)).ok_or(Error::Limit)?;
             let pitch=row.checked_add(255).ok_or(Error::Limit)?&!255;
             for (id,img,g,sub,r,write) in [(src,a,ga,ss,rect,false),(dst,b,gb,ds,[dx,dy,w,h],true)]{
-                let (_,tiles)=g.guest_region(0,pitch,sub,r)?;
+                let (_,tiles)=Geometry{element:g.element.max(4),..g}.guest_region(0,pitch,sub,r)?;
                 if touched.len().checked_add(tiles.len()).is_none_or(|n|n>8192){return Err(Error::Limit);}
                 for (k,_) in tiles{
                     if self.sparse_protected.contains(&(id,k)){return Err(Error::Invalid);}
@@ -2319,6 +2319,87 @@ mod tests{
         assert_eq!(decode_explicit_sparse_maps(&r).unwrap()[0],ExplicitMap{image:1,heap:2,offset:65536,tile:Tile{mip:0,layer:0,x:0,y:0}});
         r[8]=0;assert!(decode_explicit_sparse_maps(&r).is_err());
         assert!(decode_explicit_sparse_maps(&r[..39]).is_err());assert!(decode_explicit_sparse_maps(&[]).is_err());
+    }
+    #[test]
+    #[ignore="requires physical sparse image support"]
+    fn native_sparse_guest_image_copy_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            for format in [28u32,71]{
+                let src=s.sparse_wire_create(1024,512,1,11,format)?;
+                let dst=s.sparse_wire_create(1024,512,1,11,format)?;
+                let g=s.sparse_images[&src].geometry;
+                let block=s.sparse_images[&src].block_bytes;
+                let mut heaps=Vec::new();
+                for id in [src,dst]{
+                    let img=&s.sparse_images[&id];
+                    let tail=img.tail.ok_or(Error::Invalid)?;
+                    let mut keys=Vec::new();
+                    for mip in 0..g.tail{
+                        keys.extend(SparseViewRange{first_mip:mip,mips:1,first_layer:0,layers:1,arrayed:false}.read_tiles(g)?);
+                    }
+                    let heap=s.sparse_explicit_heap_create(id,keys.len() as u64*block+tail.size)?;
+                    let mut maps=keys.iter().enumerate().map(|(i,&tile)|ExplicitRegion{
+                        target:SparseBinding::Tile{image:id,tile},heap,offset:i as u64*block}).collect::<Vec<_>>();
+                    maps.push(ExplicitRegion{target:SparseBinding::Tail{image:id,layer:0},heap,offset:keys.len() as u64*block});
+                    s.sparse_explicit_regions(&maps)?;
+                    heaps.push(heap);
+                }
+                let row=u64::from(g.width.div_ceil(g.block))*u64::from(g.element);
+                let pitch=row.next_multiple_of(256) as u32;
+                let bytes=u64::from(pitch)*u64::from(g.height.div_ceil(g.block));
+                let staging=s.create(bytes)?;let readback=s.create(bytes)?;
+                let source=(0..bytes).map(|i|((i*13+i/251)%251) as u8).collect::<Vec<_>>();
+                let sentinel=vec![0x95;bytes as usize];
+                s.write(staging,0,&source)?;
+                assert!(s.sparse_guest_image_copy(dst,src,0,0,[0,0,g.width,g.height],[0,0]).is_err());
+                s.sparse_guest_copy(src,staging,0,pitch,0,true)?;
+                let rect=[g.gran.width-4,g.gran.height-4,8,8];
+                assert!(s.sparse_guest_image_copy(dst,src,0,0,rect,[4,4]).is_err());
+                assert!(s.sparse_images[&dst].pages.values().all(|p|!p.initialized));
+                s.write(staging,0,&sentinel)?;
+                s.sparse_guest_copy(dst,staging,0,pitch,0,true)?;
+                // Invalid late mip in a full resource copy cannot modify mip zero.
+                assert!(s.sparse_guest_image_copy(dst,src,u32::MAX,u32::MAX,[0;4],[0;2]).is_err());
+                s.sparse_guest_copy(dst,readback,0,pitch,0,false)?;
+                assert_eq!(s.read(readback,0,bytes as usize)?,sentinel);
+                s.sparse_guest_image_copy(dst,src,0,0,rect,[4,4])?;
+                s.sparse_guest_copy(dst,readback,0,pitch,0,false)?;
+                let mut expected=sentinel.clone();
+                for y in 0..8/g.block{
+                    let begin=((rect[1]/g.block+y)*pitch+rect[0]/g.block*g.element) as usize;
+                    let dest=((4/g.block+y)*pitch+4/g.block*g.element) as usize;
+                    let n=(8/g.block*g.element) as usize;
+                    expected[dest..dest+n].copy_from_slice(&source[begin..begin+n]);
+                }
+                assert_eq!(s.read(readback,0,bytes as usize)?,expected);
+                assert!(s.sparse_guest_image_copy(dst,src,0,0,[g.width,0,8,8],[0,0]).is_err());
+                assert!(s.sparse_guest_image_copy(src,src,0,0,rect,[0,0]).is_err());
+                s.write(staging,0,&source)?;
+                for mip in 1..g.mips{
+                    let p=((g.width>>mip).max(1).div_ceil(g.block)*g.element).next_multiple_of(256);
+                    s.sparse_guest_copy(src,staging,0,p,mip,true)?;
+                }
+                s.sparse_guest_image_copy(dst,src,u32::MAX,u32::MAX,[0;4],[0;2])?;
+                for mip in 0..g.mips{
+                    let row=((g.width>>mip).max(1).div_ceil(g.block)*g.element) as usize;
+                    let h=(g.height>>mip).max(1).div_ceil(g.block) as usize;
+                    let p=(row as u32).next_multiple_of(256);
+                    s.sparse_guest_copy(dst,readback,0,p,mip,false)?;
+                    let actual=s.read(readback,0,h*p as usize)?;
+                    for y in 0..h{
+                        let at=y*p as usize;assert_eq!(&actual[at..at+row],&source[at..at+row]);
+                    }
+                }
+                s.sparse_wire_destroy(src)?;s.sparse_wire_destroy(dst)?;
+                for heap in heaps{s.sparse_explicit_heap_destroy(heap)?;}
+                s.destroy(staging)?;s.destroy(readback)?;
+                assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()?;
+            }
+            Ok(())
+        }).unwrap();ctx.close().unwrap();
+        println!("V07 SPARSE_IMAGE_COPY_PHYSICAL PASS formats=2 offset=1 full=1 tail=1 atomic_reject=1 cleanup=1");
     }
     #[test]
     #[ignore="requires physical sparse image support"]
