@@ -2420,6 +2420,20 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
             fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE complete bytes=%llu\n",(unsigned long long)(n+36));
         else fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE failed\n");
     }
+    int recovered_split=0;
+    uint8_t recovery_plan[WH_GRAPHICS_RECORD_PLAN_BYTES];
+    if(!capture_only){
+        hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));
+        if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
+        const char *execute=getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION");
+        if(hr==E_INVALIDARG&&profile&&raw_observe&&execute&&!strcmp(execute,"1")&&
+           wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0){
+            HRESULT probe=status(wh_rpc_call(&d->rpc,130,b+header-12,12+r->len+v+f,recovery_plan,sizeof(recovery_plan)));
+            if(SUCCEEDED(probe)){capture_only=1;recovered_split=1;}
+            fprintf(stderr,"V07 SPLIT_ROUTE_RECOVERY hr=%08lx accepted=%u\n",(unsigned long)(uint32_t)probe,(unsigned)recovered_split);
+        }
+        if(!capture_only&&FAILED(hr)){free(o->input);free(o);free(packet);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
+    }
     if(capture_only){
         if(!profile)fprintf(stderr,"V07 PRIVATE_RASTER_PROFILE_CAPTURE unavailable normalized_profile=0\n");
         if(!profile||!raw_observe){
@@ -2430,7 +2444,8 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
            This object is a diagnostic recording object, NOT an executable
            PSO. Its only draw boundary will stop without rendering. */
         uint8_t plan_wire[WH_GRAPHICS_RECORD_PLAN_BYTES];WhGraphicsRecordPlan raw_plan;
-        hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RAW_PLAN_RPC,b+header-12,12+r->len+v+f,
+        if(recovered_split){memcpy(plan_wire,recovery_plan,sizeof(plan_wire));hr=S_OK;}
+        else hr=status(wh_rpc_call(&d->rpc,WH_GRAPHICS_RAW_PLAN_RPC,b+header-12,12+r->len+v+f,
             plan_wire,sizeof(plan_wire)));
         if(SUCCEEDED(hr)&&(!wh_graphics_record_plan_decode(plan_wire,sizeof(plan_wire),&raw_plan)||raw_plan.parameter!=0))hr=E_INVALIDARG;
         if(FAILED(hr)){
@@ -2463,9 +2478,7 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
                 (UINT)p->DSVFormat,native_dsv,p->InputLayout.NumElements);
         return S_OK;
     }
-    hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));free(packet);
-    if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
-    if(FAILED(hr)){free(o->input);free(o);return wh_xdxr_trace_hr(__func__,__LINE__,hr);}
+    free(packet);
     if(retail_raster&&input_enabled(d)){
         unsigned kinds[32];UINT params=wh_retail_raster_roots(r,kinds,NULL);int has_table=0;
         for(UINT i=0;i<params;i++)if(kinds[i]==0||kinds[i]==1)has_table=1;
