@@ -2426,8 +2426,8 @@ static HRESULT WINAPI create_graphics_pipeline(Device *d,const D3D12_GRAPHICS_PI
         hr=status(wh_rpc_call(&d->rpc,profile?112:mrt?107:active_depth?104:spec_bytes?WH_INPUT_PIPELINE_RPC:retail_raster?93:39,packet,n+(profile?36:0),result,8));
         if(retail_raster)fprintf(stderr,"V07 RETAIL_RUNTIME_PSO_RESULT color=%u dsv=%u hr=%08lx\n",(unsigned)p->RTVFormats[0],(unsigned)p->DSVFormat,(unsigned long)(uint32_t)hr);
         const char *execute=getenv("WORMHOLE_NATIVE_RAW_GRAPHICS_EXECUTION");
-        if(hr==E_INVALIDARG&&profile&&raw_observe&&execute&&!strcmp(execute,"1")&&
-           wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0){
+        if(wh_graphics_split_recovery(hr==E_INVALIDARG,profile,raw_observe,execute&&!strcmp(execute,"1"),
+           wh_raster_root_recording_profile(r,NULL,NULL,NULL,NULL,1)>=0)){
             HRESULT probe=status(wh_rpc_call(&d->rpc,130,b+header-12,12+r->len+v+f,recovery_plan,sizeof(recovery_plan)));
             if(SUCCEEDED(probe)){capture_only=1;recovered_split=1;}
             fprintf(stderr,"V07 SPLIT_ROUTE_RECOVERY hr=%08lx accepted=%u\n",(unsigned long)(uint32_t)probe,(unsigned)recovered_split);
