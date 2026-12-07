@@ -350,6 +350,10 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let mut out=[0u32;66];let code=p::graphics_raw_record_plan(id,b,&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
+        130=>{
+            let mut out=[0u32;66];let code=p::graphics_split_route_plan(id,b,&mut out);
+            result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
+        },
         121=>{
             let mut out=0;let code=p::graphics_raw_record_capture(id,b,&mut out);
             result(code,out.to_le_bytes().to_vec())
