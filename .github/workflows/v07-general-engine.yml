@@ -54,6 +54,7 @@ on:
       - v07/retail-indirect-graphics
       - v07/retail-gpu-indirect-compute
       - v07/retail-reserved-textures
+      - v07/retail-sparse-texture-regions
   workflow_dispatch:
 permissions:
   contents: read
