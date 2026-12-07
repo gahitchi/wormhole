@@ -333,7 +333,8 @@ impl Store {
         let mut requests=Vec::new();
         if full{
             if source!=[0;4]||dest!=[0;2]||(ga.width,ga.height,ga.layers,ga.mips)!=(gb.width,gb.height,gb.layers,gb.mips){return Err(Error::Invalid);}
-            for sub in 0..ga.layers.checked_mul(ga.mips).ok_or(Error::Limit)?{
+            let count=ga.layers.checked_mul(ga.mips).filter(|&n|n<=8192).ok_or(Error::Limit)?;
+            for sub in 0..count{
                 let m=sub%ga.mips;
                 requests.push((sub,sub,[0,0,(ga.width>>m).max(1),(ga.height>>m).max(1)],[0,0]));
             }
@@ -2356,6 +2357,70 @@ mod tests{
         assert_eq!(decode_explicit_sparse_maps(&r).unwrap()[0],ExplicitMap{image:1,heap:2,offset:65536,tile:Tile{mip:0,layer:0,x:0,y:0}});
         r[8]=0;assert!(decode_explicit_sparse_maps(&r).is_err());
         assert!(decode_explicit_sparse_maps(&r[..39]).is_err());assert!(decode_explicit_sparse_maps(&[]).is_err());
+    }
+    #[test]
+    #[ignore="requires physical sparse image support"]
+    fn native_mixed_guest_image_copy_vulkan(){
+        let mut ctx=crate::host::Context::session(0).unwrap();
+        ctx.buffer_op(|s|{
+            let base=(s.logical,s.allocated,s.evicted_bytes,s.allocation_slots());
+            for format in [28u32,61]{
+                let desc=crate::xg::TypedLayout{width:256,height:256,layers:1,mips:9,format,layout:0,flags:0,alignment:0};
+                let dense=s.native_mip_create(desc,None)?;
+                let dest=s.native_mip_create(desc,None)?;
+                let sparse=s.sparse_wire_create(desc.width,desc.height,desc.layers,desc.mips,format)?;
+                let img=&s.sparse_images[&sparse];let g=img.geometry;
+                let block=img.block_bytes;let tail=img.tail.ok_or(Error::Invalid)?;
+                let keys=SparseViewRange{first_mip:0,mips:g.tail,first_layer:0,layers:1,arrayed:false}.read_tiles(g)?;
+                let heap=s.sparse_explicit_heap_create(sparse,keys.len() as u64*block+tail.size)?;
+                let mut maps=keys.iter().enumerate().map(|(i,&tile)|ExplicitRegion{
+                    target:SparseBinding::Tile{image:sparse,tile},heap,offset:i as u64*block}).collect::<Vec<_>>();
+                maps.push(ExplicitRegion{target:SparseBinding::Tail{image:sparse,layer:0},heap,offset:keys.len() as u64*block});
+                s.sparse_explicit_regions(&maps)?;
+                let pitch=(g.width*g.element).next_multiple_of(256);
+                let bytes=u64::from(pitch)*u64::from(g.height);
+                let staging=s.create(bytes)?;let readback=s.create(bytes)?;
+                let pattern=(0..bytes).map(|i|((i*13+i/251)%251) as u8).collect::<Vec<_>>();
+                let rect=|x:u64,y:u64,w:u64,h:u64|x|(y<<16)|(w<<32)|(h<<48);
+                s.write(staging,0,&pattern)?;
+                s.image_batch(&[[17,dense,staging,0,u64::from(pitch),rect(0,0,8,8)]])?;
+                assert!(s.sparse_guest_image_copy(sparse,dense,0,0,[0,0,8,8],[4,4]).is_err());
+                assert!(s.sparse_guest_image_copy(sparse,dense,u32::MAX,u32::MAX,[0;4],[0;2]).is_err());
+                // Source coverage is tracked by exact dense rectangles.
+                assert!(s.sparse_guest_image_copy(sparse,dense,0,0,[0,0,g.width,g.height],[0,0]).is_err());
+                for mip in 0..g.mips{
+                    let w=(g.width>>mip).max(1);let h=(g.height>>mip).max(1);
+                    let p=(w*g.element).next_multiple_of(256);
+                    s.image_batch(&[[17,dense,staging,0,(u64::from(mip)<<32)|u64::from(p),rect(0,0,w as u64,h as u64)]])?;
+                }
+                s.sparse_guest_image_copy(sparse,dense,u32::MAX,u32::MAX,[0;4],[0;2])?;
+                s.sparse_guest_image_copy(dest,sparse,0,0,[4,4,8,8],[12,16])?;
+                assert!(s.images[&dest].defined_regions.contains_key(&0));
+                assert!(!s.images[&dest].defined_lines.contains_key(&0));
+                assert!(s.image_batch(&[[16,dest,readback,0,u64::from(pitch),rect(0,0,256,256)]]).is_err());
+                s.image_batch(&[[16,dest,readback,0,u64::from(pitch),rect(12,16,8,8)]])?;
+                let actual=s.read(readback,0,8*pitch as usize)?;
+                for y in 0..8usize{
+                    let at=y*pitch as usize;let src_at=(y+4)*pitch as usize+4*g.element as usize;
+                    let n=8*g.element as usize;
+                    assert_eq!(&actual[at..at+n],&pattern[src_at..src_at+n]);
+                }
+                s.sparse_guest_image_copy(dest,sparse,u32::MAX,u32::MAX,[0;4],[0;2])?;
+                for mip in 0..g.mips{
+                    let w=(g.width>>mip).max(1);let h=(g.height>>mip).max(1);
+                    let row=(w*g.element) as usize;let p=(row as u32).next_multiple_of(256);
+                    s.image_batch(&[[16,dest,readback,0,(u64::from(mip)<<32)|u64::from(p),rect(0,0,w as u64,h as u64)]])?;
+                    let actual=s.read(readback,0,h as usize*p as usize)?;
+                    for y in 0..h as usize{let at=y*p as usize;assert_eq!(&actual[at..at+row],&pattern[at..at+row]);}
+                }
+                s.sparse_wire_destroy(sparse)?;s.sparse_explicit_heap_destroy(heap)?;
+                s.image_destroy(dense)?;s.image_destroy(dest)?;
+                s.destroy(staging)?;s.destroy(readback)?;
+                assert_eq!((s.logical,s.allocated,s.evicted_bytes,s.allocation_slots()),base);s.audit_memory_accounting()?;
+            }
+            Ok(())
+        }).unwrap();ctx.close().unwrap();
+        println!("V07 MIXED_IMAGE_COPY_PHYSICAL PASS directions=2 formats=2 full_mips=1 dense_coverage=1 rollback=1 cleanup=1");
     }
     #[test]
     #[ignore="requires physical sparse image support"]
