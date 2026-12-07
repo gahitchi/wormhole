@@ -254,6 +254,34 @@ impl Store {
         let rows=decode_sparse_wire_transfers(data)?;
         self.sparse_transfer_batch_async(&rows)
     }
+    // Full guest subresource footprint, including pitched block rows.
+    // Split into standard tiles or one opaque-tail mip; preflight every
+    // resident tile and the entire buffer span before any transfer.
+    pub(crate) fn sparse_guest_copy(&mut self,id:u64,buffer:u64,offset:u64,pitch:u32,sub:u32,upload:bool)->Result<()>{
+        let img=self.sparse_images.get(&id).ok_or(Error::Invalid)?;
+        let g=img.geometry;
+        if sub>=g.layers.checked_mul(g.mips).ok_or(Error::Invalid)?||pitch==0||pitch%256!=0||offset%512!=0{
+            return Err(Error::Invalid);
+        }
+        let mip=sub%g.mips;let layer=sub/g.mips;
+        let width=(g.width>>mip).max(1);let height=(g.height>>mip).max(1);
+        let row=u64::from(width.div_ceil(g.block))*u64::from(g.element);
+        let span=u64::from(height.div_ceil(g.block)-1)*u64::from(pitch)+row;
+        if row>u64::from(pitch){return Err(Error::Invalid);}
+        self.range(buffer,offset,span)?;
+        let (nx,ny)=if mip>=g.tail{(1,1)}else{(width.div_ceil(g.gran.width),height.div_ceil(g.gran.height))};
+        if u64::from(nx)*u64::from(ny)>4096{return Err(Error::Limit);}
+        let mut ops=Vec::new();
+        for y in 0..ny{for x in 0..nx{
+            let at=offset.checked_add(u64::from(y)*u64::from(g.gran.height/g.block)*u64::from(pitch))
+                .and_then(|n|n.checked_add(u64::from(x)*u64::from(g.gran.width/g.block)*u64::from(g.element))).ok_or(Error::Invalid)?;
+            ops.push(SparseTransfer{image:id,tile:Tile{mip,layer,x,y},staging:buffer,offset:at,upload});
+        }}
+        let ticket=self.sparse_transfer_batch_pitched(&ops,false,Some(pitch))?;
+        self.wait_ticket(ticket).map_err(|_|Error::Backend)?;
+        println!("V07 RESERVED_TEXTURE_COPY sub={sub} upload={upload} tiles={}",ops.len());
+        Ok(())
+    }
     pub(crate) fn sparse_wire_destroy(&mut self,id:u64)->Result<()>{self.sparse_image_destroy(id)}
     pub(crate) fn sparse_explicit_heap_create(&mut self,image:u64,bytes:u64)->Result<u64>{
         let img=self.sparse_images.get(&image).ok_or(Error::Invalid)?;
@@ -1349,6 +1377,9 @@ impl Store {
         self.sparse_transfer_batch_impl(items,false)
     }
     fn sparse_transfer_batch_impl(&mut self,items:&[SparseTransfer],restore:bool)->Result<u64>{
+        self.sparse_transfer_batch_pitched(items,restore,None)
+    }
+    fn sparse_transfer_batch_pitched(&mut self,items:&[SparseTransfer],restore:bool,pitch:Option<u32>)->Result<u64>{
         use crate::hazards::Access;
         if items.is_empty()||items.len()>4096{return Err(Error::Invalid);}
         let mut native=Vec::new();native.try_reserve_exact(items.len()).map_err(|_|Error::Limit)?;
@@ -1379,9 +1410,15 @@ impl Store {
             };
             if !upload&&!defined&&!initialized.contains(&(id,k)){return Err(Error::Invalid);}
             if at%u64::from(img.geometry.element.max(4))!=0{return Err(Error::Invalid);}
-            let buffer=self.range(staging,at,bytes)?;
+            let (span,row_length)=if let Some(pitch)=pitch{
+                let row=u64::from(extent.width.div_ceil(img.geometry.block))*u64::from(img.geometry.element);
+                if pitch%img.geometry.element!=0||u64::from(pitch)<row{return Err(Error::Invalid);}
+                let span=u64::from(extent.height.div_ceil(img.geometry.block)-1)*u64::from(pitch)+row;
+                (span,(pitch/img.geometry.element).checked_mul(img.geometry.block).ok_or(Error::Invalid)?)
+            }else{(bytes,0)};
+            let buffer=self.range(staging,at,span)?;
             buffer.mapping()?;
-            accesses.push(Access::new(buffer.memory.as_raw(),at,bytes,!upload).ok_or(Error::Invalid)?);
+            accesses.push(Access::new(buffer.memory.as_raw(),at,span,!upload).ok_or(Error::Invalid)?);
             accesses.push(physical);
             let sub=(id,k.mip,k.layer);
             let old=img.layouts.contains(&(k.mip,k.layer))||layouts.contains(&sub);
@@ -1390,7 +1427,7 @@ impl Store {
             native.push(SparseTransferPlan{image:img.handle,buffer:buffer.handle,old,upload,
                 range:vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
                     .base_mip_level(k.mip).level_count(1).base_array_layer(k.layer).layer_count(1),
-                region:vk::BufferImageCopy::default().buffer_offset(at).image_subresource(vk::ImageSubresourceLayers::default()
+                region:vk::BufferImageCopy::default().buffer_offset(at).buffer_row_length(row_length).image_subresource(vk::ImageSubresourceLayers::default()
                     .aspect_mask(vk::ImageAspectFlags::COLOR).mip_level(k.mip).base_array_layer(k.layer).layer_count(1))
                     .image_offset(offset).image_extent(extent)});
         }
