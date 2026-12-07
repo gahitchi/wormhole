@@ -310,6 +310,27 @@ mod tests{
         }
         w
     }
+    #[test]fn normalized_named_input_recovery(){
+        let original=aggregate_stage(0,1,2,1,&[],Some(7));
+        let candidate=aggregate_stage(0,1,2,1,&[],None);
+        let mut wire=2u32.to_le_bytes().to_vec();
+        for (loc,name) in [(2u32,"POSITION"),(7,"TEXCOORD")]{
+            for n in [loc,0,name.len() as u32]{wire.extend(n.to_le_bytes());}
+            let mut field=[0u8;64];field[..name.len()].copy_from_slice(name.as_bytes());wire.extend(field);
+        }
+        let map=crate::vertex_input::SemanticMap::decode(&wire).unwrap();
+        let filtered=normalized_semantic_map(&original,&candidate,&map).unwrap();
+        assert_eq!(filtered.0.len(),1);
+        assert_eq!(filtered.0[&("POSITION".into(),0)],2);
+        let spec=crate::vertex_input::NamedSpec{topology:4,
+            bindings:vec![crate::vertex_input::Binding{slot:0,stride:8,per_instance:false}],
+            attributes:vec![crate::vertex_input::NamedAttribute{name:"POSITION".into(),index:0,slot:0,offset:0,dxgi:16}]};
+        assert!(spec.resolve(&map).is_err());
+        assert_eq!(spec.resolve(&filtered).unwrap().attributes[0].location,2);
+        assert!(normalized_semantic_map(&original,&aggregate_stage(0,1,3,1,&[],None),&map).is_err());
+        assert!(normalized_semantic_map(&original,&aggregate_stage(0,3,2,1,&[],None),&map).is_err());
+        assert!(normalized_semantic_map(&original,&candidate,&filtered).is_err());
+    }
     #[test]fn aggregate_stage_linkage(){
         for columns in 1..=4{for counts in [&[][..],&[1][..],&[3][..],&[2,3][..]]{
             let span=columns*counts.iter().product::<u32>();
