@@ -52,6 +52,7 @@ on:
       - v07/retail-rectangular-texture-copies
       - v07/retail-indirect-compute
       - v07/retail-indirect-graphics
+      - v07/retail-gpu-indirect-compute
   workflow_dispatch:
 permissions:
   contents: read
@@ -234,6 +235,9 @@ jobs:
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_native_line_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-core-descriptor-async.log
           grep -Fx "CORE DESCRIPTOR_ASYNC PASS dispatches=1 pixels=32 independent_bytes=128" /tmp/wh-core-descriptor-async.log
           grep -Fx "V07 INDIRECT_COMPUTE_CONTROL PASS gpu_arguments=1 count=1 zero=1 invalid_atomic=1 readback=1" /tmp/wh-core-descriptor-async.log
+          WORMHOLE_NATIVE_GPU_INDIRECT=1 WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_gpu_indirect_dispatch_vulkan -- --ignored --nocapture 2>&1 | tee /tmp/wh-gpu-indirect.log
+          grep -Fx "V07 GPU_INDIRECT_CONTROL PASS native=1 count_clamp=1 no_count=1 invalid_atomic=1 status_bytes=4" /tmp/wh-gpu-indirect.log
+          ! grep -F "Vulkan validation ERROR" /tmp/wh-gpu-indirect.log
           WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING=1 cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib retail_inline_constant_dispatch_vulkan -- --ignored --nocapture | tee /tmp/wh-inline-constant.log
           grep -Fx "V07 INLINE_CONSTANT_DISPATCH_CONTROL PASS dispatches=2 pixels=16 missing_rejected=1 retirement=1 accounting=1" /tmp/wh-inline-constant.log
           cargo +1.85.1 test --manifest-path crates/wormhole-vulkan/Cargo.toml --locked --release --lib graphics_heap_native_vulkan -- --ignored --nocapture | tee /tmp/wh-graphics-heap.log
@@ -316,6 +320,7 @@ jobs:
             /tmp/wh-core-retirement-order.log
             /tmp/wh-core-async-images.log
             /tmp/wh-core-descriptor-async.log
+            /tmp/wh-gpu-indirect.log
             /tmp/wh-inline-constant.log
             /tmp/wh-graphics-heap.log
             /tmp/wh-graphics-physical-table.log
