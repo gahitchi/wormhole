@@ -57,6 +57,7 @@ on:
       - v07/retail-sparse-texture-regions
       - v07/retail-sparse-image-copies
       - v07/retail-mixed-texture-copies
+      - v07/retail-split-route-recovery
   workflow_dispatch:
 permissions:
   contents: read
@@ -135,6 +136,7 @@ jobs:
           grep -Fx "V07 GUEST_GRAPHICS_SAMPLER_WIRE PASS slots=2 stride=16 padding_reject=1" /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_RAW_OBSERVATION_WIRE PASS no_pipeline=1 no_draw_wire=1" /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_RAW_OBSERVATION_ROUTE PASS requests=16384 capture_limit=128" /tmp/wh-graphics-record-wire.log
+          grep -Fx "V07 GUEST_SPLIT_ROUTE_RECOVERY PASS profiles=32 recoverable=1 rejected=31" /tmp/wh-graphics-record-wire.log
           grep -Fx "V07 GUEST_RAW_PAIR_POOL PASS shared=6001 distinct=2 split=1 budget_reject=1 retired=1" /tmp/wh-graphics-record-wire.log
           cc -std=c11 -O2 -Wall -Wextra -Werror tools/native-vulkan/native-resource-policy-test.c -o /tmp/wh-build/resource-policy
           /tmp/wh-build/resource-policy | tee /tmp/wh-resource-policy.log
