@@ -1127,6 +1127,10 @@ pub fn retail_sparse_texture_region(id:u64,image:u64,buffer:u64,offset:u64,pitch
     if upload>1||std::env::var("WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES").as_deref()!=Ok("1"){return INVALID;}
     status(||{sparse_image_control_enabled()?;buffer_call(id,|s|s.sparse_guest_region(image,buffer,offset,pitch,sub,upload==1,rect))})
 }
+pub fn retail_sparse_image_copy(id:u64,dst:u64,src:u64,dsub:u32,ssub:u32,rect:[u32;4],dest:[u32;2])->i32{
+    if std::env::var("WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES").as_deref()!=Ok("1"){return INVALID;}
+    status(||{sparse_image_control_enabled()?;buffer_call(id,|s|s.sparse_guest_image_copy(dst,src,dsub,ssub,rect,dest))})
+}
 pub fn sparse_image_control_explicit_regions(id:u64,data:&[u8],out:&mut u64)->i32{
     status(||{sparse_image_control_enabled()?;*out=buffer_call(id,|s|s.sparse_wire_explicit_regions(data))?;Ok(())})
 }
