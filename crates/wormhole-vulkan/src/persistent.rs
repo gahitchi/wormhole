@@ -2160,6 +2160,10 @@ impl Store{
         println!("V07 LIVE_RAW_DRAW_COMPLETED logical_constant_only={} proven_physical_reads={} proven_descriptor_reads={}",u32::from(logical_only),physical_reads,descriptor_reads);
         Ok(true)
     }
+    fn sparse_graphics_sampled_class(format:vk::Format)->Option<u32>{
+        match format{vk::Format::BC1_RGBA_UNORM_BLOCK|vk::Format::BC3_UNORM_BLOCK|vk::Format::BC7_UNORM_BLOCK=>Some(1),
+            _=>crate::retail_format::graphics_sampled_class(format)}
+    }
     /// Resolve registered native views to the exact sampled bank used by
     /// the compiler. This subset deliberately excludes incoherent addressed
     /// images, depth views and unknown typed formats.
@@ -2172,7 +2176,7 @@ impl Store{
             // Layout-only planning may occur before restoration; execution
             // independently checks every tile is protected.
             self.sparse_descriptor_range(resolved.view)?.ok_or(Error::Invalid)?;
-            let scalar=crate::retail_format::graphics_sampled_class(vk::Format::from_raw(format as i32)).ok_or(Error::Invalid)?;
+            let scalar=Self::sparse_graphics_sampled_class(vk::Format::from_raw(format as i32)).ok_or(Error::Invalid)?;
             let NativeView::Image(view)=resolved.native else{return Err(Error::Invalid);};
             let bank=crate::shader_reflection::SampledBank{binding:16+3*u32::from(arrayed)+scalar-1,arrayed,scalar};
             return Ok((bank,GraphicsView::Image{view,layout:vk::ImageLayout::GENERAL,usage:vk::ImageUsageFlags::SAMPLED},resolved.pin));
@@ -4640,7 +4644,7 @@ impl Store{
                     if let Some((image,format))=self.sparse_sample_source(id){
                         let shape=raster.sampled_shapes.get(&(binding.set,binding.binding)).ok_or(Error::Invalid)?;
                         if binding.kind!=DescriptorKind::SampledImage||shape.arrayed||shape.multisampled||shape.dim!=1||
-                           crate::retail_format::graphics_sampled_class(format)!=Some(shape.sampled_type)||
+                           Self::sparse_graphics_sampled_class(format)!=Some(shape.sampled_type)||
                            image_owners.insert(image,false).is_some_and(|prior|prior){return Err(Error::Invalid);}
                         let features=unsafe{self.instance.get_physical_device_format_properties(self.physical,format)}.optimal_tiling_features;
                         if !features.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)||
