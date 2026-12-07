@@ -108,7 +108,8 @@ def capture_environment(source, raw_first_draw=False, graphics_library=None, spl
                  + "".join(f'{key}={value!r},' for key,value in sorted(jit_env.items()))
                  + (f'WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE_SEED={shared_cache!r},'
                     'WORMHOLE_NATIVE_GRAPHICS_JIT_CACHE=str(wh_dir.parent/"private-graphics-jit-cache"),' if shared_cache is not None else "")
-                 + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
+                 + 'WORMHOLE_NATIVE_RASTER_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92)),'
+                 + 'WORMHOLE_NATIVE_COMPUTE_CAPTURE_DIR="Z:"+str(wh_guest).replace("/",chr(92))))[2])'
                  f'(({original}),Path({execution}).resolve().parent/"private-pipeline-captures",'
                  f'Path({execution}).resolve().parent/"private-guest-pipeline-captures")')
     offsets=[0]
@@ -442,6 +443,20 @@ def main():
         host=target/"release/native-host"
         require(os.access(host,os.X_OK),"candidate host missing")
         evidence[str(host)]=digest(host);evidence[str(control)]=digest(control)
+        # Qualify the actual BC image path on the selected physical adapter
+        # in the same target directory; do not rebuild a second host.
+        bc_control=out/"candidate-native-bc.log"
+        with bc_control.open("x") as log:
+            subprocess.run(cargo+["test",*manifest,"--lib","native_bc_roundtrip_vulkan",
+                "--","--ignored","--nocapture","--test-threads=1"],cwd=guest_checkout,
+                env=env,stdout=log,stderr=subprocess.STDOUT,check=True)
+        bc_log=bc_control.read_text(errors="replace")
+        validate_gpu_log(bc_log,"candidate compressed textures")
+        require("V07 NATIVE_BC_ROUNDTRIP PASS formats=14" in bc_log,"incomplete BC control")
+        for marker in re.findall(r"^V07 NATIVE_BC_EXACT .*",bc_log,re.M):print(marker,flush=True)
+        require(len(re.findall(r"^V07 NATIVE_BC_EXACT .*",bc_log,re.M))==2,"missing exact allocation outcomes")
+        evidence[str(bc_control)]=digest(bc_control)
+        print("V07 NATIVE_BC PHYSICAL CONTROL PASS formats=14",flush=True)
         if a.raw_first_draw:
             from raw_graphics_observation import validate_native_graphics_control, validate_physical_read_control
             raster_control=out/"candidate-prepared-graphics.log"
@@ -582,7 +597,14 @@ def main():
     print("TITLE_OBSERVATION_EXIT="+str(proc.returncode),flush=True)
     print("TITLE_RECEIPTS="+str(title),flush=True)
     if a.capture_pipelines:
-        print("PRIVATE_PIPELINE_CAPTURES="+str(title/"private-pipeline-captures"),flush=True)
+        host_capture=title/"private-pipeline-captures"
+        guest_capture=title/"private-guest-pipeline-captures"
+        print("PRIVATE_PIPELINE_CAPTURES="+str(host_capture),flush=True)
+        print("PRIVATE_GUEST_PIPELINE_CAPTURES="+str(guest_capture),flush=True)
+        counts={"host_packets":sum(1 for _ in host_capture.rglob("*.whpc")),
+                "guest_graphics":sum(1 for d in guest_capture.glob("pso-*") if all((d/n).is_file() for n in ("root.dxbc","vs.dxbc","ps.dxbc","state.json"))),
+                "guest_compute":sum(1 for d in guest_capture.glob("cs-*") if all((d/n).is_file() for n in ("root.dxbc","cs.dxbc","state.json")))}
+        print("V07 PRIVATE_CAPTURE_COUNTS "+json.dumps(counts,sort_keys=True),flush=True)
     if (title/"initialization.json").is_file():print((title/"initialization.json").read_text())
     else:print("\n".join((out/"launch.log").read_text(errors="replace").splitlines()[-25:]))
     # Keep counters separate from the initialization observer's verdict.

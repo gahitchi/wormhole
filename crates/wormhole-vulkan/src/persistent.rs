@@ -8062,10 +8062,16 @@ mod native_mip_controls{
             let d=crate::xg::TypedLayout{width:256,height:256,layers:1,mips:2,format:99,layout:0,flags:0x00300000,alignment:0};
             let (size,align)=s.native_mip_requirements(d)?;
             assert!(size>=81920&&align>=65536);
-            if let Ok((size,align))=s.native_mip_requirements(crate::xg::TypedLayout{alignment:4096,..d}){
-                assert!(size>=81920&&align==4096);
-                let a=s.native_mip_create(crate::xg::TypedLayout{alignment:4096,..d},None)?;
-                s.image_destroy(a)?;
+            println!("V07 NATIVE_BC_EXACT format=99 requested=0 size={size} alignment={align} accepted=1");
+            match s.native_mip_requirements(crate::xg::TypedLayout{alignment:4096,..d}){
+                Ok((size,align))=>{
+                    assert!(size>=81920&&align==4096);
+                    let a=s.native_mip_create(crate::xg::TypedLayout{alignment:4096,..d},None)?;
+                    s.image_destroy(a)?;
+                    println!("V07 NATIVE_BC_EXACT format=99 requested=4096 size={size} alignment={align} accepted=1");
+                },
+                Err(Error::Invalid)=>println!("V07 NATIVE_BC_EXACT format=99 requested=4096 accepted=0"),
+                Err(e)=>return Err(e),
             }
             s.audit_memory_accounting()?;
             assert_eq!(cases,14);
