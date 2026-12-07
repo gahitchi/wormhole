@@ -982,6 +982,7 @@ pub(crate) struct Store{
     draw_samplers:Vec<crate::retail_compute::NativeSampler>,
     retail_handles:BTreeMap<u64,(usize,crate::gpu::RetailRasterKey)>,
     image_batches:BTreeMap<u64,std::sync::Arc<ImageBatch>>,
+    indirect_sanitizer:Option<crate::indirect_compute::Sanitizer>,
     inline_constant_buffers:BTreeMap<u64,Buffer>,
     retail_compute:Option<crate::retail_compute::Library>,retail_compute_handles:BTreeMap<u64,usize>,
     library:Option<crate::programs::Library>,compute_library:Option<crate::programs::ComputeLibrary>,compute:BTreeMap<crate::programs::ComputeIdentity,(crate::gpu::PersistentCompute,usize)>,compute_handles:BTreeMap<u64,crate::programs::ComputeIdentity>,pipelines:BTreeMap<(usize,u32),(crate::gpu::PersistentGraphics,usize)>,graphics_handles:BTreeMap<u64,(usize,u32)>,idle_compute:IdlePipelines<crate::programs::ComputeIdentity,crate::gpu::PersistentCompute>,idle_graphics:IdlePipelines<(usize,u32),crate::gpu::PersistentGraphics>,
@@ -1114,7 +1115,7 @@ impl Store{
         let cbs=match unsafe{device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(SUBMISSION_SLOTS as u32))}{
             Ok(v)=>v,Err(e)=>{unsafe{device.destroy_command_pool(pool,None)};return Err(e.into());}
         };
-        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,sparse_staging:None,sparse_clock:0,managed_sparse:BTreeMap::new(),sparse_protected:BTreeSet::new(),sparse_image_pool_enabled,sparse_image_pools:BTreeMap::new(),explicit_sparse_heaps:BTreeMap::new(),retired_sparse:VecDeque::new(),host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
+        Ok(Self{depth_storage_pairs:BTreeMap::new(),query_pools:BTreeMap::new(),query_count:0,raytrace,blas:BTreeMap::new(),presenter:None,present_loaders,family,device:device.clone(),instance:instance.clone(),physical,cache,pipeline_timings:std::env::var("WORMHOLE_NATIVE_PIPELINE_TIMINGS").as_deref()==Ok("1"),graphics,bda,translated,cube_array,maintenance5,retail_library:None,raw_graphics_library:None,raw_jit_packages:BTreeMap::new(),retail_rasters:BTreeMap::new(),prepared_graphics_variants:VecDeque::new(),draw_samplers:Vec::new(),retail_idle:VecDeque::new(),retail_next_family:0,retail_bytes:0,retail_handles:BTreeMap::new(),image_batches:BTreeMap::new(),indirect_sanitizer:None,inline_constant_buffers:BTreeMap::new(),retail_compute:None,retail_compute_handles:BTreeMap::new(),library:None,compute_library:None,compute:BTreeMap::new(),compute_handles:BTreeMap::new(),pipelines:BTreeMap::new(),graphics_handles:BTreeMap::new(),idle_compute:IdlePipelines::new(if reuse{2}else{0}),idle_graphics:IdlePipelines::new(if reuse{4}else{0}),props,max_image_dimension,cpu_device,color_mask,queue,timeline,pool,cbs,progress:TimelineProgress::new(),copy_policy,pending_access:Default::default(),retired_buffers:VecDeque::new(),retired_images:VecDeque::new(),core_stats:CoreStats::default(),copy_lane:None,managed:BTreeMap::new(),managed_clock:0,managed_protected:Default::default(),managed_evictions:0,managed_restores:0,sparse_staging:None,sparse_clock:0,managed_sparse:BTreeMap::new(),sparse_protected:BTreeSet::new(),sparse_image_pool_enabled,sparse_image_pools:BTreeMap::new(),explicit_sparse_heaps:BTreeMap::new(),retired_sparse:VecDeque::new(),host_reserve,snapshot_limit,shared_device_memory,deferred_image_heaps,independent_image_heaps,live:BTreeMap::new(),heaps:BTreeMap::new(),placed:BTreeMap::new(),table_snapshots:BTreeMap::new(),graphics_physical_tables:BTreeMap::new(),pending_graphics_heap:None,images:BTreeMap::new(),image_heaps:BTreeMap::new(),evicted:BTreeMap::new(),evicted_bytes:0,residency_refs:BTreeMap::new(),next:1,logical:0,allocated:0,max_count,logical_limit,allocation_limit,resource_limit,heap_usage:[0;16],heap_limits,sparse_enabled,sparse_images_enabled,sparse_images:BTreeMap::new(),sparse_limit,sparse:BTreeMap::new(),sparse_pages:0,tile_pools:BTreeMap::new(),tile_views:BTreeMap::new(),live_reserve,arena_capacity,arena:None,audit_memory:std::env::var("WORMHOLE_NATIVE_TEST_MEMORY_ACCOUNTING").as_deref()==Ok("1")})
     }
     pub(crate) fn enable_copy_lane(&mut self,queue:vk::Queue)->Result<()>{
         if self.copy_lane.is_some()||queue==vk::Queue::null(){return Err(Error::Invalid);}
@@ -1521,7 +1522,7 @@ impl Store{
     }
     fn allocate_backing(&mut self,size:u64,local:bool,zero:bool)->Result<Buffer>{
         let d=self.device.clone();
-        let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST;
+        let mut usage=vk::BufferUsageFlags::TRANSFER_SRC|vk::BufferUsageFlags::TRANSFER_DST|vk::BufferUsageFlags::INDIRECT_BUFFER;
         if self.graphics{usage|=vk::BufferUsageFlags::VERTEX_BUFFER|vk::BufferUsageFlags::INDEX_BUFFER;}
         if self.bda{usage|=vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS|vk::BufferUsageFlags::STORAGE_BUFFER|vk::BufferUsageFlags::UNIFORM_BUFFER;}
         if self.raytrace.is_some(){usage|=vk::BufferUsageFlags::ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_KHR|vk::BufferUsageFlags::ACCELERATION_STRUCTURE_STORAGE_KHR;}
@@ -5592,6 +5593,15 @@ impl Store{
         self.prepare_managed([args,count])?;
         self.transfer_range(args,offset,u64::from(bytes))?;
         if count!=0{self.transfer_range(count,count_offset,4)?;}
+        // Sparse image descriptors retain the existing residency-managed
+        // fallback. For uninitialized/invalid resource bindings, preserve
+        // the zero-count behavior of the original path.
+        let typed=self.image_batches.get(&batch).ok_or(Error::Invalid)?.clone();
+        if self.bda&&self.ordered_sparse_views(&[[79,batch,1,1,1,0,0]])?.is_empty()&&
+           self.validate_typed_batch(batch,&typed,&ImageWrites::default(),false).is_ok()&&
+           std::env::var("WORMHOLE_NATIVE_GPU_INDIRECT").as_deref()!=Ok("0"){
+            return self.gpu_indirect_dispatch(typed,args,offset,count,count_offset,max_count,stride);
+        }
         let actual=if count==0{max_count}else{
             let data=self.indirect_bytes(count,count_offset,4)?;
             u32::from_le_bytes(data.try_into().map_err(|_|Error::Backend)?).min(max_count)
@@ -5607,6 +5617,82 @@ impl Store{
         if !rows.is_empty(){self.ordered_batch(&rows)?;}
         println!("V07 INDIRECT_COMPUTE_COMPLETED requested={max_count} count={actual} executed={}",rows.len());
         Ok(())
+    }
+    // Gather only the actual command words. The sanitizer executes before
+    // any guest shader, and produces zero-work dispatches on invalid input.
+    // The CPU observes only a four-byte completion status.
+    fn gpu_indirect_dispatch(&mut self,batch:std::sync::Arc<ImageBatch>,args:u64,offset:u64,
+        count:u64,count_offset:u64,max_count:u32,stride:u32)->Result<()>{
+        use crate::indirect_compute as indirect;
+        self.drain()?;
+        if self.indirect_sanitizer.is_none(){
+            self.indirect_sanitizer=Some(indirect::Sanitizer::new(&self.device,batch.group_limit)?);
+        }
+        self.with_xg_staging(indirect::BYTES as u32,|s,scratch|{
+            s.prepare_managed([args,count])?;
+            let mut rows=Vec::new();
+            for i in 0..max_count{
+                let at=offset.checked_add(u64::from(i)*u64::from(stride)).ok_or(Error::Invalid)?;
+                rows.push([args,at,scratch,indirect::INPUT+12*u64::from(i),12]);
+            }
+            if count!=0{rows.push([count,count_offset,scratch,0,4]);}
+            let native=s.plan_copies(&rows)?;
+            // Coherent dedicated scratch is zero-initialized; unused input
+            // records are safe to load even when the GPU count is zero.
+            let mut header=[0u8;8];
+            header[..4].copy_from_slice(&max_count.to_le_bytes());
+            header[4..].copy_from_slice(&max_count.to_le_bytes());
+            s.write_coherent(scratch,0,&header)?;
+            if !s.direct_host_buffer(scratch){return Err(Error::Backend);}
+            let buffer=s.range(scratch,0,indirect::BYTES)?.handle;
+            let sanitizer=s.indirect_sanitizer.as_ref().ok_or(Error::Backend)?;
+            unsafe{sanitizer.bind_buffer(buffer);}
+            let (pipeline,layout,set)=sanitizer.handles();
+            let policy=s.copy_policy;
+            s.submit(|d,cb|{
+                Self::record_copies(d,cb,&native,policy);
+                unsafe{
+                    let transfer=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                        .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_READ|vk::AccessFlags2::SHADER_WRITE)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&transfer));
+                    d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pipeline);
+                    d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::COMPUTE,layout,0,&[set],&[]);
+                    d.cmd_dispatch(cb,1,1,1);
+                    let ready=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::DRAW_INDIRECT)
+                        .dst_access_mask(vk::AccessFlags2::INDIRECT_COMMAND_READ)];
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&ready));
+                    d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,batch.native);
+                    batch.batch.bind(cb);
+                    let ordered=[vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_WRITE|vk::AccessFlags2::SHADER_READ)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_READ|vk::AccessFlags2::SHADER_WRITE)];
+                    for i in 0..max_count{
+                        if i!=0{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&ordered));}
+                        d.cmd_dispatch_indirect(cb,buffer,indirect::OUTPUT+12*u64::from(i));
+                    }
+                }
+            })?;
+            let status=s.read_coherent(scratch,8,4)?;
+            match u32::from_le_bytes(status.try_into().map_err(|_|Error::Backend)?){
+                0=>{},1=>return Err(Error::Invalid),_=>return Err(Error::Backend),
+            }
+            // Conservative invalidation also covers zero-count executions.
+            for w in batch.batch.snapshot().writes(){
+                if let crate::retail_descriptor::View::Image{resource,writable:true,..}=w.view{
+                    s.images.get_mut(&resource.id).ok_or(Error::Backend)?.retail_drawn=false;
+                }
+            }
+            println!("V07 GPU_INDIRECT_COMPUTE_COMPLETED max_count={max_count} status_bytes=4 native_dispatch=1");
+            Ok(())
+        })
     }
     // Bounded ordered fallback. The arguments remain live until submission,
     // including the optional GPU-written count. Validate the entire numeric
@@ -5796,6 +5882,35 @@ impl Store{
                 }
             }
     }
+    // Shared resource validation for direct and GPU-generated dispatches.
+    fn validate_typed_batch(&self,batch_id:u64,batch:&ImageBatch,initialized:&ImageWrites,asynchronous:bool)->Result<()>{
+        for w in batch.batch.snapshot().writes(){
+            if matches!(w.view,crate::retail_descriptor::View::Sampler{..}){continue;}
+            if let crate::retail_descriptor::View::Uniform{resource,offset,bytes,..}=w.view{
+                if resource.id==batch_id{
+                    let b=self.inline_constant_buffers.get(&resource.id).ok_or(Error::Invalid)?;
+                    if offset!=0||bytes!=4||b.size!=4||resource.generation!=1{return Err(Error::Backend);}
+                    continue;
+                }
+                let placed=self.placed.get(&resource.id).ok_or(Error::Invalid)?;
+                if offset.checked_add(bytes).is_none_or(|end|end>placed.size)||std::sync::Arc::strong_count(&placed.pin)<2{return Err(Error::Backend);}
+                continue;
+            }
+            if let Some((id,range))=self.sparse_descriptor_range(w.view)?{
+                if asynchronous||!self.sparse_descriptor_protected(id,range)?{return Err(Error::Invalid);}
+                continue;
+            }
+            let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
+            let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
+            if image.dimension.is_line(){
+                for layer in first_layer..first_layer+layers{for mip in first_mip..first_mip+mips{
+                    let sub=layer*image.dimension.mips()+mip;
+                    if !initialized.coverage(image,resource.id,sub).is_some_and(|r|r.covers(0,(image.width>>mip).into())){return Err(Error::Invalid);}
+                }}
+            }else if !image.initialized&&!initialized.whole.contains(&resource.id){return Err(Error::Invalid);}
+        }
+        Ok(())
+    }
     fn ordered_batch_inner(&mut self,items:&[[u64;7]],asynchronous:bool)->Result<u64>{
         if items.is_empty()||items.len()>6464{return Err(Error::Invalid);}
         let draws=items.iter().filter(|r|r[0]==21&&matches!(r[1],6|12)).count();
@@ -5838,31 +5953,7 @@ impl Store{
                             groups[i]=row[2+i].try_into().map_err(|_|Error::Invalid)?;
                             if groups[i]==0||groups[i]>batch.group_limit[i]{return Err(Error::Invalid);}
                         }
-                        for w in batch.batch.snapshot().writes(){
-                            if matches!(w.view,crate::retail_descriptor::View::Sampler{..}){continue;}
-                            if let crate::retail_descriptor::View::Uniform{resource,offset,bytes,..}=w.view{
-                                if resource.id==row[1]{
-                                    let b=self.inline_constant_buffers.get(&resource.id).ok_or(Error::Invalid)?;
-                                    if offset!=0||bytes!=4||b.size!=4||resource.generation!=1{return Err(Error::Backend);}
-                                    continue;
-                                }
-                                let placed=self.placed.get(&resource.id).ok_or(Error::Invalid)?;
-                                if offset.checked_add(bytes).is_none_or(|end|end>placed.size)||std::sync::Arc::strong_count(&placed.pin)<2{return Err(Error::Backend);}
-                                continue;
-                            }
-                            if let Some((id,range))=self.sparse_descriptor_range(w.view)?{
-                                if asynchronous||!self.sparse_descriptor_protected(id,range)?{return Err(Error::Invalid);}
-                                continue;
-                            }
-                            let crate::retail_descriptor::View::Image{resource,first_mip,mips,first_layer,layers,..}=w.view else{return Err(Error::Invalid)};
-                            let image=self.images.get(&resource.id).ok_or(Error::Invalid)?;
-                            if image.dimension.is_line(){
-                                for layer in first_layer..first_layer+layers{for mip in first_mip..first_mip+mips{
-                                    let sub=layer*image.dimension.mips()+mip;
-                                    if !initialized.coverage(image,resource.id,sub).is_some_and(|r|r.covers(0,(image.width>>mip).into())){return Err(Error::Invalid);}
-                                }}
-                            }else if !image.initialized&&!initialized.whole.contains(&resource.id){return Err(Error::Invalid);}
-                        }
+                        self.validate_typed_batch(row[1],batch,&initialized,asynchronous)?;
                         plans.push(Plan::Typed(batch.clone(),groups));
                     }
                     computes+=group.len();
@@ -6366,7 +6457,7 @@ impl Drop for Store{
             self.blas.clear();
             for (_,pool) in std::mem::take(&mut self.query_pools){self.device.destroy_query_pool(pool.handle,None);}
             self.device.destroy_command_pool(self.pool,None);
-            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.pending_graphics_heap.take();self.prepared_graphics_variants.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
+            self.draw_samplers.clear();self.retail_handles.clear();self.retail_rasters.clear();self.retail_library.take();self.image_batches.clear();self.indirect_sanitizer.take();self.pending_graphics_heap.take();self.prepared_graphics_variants.clear();self.graphics_physical_tables.clear();self.retail_compute_handles.clear();self.retail_compute.take();self.compute_handles.clear();self.compute.clear();self.graphics_handles.clear();self.pipelines.clear();self.idle_compute.clear();self.idle_graphics.clear();
             for i in self.images.values().chain(self.retired_images.iter().map(|(_,i)|i)){for view in i.retail_views.values(){self.device.destroy_image_view(view.handle,None);}self.device.destroy_image_view(i.view,None);self.device.destroy_image(i.handle,None);if i.allocated!=0{self.device.free_memory(i.memory,None);}}
             for h in self.image_heaps.values(){if h.memory!=vk::DeviceMemory::null(){self.device.free_memory(h.memory,None);}}
             for b in self.inline_constant_buffers.values(){b.free_owned(&self.device);}
