@@ -91,6 +91,37 @@ def run(host, disabled, device):
                         control(sock,7,struct.pack("<Q",heap),expected=-1)
                         control(sock,5,struct.pack("<Q",image))
                         control(sock,2,struct.pack("<Q",image),expected=-1)
+                        # Test a whole opaque group in the same explicit
+                        # heap as an ordinary tile. Driver geometry is the
+                        # only source of the required size and alignment.
+                        tail_desc=struct.pack("<5I",512,512,2,10,28)
+                        ti=struct.unpack("<Q",control(sock,1,tail_desc,size=8))[0]
+                        tg=struct.unpack("<13Q",control(sock,2,struct.pack("<Q",ti),size=104))
+                        assert tg[:4]==(512,512,2,10) and 0<tg[4]<10
+                        tb,ts=tg[7],tg[10]
+                        assert tb==block and ts>=tb and ts%tb==0
+                        th=struct.unpack("<Q",control(sock,6,struct.pack("<QQ",ti,2*ts+2*tb),size=8))[0]
+                        def region(h,offset,kind,layer=0,x=0):
+                            return struct.pack("<3Q6I",ti,h,offset,kind,0,layer,x,0,0)
+                        control(sock,9,region(th,0,1)+region(th,ts-tb,0),expected=-1)
+                        if tg[12]:
+                            control(sock,9,region(th,0,1)+region(th,ts,1,layer=1),expected=-1)
+                        control(sock,9,region(th,0,1)+region(th,ts,0),size=8)
+                        control(sock,7,struct.pack("<Q",th),expected=-1)
+                        control(sock,9,region(th,ts-tb,0),expected=-1)
+                        control(sock,3,struct.pack("<Q6I",ti,1,0,0,0,0,0),expected=-1)
+                        # Last mip is a single RGBA8 texel. The same
+                        # staging buffer is reused only through coherent RPC.
+                        def tail_transfer(offset,upload):
+                            return struct.pack("<3Q6I",ti,staging,offset,9,0,0,0,upload,0)
+                        rpc(sock,11,struct.pack("<QQ",staging,0)+bytes([0xa9])*4)
+                        control(sock,4,tail_transfer(0,1)+tail_transfer(tb,0),size=8)
+                        assert rpc(sock,12,struct.pack("<QQI",staging,tb,4),size=4)==bytes([0xa9])*4
+                        control(sock,9,region(th,ts+tb,1),size=8)
+                        control(sock,4,tail_transfer(tb,0),expected=-1)
+                        control(sock,9,region(0,0,1)+region(0,0,0),size=8)
+                        control(sock,7,struct.pack("<Q",th))
+                        control(sock,5,struct.pack("<Q",ti))
                         rpc(sock,15,struct.pack("<Q",staging))
                     rpc(sock,2)
                 if proc.wait(timeout=30)!=0:
@@ -102,7 +133,7 @@ def run(host, disabled, device):
                 if proc.poll() is None:
                     proc.kill();proc.wait()
         print("CORE SPARSE_IMAGE_RPC_DISABLED PASS" if disabled else
-              "CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1")
+              "CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1 explicit_tail=1")
 
 def main():
     parser=argparse.ArgumentParser()

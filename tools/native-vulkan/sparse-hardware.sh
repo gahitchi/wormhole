@@ -61,7 +61,7 @@ for test in native_sparse_image_pools_vulkan native_sparse_binding_batches_vulka
 done
 cargo +1.85.1 build --manifest-path "$manifest" --locked --release --bin native-host
 python3 tools/native-vulkan/qualify_sparse_image_rpc.py --host "$CARGO_TARGET_DIR/release/native-host" --device "$device" | tee "$out/rpc.log"
-grep -Fx 'CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1' "$out/rpc.log"
+grep -Fx 'CORE SPARSE_IMAGE_RPC PASS geometry=1 mapping=2 transfers=4 readback=1 stale=1 cleanup=1 explicit_heap=1 explicit_tail=1' "$out/rpc.log"
 printf 'PASS pooled native_sparse_image_rpc\n' >> "$out/cases.txt"
 (cd "$out" && sha256sum identity.txt cases.txt unit.log dedicated-*.log pooled-*.log rpc.log vulkaninfo.txt sparse_sample.spv sparse_descriptor.spv > SHA256SUMS)
 echo "CORE SPARSE_HARDWARE_SUITE PASS cases=$(wc -l < "$out/cases.txt") revision=$revision device=$device"

@@ -329,3 +329,8 @@ initialization; reassignments invalidate initialization. Heap bytes are charged
 once and mapped groups count once in the backing inventory. Transfers track the
 actual opaque backing offset. Mapping still uses synchronous retirement and
 exclusive ownership, not concurrent aliases. The earlier command 8 is unchanged.
+
+The physical RPC control also maps an opaque mip tail and ordinary tile in one
+heap, rejects overlapping byte ranges and duplicate single-tail aliases, checks
+byte-exact last-mip readback, invalidates initialization on replacement, and
+verifies heap destruction after unmapping.
