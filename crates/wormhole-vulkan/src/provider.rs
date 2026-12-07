@@ -868,6 +868,18 @@ pub fn retail_table_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],state:
     let Ok(state)=crate::graphics_state::DrawState::decode(state)else{return INVALID;};
     status(||buffer_call(id,|s|s.retail_draw_tables(&request,(depth_image!=0).then_some((depth_image,reference)),&extra,Some(state),&rows)))
 }
+pub fn retail_indirect_draw(id:u64,depth_image:u64,reference:u32,extra:&[u8],state:&[u8],table:&[u8],data:&[u8],
+    args:u64,offset:u64,count:u64,count_offset:u64,max_count:u32,stride:u32)->i32{
+    if extra.len()%8!=0||extra.len()>56||reference>255||(depth_image==0&&reference!=0)||table.len()%40!=0||table.len()>5120{return INVALID;}
+    let extra:Vec<_>=extra.chunks_exact(8).map(|p|u64::from_le_bytes(p.try_into().unwrap())).collect();
+    let rows:Vec<[u64;5]>=table.chunks_exact(40).map(|row|std::array::from_fn(|i|u64::from_le_bytes(row[i*8..i*8+8].try_into().unwrap()))).collect();
+    let Ok(request)=crate::vertex_input::DrawRequest::decode_profile(data,true)else{return INVALID;};
+    let Ok(state)=crate::graphics_state::DrawState::decode(state)else{return INVALID;};
+    // Only the captured binding identity is consumed from the template.
+    if request.count!=1||request.instances!=1||request.first!=0||request.base_vertex!=0||request.first_instance!=0{return INVALID;}
+    status(||buffer_call(id,|s|s.retail_indirect_draw(&request,(depth_image!=0).then_some((depth_image,reference)),
+        &extra,state,&rows,args,offset,count,count_offset,max_count,stride)))
+}
 pub fn retail_depth_clear(id:u64,image:u64,depth:f32,stencil:u32)->i32{
     status(||buffer_call(id,|s|s.retail_depth_clear(image,depth,stencil)))
 }
