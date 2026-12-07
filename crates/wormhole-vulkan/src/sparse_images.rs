@@ -2229,6 +2229,8 @@ mod tests{
                 assert!(s.sparse_explicit_heap_destroy(heap).is_err());
                 assert!(s.sparse_guest_copy(id,staging,4,pitch,0,true).is_err());
                 assert!(s.sparse_guest_copy(id,staging,512,1,0,true).is_err());
+                assert!(s.sparse_guest_region(id,staging,512,256,0,true,[0,0,4,4]).is_err());
+                assert!(s.sparse_images[&id].pages.values().all(|p|!p.initialized));
                 s.sparse_guest_copy(id,staging,512,pitch,0,true)?;
                 s.write(readback,0,&vec![0xa5;bytes as usize])?;
                 s.sparse_guest_copy(id,readback,512,pitch,0,false)?;
@@ -2236,6 +2238,34 @@ mod tests{
                 let mut expected=vec![0xa5;bytes as usize];
                 for y in 0..rows{let start=512+y*pitch as usize;expected[start..start+row as usize].copy_from_slice(&source[start..start+row as usize]);}
                 assert_eq!(actual,expected);
+                // Cross both tile boundaries. The same test operates on
+                // RGBA texels or BC blocks, with nonzero linear offsets.
+                let rect=[g.gran.width-4,g.gran.height-4,8,8];
+                let patch_pitch=256u32;let patch_offset=1024u64;
+                let patch_rows=(rect[3]/g.block) as usize;
+                let patch_row=(rect[2]/g.block*g.element) as usize;
+                let mut patch=vec![0x6d;patch_pitch as usize*patch_rows];
+                for y in 0..patch_rows{for x in 0..patch_row{patch[y*patch_pitch as usize+x]=(x+3*y+77) as u8;}}
+                s.write(staging,patch_offset,&patch)?;
+                assert!(s.sparse_guest_region(id,staging,patch_offset,patch_pitch,0,true,[g.width,0,8,8]).is_err());
+                s.sparse_guest_region(id,staging,patch_offset,patch_pitch,0,true,rect)?;
+                s.write(readback,0,&vec![0xa5;bytes as usize])?;
+                s.sparse_guest_copy(id,readback,512,pitch,0,false)?;
+                for y in 0..patch_rows{
+                    let at=512+(rect[1]/g.block) as usize*pitch as usize+y*pitch as usize+(rect[0]/g.block*g.element) as usize;
+                    expected[at..at+patch_row].copy_from_slice(&patch[y*patch_pitch as usize..y*patch_pitch as usize+patch_row]);
+                }
+                assert_eq!(s.read(readback,0,bytes as usize)?,expected);
+                s.write(readback,0,&vec![0xa5;bytes as usize])?;
+                s.sparse_guest_region(id,readback,patch_offset,patch_pitch,0,false,rect)?;
+                let got=s.read(readback,patch_offset,patch.len())?;
+                for y in 0..patch_rows{
+                    let at=y*patch_pitch as usize;
+                    assert_eq!(&got[at..at+patch_row],&patch[at..at+patch_row]);
+                    assert!(got[at+patch_row..at+patch_pitch as usize].iter().all(|&b|b==0xa5));
+                }
+                // Restore staging for the independent packed-mip test.
+                s.write(staging,0,&source)?;
                 let range=s.sparse_graphics_range(id,0,1)?;
                 s.with_sparse_sampled_views(&[(id,range,false)],|s,views|{
                     assert_eq!(views[0],s.sparse_graphics_view(id,range)?);Ok(())
@@ -2258,6 +2288,7 @@ mod tests{
             Ok(())
         }).unwrap();ctx.close().unwrap();
         println!("V07 RESERVED_TEXTURE_PHYSICAL PASS formats=2 pitched=1 tail=1 padding=1 rollback=1 sampled=1 cleanup=1");
+        println!("V07 SPARSE_REGION_PHYSICAL PASS formats=2 cross_tiles=1 partial_undefined_reject=1 offset=1 padding=1 unchanged=1");
     }
     #[test]
     #[ignore="requires physical sparse image support"]
