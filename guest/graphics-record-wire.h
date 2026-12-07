@@ -18,6 +18,12 @@
 static inline int wh_graphics_capture_route(int ordinary,int eligible,int captured,int observe){
     return !ordinary&&eligible&&(captured||observe);
 }
+/* Only a recoverable ordinary argument rejection may trigger a split
+ * probe. Backend failures, allocation failures and disabled profiles
+ * must retain their original semantics. */
+static inline int wh_graphics_split_recovery(int argument_reject,int normalized,int observe,int execute,int root_supported){
+    return argument_reject&&normalized&&observe&&execute&&root_supported;
+}
 /* DSV declaration and depth/stencil enable are independent. Retain the
  * declaration for guest binding validation, but omit a disabled depth
  * attachment from the normalized native draw. Preserve the old narrow
