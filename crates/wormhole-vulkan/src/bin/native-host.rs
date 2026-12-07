@@ -365,9 +365,12 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
             let code=p::retail_feature_format(id,u32_at(b,0),u32_at(b,4),&mut out);
             result(code,out.into_iter().flat_map(u32::to_le_bytes).collect())
         },
-        125 if std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL").as_deref()==Ok("1")=>{
+        125|129 if (op==125&&std::env::var("WORMHOLE_NATIVE_SPARSE_IMAGE_CONTROL").as_deref()==Ok("1"))||
+            (op==129&&std::env::var("WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES").as_deref()==Ok("1"))=>{
             if b.len()<8||u32_at(b,0)!=1{return Err(INVALID);}
             let command=u32_at(b,4);let b=&b[8..];
+            // Production does not expose private managed bind/transfer controls.
+            if op==129&&!matches!(command,1|2|5|6|7|9|10){return Err(INVALID);}
             match command{
                 1 if b.len()==20=>{
                     let mut out=0;
@@ -401,6 +404,8 @@ fn dispatch(s:&mut Session,dir:&[u8],arena:&File,op:u32,b:&[u8],scratch:&mut Vec
                     let mut out=0;let code=p::sparse_image_control_explicit_regions(id,b,&mut out);
                     result(code,out.to_le_bytes().to_vec())
                 },
+                10 if op==129&&b.len()==36=>result(p::retail_sparse_texture_copy(id,u64_at(b,0),u64_at(b,8),u64_at(b,16),
+                    u32_at(b,24),u32_at(b,28),u32_at(b,32)),vec![]),
                 _=>Err(INVALID),
             }
         },
