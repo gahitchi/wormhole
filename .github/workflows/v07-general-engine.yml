@@ -60,6 +60,7 @@ on:
       - v07/retail-mixed-texture-copies
       - v07/retail-split-route-recovery
       - v07/retail-launch-input-recovery
+      - v07/retail-split-logical-table-recovery
   workflow_dispatch:
 permissions:
   contents: read

@@ -502,7 +502,23 @@ impl GraphicsPairBindings{
         ->Result<Vec<GraphicsLogicalSlot>,String>{
         use crate::rootsig::Binding;
         crate::rootsig::retained_root_cost(sig)?;
-        if sig.version!=2||sig.flags&0x800==0||!sig.stage_allowed(1)||!sig.stage_allowed(5)||
+        // Ordinary roots do not carry the direct sampler heap flag.
+        // They may use split shader arguments, but their descriptor sources
+        // must be independently resolved by register and stage. Repack
+        // those exact descriptors into the shader's physical table offsets.
+        if sig.flags&0x800==0{
+            if !matches!(sig.version,1|2)||!sig.static_samplers.is_empty()||sig.parameters.is_empty()||
+                !sig.stage_allowed(1)||!sig.stage_allowed(5)||
+                sig.parameters[1..].iter().any(|p|!matches!(&p.binding,Binding::Constants{..})){
+                return Err("unsupported logical split root profile".into());
+            }
+            let slots=self.logical_slots(sig)?;
+            if slots.is_empty()||slots.len()>32||slots.iter().any(|s|s.parameter!=0||s.byte_offset>=1024||s.byte_offset%32!=0){
+                return Err("unsupported logical split table extent".into());
+            }
+            return Ok(slots);
+        }
+        if sig.version!=2||!sig.stage_allowed(1)||!sig.stage_allowed(5)||
             !sig.static_samplers.is_empty()||sig.parameters.is_empty(){
             return Err("unsupported physical graphics root profile".into());
         }
@@ -583,6 +599,16 @@ mod tests{
         assert_eq!(pair.raw_table_stages(),32);
         assert_eq!(pair.logical_slots(&sig).unwrap().len(),1);
         assert_eq!(pair.raw_capture_slots(&sig).unwrap().len(),1);
+        let mut ordinary=sig.clone();ordinary.flags=1;
+        let Binding::Table(ranges)=&mut ordinary.parameters[0].binding else{unreachable!()};
+        ranges[0].offset=7;
+        assert_eq!(pair.raw_capture_slots(&ordinary).unwrap(),[
+            GraphicsLogicalSlot{byte_offset:0,parameter:0,descriptor:7,flags:1}]);
+        let plan=crate::rootsig::GraphicsArgumentPlan::from_raw_pair_metadata(&ordinary,&pair,0,1<<8).unwrap();
+        assert!(plan.raw_physical());
+        let Binding::Table(ranges)=&mut ordinary.parameters[0].binding else{unreachable!()};
+        ranges[0].register=3;
+        assert!(pair.raw_capture_slots(&ordinary).is_err());
         let mut bad=PhysicalComputeBindings{users:v.users.clone(),used:vec![],psv:p.psv.clone()};
         assert!(GraphicsPairBindings::from_rows(&bad,&p,&sig).is_err());
         bad.psv.clear();bad.users.clear();
