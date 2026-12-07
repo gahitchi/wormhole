@@ -1,0 +1,23 @@
+# V07 guest reserved textures
+
+This candidate connects the guest's reserved 2D resource interfaces to native Vulkan sparse images. Enable the guest/provider with WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES=1 and the host with WORMHOLE_NATIVE_SPARSE_IMAGES=1 plus WORMHOLE_NATIVE_XBOX_SPARSE_TEXTURES=1. The existing texture heap gate remains independent. The D3D12 backend is unchanged.
+
+## Supported contract
+
+- Single-sample 2D textures and arrays, explicit mip count, 64 KiB undefined swizzle, no resource flags.
+- RGBA8, BGRA8, R8, RGBA16F, BC1, BC3 and BC7 UNORM; require matching physical sparse geometry and format capabilities.
+- GetResourceTiling reports checked standard tile dimensions and packed mip groups. A packed tail is mapped as a complete contiguous region, never as independent opaque fragments.
+- Non-RT/DS texture heaps choose an exclusive placed or sparse backing class. Guest mapping references retain heap lifetime. Native bind validation precedes guest mapping publication.
+- UpdateTileMappings supports linear and box regions with map, NULL and SKIP ranges. Full-subresource buffer/texture copies preserve row pitch and padding, execute in queue order, and require complete residency.
+- Native sampled views retain exact mip and array ranges. Normalized graphics tables admit single-layer 2D sampled views; native registered view paths can retain arrays. Sampling requires defined resident tiles.
+- Production RPC 129, version 1: create, geometry, destroy, explicit heap create/destroy, region mapping and pitched transfers. Test-only controls remain separate.
+
+## Deliberate restrictions
+
+4096 tiles per resource; reject shared multi-layer opaque tails, incompatible tile shape, partial/noncontiguous packed-tail bindings, physical alias/reuse-single mappings, standard swizzle, sparse RT/DS/UAV and undefined/nonresident sampling. Whole-resource transitions and full-subresource linear transfers only; CopyTiles, partial rectangular transfers, texture-to-texture sparse copies, and general sparse compute-list transfers are not yet implemented. Unsupported cases are not approximated.
+
+Tile shape and packed mip contracts: Microsoft D3D12 GetResourceTiling / D3D12_PACKED_MIP_INFO and D3D11 texture2D subresource tiling documentation. BC native descriptor encodings follow Mesa GFX10 resource format enumeration; dense texel-format registry remains unchanged.
+
+## Qualification
+
+Standard CI builds the host and guest provider, executes the portable layout regression, and checks that production sparse RPC is disabled when not enabled. Physical qualification uses the sparse hardware runner and exercises RGBA8/BC1 pitched round trips, mip tails, residency rejection, mapping cleanup and production RPC. Physical tests need a sparse-residency-capable GPU; CI compilation and software Vulkan results do not prove this. Full guest COM execution and title gameplay require further validation.
